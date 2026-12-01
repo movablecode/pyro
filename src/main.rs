@@ -2288,6 +2288,31 @@ fn render_terminal_to_frame(
         if row_y >= ty0 + term_h {
             break;
         }
+        // Selection highlight
+        if let Some(((r0, c0), (r1, c1))) = term.selection_bounds() {
+            if row >= r0 && row <= r1 {
+                let sc = if row == r0 { c0 } else { 0 };
+                let ec = if row == r1 {
+                    c1.min(cells.len().saturating_sub(1))
+                } else {
+                    cells.len().saturating_sub(1)
+                };
+                if sc <= ec && sc < cells.len() {
+                    fill_rect(
+                        frame,
+                        bw,
+                        bh,
+                        &Rect {
+                            x: (tx0 + sc as f32 * cell_w) * s,
+                            y: row_y * s,
+                            w: ((ec - sc + 1) as f32 * cell_w).ceil() * s,
+                            h: cell_h * s,
+                            color: ui_theme.selection_bg,
+                        },
+                    );
+                }
+            }
+        }
         // Cell backgrounds (with inverse support)
         let mut col = 0;
         while col < cells.len() {
@@ -5494,6 +5519,24 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let c = self.config.borrow();
                         (c.show_line_numbers, c.show_menu_bar, c.show_sidebar, c.line_height)
                     };
+                    let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
+                    let lx = x / s;
+                    let ly = y / s;
+                    let sb_w = if show_sb { SIDEBAR_WIDTH } else { 0.0 };
+                    let tbar_top = tab_bar_top(show_mb);
+                    {
+                        let mut ws = self.workspace.borrow_mut();
+                        if let Some(term) = ws.active_terminal_mut() {
+                            let term_x = sb_w + 8.0;
+                            let term_y = tbar_top + TAB_BAR_HEIGHT + 4.0;
+                            let col = ((lx - term_x).max(0.0) / 8.4) as usize;
+                            let row = ((ly - term_y).max(0.0) / 20.0) as usize;
+                            term.sel_cursor = Some((row.min(term.rows.saturating_sub(1)), col.min(term.cols.saturating_sub(1))));
+                            drop(ws);
+                            self.request_redraw();
+                            return;
+                        }
+                    }
                     if let Some(gpu) = &self.gpu {
                         let ly = y / gpu.scale_factor;
                         let ed_top = editor_top(show_mb);
@@ -5612,6 +5655,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 self.mouse_dragging = false;
+                let sel_text = self
+                    .workspace
+                    .borrow()
+                    .active_terminal()
+                    .map(|t| t.selected_text())
+                    .unwrap_or_default();
+                if !sel_text.is_empty() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(sel_text);
+                    }
+                }
                 self.column_drag_anchor = None;
                 self.modal_dragging = false;
                 self.scrollbar_dragging = false;
@@ -6148,6 +6202,28 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             buf.scroll_y = ratio * max_scroll;
                             self.ensure_cursor_visible = false;
                         }
+                        self.request_redraw();
+                        return;
+                    }
+                }
+                // Terminal click -> start PuTTY-style drag selection (exclude status bar)
+                let term_bottom = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| (g.height as f32 / s) - STATUS_BAR_HEIGHT)
+                    .unwrap_or(800.0);
+                if lx >= sb_w && ly >= tbar_top + TAB_BAR_HEIGHT && ly < term_bottom {
+                    let mut ws = self.workspace.borrow_mut();
+                    if let Some(term) = ws.active_terminal_mut() {
+                        let term_x = sb_w + 8.0;
+                        let term_y = tbar_top + TAB_BAR_HEIGHT + 4.0;
+                        let col = ((lx - term_x).max(0.0) / 8.4) as usize;
+                        let row = ((ly - term_y).max(0.0) / 20.0) as usize;
+                        let pos = (row.min(term.rows.saturating_sub(1)), col.min(term.cols.saturating_sub(1)));
+                        term.sel_anchor = Some(pos);
+                        term.sel_cursor = Some(pos);
+                        drop(ws);
+                        self.mouse_dragging = true;
                         self.request_redraw();
                         return;
                     }
@@ -6879,6 +6955,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                     if ctrl && shift {
                         if let Key::Character(c) = &event.logical_key {
+                            if c.eq_ignore_ascii_case("c") {
+                                let sel_text = self
+                                    .workspace
+                                    .borrow()
+                                    .active_terminal()
+                                    .map(|t| t.selected_text())
+                                    .unwrap_or_default();
+                                if !sel_text.is_empty() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(sel_text);
+                                    }
+                                }
+                                return;
+                            }
                             if c.eq_ignore_ascii_case("v") {
                                 if let Ok(mut cb) = arboard::Clipboard::new() {
                                     if let Ok(text) = cb.get_text() {

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.20
+## [2026-12-02] — v0.5.6 ~ v0.5.21
 
 ### Added & Fixed
+- **PuTTY-Style Terminal Drag Selection & Auto-Copy (`v0.5.21`, `src/terminal.rs`, `src/main.rs`):**
+  - Added mouse drag selection (`sel_anchor`/`sel_cursor`, `selection_bg` highlight) in terminal tabs with automatic clipboard copy on mouse release and `Ctrl+Shift+C`.
 - **Terminal `F1`–`F12` / `Alt+<key>` Sequences & FileZilla `F5` Refresh (`v0.5.20`, `src/main.rs`, `plugins/ftp_sftp.moon`, `src/config.rs`):**
   - Added VT100/xterm `F1`–`F12` and `Alt+<char>` (`ESC <char>`) sequences in active terminal tabs for full `htop`/`vim`/`bash` readline compatibility.
   - Added `F5` (`\x1b[15~`) and `Ctrl+R` (`\x12`) refresh shortcuts in `plugins/ftp_sftp.moon`.

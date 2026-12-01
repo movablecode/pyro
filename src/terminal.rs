@@ -42,6 +42,8 @@ pub struct TerminalSession {
     pub cursor_row: usize,
     pub cursor_visible: bool,
     pub scroll_offset: usize,
+    pub sel_anchor: Option<(usize, usize)>,
+    pub sel_cursor: Option<(usize, usize)>,
     pub grid: Vec<Vec<TermCell>>,
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
@@ -117,6 +119,8 @@ impl TerminalSession {
             cursor_row: 0,
             cursor_visible: true,
             scroll_offset: 0,
+            sel_anchor: None,
+            sel_cursor: None,
             grid: vec![vec![TermCell::default(); cols]; rows],
             scrollback: VecDeque::new(),
             alt_grid: None,
@@ -578,6 +582,54 @@ impl TerminalSession {
             }
         }
     }
+
+    pub fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_cursor = None;
+    }
+
+    pub fn selection_bounds(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.sel_anchor?;
+        let b = self.sel_cursor?;
+        if a == b {
+            return None;
+        }
+        if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        let Some(((r0, c0), (r1, c1))) = self.selection_bounds() else {
+            return String::new();
+        };
+        let mut lines = Vec::new();
+        for r in r0..=r1 {
+            let Some(cells) = self.visible_row(r) else {
+                continue;
+            };
+            let sc = if r == r0 { c0 } else { 0 };
+            let ec = if r == r1 {
+                c1.min(cells.len().saturating_sub(1))
+            } else {
+                cells.len().saturating_sub(1)
+            };
+            if sc > ec || sc >= cells.len() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut s = String::new();
+            for cell in &cells[sc..=ec] {
+                if cell.ch != '\0' {
+                    s.push(cell.ch);
+                }
+            }
+            lines.push(s.trim_end().to_string());
+        }
+        lines.join("\n")
+    }
 }
 
 fn is_wide_term_char(ch: char) -> bool {
@@ -652,5 +704,16 @@ mod tests {
         term.write_bytes(b"\x1b[1;3H\x1b[K");
         assert_eq!(term.grid[0][0].ch, '가');
         assert_eq!(term.grid[0][2].ch, ' ');
+    }
+
+    #[test]
+    fn test_terminal_selection_extract_text() {
+        let mut term = TerminalSession::new(1, "sel", 20, 4);
+        term.write_bytes(b"hello world\r\nsecond line");
+        term.sel_anchor = Some((0, 6));
+        term.sel_cursor = Some((1, 5));
+        assert_eq!(term.selected_text(), "world\nsecond");
+        term.clear_selection();
+        assert_eq!(term.selected_text(), "");
     }
 }
