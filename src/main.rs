@@ -2452,6 +2452,27 @@ fn render_terminal_to_frame(
             );
         }
     }
+
+    if !term.scrollback.is_empty() && term_h > 24.0 {
+        let total_lines = (term.scrollback.len() + term.rows) as f32;
+        let vis_lines = term.rows as f32;
+        let thumb_h = ((vis_lines / total_lines) * term_h).clamp(24.0_f32.min(term_h), term_h);
+        let max_off = term.scrollback.len() as f32;
+        let top_frac = ((max_off - term.scroll_offset as f32) / max_off).clamp(0.0, 1.0);
+        let thumb_y = ty0 + top_frac * (term_h - thumb_h);
+        fill_rect(
+            frame,
+            bw,
+            bh,
+            &Rect {
+                x: (tx0 + term_w - 6.0) * s,
+                y: thumb_y * s,
+                w: 5.0 * s,
+                h: thumb_h * s,
+                color: [0.22, 0.28, 0.38, 0.75],
+            },
+        );
+    }
 }
 
 struct TuiWindow {

@@ -22,14 +22,14 @@
 
 ---
 
-## `pyro.sftp` (SFTP Client)
+## `pyro.sftp` (SFTP & FTP Client)
 
-- `pyro.sftp.connect(opts)` — Connects to an SFTP server.
+- `pyro.sftp.connect(opts)` — Connects to an SFTP or FTP server (`{ protocol = "sftp" | "ftp", host, port?, user?, password?, identity_file?, on_event? }`).
 - `pyro.sftp.list_dir(id, path)` — Lists a remote directory (emits `dir_listed` with `{ name, is_dir, size, perms }` entries).
 - `pyro.sftp.get(id, remote_path, local_path)` — Downloads a remote file.
 - `pyro.sftp.put(id, local_path, remote_path)` — Uploads a local file.
 - `pyro.sftp.mkdir(id, path)` — Creates a remote directory.
 - `pyro.sftp.rename(id, old_path, new_path)` — Renames/moves a remote path.
-- `pyro.sftp.remove(id, path)` — Removes a remote file.
+- `pyro.sftp.remove(id, path, is_dir?)` — Removes a remote file or directory.
 - `pyro.sftp.list()` — Lists active SFTP sessions.
 - `pyro.sftp.close(id)` — Closes an SFTP session.
