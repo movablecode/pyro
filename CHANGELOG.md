@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.23
+## [2026-12-02] — v0.5.6 ~ v0.5.24
 
 ### Added & Fixed
+- **10k-Line Editor Perf Benchmark & 1st-Plugin Sub-GUI E2E Navigation (`v0.5.24`, `src/editor/buffer.rs`, `src/lua_vm.rs`):**
+  - Added `test_large_buffer_edit_search_undo_perf` (10,000-line viewport search, `replace_all`, `undo`, `redo`) and expanded E2E key-navigation tests across `ssh_terminal.moon` and `ftp_sftp.moon` Sub-GUI modes.
 - **ASCII Terminal Fast-Path & Mixed-Tab Session Roundtrip (`v0.5.23`, `src/terminal.rs`, `src/editor/workspace.rs`):**
   - Added inline `put_ascii` fast-path for `0x20..=0x7E` in `TerminalSession::write_bytes` (skipping wide-char range checks for printable ASCII).
   - Added `test_workspace_session_roundtrip_with_terminal_tabs` verifying clean session save/restore when editor and terminal tabs coexist.

@@ -2876,9 +2876,13 @@ mod tests {
         assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:open"));
         assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:quick"));
 
-        // Invoke ssh_terminal:open & Escape to verify all pyro.tui.* calls succeed
+        // Invoke ssh_terminal:open, navigate Quick Connect & New Host forms, then Escape to close
         assert!(vm.run_command("ssh_terminal:open").unwrap());
         assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Char", Some("q"), true, false, false);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "Char", Some("n"), true, false, false);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         assert!(!tui.borrow().active);
 
@@ -2941,6 +2945,8 @@ mod tests {
 
         assert!(vm.run_command("ftp_sftp:open").unwrap());
         assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Char", Some("n"), true, false, false);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         assert!(!tui.borrow().active);
     }

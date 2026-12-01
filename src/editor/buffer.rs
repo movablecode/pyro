@@ -4605,4 +4605,24 @@ mod tests {
         assert!(!buf.has_crlf());
         assert_eq!(buf.rope.to_string(), "a\nb\nc");
     }
+
+    #[test]
+    fn test_large_buffer_edit_search_undo_perf() {
+        let mut text = String::with_capacity(512 * 1024);
+        for i in 0..10_000 {
+            use std::fmt::Write;
+            let _ = writeln!(&mut text, "let item_{i:05} = pyro_benchmark_token + {i};");
+        }
+        let mut buf = Buffer::new(1);
+        buf.set_text(&text);
+
+        let t0 = std::time::Instant::now();
+        let ranges = buf.find_ranges_in_lines("pyro_benchmark_token", 0, 100, 500, false);
+        assert_eq!(ranges.len(), 101);
+        let replaced = buf.replace_all("pyro_benchmark_token", "pyro_fast");
+        assert_eq!(replaced, 10_000);
+        assert!(buf.undo());
+        assert!(buf.redo());
+        assert!(t0.elapsed().as_millis() < 500, "10k-line search/replace/undo/redo took {:?}", t0.elapsed());
+    }
 }
