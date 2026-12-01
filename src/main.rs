@@ -7278,6 +7278,14 @@ fn main() {
                 let _ = std::fs::write(dir.join("pyro_crash.log"), &msg);
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("pyro Crash Report")
+                .set_description(&format!("{info}\n\nSaved details to pyro_crash.log"))
+                .show();
+        }
     }));
     let mut args = std::env::args().skip(1);
     let mut target: Option<PathBuf> = None;

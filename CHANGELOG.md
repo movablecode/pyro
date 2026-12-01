@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.8
+## [2026-12-02] — v0.5.6 ~ v0.5.9
 
 ### Fixed
+- **Windows ConPTY `ssh.exe` Attachment & Crash Dialog (`v0.5.9`, `src/ssh.rs`, `src/main.rs`):**
+  - Removed `CREATE_NO_WINDOW` from ConPTY `CreateProcessW` (`EXTENDED_STARTUPINFO_PRESENT` only) so `ssh.exe` attaches cleanly to the pseudo-console and streams prompts/output, with automatic fallback to `C:\Windows\System32\OpenSSH\ssh.exe`.
+  - Added a Windows `rfd::MessageDialog` crash report popup alongside `pyro_crash.log` in `std::panic::set_hook`.
 - **Scrollbar Clamp Guard & Crash Log Hook (`v0.5.8`, `src/main.rs`):**
   - Guarded all vertical/horizontal/modal scrollbar `.clamp(min, max)` calls against small viewports (`min.min(max)`) so `clamp` cannot panic, and added a `std::panic::set_hook` writing `pyro_crash.log` next to the executable on unexpected panics.
 - **SSH Terminal Plugin TUI API Fix (`v0.5.7`, `plugins/ssh_terminal.moon`, `src/config.rs`):**

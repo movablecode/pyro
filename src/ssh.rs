@@ -452,7 +452,6 @@ mod win_pty {
 
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
     const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x00080000;
-    const CREATE_NO_WINDOW: DWORD = 0x08000000;
     const STILL_ACTIVE: DWORD = 259;
 
     #[repr(C)]
@@ -652,18 +651,44 @@ mod win_pty {
                 si.lp_attribute_list = attr_buf.as_mut_ptr() as *mut c_void;
                 let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
-                let ok = CreateProcessW(
+                let mut ok = CreateProcessW(
                     null(),
                     cmd_wide.as_mut_ptr(),
                     null(),
                     null(),
                     0,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                    EXTENDED_STARTUPINFO_PRESENT,
                     null(),
                     null(),
                     &mut si.startup_info,
                     &mut pi,
                 );
+                if ok == 0 && program == "ssh" {
+                    let fallback = r"C:\Windows\System32\OpenSSH\ssh.exe";
+                    if std::path::Path::new(fallback).exists() {
+                        let mut fb_parts = vec![quote_win_arg(fallback)];
+                        for a in args {
+                            fb_parts.push(quote_win_arg(a));
+                        }
+                        let fb_str = fb_parts.join(" ");
+                        let mut fb_wide: Vec<u16> = std::ffi::OsStr::new(&fb_str)
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        ok = CreateProcessW(
+                            null(),
+                            fb_wide.as_mut_ptr(),
+                            null(),
+                            null(),
+                            0,
+                            EXTENDED_STARTUPINFO_PRESENT,
+                            null(),
+                            null(),
+                            &mut si.startup_info,
+                            &mut pi,
+                        );
+                    }
+                }
                 DeleteProcThreadAttributeList(attr_buf.as_mut_ptr() as *mut c_void);
                 if ok == 0 {
                     ClosePseudoConsole(hpc);
