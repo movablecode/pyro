@@ -53,6 +53,7 @@ pub enum MenuAction {
     ToggleSidebar,
     OpenSettings,
     OpenKeyBindings,
+    CheckUpdates,
     About,
 }
 
@@ -124,6 +125,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
         x: 266.0,
         w: 62.0,
         items: &[
+            MenuItem { label: "Check for Updates...", action: MenuAction::CheckUpdates },
             MenuItem { label: "About pyro", action: MenuAction::About },
         ],
     },

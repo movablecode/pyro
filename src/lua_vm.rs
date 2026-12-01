@@ -1718,6 +1718,9 @@ impl LuaVm {
         if let Ok(v) = tbl.get::<bool>("word_wrap") {
             cfg.word_wrap = v;
         }
+        if let Ok(v) = tbl.get::<bool>("check_update_on_startup") {
+            cfg.check_update_on_startup = v;
+        }
         if let (Ok(r), Ok(g), Ok(b)) = (
             tbl.get::<f64>("bg_r"),
             tbl.get::<f64>("bg_g"),

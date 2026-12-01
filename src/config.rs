@@ -11,6 +11,7 @@ pub struct PyroConfig {
     pub show_menu_bar: bool,
     pub show_sidebar: bool,
     pub word_wrap: bool,
+    pub check_update_on_startup: bool,
     pub bg_color: [f64; 3],
     pub cursor_color: [f32; 3],
 }
@@ -26,6 +27,7 @@ impl Default for PyroConfig {
             show_menu_bar: true,
             show_sidebar: true,
             word_wrap: true,
+            check_update_on_startup: true,
             bg_color: [0.015, 0.017, 0.020],
             cursor_color: [0.95, 0.80, 0.35],
         }
@@ -102,6 +104,7 @@ pub const DEFAULT_SETTINGS_MOON: &str = r#"-- pyro settings (save with Ctrl+S to
   show_menu_bar: true
   show_sidebar: true
   word_wrap: true
+  check_update_on_startup: true
   -- Linear RGB background color (Tango dark default)
   bg_r: 0.015
   bg_g: 0.017
@@ -324,6 +327,7 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
   show_menu_bar: {}
   show_sidebar: {}
   word_wrap: {}
+  check_update_on_startup: {}
   -- Linear RGB background color (Tango dark default)
   bg_r: {}
   bg_g: {}
@@ -342,6 +346,7 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
         cfg.show_menu_bar,
         cfg.show_sidebar,
         cfg.word_wrap,
+        cfg.check_update_on_startup,
         cfg.bg_color[0],
         cfg.bg_color[1],
         cfg.bg_color[2],

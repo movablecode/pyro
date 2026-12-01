@@ -9,9 +9,10 @@ mod pnt;
 mod syntax;
 mod tui;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     PntWake,
+    UpdateChecked { latest: Option<String>, manual: bool },
 }
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
@@ -653,6 +654,7 @@ impl GpuState {
         palette: Option<&CommandPalette>,
         search_bar: Option<&SearchBar>,
         pending_chord: Option<&str>,
+        available_update: Option<&str>,
         context_menu: Option<&SidebarContextMenu>,
         tab_fm: Option<&TabFloatingMenu>,
         hover_tab_fm: Option<usize>,
@@ -1347,11 +1349,14 @@ impl GpuState {
         };
         let eol_label = if is_crlf { "CRLF" } else { "LF" };
         let wrap_label = if cfg.word_wrap { "Wrap" } else { "NoWrap" };
+        let update_suffix = available_update
+            .map(|tag| format!("   |   Update: {tag}"))
+            .unwrap_or_default();
         let status_text = if let Some(chord_prefix) = pending_chord {
             format!("({chord_prefix}) waiting for second key...  [Esc to cancel]")
         } else {
             format!(
-                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}",
+                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}",
                 cursor_line + 1,
                 cursor_col + 1,
                 sel_info,
@@ -1359,7 +1364,8 @@ impl GpuState {
                 cfg.tab_size,
                 eol_label,
                 wrap_label,
-                syntax_label
+                syntax_label,
+                update_suffix
             )
         };
         let status_w = (logical_w - 24.0).max(100.0);
@@ -2298,6 +2304,60 @@ fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver_tuple(latest), parse_semver_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn extract_release_tag_from_headers(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("location") {
+                if let Some(pos) = v.rfind("/releases/tag/") {
+                    let tag = v[pos + "/releases/tag/".len()..].trim();
+                    if !tag.is_empty() {
+                        return Some(tag.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fetch_latest_release_tag() -> Option<String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sI",
+        "--max-time",
+        "5",
+        "https://github.com/movablecode/pyro/releases/latest",
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    extract_release_tag_from_headers(&headers)
+}
+
 fn hit_test_modal_body(buf: &TextBuffer, body: &str, body_x: f32, body_y: f32, lx: f32, ly: f32) -> usize {
     let line_starts = line_byte_offsets(body);
     let rel_y = (ly - body_y).max(0.0);
@@ -2508,6 +2568,9 @@ struct PyroApp {
     preferred_visual_x: Option<f32>,
     nav_back: Vec<(usize, usize, usize)>,
     nav_forward: Vec<(usize, usize, usize)>,
+    event_proxy: Option<winit::event_loop::EventLoopProxy<UserEvent>>,
+    available_update: Option<String>,
+    update_check_started: bool,
 }
 
 impl PyroApp {
@@ -2645,6 +2708,9 @@ impl PyroApp {
             preferred_visual_x: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
+            event_proxy: None,
+            available_update: None,
+            update_check_started: false,
         }
     }
 
@@ -2815,6 +2881,19 @@ impl PyroApp {
         }
     }
 
+    fn spawn_update_check(&self, manual: bool) {
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        std::thread::Builder::new()
+            .name("pyro-update-check".into())
+            .spawn(move || {
+                let latest = fetch_latest_release_tag();
+                let _ = proxy.send_event(UserEvent::UpdateChecked { latest, manual });
+            })
+            .ok();
+    }
+
     fn resolve_close_modal(&mut self, choice: CloseChoice, event_loop: &ActiveEventLoop) {
         let Some(action) = self.modal.as_ref().and_then(|m| m.close_action) else {
             return;
@@ -2978,6 +3057,7 @@ impl PyroApp {
             PaletteItem { id: "open_project".into(), label: "Project: Open Project...".into() },
             PaletteItem { id: "save_project".into(), label: "Project: Save Project As...".into() },
             PaletteItem { id: "reload_syntax".into(), label: "View: Reload Syntax Definitions".into() },
+            PaletteItem { id: "check_updates".into(), label: "Help: Check for Updates...".into() },
             PaletteItem { id: "jump_back".into(), label: "Navigate: Jump Back (Alt+Left)".into() },
             PaletteItem { id: "jump_forward".into(), label: "Navigate: Jump Forward (Alt+Right)".into() },
             PaletteItem { id: "about".into(), label: "About: About pyro".into() },
@@ -3570,6 +3650,7 @@ impl PyroApp {
             }
             "open_settings" => self.execute_action(MenuAction::OpenSettings, event_loop),
             "open_keybindings" => self.execute_action(MenuAction::OpenKeyBindings, event_loop),
+            "check_updates" => self.execute_action(MenuAction::CheckUpdates, event_loop),
             "next_tab" => {
                 self.workspace.borrow_mut().next_tab();
                 self.preferred_visual_x = None;
@@ -3964,6 +4045,9 @@ impl PyroApp {
                 cfg.show_sidebar = !cfg.show_sidebar;
                 let _ = save_settings_file(&cfg);
             }
+            MenuAction::CheckUpdates => {
+                self.spawn_update_check(true);
+            }
             MenuAction::About => {
                 self.modal = Some(ModalDialog::new(
                     format!("About pyro v{}", env!("CARGO_PKG_VERSION")),
@@ -3984,10 +4068,52 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     self.request_redraw();
                 }
             }
+            UserEvent::UpdateChecked { latest, manual } => {
+                let current = env!("CARGO_PKG_VERSION");
+                match latest {
+                    Some(tag) if is_newer_version(&tag, current) => {
+                        self.available_update = Some(tag.clone());
+                        if self.modal.is_none() || manual {
+                            self.modal = Some(ModalDialog::new(
+                                "Update Available",
+                                format!(
+                                    "A new version of pyro is available!\n\nCurrent : v{current}\nLatest  : {tag}\n\nDownload: https://github.com/movablecode/pyro/releases/latest\n\n[Click URL to open | Enter / Esc / OK to close]"
+                                ),
+                            ));
+                        }
+                        self.request_redraw();
+                    }
+                    Some(tag) => {
+                        if manual {
+                            self.modal = Some(ModalDialog::new(
+                                "Check for Updates",
+                                format!("You are up to date.\n\nCurrent : v{current}\nLatest  : {tag}"),
+                            ));
+                            self.request_redraw();
+                        }
+                    }
+                    None => {
+                        if manual {
+                            self.modal = Some(ModalDialog::new(
+                                "Check for Updates",
+                                "Could not check for updates right now.\nPlease check your internet connection.",
+                            ));
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.update_check_started
+            && self.screenshot_out.is_none()
+            && self.config.borrow().check_update_on_startup
+        {
+            self.update_check_started = true;
+            self.spawn_update_check(false);
+        }
         if self.window.is_none() {
             let title = self
                 .workspace
@@ -5506,6 +5632,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.palette.as_ref(),
                         self.search_bar.as_ref(),
                         self.pending_chord.as_deref(),
+                        self.available_update.as_deref(),
                         self.context_menu.as_ref(),
                         self.tab_fm.as_ref(),
                         self.hover_tab_fm,
@@ -5670,6 +5797,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let mut app = PyroApp::new(project_root, initial_file, screenshot_out);
+    app.event_proxy = Some(proxy.clone());
     app.lua_vm.set_pnt_wake_callback(std::sync::Arc::new(move || {
         let _ = proxy.send_event(UserEvent::PntWake);
     }));
@@ -6026,5 +6154,15 @@ mod tests {
         let web_idx = body.find("billycrew").unwrap();
         assert_eq!(find_url_at_byte(body, web_idx), Some("https://www.billycrew.com/"));
         assert_eq!(find_url_at_byte(body, 0), None);
+    }
+
+    #[test]
+    fn test_semver_and_release_tag_parsing() {
+        assert!(is_newer_version("v0.4.3", "0.4.2"));
+        assert!(is_newer_version("v0.5.0", "0.4.9"));
+        assert!(!is_newer_version("v0.4.2", "0.4.2"));
+        assert!(!is_newer_version("v0.4.0", "0.4.2"));
+        let hdr = "HTTP/2 302\r\nlocation: https://github.com/movablecode/pyro/releases/tag/v0.4.0\r\n";
+        assert_eq!(extract_release_tag_from_headers(hdr).as_deref(), Some("v0.4.0"));
     }
 }
