@@ -440,6 +440,40 @@ impl TerminalSession {
                     self.grid.insert(self.scroll_bottom.min(self.rows - 1), vec![self.blank_cell(); self.cols]);
                 }
             }
+            '@' => {
+                let n = p(0, 1).min(self.cols.saturating_sub(self.cursor_col));
+                let blank = self.blank_cell();
+                if let Some(row) = self.grid.get_mut(self.cursor_row) {
+                    for _ in 0..n {
+                        if self.cursor_col < row.len() {
+                            row.pop();
+                            row.insert(self.cursor_col, blank);
+                        }
+                    }
+                }
+            }
+            'P' => {
+                let n = p(0, 1).min(self.cols.saturating_sub(self.cursor_col));
+                let blank = self.blank_cell();
+                if let Some(row) = self.grid.get_mut(self.cursor_row) {
+                    for _ in 0..n {
+                        if self.cursor_col < row.len() {
+                            row.remove(self.cursor_col);
+                            row.push(blank);
+                        }
+                    }
+                }
+            }
+            'X' => {
+                let n = p(0, 1);
+                let blank = self.blank_cell();
+                if let Some(row) = self.grid.get_mut(self.cursor_row) {
+                    let end = (self.cursor_col + n).min(row.len());
+                    for c in self.cursor_col..end {
+                        row[c] = blank;
+                    }
+                }
+            }
             'r' => {
                 let top = p(0, 1).saturating_sub(1).min(self.rows - 1);
                 let bot = p(1, self.rows).saturating_sub(1).min(self.rows - 1);
@@ -715,5 +749,20 @@ mod tests {
         assert_eq!(term.selected_text(), "world\nsecond");
         term.clear_selection();
         assert_eq!(term.selected_text(), "");
+    }
+
+    #[test]
+    fn test_terminal_csi_ich_dch_ech() {
+        let mut term = TerminalSession::new(1, "csi", 10, 3);
+        term.write_bytes(b"abcdef");
+        term.write_bytes(b"\x1b[1;3H\x1b[2@XY");
+        let r0: String = term.grid[0].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(r0, "abXYcdef");
+        term.write_bytes(b"\x1b[1;3H\x1b[2P");
+        let r0b: String = term.grid[0].iter().take(6).map(|c| c.ch).collect();
+        assert_eq!(r0b, "abcdef");
+        term.write_bytes(b"\x1b[1;2H\x1b[3X");
+        let r0c: String = term.grid[0].iter().take(6).map(|c| c.ch).collect();
+        assert_eq!(r0c, "a   ef");
     }
 }

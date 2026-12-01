@@ -7047,6 +7047,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if !bytes.is_empty() {
                         if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
                             term.scroll_offset = 0;
+                            term.clear_selection();
                         }
                         self.lua_vm.emit_term_input(tid, &bytes);
                         self.request_redraw();

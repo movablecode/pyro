@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.21
+## [2026-12-02] — v0.5.6 ~ v0.5.22
 
 ### Added & Fixed
+- **CSI `ICH`/`DCH`/`ECH` (`@`, `P`, `X`) & Selection Auto-Clear (`v0.5.22`, `src/terminal.rs`, `src/main.rs`):**
+  - Added CSI `@` (Insert Characters), `P` (Delete Characters), and `X` (Erase Characters) for full `vim`/`nano`/`bash` inline editing support, plus clearing terminal selection on keyboard input.
 - **PuTTY-Style Terminal Drag Selection & Auto-Copy (`v0.5.21`, `src/terminal.rs`, `src/main.rs`):**
   - Added mouse drag selection (`sel_anchor`/`sel_cursor`, `selection_bg` highlight) in terminal tabs with automatic clipboard copy on mouse release and `Ctrl+Shift+C`.
 - **Terminal `F1`–`F12` / `Alt+<key>` Sequences & FileZilla `F5` Refresh (`v0.5.20`, `src/main.rs`, `plugins/ftp_sftp.moon`, `src/config.rs`):**
