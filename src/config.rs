@@ -433,7 +433,14 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
         std::fs::write(&tfs, include_str!("../plugins/term_file_selector.moon"))?;
     }
     let ssh_term = dir.join("ssh_terminal.moon");
-    if !ssh_term.exists() {
+    let need_ssh_write = if !ssh_term.exists() {
+        true
+    } else {
+        std::fs::read_to_string(&ssh_term)
+            .map(|s| s.contains("pyro.tui.line_v") || s.contains("pyro.tui.write"))
+            .unwrap_or(false)
+    };
+    if need_ssh_write {
         std::fs::write(&ssh_term, include_str!("../plugins/ssh_terminal.moon"))?;
     }
     Ok(())

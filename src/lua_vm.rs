@@ -2609,7 +2609,7 @@ mod tests {
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
         let tui = Rc::new(RefCell::new(TuiState::new()));
-        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
             .load(
@@ -2678,7 +2678,7 @@ mod tests {
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
         let tui = Rc::new(RefCell::new(TuiState::new()));
-        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join("pyro_test_ssh_plugin");
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -2691,6 +2691,12 @@ mod tests {
         let cmds = vm.list_plugin_commands();
         assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:open"));
         assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:quick"));
+
+        // Invoke ssh_terminal:open & Escape to verify all pyro.tui.* calls succeed
+        assert!(vm.run_command("ssh_terminal:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        assert!(!tui.borrow().active);
 
         #[cfg(unix)]
         let prog_snippet = r#"program = "sh", extra_args = { "-c", "echo LUA_SSH_OK" }"#;

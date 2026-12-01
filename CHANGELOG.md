@@ -2,6 +2,15 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-02] — v0.5.7
+
+### Fixed
+- **SSH Terminal Plugin TUI API Fix (`plugins/ssh_terminal.moon`, `src/config.rs`):**
+  - Fixed `pyro.tui.box` (missing title argument), `pyro.tui.print`, `pyro.tui.hline`, and `pyro.tui.vline` calls in `plugins/ssh_terminal.moon` that caused a runtime error and blank gray TUI overlay on `ssh_terminal:open`.
+  - Added automatic upgrade in `ensure_default_plugins()` when an older `plugins/ssh_terminal.moon` with the buggy calls is present, and added an integration test invoking `ssh_terminal:open` in `test_pyro_ssh_and_moon_plugin_load`.
+
+---
+
 ## [2026-12-02] — v0.5.6
 
 ### Fixed

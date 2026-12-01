@@ -177,20 +177,19 @@ render = ->
   info_x = list_w + 1
   info_w = cols - info_x - 1
 
-  pyro.tui.clear C.LGRAY, C.BLUE
-  pyro.tui.box 0, 0, cols, rows, C.CYAN, C.BLUE, true
   title = switch state.mode
     when "quick" then " SSH Quick Connect "
     when "new" then " Add SSH Destination "
     else " SSH Destinations (Ctrl+Alt+T) "
-  pyro.tui.write math.floor((cols - #title) / 2), 0, title, C.YELLOW, C.BLUE
+
+  pyro.tui.clear C.LGRAY, C.BLUE
+  pyro.tui.box 0, 0, cols, rows, title, C.LCYAN, C.BLUE, true
 
   if state.mode == "list"
-    pyro.tui.line_v list_w, 1, rows - 3, C.CYAN, C.BLUE, false
-    pyro.tui.write 2, 1, "Filter: #{pad_right(state.filter .. '_', list_w - 11)}", C.LCYAN, C.BLUE
-    pyro.tui.write info_x + 1, 1, "Destination Details", C.YELLOW, C.BLUE
-    pyro.tui.line_h 1, 2, list_w - 1, C.CYAN, C.BLUE, false
-    pyro.tui.line_h info_x, 2, info_w, C.CYAN, C.BLUE, false
+    pyro.tui.vline list_w, 2, rows - 5, C.LCYAN, false
+    pyro.tui.print 2, 1, "Filter: #{pad_right(state.filter .. '_', list_w - 11)}", C.LCYAN, C.BLUE
+    pyro.tui.print info_x + 1, 1, "Destination Details", C.YELLOW, C.BLUE
+    pyro.tui.hline 1, 2, cols - 2, C.LCYAN, false
 
     list_rows = rows - 6
     if state.selected < state.scroll
@@ -210,31 +209,31 @@ render = ->
         marker = if is_sel then "> " else "  "
         target = if h.user ~= "" then "#{h.user}@#{h.host}" else h.host
         line = "#{marker}#{pad_right(h.name, 20)} #{target}"
-        pyro.tui.write 2, y, pad_right(line, list_w - 3), fg, bg
+        pyro.tui.print 2, y, pad_right(line, list_w - 3), fg, bg
 
     cur = state.filtered[state.selected]
     if cur
       h = cur.host
-      pyro.tui.write info_x + 1, 4, "Name: #{pad_right(h.name, info_w - 8)}", C.WHITE, C.BLUE
-      pyro.tui.write info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
-      pyro.tui.write info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
-      pyro.tui.write info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
+      pyro.tui.print info_x + 1, 4, "Name: #{pad_right(h.name, info_w - 8)}", C.WHITE, C.BLUE
+      pyro.tui.print info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
+      pyro.tui.print info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
+      pyro.tui.print info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
       key_disp = if h.identity_file ~= "" then h.identity_file else "(agent/default)"
-      pyro.tui.write info_x + 1, 8, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
+      pyro.tui.print info_x + 1, 8, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
     else
-      pyro.tui.write info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
+      pyro.tui.print info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
 
-    pyro.tui.write info_x + 1, 11, "Shortcuts:", C.YELLOW, C.BLUE
-    pyro.tui.write info_x + 1, 12, "[Enter] Connect in Tab", C.LGRAY, C.BLUE
-    pyro.tui.write info_x + 1, 13, "[Ctrl+Q] Quick Connect", C.LGRAY, C.BLUE
-    pyro.tui.write info_x + 1, 14, "[Ctrl+N] New Host", C.LGRAY, C.BLUE
-    pyro.tui.write info_x + 1, 15, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
-    pyro.tui.write info_x + 1, 16, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 11, "Shortcuts:", C.YELLOW, C.BLUE
+    pyro.tui.print info_x + 1, 12, "[Enter]  Connect in Tab", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 13, "[Ctrl+Q] Quick Connect", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 14, "[Ctrl+N] New Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 15, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 16, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif state.mode == "quick"
-    pyro.tui.write 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
-    pyro.tui.write 4, 6, "> #{pad_right(state.quick_input .. '_', cols - 10)}", C.YELLOW, C.CYAN
-    pyro.tui.write 4, 9, "[Enter] Connect   [Esc] Back to List", C.LCYAN, C.BLUE
+    pyro.tui.print 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
+    pyro.tui.print 4, 6, "> #{pad_right(state.quick_input .. '_', cols - 10)}", C.YELLOW, C.CYAN
+    pyro.tui.print 4, 9, "[Enter] Connect   [Esc] Back to List", C.LCYAN, C.BLUE
 
   elseif state.mode == "new"
     fields = {
@@ -244,19 +243,19 @@ render = ->
       { key: "user", label: "Username      " }
       { key: "identity_file", label: "Key File Path " }
     }
-    pyro.tui.write 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
+    pyro.tui.print 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
     for i, f in ipairs fields
       val = state.form[f.key] or ""
       active = i == state.form_idx
       fg = if active then C.YELLOW else C.LGRAY
       bg = if active then C.CYAN else C.BLUE
       suffix = if active then "_" else ""
-      pyro.tui.write 4, 5 + (i - 1) * 2, "#{f.label}: #{pad_right(val .. suffix, cols - 24)}", fg, bg
-    pyro.tui.write 4, 17, "[Tab/Down] Next Field   [Enter] Save Destination   [Esc] Cancel", C.LCYAN, C.BLUE
+      pyro.tui.print 4, 5 + (i - 1) * 2, "#{f.label}: #{pad_right(val .. suffix, cols - 24)}", fg, bg
+    pyro.tui.print 4, 17, "[Tab/Down] Next Field   [Enter] Save Destination   [Esc] Cancel", C.LCYAN, C.BLUE
 
-  pyro.tui.line_h 1, rows - 3, cols - 2, C.CYAN, C.BLUE, false
+  pyro.tui.hline 1, rows - 3, cols - 2, C.LCYAN, false
   msg = if state.status_msg ~= "" then state.status_msg else "Config: #{hosts_file_path!}"
-  pyro.tui.write 2, rows - 2, pad_right(msg, cols - 4), C.YELLOW, C.BLUE
+  pyro.tui.print 2, rows - 2, pad_right(msg, cols - 4), C.YELLOW, C.BLUE
 
 close_ui = ->
   state.open = false
