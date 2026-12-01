@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.19
+## [2026-12-01] — v0.4.0 ~ v0.4.20
 
 ### Added & Fixed
+- **Reindent Lines & Goto Anything `@symbol` (`v0.4.20`):**
+  - Added `Buffer::reindent_lines` (Command Palette `Edit: Reindent Lines`, `pyro.buffer.reindent_lines(tab_size?)`) to reindent code blocks by `{`/`}` brace depth with atomic undo.
+  - Typing `@` inside `Ctrl+P` (Goto Anything) now switches seamlessly into `Goto Symbol in File` mode, matching Sublime Text.
 - **Soft Undo / Soft Redo (`Ctrl+U` / `Ctrl+Shift+U`) (`v0.4.19`):**
   - Added Sublime Text-style cursor & selection history (`soft_undo` / `soft_redo`) across `Ctrl+D`, `Ctrl+Shift+L`, `Ctrl+L`, and `Ctrl+Shift+Space`, stepping back through multi-cursor/selection changes before falling back to regular `Undo`/`Redo`.
   - Exposed Command Palette entries and `pyro.buffer.soft_undo` / `pyro.buffer.soft_redo` APIs.

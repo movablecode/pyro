@@ -521,6 +521,20 @@ impl LuaVm {
             })?,
         )?;
 
+        // pyro.buffer.reindent_lines(tab_size?)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "reindent_lines",
+            self.lua.create_function(move |_, tab_size: Option<usize>| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.reindent_lines(tab_size.unwrap_or(4)))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
         // pyro.buffer.move_line_up()
         let ws_c = workspace.clone();
         buf_tbl.set(

@@ -2498,6 +2498,44 @@ impl Buffer {
         self.transform_line_block(|lines| lines.sort())
     }
 
+    /// Reindents selected lines (or the whole buffer if no selection) by `{` / `}` block nesting.
+    pub fn reindent_lines(&mut self, tab_size: usize) -> bool {
+        let mut depth: isize = 0;
+        let mut init_from_line = 0usize;
+        if let Some((s, _)) = self.selected_range() {
+            init_from_line = self.rope.char_to_line(s);
+        }
+        for l in 0..init_from_line {
+            let txt = self.get_line_text(l).unwrap_or_default();
+            for ch in txt.chars() {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth = (depth - 1).max(0);
+                }
+            }
+        }
+        self.transform_line_block(|lines| {
+            for line in lines.iter_mut() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    line.clear();
+                    continue;
+                }
+                let leading_close = trimmed.chars().take_while(|&c| c == '}').count() as isize;
+                let line_depth = (depth - leading_close).max(0) as usize;
+                for ch in trimmed.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth = (depth - 1).max(0);
+                    }
+                }
+                *line = format!("{}{}", " ".repeat(line_depth * tab_size), trimmed);
+            }
+        })
+    }
+
     pub fn reverse_lines(&mut self) -> bool {
         self.transform_line_block(|lines| lines.reverse())
     }
@@ -4301,5 +4339,21 @@ mod tests {
         assert_eq!(buf.cursor_count(), 1);
         assert!(buf.soft_redo()); // steps forward to 2 cursors
         assert_eq!(buf.cursor_count(), 2);
+    }
+
+    #[test]
+    fn test_reindent_lines() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("fn main() {\nlet x = 1;\nif true {\nlet y = 2;\n}\n}");
+        assert!(buf.reindent_lines(4));
+        assert_eq!(
+            buf.rope.to_string(),
+            "fn main() {\n    let x = 1;\n    if true {\n        let y = 2;\n    }\n}"
+        );
+        assert!(buf.undo());
+        assert_eq!(
+            buf.rope.to_string(),
+            "fn main() {\nlet x = 1;\nif true {\nlet y = 2;\n}\n}"
+        );
     }
 }
