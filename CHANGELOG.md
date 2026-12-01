@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.22
+## [2026-12-01] — v0.4.0 ~ v0.4.23
 
 ### Added & Fixed
+- **Multi-Cursor Empty-Pair Backspace & Zero-Warning Release Polish (`v0.4.23`):**
+  - Added multi-cursor empty-pair `Backspace` support (`()`, `[]`, `{}`, `""`, `''`, `` `` ``) matching single-cursor behavior.
+  - Gated `LuaVm::is_pnt_active` with `#[cfg(test)]` so `--release` builds compile with 0 warnings.
 - **Multi-Cursor Vertical Line Move (`v0.4.22`):**
   - Added multi-cursor support to `move_lines_vertical` (`Ctrl+Shift+Up/Down` / `Alt+Up/Down`), shifting all active cursors and selections atomically across moved line blocks.
 - **Wrap Lines (`Alt+Q`) & Multi-Cursor Number Increment/Decrement (`v0.4.21`):**

@@ -1069,6 +1069,13 @@ impl Buffer {
                     || {
                         if c == 0 {
                             (0, 0)
+                        } else if c < self.rope.len_chars()
+                            && matches!(
+                                (self.rope.char(c - 1), self.rope.char(c)),
+                                ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
+                            )
+                        {
+                            (c - 1, c + 1)
                         } else if c >= 2 && self.rope.char(c - 1) == '\n' && self.rope.char(c - 2) == '\r' {
                             (c - 2, c)
                         } else {
@@ -4458,6 +4465,9 @@ mod tests {
         buf.set_text("a\nb");
         buf.move_to_line_byte(0, 1, false);
         assert!(buf.add_cursor_vertical(1));
+        buf.insert_typing_str("(");
+        buf.backspace();
+        assert_eq!(buf.rope.to_string(), "a\nb");
         buf.insert_typing_str("(");
         buf.insert_typing_str("1");
         assert_eq!(buf.rope.to_string(), "a(1)\nb(1)");

@@ -130,6 +130,7 @@ impl LuaVm {
         self.pnt.borrow_mut().set_wake_callback(wake_cb);
     }
 
+    #[cfg(test)]
     pub fn is_pnt_active(&self) -> bool {
         self.pnt.borrow().is_active()
     }
