@@ -2278,6 +2278,7 @@ fn render_terminal_to_frame(
         )
     };
 
+    term_buffer.set_size(font_system, Some(term_w), Some(cell_h));
     for row in 0..term.rows {
         let Some(cells) = term.visible_row(row) else {
             continue;
@@ -2379,7 +2380,6 @@ fn render_terminal_to_frame(
                     col += 1;
                 }
             }
-            term_buffer.set_size(font_system, Some(term_w), Some(cell_h));
             term_buffer.set_text(
                 font_system,
                 &span,

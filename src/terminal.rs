@@ -596,4 +596,28 @@ mod tests {
         term.write_bytes(b"\x1b[?1049l");
         assert_eq!(term.grid[0][0].ch, 'O');
     }
+
+    #[test]
+    fn test_terminal_throughput_and_scrollback_perf() {
+        let mut term = TerminalSession::new(1, "perf", 100, 30);
+        let mut payload = Vec::with_capacity(256 * 1024);
+        for i in 0..5000 {
+            use std::fmt::Write;
+            let mut line = String::new();
+            let _ = write!(
+                &mut line,
+                "\x1b[32mline {:05}\x1b[0m \x1b[38;2;120;180;255mbenchmark\x1b[0m\r\n",
+                i
+            );
+            payload.extend_from_slice(line.as_bytes());
+        }
+        let t0 = std::time::Instant::now();
+        term.write_bytes(&payload);
+        let elapsed = t0.elapsed();
+        assert!(elapsed.as_millis() < 500, "VT100 5000-line throughput took {elapsed:?}");
+        assert_eq!(term.scrollback.len(), 2000);
+        term.resize(120, 40);
+        assert_eq!(term.cols, 120);
+        assert_eq!(term.rows, 40);
+    }
 }

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.13
+## [2026-12-02] — v0.5.6 ~ v0.5.14
 
 ### Added & Fixed
+- **Terminal Renderer Optimization & Throughput Benchmark (`v0.5.14`, `src/main.rs`, `src/terminal.rs`):**
+  - Hoisted `term_buffer.set_size` out of the per-span loop in `render_terminal_to_frame` and added a 5,000-line ANSI/TrueColor throughput & scrollback benchmark test (`test_terminal_throughput_and_scrollback_perf`).
 - **Persistent PTY SFTP Session & Saved Password Auto-Auth (`v0.5.13`, `src/sftp.rs`, `plugins/ftp_sftp.moon`):**
   - Replaced per-command `sftp -b -` spawning with a persistent `SftpPtyClient` (`SshManager` PTY) that keeps a single authenticated SFTP session open across directory navigation and file transfers (eliminating repeated SSH handshakes) and automatically responds to `password:` prompts using saved Site Manager credentials.
   - Added `Del` remote file/folder removal and `op_ok` auto-refresh in `plugins/ftp_sftp.moon`.
