@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.17
+## [2026-12-01] — v0.4.0 ~ v0.4.18
 
 ### Added & Fixed
+- **Paste & Indent (`Ctrl+Shift+V`) and Expanded Editor FTM (`v0.4.18`):**
+  - Added Sublime Text `Ctrl+Shift+V` (`Buffer::paste_and_indent` + `pyro.buffer.paste_and_indent`) to automatically re-indent pasted multi-line blocks to match the target line's indentation.
+  - Expanded Editor Floating Menu (FTM) with `Duplicate Line`, `Upper Case`, and `Lower Case`.
 - **Smart Bracket-Pair Newline (`v0.4.17`):**
   - Pressing `Enter` between `{}`, `()`, or `[]` (or right after `{`) now expands the block with automatic `+4` indentation and places the closing bracket on the line below, for both single-cursor and multi-cursor editing.
 - **`Selection` Pulldown Menu (`v0.4.16`):**

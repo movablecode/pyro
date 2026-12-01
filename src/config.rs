@@ -142,6 +142,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+c"]: "copy"
   ["ctrl+x"]: "cut"
   ["ctrl+v"]: "paste"
+  ["ctrl+shift+v"]: "paste_and_indent"
   ["ctrl+pagedown"]: "next_tab"
   ["ctrl+pageup"]: "prev_tab"
   ["ctrl+shift+pagedown"]: "move_tab_right"
@@ -230,6 +231,7 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+c", "copy"),
         ("ctrl+x", "cut"),
         ("ctrl+v", "paste"),
+        ("ctrl+shift+v", "paste_and_indent"),
         ("ctrl+pagedown", "next_tab"),
         ("ctrl+pageup", "prev_tab"),
         ("ctrl+shift+pagedown", "move_tab_right"),

@@ -449,6 +449,18 @@ impl LuaVm {
             })?,
         )?;
 
+        // pyro.buffer.paste_and_indent(text)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "paste_and_indent",
+            self.lua.create_function(move |_, text: String| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.paste_and_indent(&text);
+                }
+                Ok(())
+            })?,
+        )?;
+
         // pyro.buffer.duplicate_line()
         let ws_c = workspace.clone();
         buf_tbl.set(

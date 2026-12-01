@@ -658,6 +658,60 @@ impl Buffer {
         self.insert_str(s);
     }
 
+    /// Sublime Text `Ctrl+Shift+V` (`paste_and_indent`): aligns pasted lines to the cursor line's indentation.
+    pub fn paste_and_indent(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.extra_cursors.is_empty() {
+            self.paste_str(s);
+            return;
+        }
+        let line_idx = self.cursor_line.min(self.rope.len_lines().saturating_sub(1));
+        let line_text = self.get_line_text(line_idx).unwrap_or_default();
+        let target_indent: String = line_text
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let lines: Vec<&str> = s
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        if lines.len() <= 1 {
+            self.insert_str(s);
+            return;
+        }
+        let min_indent = lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|&c| c == ' ' || c == '\t').count())
+            .min()
+            .unwrap_or(0);
+        let at_line_indent_only = line_text
+            .chars()
+            .take(self.cursor_col)
+            .all(|c| c == ' ' || c == '\t');
+        let mut adjusted = String::with_capacity(s.len() + lines.len() * target_indent.len());
+        for (i, raw_line) in lines.iter().enumerate() {
+            if i > 0 {
+                adjusted.push('\n');
+            }
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let stripped: String = raw_line.chars().skip(min_indent).collect();
+            if i > 0 || !at_line_indent_only {
+                if i > 0 {
+                    adjusted.push_str(&target_indent);
+                }
+            } else {
+                // First line when cursor is only preceded by whitespace already has target_indent
+            }
+            adjusted.push_str(&stripped);
+        }
+        self.insert_str(&adjusted);
+    }
+
     pub fn insert_str(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -4146,5 +4200,14 @@ mod tests {
         buf.insert_newline();
         buf.insert_str("x");
         assert_eq!(buf.rope.to_string(), "a{\n    x\n}\nb{\n    x\n}");
+    }
+
+    #[test]
+    fn test_paste_and_indent() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("    ");
+        buf.move_to_line_byte(0, 4, false);
+        buf.paste_and_indent("        let a = 1;\n        let b = 2;");
+        assert_eq!(buf.rope.to_string(), "    let a = 1;\n    let b = 2;");
     }
 }

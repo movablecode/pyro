@@ -2431,6 +2431,10 @@ const EDITOR_FM_ENTRIES: &[FloatingMenuEntry] = &[
     FloatingMenuEntry::Item("Select All"),
     FloatingMenuEntry::Item("Split into Lines"),
     FloatingMenuEntry::Item("Toggle Comment"),
+    FloatingMenuEntry::Item("Duplicate Line"),
+    FloatingMenuEntry::Separator,
+    FloatingMenuEntry::Item("Upper Case"),
+    FloatingMenuEntry::Item("Lower Case"),
     FloatingMenuEntry::Separator,
     FloatingMenuEntry::Item("Find..."),
     FloatingMenuEntry::Item("Command Palette..."),
@@ -3157,6 +3161,7 @@ impl PyroApp {
             PaletteItem { id: "cut".into(), label: "Edit: Cut (Ctrl+X)".into() },
             PaletteItem { id: "copy".into(), label: "Edit: Copy (Ctrl+C)".into() },
             PaletteItem { id: "paste".into(), label: "Edit: Paste (Ctrl+V)".into() },
+            PaletteItem { id: "paste_and_indent".into(), label: "Edit: Paste and Indent (Ctrl+Shift+V)".into() },
             PaletteItem { id: "select_all".into(), label: "Edit: Select All (Ctrl+A)".into() },
             PaletteItem { id: "select_line".into(), label: "Edit: Select Line (Ctrl+L)".into() },
             PaletteItem { id: "delete_line".into(), label: "Edit: Delete Line (Ctrl+Shift+K)".into() },
@@ -3620,6 +3625,18 @@ impl PyroApp {
             "cut" => self.execute_action(MenuAction::Cut, event_loop),
             "copy" => self.execute_action(MenuAction::Copy, event_loop),
             "paste" => self.execute_action(MenuAction::Paste, event_loop),
+            "paste_and_indent" => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Ok(text) = cb.get_text() {
+                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                            buf.paste_and_indent(&text);
+                        }
+                        self.workspace.borrow_mut().promote_active_preview();
+                        self.ensure_cursor_visible = true;
+                        self.request_redraw();
+                    }
+                }
+            }
             "select_all" => self.execute_action(MenuAction::SelectAll, event_loop),
             "select_line" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
@@ -4917,8 +4934,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         Some(5) => {
                             self.execute_command("toggle_comment", event_loop);
                         }
-                        Some(6) => self.execute_action(MenuAction::Find, event_loop),
+                        Some(6) => {
+                            self.execute_command("duplicate_line", event_loop);
+                        }
                         Some(7) => {
+                            self.execute_command("to_uppercase", event_loop);
+                        }
+                        Some(8) => {
+                            self.execute_command("to_lowercase", event_loop);
+                        }
+                        Some(9) => self.execute_action(MenuAction::Find, event_loop),
+                        Some(10) => {
                             self.execute_command("command_palette", event_loop);
                         }
                         _ => {}
