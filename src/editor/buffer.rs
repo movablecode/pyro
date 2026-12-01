@@ -2056,6 +2056,67 @@ impl Buffer {
     }
 
     pub fn move_lines_vertical(&mut self, up: bool) {
+        if !self.extra_cursors.is_empty() {
+            let lines = self.affected_lines_sorted();
+            if lines.is_empty() {
+                return;
+            }
+            let start_line = lines[0];
+            let end_line = *lines.last().unwrap();
+            let total_lines = self.rope.len_lines();
+            if (up && start_line == 0) || (!up && end_line + 1 >= total_lines) {
+                return;
+            }
+            let gid = self.alloc_group_id(LastEditKind::None);
+            let before_cursor = (self.cursor_line, self.cursor_col);
+            let before_anchor = self.selection_anchor;
+            let mut list = self.all_cursors_sorted();
+            if up {
+                let swap_line = start_line - 1;
+                let swap_text = self.get_line_text(swap_line).unwrap_or_default();
+                let swap_shift = swap_text.chars().count() + 1;
+                let block_start = self.rope.line_to_char(swap_line);
+                let block_end = self.rope.line_to_char(end_line) + self.line_len_chars(end_line);
+                let moving_start = self.rope.line_to_char(start_line);
+                let moving_text = self.rope.slice(moving_start..block_end).to_string();
+                let removed = self.rope.slice(block_start..block_end).to_string();
+                let inserted = format!("{moving_text}\n{swap_text}");
+                self.rope.remove(block_start..block_end);
+                self.rope.insert(block_start, &inserted);
+                for item in &mut list {
+                    item.0 = item.0.saturating_sub(swap_shift);
+                    if let Some(anc) = item.1 {
+                        item.1 = Some(anc.saturating_sub(swap_shift));
+                    }
+                }
+                self.push_undo_entry(block_start, removed, inserted, before_cursor, before_anchor, gid);
+            } else {
+                let swap_line = end_line + 1;
+                let swap_text = self.get_line_text(swap_line).unwrap_or_default();
+                let swap_shift = swap_text.chars().count() + 1;
+                let block_start = self.rope.line_to_char(start_line);
+                let moving_end = self.rope.line_to_char(end_line) + self.line_len_chars(end_line);
+                let block_end = self.rope.line_to_char(swap_line) + self.line_len_chars(swap_line);
+                let moving_text = self.rope.slice(block_start..moving_end).to_string();
+                let removed = self.rope.slice(block_start..block_end).to_string();
+                let inserted = format!("{swap_text}\n{moving_text}");
+                self.rope.remove(block_start..block_end);
+                self.rope.insert(block_start, &inserted);
+                for item in &mut list {
+                    item.0 += swap_shift;
+                    if let Some(anc) = item.1 {
+                        item.1 = Some(anc + swap_shift);
+                    }
+                }
+                self.push_undo_entry(block_start, removed, inserted, before_cursor, before_anchor, gid);
+            }
+            self.apply_cursors_list(list);
+            if let Some(last) = self.undo_stack.last_mut() {
+                last.after_cursor = (self.cursor_line, self.cursor_col);
+                last.after_anchor = self.selection_anchor;
+            }
+            return;
+        }
         let (start_line, end_line, had_sel, sel_start, sel_end) =
             if let Some((start, end)) = self.selected_range() {
                 let sl = self.rope.char_to_line(start);
@@ -4492,5 +4553,18 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "a = 11\nb = 21");
         assert!(buf.adjust_number_at_cursors(-2));
         assert_eq!(buf.rope.to_string(), "a = 9\nb = 19");
+    }
+
+    #[test]
+    fn test_multi_cursor_move_lines_vertical() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("top\none\ntwo\nbot");
+        buf.move_to_line_byte(1, 1, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.move_lines_vertical(true);
+        assert_eq!(buf.rope.to_string(), "one\ntwo\ntop\nbot");
+        assert_eq!(buf.cursor_count(), 2);
+        buf.move_lines_vertical(false);
+        assert_eq!(buf.rope.to_string(), "top\none\ntwo\nbot");
     }
 }
