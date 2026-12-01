@@ -3161,6 +3161,8 @@ impl PyroApp {
             PaletteItem { id: "join_lines".into(), label: "Edit: Join Lines (Ctrl+J)".into() },
             PaletteItem { id: "trim_trailing_whitespace".into(), label: "Edit: Trim Trailing Whitespace".into() },
             PaletteItem { id: "toggle_comment".into(), label: "Edit: Toggle Comment (Ctrl+/)".into() },
+            PaletteItem { id: "indent_lines".into(), label: "Edit: Indent Lines (Ctrl+])".into() },
+            PaletteItem { id: "unindent_lines".into(), label: "Edit: Unindent Lines (Ctrl+[)".into() },
             PaletteItem { id: "jump_to_matching_bracket".into(), label: "Edit: Jump to Matching Bracket (Ctrl+M)".into() },
             PaletteItem { id: "select_to_matching_bracket".into(), label: "Edit: Select to Matching Bracket (Ctrl+Shift+M)".into() },
             PaletteItem { id: "to_uppercase".into(), label: "Edit: Convert to Uppercase".into() },
@@ -3782,6 +3784,24 @@ impl PyroApp {
                 self.workspace.borrow_mut().promote_active_preview();
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                     buf.toggle_comment();
+                }
+                self.ensure_cursor_visible = true;
+                self.request_redraw();
+            }
+            "indent_lines" => {
+                let tab_size = self.config.borrow().tab_size;
+                self.workspace.borrow_mut().promote_active_preview();
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.indent_lines(tab_size);
+                }
+                self.ensure_cursor_visible = true;
+                self.request_redraw();
+            }
+            "unindent_lines" => {
+                let tab_size = self.config.borrow().tab_size;
+                self.workspace.borrow_mut().promote_active_preview();
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.unindent(tab_size);
                 }
                 self.ensure_cursor_visible = true;
                 self.request_redraw();

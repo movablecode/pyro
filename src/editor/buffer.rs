@@ -1166,6 +1166,70 @@ impl Buffer {
         self.set_cursor_from_char_idx(end);
     }
 
+    fn affected_lines_sorted(&self) -> Vec<usize> {
+        let total_chars = self.rope.len_chars();
+        let mut lines = Vec::new();
+        for (c, a, _) in self.all_cursors_sorted() {
+            if let Some(anc) = a.filter(|&anc| anc != c) {
+                let (s, e) = (anc.min(c), anc.max(c));
+                let sl = self.rope.char_to_line(s.min(total_chars));
+                let mut el = self.rope.char_to_line(e.min(total_chars));
+                if e > s && e == self.rope.line_to_char(el) && el > sl {
+                    el -= 1;
+                }
+                for l in sl..=el {
+                    lines.push(l);
+                }
+            } else {
+                lines.push(self.rope.char_to_line(c.min(total_chars)));
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// Indents all lines touched by any cursor or selection (`Ctrl+]`).
+    pub fn indent_lines(&mut self, tab_size: usize) {
+        let lines = self.affected_lines_sorted();
+        if lines.is_empty() || tab_size == 0 {
+            return;
+        }
+        let spaces = " ".repeat(tab_size);
+        let gid = self.alloc_group_id(LastEditKind::None);
+        let before_cursor = (self.cursor_line, self.cursor_col);
+        let before_anchor = self.selection_anchor;
+        let mut list = self.all_cursors_sorted();
+
+        for &line_idx in lines.iter().rev() {
+            let line_start = self.rope.line_to_char(line_idx);
+            self.rope.insert(line_start, &spaces);
+            self.push_undo_entry(
+                line_start,
+                String::new(),
+                spaces.clone(),
+                before_cursor,
+                before_anchor,
+                gid,
+            );
+            for item in &mut list {
+                if item.0 >= line_start {
+                    item.0 += tab_size;
+                }
+                if let Some(anc) = item.1 {
+                    if anc >= line_start {
+                        item.1 = Some(anc + tab_size);
+                    }
+                }
+            }
+        }
+        self.apply_cursors_list(list);
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.after_cursor = (self.cursor_line, self.cursor_col);
+            last.after_anchor = self.selection_anchor;
+        }
+    }
+
     pub fn indent_or_insert_tab(&mut self, tab_size: usize) {
         let spaces = " ".repeat(tab_size);
         if !self.extra_cursors.is_empty() {
@@ -1223,28 +1287,19 @@ impl Buffer {
         }
     }
 
+    /// Unindents all lines touched by any cursor or selection (`Ctrl+[` / `Shift+Tab`).
     pub fn unindent(&mut self, tab_size: usize) {
-        let (start_line, end_line, had_sel, sel_start, sel_end) =
-            if let Some((start, end)) = self.selected_range() {
-                let sl = self.rope.char_to_line(start);
-                let mut el = self.rope.char_to_line(end);
-                if end > start && end == self.rope.line_to_char(el) && el > sl {
-                    el -= 1;
-                }
-                (sl, el, true, start, end)
-            } else {
-                let l = self.cursor_line.min(self.rope.len_lines().saturating_sub(1));
-                (l, l, false, self.cursor_char_idx(), self.cursor_char_idx())
-            };
-
+        let lines = self.affected_lines_sorted();
+        if lines.is_empty() || tab_size == 0 {
+            return;
+        }
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
-        let mut new_start = sel_start;
-        let mut new_end = sel_end;
+        let mut list = self.all_cursors_sorted();
         let mut changed = false;
 
-        for line_idx in (start_line..=end_line).rev() {
+        for &line_idx in lines.iter().rev() {
             let line = self.rope.line(line_idx);
             let mut remove_count = 0_usize;
             if line.len_chars() > 0 && line.char(0) == '\t' {
@@ -1263,12 +1318,6 @@ impl Buffer {
                 let line_start = self.rope.line_to_char(line_idx);
                 let removed = self.rope.slice(line_start..(line_start + remove_count)).to_string();
                 self.rope.remove(line_start..(line_start + remove_count));
-                if new_start > line_start {
-                    new_start = new_start.saturating_sub(remove_count.min(new_start - line_start));
-                }
-                if new_end > line_start {
-                    new_end = new_end.saturating_sub(remove_count.min(new_end - line_start));
-                }
                 self.push_undo_entry(
                     line_start,
                     removed,
@@ -1277,21 +1326,20 @@ impl Buffer {
                     before_anchor,
                     gid,
                 );
+                for item in &mut list {
+                    if item.0 > line_start {
+                        item.0 = item.0.saturating_sub(remove_count.min(item.0 - line_start));
+                    }
+                    if let Some(anc) = item.1 {
+                        if anc > line_start {
+                            item.1 = Some(anc.saturating_sub(remove_count.min(anc - line_start)));
+                        }
+                    }
+                }
             }
         }
         if changed {
-            if had_sel {
-                let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
-                if was_forward {
-                    self.selection_anchor = Some(new_start);
-                    self.set_cursor_from_char_idx(new_end);
-                } else {
-                    self.selection_anchor = Some(new_end);
-                    self.set_cursor_from_char_idx(new_start);
-                }
-            } else {
-                self.set_cursor_from_char_idx(new_end);
-            }
+            self.apply_cursors_list(list);
             if let Some(last) = self.undo_stack.last_mut() {
                 last.after_cursor = (self.cursor_line, self.cursor_col);
                 last.after_anchor = self.selection_anchor;
@@ -3559,5 +3607,17 @@ mod tests {
         buf.add_cursor_at_line_byte(2, 0);
         buf.select_line_extend();
         assert_eq!(buf.selected_text().as_deref(), Some("x\n\nz"));
+    }
+
+    #[test]
+    fn test_multi_cursor_indent_unindent_lines() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(2, 0);
+        buf.indent_lines(4);
+        assert_eq!(buf.rope.to_string(), "    a\nb\n    c");
+        buf.unindent(4);
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
     }
 }

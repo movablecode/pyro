@@ -485,6 +485,30 @@ impl LuaVm {
             })?,
         )?;
 
+        // pyro.buffer.indent_lines(tab_size?)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "indent_lines",
+            self.lua.create_function(move |_, tab_size: Option<usize>| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.indent_lines(tab_size.unwrap_or(4));
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.unindent_lines(tab_size?)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "unindent_lines",
+            self.lua.create_function(move |_, tab_size: Option<usize>| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.unindent(tab_size.unwrap_or(4));
+                }
+                Ok(())
+            })?,
+        )?;
+
         // pyro.buffer.move_line_up()
         let ws_c = workspace.clone();
         buf_tbl.set(
