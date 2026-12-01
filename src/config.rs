@@ -130,6 +130,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+shift+t"]: "reopen_closed_tab"
   ["ctrl+o"]: "open"
   ["ctrl+shift+o"]: "term_file_selector:open"
+  ["ctrl+alt+t"]: "ssh_terminal:open"
   ["ctrl+s"]: "save"
   ["ctrl+shift+s"]: "save_as"
   ["ctrl+a"]: "select_all"
@@ -222,6 +223,7 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+shift+t", "reopen_closed_tab"),
         ("ctrl+o", "open"),
         ("ctrl+shift+o", "term_file_selector:open"),
+        ("ctrl+alt+t", "ssh_terminal:open"),
         ("ctrl+s", "save"),
         ("ctrl+shift+s", "save_as"),
         ("ctrl+a", "select_all"),
@@ -429,6 +431,10 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
     let tfs = dir.join("term_file_selector.moon");
     if !tfs.exists() {
         std::fs::write(&tfs, include_str!("../plugins/term_file_selector.moon"))?;
+    }
+    let ssh_term = dir.join("ssh_terminal.moon");
+    if !ssh_term.exists() {
+        std::fs::write(&ssh_term, include_str!("../plugins/ssh_terminal.moon"))?;
     }
     Ok(())
 }

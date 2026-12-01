@@ -1,8 +1,9 @@
-use crate::config::{save_settings_file, ProjectConfig, PyroConfig, SessionState};
+use crate::config::{save_settings_file, settings_file_path, ProjectConfig, PyroConfig, SessionState};
 use crate::editor::workspace::Workspace;
 use crate::pnt::{
     bus::topic_matches, value::NetValue, FramingMode, PntCommand, PntManager, WakeCallback,
 };
+use crate::ssh::{SshConnectOpts, SshEvent, SshManager};
 use crate::tui::TuiState;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, String as LuaString, Table, Value as LuaValue};
 use std::cell::{Cell, RefCell};
@@ -52,6 +53,12 @@ struct TermCallbacks {
     on_close: Option<RegistryKey>,
 }
 
+struct SshCallbacks {
+    on_connect: Option<RegistryKey>,
+    on_data: Option<RegistryKey>,
+    on_close: Option<RegistryKey>,
+}
+
 /// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
 pub struct LuaVm {
     pub lua: Lua,
@@ -59,6 +66,8 @@ pub struct LuaVm {
     bus_subs: Rc<RefCell<Vec<(u64, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
     term_callbacks: Rc<RefCell<std::collections::HashMap<usize, TermCallbacks>>>,
+    ssh_mgr: Rc<RefCell<SshManager>>,
+    ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
 }
 
 pub(crate) fn register_moonscript_on(lua: &Lua) -> LuaResult<()> {
@@ -123,12 +132,16 @@ impl LuaVm {
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
         let term_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
+        let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
             bus_subs,
             next_sub_id,
             term_callbacks,
+            ssh_mgr,
+            ssh_callbacks,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -136,7 +149,8 @@ impl LuaVm {
     }
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
-        self.pnt.borrow_mut().set_wake_callback(wake_cb);
+        self.pnt.borrow_mut().set_wake_callback(wake_cb.clone());
+        self.ssh_mgr.borrow_mut().set_wake_callback(wake_cb);
     }
 
     pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
@@ -185,13 +199,64 @@ impl LuaVm {
         self.pnt.borrow().is_active()
     }
 
-    /// Drains queued PNT/Bus events and invokes matching UI-thread Lua/MoonScript subscribers.
+    /// Drains queued PNT/Bus and SSH PTY events and invokes matching UI-thread Lua/MoonScript callbacks.
     pub fn dispatch_pnt_events(&self) -> usize {
+        let mut dispatched = 0_usize;
+
+        let ssh_events = self.ssh_mgr.borrow_mut().drain_events();
+        for ev in ssh_events {
+            match ev {
+                SshEvent::Connected { id } => {
+                    let cb_opt = self
+                        .ssh_callbacks
+                        .borrow()
+                        .get(&id)
+                        .and_then(|c| c.on_connect.as_ref())
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+                    if let Some(f) = cb_opt {
+                        if let Err(e) = f.call::<()>(id) {
+                            eprintln!("[pyro.ssh] on_connect error: {e}");
+                        }
+                        dispatched += 1;
+                    }
+                }
+                SshEvent::Data { id, bytes } => {
+                    let cb_opt = self
+                        .ssh_callbacks
+                        .borrow()
+                        .get(&id)
+                        .and_then(|c| c.on_data.as_ref())
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+                    if let Some(f) = cb_opt {
+                        if let Ok(s) = self.lua.create_string(&bytes) {
+                            if let Err(e) = f.call::<()>((id, s)) {
+                                eprintln!("[pyro.ssh] on_data error: {e}");
+                            }
+                            dispatched += 1;
+                        }
+                    }
+                }
+                SshEvent::Closed { id, reason } => {
+                    let cb_opt = self
+                        .ssh_callbacks
+                        .borrow_mut()
+                        .remove(&id)
+                        .and_then(|c| c.on_close)
+                        .and_then(|k| self.lua.registry_value::<Function>(&k).ok());
+                    if let Some(f) = cb_opt {
+                        if let Err(e) = f.call::<()>((id, reason)) {
+                            eprintln!("[pyro.ssh] on_close error: {e}");
+                        }
+                        dispatched += 1;
+                    }
+                }
+            }
+        }
+
         let events = self.pnt.borrow().drain_ui_events();
         if events.is_empty() {
-            return 0;
+            return dispatched;
         }
-        let mut dispatched = 0_usize;
         for (topic, val) in events {
             let matching_keys: Vec<usize> = {
                 let subs = self.bus_subs.borrow();
@@ -243,6 +308,7 @@ impl LuaVm {
                 view = {{}},
                 theme = {{}},
                 term = {{}},
+                ssh = {{}},
                 tui = {{}},
                 fs = {{}},
                 net = {{}},
@@ -1684,6 +1750,133 @@ impl LuaVm {
                 Ok(tbl)
             })?,
         )?;
+        fs_tbl.set(
+            "config_dir",
+            self.lua.create_function(|_, ()| {
+                let p = settings_file_path()
+                    .parent()
+                    .map(clean_display_path)
+                    .unwrap_or_else(|| ".".to_string());
+                Ok(p)
+            })?,
+        )?;
+        fs_tbl.set(
+            "read_text",
+            self.lua.create_function(|_, path: String| {
+                Ok(std::fs::read_to_string(&path).ok())
+            })?,
+        )?;
+        fs_tbl.set(
+            "write_text",
+            self.lua.create_function(|_, (path, content): (String, String)| {
+                let p = PathBuf::from(&path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&p, content) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
+
+        // --- pyro.ssh.* (PTY + OpenSSH Client Bridge) ---
+        let ssh_tbl: Table = pyro_tbl.get("ssh")?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        let ssh_cb_c = self.ssh_callbacks.clone();
+        ssh_tbl.set(
+            "connect",
+            self.lua.create_function(move |lua, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let user: Option<String> = opts.get("user").ok();
+                let identity_file: Option<String> = opts.get("identity_file").ok();
+                let cols: u16 = opts.get("cols").unwrap_or(80);
+                let rows: u16 = opts.get("rows").unwrap_or(24);
+                let program: Option<String> = opts.get("program").ok();
+                let mut extra_args = Vec::new();
+                if let Ok(t) = opts.get::<Table>("extra_args") {
+                    for pair in t.sequence_values::<String>() {
+                        if let Ok(s) = pair {
+                            extra_args.push(s);
+                        }
+                    }
+                }
+                let on_connect = opts
+                    .get::<Function>("on_connect")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+                let on_data = opts
+                    .get::<Function>("on_data")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+                let on_close = opts
+                    .get::<Function>("on_close")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+
+                match ssh_mgr_c.borrow_mut().connect(SshConnectOpts {
+                    host,
+                    port,
+                    user,
+                    identity_file,
+                    cols,
+                    rows,
+                    extra_args,
+                    program,
+                }) {
+                    Ok(id) => {
+                        ssh_cb_c.borrow_mut().insert(
+                            id,
+                            SshCallbacks {
+                                on_connect,
+                                on_data,
+                                on_close,
+                            },
+                        );
+                        Ok((Some(id), Option::<String>::None))
+                    }
+                    Err(e) => Ok((None, Some(e))),
+                }
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "send",
+            self.lua.create_function(move |_, (id, data): (usize, LuaString)| {
+                Ok(ssh_mgr_c.borrow().send(id, &data.as_bytes()).is_ok())
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "resize",
+            self.lua.create_function(move |_, (id, cols, rows): (usize, u16, u16)| {
+                Ok(ssh_mgr_c.borrow().resize(id, cols, rows).is_ok())
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        let ssh_cb_c = self.ssh_callbacks.clone();
+        ssh_tbl.set(
+            "close",
+            self.lua.create_function(move |_, id: usize| {
+                ssh_cb_c.borrow_mut().remove(&id);
+                Ok(ssh_mgr_c.borrow_mut().close(id))
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "list",
+            self.lua.create_function(move |lua, ()| {
+                let tbl = lua.create_table()?;
+                for (idx, (id, target)) in ssh_mgr_c.borrow().list().into_iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("id", id)?;
+                    row.set("target", target)?;
+                    tbl.set(idx + 1, row)?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
 
         // --- pyro.net.* (On-Demand Lazy PNT) ---
         let net_tbl: Table = pyro_tbl.get("net")?;
@@ -2477,5 +2670,64 @@ mod tests {
             )
             .exec()
             .expect("pyro.term callbacks and close must succeed");
+    }
+
+    #[test]
+    fn test_pyro_ssh_and_moon_plugin_load() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join("pyro_test_ssh_plugin");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let plugin_file = tmp_dir.join("ssh_terminal.moon");
+        std::fs::write(&plugin_file, include_str!("../plugins/ssh_terminal.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ssh_terminal.moon load errors: {errs:?}");
+
+        let cmds = vm.list_plugin_commands();
+        assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:open"));
+        assert!(cmds.iter().any(|(id, _)| id == "ssh_terminal:quick"));
+
+        #[cfg(unix)]
+        let prog_snippet = r#"program = "sh", extra_args = { "-c", "echo LUA_SSH_OK" }"#;
+        #[cfg(windows)]
+        let prog_snippet = r#"program = "cmd.exe", extra_args = { "/C", "echo LUA_SSH_OK" }"#;
+
+        let script = format!(
+            r#"
+            _ssh_buf = ""
+            _ssh_closed = false
+            local cid, err = pyro.ssh.connect({{
+                {prog_snippet},
+                cols = 80,
+                rows = 24,
+                on_data = function(id, data)
+                    _ssh_buf = _ssh_buf .. data
+                end,
+                on_close = function(id, reason)
+                    _ssh_closed = true
+                end,
+            }})
+            assert(cid ~= nil, tostring(err))
+            assert(#pyro.ssh.list() == 1)
+            "#
+        );
+        vm.lua.load(&script).exec().unwrap();
+
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            vm.dispatch_pnt_events();
+            let closed: bool = vm.lua.globals().get("_ssh_closed").unwrap();
+            if closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let buf: String = vm.lua.globals().get("_ssh_buf").unwrap();
+        assert!(buf.contains("LUA_SSH_OK"), "expected LUA_SSH_OK in '{buf}'");
     }
 }

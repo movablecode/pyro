@@ -2,6 +2,17 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.5
+
+### Added
+- **Cross-Platform PTY + OpenSSH Bridge (`src/ssh.rs`, `src/lua_vm.rs`):**
+  - Added `SshManager` using zero-dependency OS pseudo-terminals (`posix_openpt` on Unix, ConPTY `CreatePseudoConsole` on Windows) attached to the system `ssh` client, with wake-coalesced `UserEvent::PntWake` UI delivery.
+  - Exposed `pyro.ssh.connect(opts)`, `pyro.ssh.send(conn_id, bytes)`, `pyro.ssh.resize(conn_id, cols, rows)`, `pyro.ssh.close(conn_id)`, and `pyro.ssh.list()`, plus `pyro.fs.config_dir()`, `read_text()`, and `write_text()`.
+- **MoonScript SSH Terminal & Destinations Sub-GUI (`plugins/ssh_terminal.moon`, `src/config.rs`):**
+  - Implemented all SSH destinations (`ssh_hosts.moon`), host filter/manager, inline New Destination form (`Ctrl+N`), Quick Connect (`Ctrl+Q`), Delete (`Ctrl+D`), and tabbed terminal session wiring in MoonScript (`Ctrl+Alt+T` / Command Palette `ssh_terminal:open`).
+
+---
+
 ## [2026-12-01] — v0.5.4
 
 ### Added

@@ -6,6 +6,7 @@ mod editor;
 mod lua_vm;
 mod menu;
 mod pnt;
+mod ssh;
 mod syntax;
 mod terminal;
 mod theme;
@@ -4778,6 +4779,7 @@ impl PyroApp {
             Key::Named(NamedKey::Home) => ("Home", None),
             Key::Named(NamedKey::End) => ("End", None),
             Key::Named(NamedKey::Space) => ("Space", Some(" ")),
+            Key::Character(c) if ctrl || alt => ("Char", Some(c.as_str())),
             _ => {
                 let txt = text.filter(|t| !t.chars().any(|c| c.is_control()));
                 ("Char", txt)
@@ -6632,6 +6634,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "toggle_sidebar"
                                     | "toggle_menu_bar"
                                     | "quit"
+                                    | "ssh_terminal:open"
+                                    | "ssh_terminal:quick"
+                                    | "term_file_selector:open"
                             ) || cmd.starts_with("switch_tab_");
                             if is_global_nav && self.execute_command(&cmd, event_loop) {
                                 return;

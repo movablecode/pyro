@@ -1,0 +1,376 @@
+-- ssh_terminal.moon
+-- SSH Destinations Manager, Quick Connect Sub-GUI, and Tabbed Terminal Wrapper.
+-- All destinations, UI, and connection workflows live in this MoonScript plugin.
+
+moon = require "moonscript.base"
+
+C =
+  BLACK: 0
+  BLUE: 1
+  GREEN: 2
+  CYAN: 3
+  RED: 4
+  MAGENTA: 5
+  BROWN: 6
+  LGRAY: 7
+  DGRAY: 8
+  LBLUE: 9
+  LGREEN: 10
+  LCYAN: 11
+  LRED: 12
+  LMAGENTA: 13
+  YELLOW: 14
+  WHITE: 15
+
+DEFAULT_HOSTS_MOON = [[-- pyro SSH Destinations
+{
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "" }
+}
+]]
+
+state =
+  open: false
+  mode: "list" -- "list" | "quick" | "new"
+  hosts: {}
+  filtered: {}
+  selected: 1
+  scroll: 1
+  filter: ""
+  quick_input: ""
+  status_msg: ""
+  form_idx: 1
+  form:
+    name: ""
+    host: ""
+    port: "22"
+    user: ""
+    identity_file: ""
+  cols: 88
+  rows: 26
+
+hosts_file_path = ->
+  pyro.fs.join pyro.fs.config_dir!, "ssh_hosts.moon"
+
+quote_moon_str = (s) ->
+  escaped = (s or "")\gsub("\\", "\\\\")\gsub("\"", "\\\"")
+  "\"#{escaped}\""
+
+save_hosts = ->
+  lines = { "-- pyro SSH Destinations", "{" }
+  for h in *state.hosts
+    port_num = tonumber(h.port) or 22
+    table.insert lines, "  { name: #{quote_moon_str h.name}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, identity_file: #{quote_moon_str h.identity_file} }"
+  table.insert lines, "}"
+  pyro.fs.write_text hosts_file_path!, table.concat(lines, "\n") .. "\n"
+
+load_hosts = ->
+  path = hosts_file_path!
+  raw = pyro.fs.read_text path
+  if not raw
+    pyro.fs.write_text path, DEFAULT_HOSTS_MOON
+    raw = DEFAULT_HOSTS_MOON
+  fn, err = moon.loadstring raw, "@ssh_hosts.moon"
+  if not fn
+    state.status_msg = "Parse error in ssh_hosts.moon: #{tostring err}"
+    state.hosts = {}
+    return
+  ok, res = pcall fn
+  if ok and type(res) == "table"
+    state.hosts = {}
+    for item in *res
+      if type(item) == "table" and item.host and item.host ~= ""
+        table.insert state.hosts, {
+          name: tostring(item.name or item.host)
+          host: tostring(item.host)
+          port: tonumber(item.port) or 22
+          user: tostring(item.user or "")
+          identity_file: tostring(item.identity_file or "")
+        }
+  else
+    state.hosts = {}
+
+pad_right = (s, width) ->
+  str = tostring(s or "")
+  n = #str
+  return str\sub(1, width) if n >= width
+  str .. string.rep(" ", width - n)
+
+apply_filter = ->
+  state.filtered = {}
+  q = state.filter\lower!
+  for idx, h in ipairs state.hosts
+    hay = "#{h.name} #{h.user} #{h.host}:#{h.port}"\lower!
+    if q == "" or hay\find(q, 1, true)
+      table.insert state.filtered, { idx: idx, host: h }
+  if #state.filtered == 0
+    state.selected = 1
+    state.scroll = 1
+  else
+    state.selected = #state.filtered if state.selected > #state.filtered
+    state.selected = 1 if state.selected < 1
+
+connect_host = (entry) ->
+  return unless entry and entry.host and entry.host ~= ""
+  label = if entry.name and entry.name ~= ""
+    entry.name
+  elseif entry.user and entry.user ~= ""
+    "#{entry.user}@#{entry.host}"
+  else
+    entry.host
+
+  conn_id = nil
+  term_id = pyro.term.create
+    title: "ssh: #{label}"
+    cols: 100
+    rows: 30
+    on_input: (tid, bytes) ->
+      pyro.ssh.send(conn_id, bytes) if conn_id
+    on_resize: (tid, cols, rows) ->
+      pyro.ssh.resize(conn_id, cols, rows) if conn_id
+    on_close: (tid) ->
+      if conn_id
+        pyro.ssh.close conn_id
+        conn_id = nil
+
+  cid, err = pyro.ssh.connect
+    host: entry.host
+    port: tonumber(entry.port) or 22
+    user: if entry.user and entry.user ~= "" then entry.user else nil
+    identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
+    cols: 100
+    rows: 30
+    on_connect: (id) ->
+      pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+    on_data: (id, bytes) ->
+      pyro.term.write term_id, bytes
+    on_close: (id, reason) ->
+      conn_id = nil
+      pyro.term.write term_id, "\r\n\x1b[33m[pyro] SSH session closed (#{reason or 'eof'}).\x1b[0m\r\n"
+
+  if not cid
+    pyro.term.write term_id, "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
+  else
+    conn_id = cid
+
+parse_quick_target = (raw) ->
+  s = raw\match "^%s*(.-)%s*$"
+  return nil if not s or s == ""
+  user = ""
+  rest = s
+  at_pos = s\find "@", 1, true
+  if at_pos
+    user = s\sub 1, at_pos - 1
+    rest = s\sub at_pos + 1
+  host = rest
+  port = 22
+  colon_pos = rest\find ":", 1, true
+  if colon_pos
+    host = rest\sub 1, colon_pos - 1
+    port = tonumber(rest\sub(colon_pos + 1)) or 22
+  return nil if host == ""
+  { name: s, host: host, port: port, user: user, identity_file: "" }
+
+render = ->
+  return unless state.open
+  cols, rows = state.cols, state.rows
+  list_w = math.floor cols * 0.58
+  info_x = list_w + 1
+  info_w = cols - info_x - 1
+
+  pyro.tui.clear C.LGRAY, C.BLUE
+  pyro.tui.box 0, 0, cols, rows, C.CYAN, C.BLUE, true
+  title = switch state.mode
+    when "quick" then " SSH Quick Connect "
+    when "new" then " Add SSH Destination "
+    else " SSH Destinations (Ctrl+Alt+T) "
+  pyro.tui.write math.floor((cols - #title) / 2), 0, title, C.YELLOW, C.BLUE
+
+  if state.mode == "list"
+    pyro.tui.line_v list_w, 1, rows - 3, C.CYAN, C.BLUE, false
+    pyro.tui.write 2, 1, "Filter: #{pad_right(state.filter .. '_', list_w - 11)}", C.LCYAN, C.BLUE
+    pyro.tui.write info_x + 1, 1, "Destination Details", C.YELLOW, C.BLUE
+    pyro.tui.line_h 1, 2, list_w - 1, C.CYAN, C.BLUE, false
+    pyro.tui.line_h info_x, 2, info_w, C.CYAN, C.BLUE, false
+
+    list_rows = rows - 6
+    if state.selected < state.scroll
+      state.scroll = state.selected
+    elseif state.selected >= state.scroll + list_rows
+      state.scroll = state.selected - list_rows + 1
+
+    for i = 0, list_rows - 1
+      idx = state.scroll + i
+      y = 3 + i
+      item = state.filtered[idx]
+      if item
+        h = item.host
+        is_sel = idx == state.selected
+        fg = if is_sel then C.WHITE else C.LGRAY
+        bg = if is_sel then C.CYAN else C.BLUE
+        marker = if is_sel then "> " else "  "
+        target = if h.user ~= "" then "#{h.user}@#{h.host}" else h.host
+        line = "#{marker}#{pad_right(h.name, 20)} #{target}"
+        pyro.tui.write 2, y, pad_right(line, list_w - 3), fg, bg
+
+    cur = state.filtered[state.selected]
+    if cur
+      h = cur.host
+      pyro.tui.write info_x + 1, 4, "Name: #{pad_right(h.name, info_w - 8)}", C.WHITE, C.BLUE
+      pyro.tui.write info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
+      pyro.tui.write info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
+      pyro.tui.write info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
+      key_disp = if h.identity_file ~= "" then h.identity_file else "(agent/default)"
+      pyro.tui.write info_x + 1, 8, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
+    else
+      pyro.tui.write info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
+
+    pyro.tui.write info_x + 1, 11, "Shortcuts:", C.YELLOW, C.BLUE
+    pyro.tui.write info_x + 1, 12, "[Enter] Connect in Tab", C.LGRAY, C.BLUE
+    pyro.tui.write info_x + 1, 13, "[Ctrl+Q] Quick Connect", C.LGRAY, C.BLUE
+    pyro.tui.write info_x + 1, 14, "[Ctrl+N] New Host", C.LGRAY, C.BLUE
+    pyro.tui.write info_x + 1, 15, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
+    pyro.tui.write info_x + 1, 16, "[Esc]    Close", C.LGRAY, C.BLUE
+
+  elseif state.mode == "quick"
+    pyro.tui.write 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
+    pyro.tui.write 4, 6, "> #{pad_right(state.quick_input .. '_', cols - 10)}", C.YELLOW, C.CYAN
+    pyro.tui.write 4, 9, "[Enter] Connect   [Esc] Back to List", C.LCYAN, C.BLUE
+
+  elseif state.mode == "new"
+    fields = {
+      { key: "name", label: "Profile Name  " }
+      { key: "host", label: "Host / IP     " }
+      { key: "port", label: "Port (22)     " }
+      { key: "user", label: "Username      " }
+      { key: "identity_file", label: "Key File Path " }
+    }
+    pyro.tui.write 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
+    for i, f in ipairs fields
+      val = state.form[f.key] or ""
+      active = i == state.form_idx
+      fg = if active then C.YELLOW else C.LGRAY
+      bg = if active then C.CYAN else C.BLUE
+      suffix = if active then "_" else ""
+      pyro.tui.write 4, 5 + (i - 1) * 2, "#{f.label}: #{pad_right(val .. suffix, cols - 24)}", fg, bg
+    pyro.tui.write 4, 17, "[Tab/Down] Next Field   [Enter] Save Destination   [Esc] Cancel", C.LCYAN, C.BLUE
+
+  pyro.tui.line_h 1, rows - 3, cols - 2, C.CYAN, C.BLUE, false
+  msg = if state.status_msg ~= "" then state.status_msg else "Config: #{hosts_file_path!}"
+  pyro.tui.write 2, rows - 2, pad_right(msg, cols - 4), C.YELLOW, C.BLUE
+
+close_ui = ->
+  state.open = false
+  pyro.tui.close!
+
+on_key = (ev) ->
+  return unless state.open
+  key = ev.key
+
+  if state.mode == "quick"
+    if key == "Escape"
+      state.mode = "list"
+    elseif key == "Enter"
+      entry = parse_quick_target state.quick_input
+      if entry
+        close_ui!
+        connect_host entry
+        return
+      else
+        state.status_msg = "Invalid target. Use user@host[:port]"
+    elseif key == "Backspace"
+      state.quick_input = state.quick_input\sub(1, #state.quick_input - 1) if #state.quick_input > 0
+    elseif ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
+      state.quick_input ..= ev.text
+    render!
+    return
+
+  if state.mode == "new"
+    field_keys = { "name", "host", "port", "user", "identity_file" }
+    cur_k = field_keys[state.form_idx]
+    if key == "Escape"
+      state.mode = "list"
+    elseif key == "Tab" or key == "Down"
+      state.form_idx = (state.form_idx % #field_keys) + 1
+    elseif key == "Up"
+      state.form_idx = if state.form_idx <= 1 then #field_keys else state.form_idx - 1
+    elseif key == "Enter"
+      if state.form.host\match("%S")
+        entry =
+          name: if state.form.name\match("%S") then state.form.name else state.form.host
+          host: state.form.host\match "^%s*(.-)%s*$"
+          port: tonumber(state.form.port) or 22
+          user: state.form.user\match "^%s*(.-)%s*$"
+          identity_file: state.form.identity_file\match "^%s*(.-)%s*$"
+        table.insert state.hosts, entry
+        save_hosts!
+        apply_filter!
+        state.selected = #state.filtered
+        state.mode = "list"
+        state.status_msg = "Saved '#{entry.name}' to ssh_hosts.moon"
+      else
+        state.status_msg = "Host is required."
+    elseif key == "Backspace"
+      v = state.form[cur_k] or ""
+      state.form[cur_k] = v\sub(1, #v - 1) if #v > 0
+    elseif ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
+      state.form[cur_k] = (state.form[cur_k] or "") .. ev.text
+    render!
+    return
+
+  -- mode == "list"
+  ctrl_ch = if ev.ctrl and ev.text then ev.text\lower! else nil
+  if key == "Escape"
+    close_ui!
+    return
+  elseif key == "Up"
+    state.selected -= 1 if state.selected > 1
+  elseif key == "Down"
+    state.selected += 1 if state.selected < #state.filtered
+  elseif key == "Enter"
+    cur = state.filtered[state.selected]
+    if cur
+      close_ui!
+      connect_host cur.host
+      return
+  elseif ctrl_ch == "q"
+    state.mode = "quick"
+    state.quick_input = ""
+  elseif ctrl_ch == "n"
+    state.mode = "new"
+    state.form_idx = 1
+    state.form = { name: "", host: "", port: "22", user: "", identity_file: "" }
+  elseif ctrl_ch == "d"
+    cur = state.filtered[state.selected]
+    if cur
+      removed = table.remove state.hosts, cur.idx
+      save_hosts!
+      apply_filter!
+      state.status_msg = "Removed '#{removed.name}'" if removed
+  elseif key == "Backspace"
+    if #state.filter > 0
+      state.filter = state.filter\sub(1, #state.filter - 1)
+      apply_filter!
+  elseif ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
+    state.filter ..= ev.text
+    apply_filter!
+  render!
+
+open_ui = (mode) ->
+  load_hosts!
+  state.filter = ""
+  state.status_msg = ""
+  state.mode = mode or "list"
+  state.quick_input = ""
+  apply_filter!
+  state.open = true
+  pyro.tui.open
+    cols: state.cols
+    rows: state.rows
+    window: false
+    on_key: on_key
+    on_close: ->
+      state.open = false
+  render!
+
+pyro.command "open", (-> open_ui("list")), "SSH: Connect / Manage Destinations"
+pyro.command "quick", (-> open_ui("quick")), "SSH: Quick Connect"
