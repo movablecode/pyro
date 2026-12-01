@@ -2,80 +2,37 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.7
+## [2026-12-02] — v0.5.6 ~ v0.5.8
 
 ### Fixed
-- **SSH Terminal Plugin TUI API Fix (`plugins/ssh_terminal.moon`, `src/config.rs`):**
+- **Scrollbar Clamp Guard & Crash Log Hook (`v0.5.8`, `src/main.rs`):**
+  - Guarded all vertical/horizontal/modal scrollbar `.clamp(min, max)` calls against small viewports (`min.min(max)`) so `clamp` cannot panic, and added a `std::panic::set_hook` writing `pyro_crash.log` next to the executable on unexpected panics.
+- **SSH Terminal Plugin TUI API Fix (`v0.5.7`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
   - Fixed `pyro.tui.box` (missing title argument), `pyro.tui.print`, `pyro.tui.hline`, and `pyro.tui.vline` calls in `plugins/ssh_terminal.moon` that caused a runtime error and blank gray TUI overlay on `ssh_terminal:open`.
   - Added automatic upgrade in `ensure_default_plugins()` when an older `plugins/ssh_terminal.moon` with the buggy calls is present, and added an integration test invoking `ssh_terminal:open` in `test_pyro_ssh_and_moon_plugin_load`.
-
----
-
-## [2026-12-02] — v0.5.6
-
-### Fixed
-- **Windows ConPTY Exit & Output Drain (`src/ssh.rs`):**
+- **Windows ConPTY Exit & Output Drain (`v0.5.6`, `src/ssh.rs`):**
   - Updated `win_pty::pty_read_loop` to use `PeekNamedPipe` + `WaitForSingleObject(h_process)` so ConPTY reader threads detect child process exit without blocking on `ReadFile` before `ClosePseudoConsole`.
 
 ---
 
-## [2026-12-01] — v0.5.5
+## [2026-12-01] — v0.5.0 ~ v0.5.5 (Milestone 5: Extensible Themes, Updater & Tabbed SSH Terminal)
 
-### Added
-- **Cross-Platform PTY + OpenSSH Bridge (`src/ssh.rs`, `src/lua_vm.rs`):**
+### Added & Changed
+- **Cross-Platform PTY + OpenSSH Bridge & MoonScript SSH Plugin (`v0.5.5`, `src/ssh.rs`, `src/lua_vm.rs`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
   - Added `SshManager` using zero-dependency OS pseudo-terminals (`posix_openpt` on Unix, ConPTY `CreatePseudoConsole` on Windows) attached to the system `ssh` client, with wake-coalesced `UserEvent::PntWake` UI delivery.
-  - Exposed `pyro.ssh.connect(opts)`, `pyro.ssh.send(conn_id, bytes)`, `pyro.ssh.resize(conn_id, cols, rows)`, `pyro.ssh.close(conn_id)`, and `pyro.ssh.list()`, plus `pyro.fs.config_dir()`, `read_text()`, and `write_text()`.
-- **MoonScript SSH Terminal & Destinations Sub-GUI (`plugins/ssh_terminal.moon`, `src/config.rs`):**
+  - Exposed `pyro.ssh.{connect, send, resize, close, list}` and `pyro.fs.{config_dir, read_text, write_text}`.
   - Implemented all SSH destinations (`ssh_hosts.moon`), host filter/manager, inline New Destination form (`Ctrl+N`), Quick Connect (`Ctrl+Q`), Delete (`Ctrl+D`), and tabbed terminal session wiring in MoonScript (`Ctrl+Alt+T` / Command Palette `ssh_terminal:open`).
-
----
-
-## [2026-12-01] — v0.5.4
-
-### Added
-- **Tabbed VT100/ANSI Terminal Emulator Engine (`src/terminal.rs`, `src/editor/workspace.rs`, `src/main.rs`):**
+- **Tabbed VT100/ANSI Terminal Emulator Engine (`v0.5.4`, `src/terminal.rs`, `src/editor/workspace.rs`, `src/main.rs`, `src/lua_vm.rs`):**
   - Added a zero-dependency pure-Rust VT100/ANSI/xterm-256color/TrueColor terminal screen buffer (`TerminalSession`) with 2,000-line scrollback, alternate screen (`?1049h` / `?1049l`), OSC title updates, and resize reflow.
-  - Extended `Workspace` tabs with `TabKind::Editor(buffer_id) | TabKind::Terminal(term_id)` so editor buffers and terminal sessions coexist seamlessly in the same tab bar and dark `UiTheme`.
-  - Wired terminal rendering (`render_terminal_to_frame`), status bar (`TERM | WxH | title`), keyboard/Ctrl-chord forwarding (`Ctrl+Shift+V` paste), mouse wheel scrollback, and viewport auto-resize.
-- **Terminal Plugin API (`src/lua_vm.rs`):**
-  - Exposed `pyro.term.create(opts)`, `pyro.term.write(term_id, bytes)`, `pyro.term.set_title(term_id, title)`, `pyro.term.close(term_id)`, and `pyro.term.list()` with `on_input`, `on_resize`, and `on_close` callbacks.
-
----
-
-## [2026-12-01] — v0.5.3
-
-### Added
-- **Clickable Status Bar Update Indicator (`src/main.rs`):**
+  - Extended `Workspace` tabs with `TabKind::Editor(buffer_id) | TabKind::Terminal(term_id)` and exposed `pyro.term.{create, write, set_title, close, list}` with `on_input`, `on_resize`, and `on_close` callbacks.
+- **Clickable Status Bar Update Indicator (`v0.5.3`, `src/main.rs`):**
   - Clicking the bottom status bar when `Update: vX.Y.Z` is shown now directly opens the `[Update Now]` / `[Later]` self-update modal.
-
----
-
-## [2026-12-01] — v0.5.2
-
-### Added
-- **In-App Self-Updater with Progress Bar & Auto-Relaunch (`src/main.rs`):**
-  - Replaced the manual release-link prompt with an RPCS3-style `[Update Now]` / `[Later]` modal.
-  - Clicking `Update Now` downloads the platform-matching GitHub Release archive (`windows-x86_64.zip`, `linux-x86_64.tar.gz`, `macos-arm64.tar.gz`, `macos-x86_64.tar.gz`) in a background thread while rendering a live progress bar (`%` and `MB / MB`) in `pyro`'s dark modal UI.
-  - Automatically extracts, replaces the running executable (via a hidden `.cmd` helper on Windows or atomic `rename`+`copy` on Unix), preserves the active session, and relaunches the updated `pyro` binary.
-
----
-
-## [2026-12-01] — v0.5.1
-
-### Changed
-- **Modern Dark TUI Palette (`src/tui.rs`, `plugins/term_file_selector.moon`):**
-  - Replaced the bright Turbo Pascal blue (`[0, 0, 170]`) TUI palette with a low-strain modern dark slate palette (`#0F141D` background, `#1E3A5F` selection/header highlight, `#C9D1D9` text, `#E5C07B` directory gold, `#7DD3FC` borders) for `Ctrl+Shift+O` (`Open File TUI`).
-
----
-
-## [2026-12-01] — v0.5.0 (Milestone 5: Extensible Themes, ST Editing & FTM)
-
-### Added
-- **Sublime Text-Compatible Extensible Theme Architecture (`src/theme.rs`):**
-  - Two-layer theme model: `.tmTheme` Color Schemes (native `syntect` XML support, zero new crate dependencies) + `.pyro-theme.moon` UI Themes (MoonScript palette tables with fallback to `Pyro Dark`).
-  - **On-Demand Lazy Theme Loading:** Startup scans `themes/` and `plugins/*/themes/` filenames only (~0.1ms) and parses only the active Color Scheme and UI Theme.
-  - **Bundled Default ST Themes:** Automatically installs `Monokai.tmTheme`, `Dracula.tmTheme`, `One Dark.tmTheme`, `Nord.tmTheme`, `Gruvbox Dark.tmTheme`, `Midnight Blue.pyro-theme.moon`, and `Dracula UI.pyro-theme.moon` into `themes/` on first launch (alongside 7 built-in `syntect` schemes).
-  - **Live-Preview Pickers & Plugin API:** Added `Config -> Color Scheme...`, `Config -> UI Theme...`, Command Palette `UI: Select Color Scheme...` / `UI: Select UI Theme...` (with live preview on arrow keys and `Esc` revert), `color_scheme`/`theme` in `pyro_settings.moon`, and `pyro.theme.*` Lua APIs.
+- **In-App Self-Updater with Progress Bar & Auto-Relaunch (`v0.5.2`, `src/main.rs`):**
+  - Replaced the manual release-link prompt with an RPCS3-style `[Update Now]` / `[Later]` modal, live progress bar download, atomic binary replacement, and automatic relaunch.
+- **Modern Dark TUI Palette (`v0.5.1`, `src/tui.rs`, `plugins/term_file_selector.moon`):**
+  - Replaced the bright Turbo Pascal blue (`[0, 0, 170]`) TUI palette with a low-strain modern dark slate palette (`#0F141D` background, `#1E3A5F` selection/header highlight) for `Ctrl+Shift+O` (`Open File TUI`).
+- **Sublime Text-Compatible Extensible Theme Architecture (`v0.5.0`, `src/theme.rs`):**
+  - Two-layer theme model: `.tmTheme` Color Schemes (`syntect` XML) + `.pyro-theme.moon` UI Themes (MoonScript palette tables) with On-Demand Lazy loading, 7 bundled themes, and live-preview pickers (`Config -> Color Scheme...`, `Config -> UI Theme...`).
 
 ---
 

@@ -1302,7 +1302,7 @@ impl GpuState {
             color: [0.009, 0.011, 0.014, 1.0],
         });
         let total_h = content_h.max(viewport_h);
-        let thumb_h = ((viewport_h / total_h) * sb_track_h).clamp(24.0, sb_track_h);
+        let thumb_h = ((viewport_h / total_h) * sb_track_h).clamp(24.0_f32.min(sb_track_h), sb_track_h);
         let thumb_y = if max_scroll > 0.0 {
             sb_track_y + (cur_scroll_y / max_scroll) * (sb_track_h - thumb_h)
         } else {
@@ -1326,7 +1326,7 @@ impl GpuState {
             let h_track_x = editor_clip_left;
             let h_track_w = (editor_clip_right - h_track_x).max(20.0);
             let h_total_w = (self.cached_max_line_w + 24.0).max(editor_w);
-            let h_thumb_w = ((editor_w / h_total_w) * h_track_w).clamp(24.0, h_track_w);
+            let h_thumb_w = ((editor_w / h_total_w) * h_track_w).clamp(24.0_f32.min(h_track_w), h_track_w);
             let h_thumb_x = h_track_x + (cur_scroll_x / max_scroll_x) * (h_track_w - h_thumb_w);
             rects.push(Rect {
                 x: h_thumb_x + 1.0,
@@ -1661,7 +1661,7 @@ impl GpuState {
                 let track_x = bx + box_w - 10.0;
                 let track_y = by + 40.0;
                 let track_h = (box_h - 86.0).max(20.0);
-                let thumb_h = ((body_vp_h / modal_content_h) * track_h).clamp(20.0, track_h);
+                let thumb_h = ((body_vp_h / modal_content_h) * track_h).clamp(20.0_f32.min(track_h), track_h);
                 let thumb_y = track_y + (m_scroll / max_modal_scroll) * (track_h - thumb_h);
                 overlay_rects_scaled.push(Rect {
                     x: track_x * s,
@@ -5354,7 +5354,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let line_h = self.config.borrow().line_height;
                         let max_scroll = (gpu.last_content_h - gpu.last_viewport_h + line_h).max(0.0);
                         let total_h = gpu.last_content_h.max(gpu.last_viewport_h);
-                        let thumb_h = ((gpu.last_viewport_h / total_h) * track_h).clamp(24.0, track_h);
+                        let thumb_h = ((gpu.last_viewport_h / total_h) * track_h).clamp(24.0_f32.min(track_h), track_h);
                         let usable_h = (track_h - thumb_h).max(1.0);
                         let ratio = ((ly - track_y - thumb_h * 0.5) / usable_h).clamp(0.0, 1.0);
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
@@ -5980,7 +5980,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let line_h = self.config.borrow().line_height;
                         let max_scroll = (gpu.last_content_h - gpu.last_viewport_h + line_h).max(0.0);
                         let total_h = gpu.last_content_h.max(gpu.last_viewport_h);
-                        let thumb_h = ((gpu.last_viewport_h / total_h) * track_h).clamp(24.0, track_h);
+                        let thumb_h = ((gpu.last_viewport_h / total_h) * track_h).clamp(24.0_f32.min(track_h), track_h);
                         let usable_h = (track_h - thumb_h).max(1.0);
                         let ratio = ((ly - track_y - thumb_h * 0.5) / usable_h).clamp(0.0, 1.0);
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
@@ -7269,6 +7269,16 @@ fn format_key_chord(ctrl: bool, shift: bool, alt: bool, key: &Key) -> Option<Str
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("[pyro panic] {info}\n{bt}\n");
+        eprintln!("{msg}");
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let _ = std::fs::write(dir.join("pyro_crash.log"), &msg);
+            }
+        }
+    }));
     let mut args = std::env::args().skip(1);
     let mut target: Option<PathBuf> = None;
     let mut screenshot_out: Option<PathBuf> = None;
