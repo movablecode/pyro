@@ -3,6 +3,7 @@ use crate::editor::workspace::Workspace;
 use crate::pnt::{
     bus::topic_matches, value::NetValue, FramingMode, PntCommand, PntManager, WakeCallback,
 };
+use crate::sftp::{TransferConnectOpts, TransferEvent, TransferManager, TransferProtocol};
 use crate::ssh::{SshConnectOpts, SshEvent, SshManager};
 use crate::tui::TuiState;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, String as LuaString, Table, Value as LuaValue};
@@ -68,6 +69,8 @@ pub struct LuaVm {
     term_callbacks: Rc<RefCell<std::collections::HashMap<usize, TermCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
+    xfer_mgr: Rc<RefCell<TransferManager>>,
+    xfer_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
 }
 
 pub(crate) fn register_moonscript_on(lua: &Lua) -> LuaResult<()> {
@@ -134,6 +137,8 @@ impl LuaVm {
         let term_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
+        let xfer_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
@@ -142,6 +147,8 @@ impl LuaVm {
             term_callbacks,
             ssh_mgr,
             ssh_callbacks,
+            xfer_mgr,
+            xfer_callbacks,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -150,7 +157,8 @@ impl LuaVm {
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
         self.pnt.borrow_mut().set_wake_callback(wake_cb.clone());
-        self.ssh_mgr.borrow_mut().set_wake_callback(wake_cb);
+        self.ssh_mgr.borrow_mut().set_wake_callback(wake_cb.clone());
+        self.xfer_mgr.borrow_mut().set_wake_callback(wake_cb);
     }
 
     pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
@@ -253,6 +261,79 @@ impl LuaVm {
             }
         }
 
+        let xfer_events = self.xfer_mgr.borrow_mut().drain_events();
+        for ev in xfer_events {
+            let sid = match &ev {
+                TransferEvent::Connected { id, .. }
+                | TransferEvent::DirListed { id, .. }
+                | TransferEvent::TransferDone { id, .. }
+                | TransferEvent::OpOk { id, .. }
+                | TransferEvent::Error { id, .. }
+                | TransferEvent::Closed { id } => *id,
+            };
+            let cb_opt = if matches!(ev, TransferEvent::Closed { .. }) {
+                self.xfer_callbacks
+                    .borrow_mut()
+                    .remove(&sid)
+                    .and_then(|k| self.lua.registry_value::<Function>(&k).ok())
+            } else {
+                self.xfer_callbacks
+                    .borrow()
+                    .get(&sid)
+                    .and_then(|k| self.lua.registry_value::<Function>(k).ok())
+            };
+            if let Some(f) = cb_opt {
+                if let Ok(tbl) = self.lua.create_table() {
+                    let _ = tbl.set("id", sid);
+                    match ev {
+                        TransferEvent::Connected { cwd, .. } => {
+                            let _ = tbl.set("type", "connected");
+                            let _ = tbl.set("cwd", cwd);
+                        }
+                        TransferEvent::DirListed { path, entries, .. } => {
+                            let _ = tbl.set("type", "dir_listed");
+                            let _ = tbl.set("path", path);
+                            if let Ok(list) = self.lua.create_table() {
+                                for (idx, e) in entries.into_iter().enumerate() {
+                                    if let Ok(row) = self.lua.create_table() {
+                                        let _ = row.set("name", e.name);
+                                        let _ = row.set("is_dir", e.is_dir);
+                                        let _ = row.set("size", e.size);
+                                        let _ = row.set("perms", e.perms);
+                                        let _ = list.set(idx + 1, row);
+                                    }
+                                }
+                                let _ = tbl.set("entries", list);
+                            }
+                        }
+                        TransferEvent::TransferDone { op, path, bytes, .. } => {
+                            let _ = tbl.set("type", "transfer_done");
+                            let _ = tbl.set("op", op);
+                            let _ = tbl.set("path", path);
+                            let _ = tbl.set("bytes", bytes);
+                        }
+                        TransferEvent::OpOk { op, detail, .. } => {
+                            let _ = tbl.set("type", "op_ok");
+                            let _ = tbl.set("op", op);
+                            let _ = tbl.set("detail", detail);
+                        }
+                        TransferEvent::Error { op, message, .. } => {
+                            let _ = tbl.set("type", "error");
+                            let _ = tbl.set("op", op);
+                            let _ = tbl.set("message", message);
+                        }
+                        TransferEvent::Closed { .. } => {
+                            let _ = tbl.set("type", "closed");
+                        }
+                    }
+                    if let Err(e) = f.call::<()>(tbl) {
+                        eprintln!("[pyro.sftp] on_event error: {e}");
+                    }
+                    dispatched += 1;
+                }
+            }
+        }
+
         let events = self.pnt.borrow().drain_ui_events();
         if events.is_empty() {
             return dispatched;
@@ -309,6 +390,7 @@ impl LuaVm {
                 theme = {{}},
                 term = {{}},
                 ssh = {{}},
+                sftp = {{}},
                 tui = {{}},
                 fs = {{}},
                 net = {{}},
@@ -1878,6 +1960,108 @@ impl LuaVm {
             })?,
         )?;
 
+        // --- pyro.sftp.* (FTP / SFTP File Transfer Engine) ---
+        let sftp_tbl: Table = pyro_tbl.get("sftp")?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        let xfer_cb_c = self.xfer_callbacks.clone();
+        sftp_tbl.set(
+            "connect",
+            self.lua.create_function(move |lua, opts: Table| {
+                let proto_s: String = opts.get("protocol").unwrap_or_else(|_| "sftp".into());
+                let protocol = TransferProtocol::from_str(&proto_s);
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(0);
+                let user: String = opts.get("user").unwrap_or_default();
+                let password: String = opts.get("password").unwrap_or_default();
+                let identity_file: Option<String> = opts.get("identity_file").ok();
+                let on_event = opts
+                    .get::<Function>("on_event")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+                match xfer_mgr_c.borrow_mut().connect(TransferConnectOpts {
+                    protocol,
+                    host,
+                    port,
+                    user,
+                    password,
+                    identity_file,
+                }) {
+                    Ok(id) => {
+                        if let Some(key) = on_event {
+                            xfer_cb_c.borrow_mut().insert(id, key);
+                        }
+                        Ok((Some(id), Option::<String>::None))
+                    }
+                    Err(e) => Ok((None, Some(e))),
+                }
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "list_dir",
+            self.lua.create_function(move |_, (id, path): (usize, Option<String>)| {
+                Ok(xfer_mgr_c.borrow().list_dir(id, path.unwrap_or_default()).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "get",
+            self.lua.create_function(move |_, (id, remote, local): (usize, String, String)| {
+                Ok(xfer_mgr_c.borrow().get(id, remote, local).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "put",
+            self.lua.create_function(move |_, (id, local, remote): (usize, String, String)| {
+                Ok(xfer_mgr_c.borrow().put(id, local, remote).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "mkdir",
+            self.lua.create_function(move |_, (id, path): (usize, String)| {
+                Ok(xfer_mgr_c.borrow().mkdir(id, path).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "remove",
+            self.lua.create_function(move |_, (id, path, is_dir): (usize, String, Option<bool>)| {
+                Ok(xfer_mgr_c.borrow().remove(id, path, is_dir.unwrap_or(false)).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "rename",
+            self.lua.create_function(move |_, (id, from, to): (usize, String, String)| {
+                Ok(xfer_mgr_c.borrow().rename(id, from, to).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        let xfer_cb_c = self.xfer_callbacks.clone();
+        sftp_tbl.set(
+            "close",
+            self.lua.create_function(move |_, id: usize| {
+                xfer_cb_c.borrow_mut().remove(&id);
+                Ok(xfer_mgr_c.borrow_mut().close(id))
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "list",
+            self.lua.create_function(move |lua, ()| {
+                let tbl = lua.create_table()?;
+                for (idx, (id, target)) in xfer_mgr_c.borrow().list().into_iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("id", id)?;
+                    row.set("target", target)?;
+                    tbl.set(idx + 1, row)?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+
         // --- pyro.net.* (On-Demand Lazy PNT) ---
         let net_tbl: Table = pyro_tbl.get("net")?;
         let pnt_c = self.pnt.clone();
@@ -2735,5 +2919,29 @@ mod tests {
         }
         let buf: String = vm.lua.globals().get("_ssh_buf").unwrap();
         assert!(buf.contains("LUA_SSH_OK"), "expected LUA_SSH_OK in '{buf}'");
+    }
+
+    #[test]
+    fn test_pyro_sftp_and_ftp_plugin_load() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join("pyro_test_ftp_plugin");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        let cmds = vm.list_plugin_commands();
+        assert!(cmds.iter().any(|(id, _)| id == "ftp_sftp:open"));
+
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        assert!(!tui.borrow().active);
     }
 }

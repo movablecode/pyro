@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.11
+## [2026-12-02] — v0.5.6 ~ v0.5.12
 
 ### Added & Fixed
+- **FTP / SFTP Core Engine & FileZilla-Style `1st-plugin` (`v0.5.12`, `src/sftp.rs`, `src/lua_vm.rs`, `plugins/ftp_sftp.moon`, `src/config.rs`):**
+  - Added zero-dependency `TransferManager` (`src/sftp.rs`) supporting SFTP (via OpenSSH `sftp` batch mode) and pure-Rust TCP PASV FTP (`USER`, `PASS`, `PWD`, `CWD`, `LIST`, `RETR`, `STOR`, `MKD`, `DELE`, `RMD`, `RNFR`/`RNTO`) with `UserEvent::PntWake` event delivery.
+  - Exposed `pyro.sftp.{connect, list_dir, get, put, mkdir, remove, rename, close, list}`.
+  - Added `plugins/ftp_sftp.moon` (`Ctrl+Alt+F`, `Tools -> FTP / SFTP...`) featuring Site Manager (`ftp_hosts.moon` with masked passwords) and a dedicated FileZilla-style Dual-Pane (Local/Remote) Transfer Tab.
 - **SSH Password Storage, Edit Host & Auto-Auth (`v0.5.11`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
   - Added masked `Password` field to `ssh_hosts.moon` and the New/Edit Host Sub-GUI (`Ctrl+N` / `Ctrl+E`), plus automatic `password:` prompt responder on SSH connect.
 - **Mouse Wheel `RefCell` Crash Fix, `Tools` Pulldown Menu & Tab Rename (`v0.5.10`, `src/main.rs`, `src/menu.rs`):**

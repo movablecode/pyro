@@ -6,6 +6,7 @@ mod editor;
 mod lua_vm;
 mod menu;
 mod pnt;
+mod sftp;
 mod ssh;
 mod syntax;
 mod terminal;
@@ -6709,6 +6710,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "quit"
                                     | "ssh_terminal:open"
                                     | "ssh_terminal:quick"
+                                    | "ftp_sftp:open"
                                     | "term_file_selector:open"
                             ) || cmd.starts_with("switch_tab_");
                             if is_global_nav && self.execute_command(&cmd, event_loop) {

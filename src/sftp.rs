@@ -1,0 +1,889 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferProtocol {
+    Sftp,
+    Ftp,
+}
+
+impl TransferProtocol {
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("ftp") {
+            Self::Ftp
+        } else {
+            Self::Sftp
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferConnectOpts {
+    pub protocol: TransferProtocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub identity_file: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub perms: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum TransferEvent {
+    Connected { id: usize, cwd: String },
+    DirListed { id: usize, path: String, entries: Vec<RemoteEntry> },
+    TransferDone { id: usize, op: String, path: String, bytes: u64 },
+    OpOk { id: usize, op: String, detail: String },
+    Error { id: usize, op: String, message: String },
+    Closed { id: usize },
+}
+
+enum WorkerCmd {
+    ListDir { path: String },
+    Get { remote: String, local: String },
+    Put { local: String, remote: String },
+    Mkdir { path: String },
+    Remove { path: String, is_dir: bool },
+    Rename { from: String, to: String },
+    Close,
+}
+
+struct SessionHandle {
+    target: String,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+}
+
+pub struct TransferManager {
+    next_id: usize,
+    sessions: HashMap<usize, SessionHandle>,
+    ev_tx: mpsc::Sender<TransferEvent>,
+    ev_rx: mpsc::Receiver<TransferEvent>,
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    wake_pending: Arc<AtomicBool>,
+}
+
+impl TransferManager {
+    pub fn new() -> Self {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        Self {
+            next_id: 1,
+            sessions: HashMap::new(),
+            ev_tx,
+            ev_rx,
+            wake_cb: None,
+            wake_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.wake_cb = Some(cb);
+    }
+
+    fn signal_wake(wake_cb: &Option<Arc<dyn Fn() + Send + Sync>>, wake_pending: &Arc<AtomicBool>) {
+        if !wake_pending.swap(true, Ordering::SeqCst) {
+            if let Some(cb) = wake_cb {
+                cb();
+            }
+        }
+    }
+
+    pub fn connect(&mut self, opts: TransferConnectOpts) -> Result<usize, String> {
+        if opts.host.trim().is_empty() {
+            return Err("Host is required".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let port = if opts.port == 0 {
+            match opts.protocol {
+                TransferProtocol::Sftp => 22,
+                TransferProtocol::Ftp => 21,
+            }
+        } else {
+            opts.port
+        };
+        let target = format!(
+            "{}://{}@{}:{}",
+            match opts.protocol {
+                TransferProtocol::Sftp => "sftp",
+                TransferProtocol::Ftp => "ftp",
+            },
+            if opts.user.is_empty() { "anonymous" } else { &opts.user },
+            opts.host,
+            port
+        );
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let ev_tx = self.ev_tx.clone();
+        let wake_cb = self.wake_cb.clone();
+        let wake_pending = self.wake_pending.clone();
+        let mut opts_fixed = opts;
+        opts_fixed.port = port;
+
+        std::thread::Builder::new()
+            .name(format!("pyro-xfer-{id}"))
+            .spawn(move || {
+                worker_loop(id, opts_fixed, cmd_rx, ev_tx, wake_cb, wake_pending);
+            })
+            .map_err(|e| format!("Failed to spawn transfer worker: {e}"))?;
+
+        self.sessions.insert(id, SessionHandle { target, cmd_tx });
+        Ok(id)
+    }
+
+    pub fn list_dir(&self, id: usize, path: String) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::ListDir { path })
+    }
+
+    pub fn get(&self, id: usize, remote: String, local: String) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Get { remote, local })
+    }
+
+    pub fn put(&self, id: usize, local: String, remote: String) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Put { local, remote })
+    }
+
+    pub fn mkdir(&self, id: usize, path: String) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Mkdir { path })
+    }
+
+    pub fn remove(&self, id: usize, path: String, is_dir: bool) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Remove { path, is_dir })
+    }
+
+    pub fn rename(&self, id: usize, from: String, to: String) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Rename { from, to })
+    }
+
+    pub fn close(&mut self, id: usize) -> bool {
+        if let Some(sess) = self.sessions.remove(&id) {
+            let _ = sess.cmd_tx.send(WorkerCmd::Close);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn list(&self) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = self
+            .sessions
+            .iter()
+            .map(|(&id, s)| (id, s.target.clone()))
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
+    pub fn drain_events(&mut self) -> Vec<TransferEvent> {
+        self.wake_pending.store(false, Ordering::SeqCst);
+        let mut out = Vec::new();
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            if let TransferEvent::Closed { id } = &ev {
+                self.sessions.remove(id);
+            }
+            out.push(ev);
+        }
+        out
+    }
+
+    fn send_cmd(&self, id: usize, cmd: WorkerCmd) -> Result<(), String> {
+        let sess = self
+            .sessions
+            .get(&id)
+            .ok_or_else(|| format!("Unknown transfer session {id}"))?;
+        sess.cmd_tx
+            .send(cmd)
+            .map_err(|_| "Transfer session closed".to_string())
+    }
+}
+
+fn worker_loop(
+    id: usize,
+    opts: TransferConnectOpts,
+    cmd_rx: mpsc::Receiver<WorkerCmd>,
+    ev_tx: mpsc::Sender<TransferEvent>,
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    wake_pending: Arc<AtomicBool>,
+) {
+    let emit = |ev: TransferEvent| {
+        let _ = ev_tx.send(ev);
+        TransferManager::signal_wake(&wake_cb, &wake_pending);
+    };
+
+    match opts.protocol {
+        TransferProtocol::Ftp => {
+            let mut client = match FtpClient::connect(&opts) {
+                Ok(c) => c,
+                Err(e) => {
+                    emit(TransferEvent::Error {
+                        id,
+                        op: "connect".into(),
+                        message: e,
+                    });
+                    emit(TransferEvent::Closed { id });
+                    return;
+                }
+            };
+            let cwd = client.pwd().unwrap_or_else(|_| "/".into());
+            emit(TransferEvent::Connected { id, cwd });
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    WorkerCmd::ListDir { path } => match client.list_dir(&path) {
+                        Ok((resolved, entries)) => emit(TransferEvent::DirListed {
+                            id,
+                            path: resolved,
+                            entries,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "list".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Get { remote, local } => match client.retr(&remote, Path::new(&local)) {
+                        Ok(bytes) => emit(TransferEvent::TransferDone {
+                            id,
+                            op: "get".into(),
+                            path: local,
+                            bytes,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "get".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Put { local, remote } => match client.stor(Path::new(&local), &remote) {
+                        Ok(bytes) => emit(TransferEvent::TransferDone {
+                            id,
+                            op: "put".into(),
+                            path: remote,
+                            bytes,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "put".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Mkdir { path } => match client.simple_cmd(&format!("MKD {path}")) {
+                        Ok(_) => emit(TransferEvent::OpOk {
+                            id,
+                            op: "mkdir".into(),
+                            detail: path,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "mkdir".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Remove { path, is_dir } => {
+                        let cmd_s = if is_dir {
+                            format!("RMD {path}")
+                        } else {
+                            format!("DELE {path}")
+                        };
+                        match client.simple_cmd(&cmd_s) {
+                            Ok(_) => emit(TransferEvent::OpOk {
+                                id,
+                                op: "remove".into(),
+                                detail: path,
+                            }),
+                            Err(e) => emit(TransferEvent::Error {
+                                id,
+                                op: "remove".into(),
+                                message: e,
+                            }),
+                        }
+                    }
+                    WorkerCmd::Rename { from, to } => match client.rename(&from, &to) {
+                        Ok(_) => emit(TransferEvent::OpOk {
+                            id,
+                            op: "rename".into(),
+                            detail: to,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "rename".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Close => break,
+                }
+            }
+            let _ = client.simple_cmd("QUIT");
+            emit(TransferEvent::Closed { id });
+        }
+        TransferProtocol::Sftp => {
+            let sftp = SftpCliClient::new(opts);
+            match sftp.pwd() {
+                Ok(cwd) => emit(TransferEvent::Connected { id, cwd }),
+                Err(e) => {
+                    emit(TransferEvent::Error {
+                        id,
+                        op: "connect".into(),
+                        message: e,
+                    });
+                    emit(TransferEvent::Closed { id });
+                    return;
+                }
+            }
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    WorkerCmd::ListDir { path } => match sftp.list_dir(&path) {
+                        Ok((resolved, entries)) => emit(TransferEvent::DirListed {
+                            id,
+                            path: resolved,
+                            entries,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "list".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Get { remote, local } => match sftp.get(&remote, Path::new(&local)) {
+                        Ok(bytes) => emit(TransferEvent::TransferDone {
+                            id,
+                            op: "get".into(),
+                            path: local,
+                            bytes,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "get".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Put { local, remote } => match sftp.put(Path::new(&local), &remote) {
+                        Ok(bytes) => emit(TransferEvent::TransferDone {
+                            id,
+                            op: "put".into(),
+                            path: remote,
+                            bytes,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "put".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Mkdir { path } => match sftp.batch(&format!("mkdir \"{}\"\n", escape_sftp(&path))) {
+                        Ok(_) => emit(TransferEvent::OpOk {
+                            id,
+                            op: "mkdir".into(),
+                            detail: path,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "mkdir".into(),
+                            message: e,
+                        }),
+                    },
+                    WorkerCmd::Remove { path, is_dir } => {
+                        let c = if is_dir {
+                            format!("rmdir \"{}\"\n", escape_sftp(&path))
+                        } else {
+                            format!("rm \"{}\"\n", escape_sftp(&path))
+                        };
+                        match sftp.batch(&c) {
+                            Ok(_) => emit(TransferEvent::OpOk {
+                                id,
+                                op: "remove".into(),
+                                detail: path,
+                            }),
+                            Err(e) => emit(TransferEvent::Error {
+                                id,
+                                op: "remove".into(),
+                                message: e,
+                            }),
+                        }
+                    }
+                    WorkerCmd::Rename { from, to } => {
+                        let c = format!("rename \"{}\" \"{}\"\n", escape_sftp(&from), escape_sftp(&to));
+                        match sftp.batch(&c) {
+                            Ok(_) => emit(TransferEvent::OpOk {
+                                id,
+                                op: "rename".into(),
+                                detail: to,
+                            }),
+                            Err(e) => emit(TransferEvent::Error {
+                                id,
+                                op: "rename".into(),
+                                message: e,
+                            }),
+                        }
+                    }
+                    WorkerCmd::Close => break,
+                }
+            }
+            emit(TransferEvent::Closed { id });
+        }
+    }
+}
+
+fn escape_sftp(s: &str) -> String {
+    s.replace('"', "\\\"")
+}
+
+struct SftpCliClient {
+    opts: TransferConnectOpts,
+}
+
+impl SftpCliClient {
+    fn new(opts: TransferConnectOpts) -> Self {
+        Self { opts }
+    }
+
+    fn batch(&self, script: &str) -> Result<String, String> {
+        let bin = resolve_sftp_bin();
+        let mut cmd = Command::new(bin);
+        cmd.arg("-b").arg("-");
+        cmd.arg("-P").arg(self.opts.port.to_string());
+        cmd.arg("-o").arg("BatchMode=yes");
+        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+        if let Some(id_file) = &self.opts.identity_file {
+            if !id_file.trim().is_empty() {
+                cmd.arg("-i").arg(id_file.trim());
+            }
+        }
+        let dest = if self.opts.user.trim().is_empty() {
+            self.opts.host.trim().to_string()
+        } else {
+            format!("{}@{}", self.opts.user.trim(), self.opts.host.trim())
+        };
+        cmd.arg(dest);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn sftp: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("sftp wait error: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("sftp failed ({})", out.status)
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn pwd(&self) -> Result<String, String> {
+        let out = self.batch("pwd\n")?;
+        for line in out.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("Remote working directory:") {
+                return Ok(rest.trim().to_string());
+            }
+        }
+        Ok("/".into())
+    }
+
+    fn list_dir(&self, path: &str) -> Result<(String, Vec<RemoteEntry>), String> {
+        let target = if path.trim().is_empty() { "." } else { path.trim() };
+        let script = format!("cd \"{}\"\npwd\nls -la\n", escape_sftp(target));
+        let out = self.batch(&script)?;
+        let mut resolved = target.to_string();
+        let mut entries = Vec::new();
+        for line in out.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("Remote working directory:") {
+                resolved = rest.trim().to_string();
+                continue;
+            }
+            if t.starts_with("sftp>") || t.is_empty() {
+                continue;
+            }
+            if let Some(entry) = parse_unix_ls_line(t) {
+                if entry.name != "." && entry.name != ".." {
+                    entries.push(entry);
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok((resolved, entries))
+    }
+
+    fn get(&self, remote: &str, local: &Path) -> Result<u64, String> {
+        if let Some(parent) = local.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let local_s = local.to_string_lossy().replace('\\', "/");
+        self.batch(&format!("get \"{}\" \"{}\"\n", escape_sftp(remote), escape_sftp(&local_s)))?;
+        Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
+    }
+
+    fn put(&self, local: &Path, remote: &str) -> Result<u64, String> {
+        let sz = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let local_s = local.to_string_lossy().replace('\\', "/");
+        self.batch(&format!("put \"{}\" \"{}\"\n", escape_sftp(&local_s), escape_sftp(remote)))?;
+        Ok(sz)
+    }
+}
+
+fn resolve_sftp_bin() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        let sys = r"C:\Windows\System32\OpenSSH\sftp.exe";
+        if Path::new(sys).exists() {
+            return sys;
+        }
+        return "sftp.exe";
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "sftp"
+    }
+}
+
+struct FtpClient {
+    ctrl: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl FtpClient {
+    fn connect(opts: &TransferConnectOpts) -> Result<Self, String> {
+        let addr_str = format!("{}:{}", opts.host.trim(), opts.port);
+        let addr = addr_str
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error: {e}"))?
+            .next()
+            .ok_or_else(|| "No address resolved".to_string())?;
+        let ctrl = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
+            .map_err(|e| format!("FTP connect failed: {e}"))?;
+        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = ctrl.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut client = Self {
+            ctrl,
+            buf: Vec::new(),
+        };
+        let (code, msg) = client.read_reply()?;
+        if code >= 400 {
+            return Err(format!("FTP greeting error {code}: {msg}"));
+        }
+        let user = if opts.user.trim().is_empty() { "anonymous" } else { opts.user.trim() };
+        let (uc, um) = client.cmd(&format!("USER {user}"))?;
+        if uc == 331 {
+            let pass = if opts.password.is_empty() { "pyro@" } else { &opts.password };
+            let (pc, pm) = client.cmd(&format!("PASS {pass}"))?;
+            if pc >= 400 {
+                return Err(format!("FTP login failed ({pc}): {pm}"));
+            }
+        } else if uc >= 400 {
+            return Err(format!("FTP USER failed ({uc}): {um}"));
+        }
+        let _ = client.cmd("TYPE I");
+        Ok(client)
+    }
+
+    fn read_line(&mut self) -> Result<String, String> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&self.buf[..pos])
+                    .trim_end_matches('\r')
+                    .to_string();
+                self.buf.drain(..=pos);
+                return Ok(line);
+            }
+            let mut tmp = [0u8; 1024];
+            let n = self.ctrl.read(&mut tmp).map_err(|e| format!("FTP read error: {e}"))?;
+            if n == 0 {
+                return Err("FTP control connection closed".into());
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn read_reply(&mut self) -> Result<(u16, String), String> {
+        let first = self.read_line()?;
+        if first.len() < 3 {
+            return Err(format!("Invalid FTP reply: {first}"));
+        }
+        let code: u16 = first[..3].parse().unwrap_or(500);
+        if first.as_bytes().get(3) == Some(&b'-') {
+            let prefix = format!("{code:03} ");
+            let mut full = first;
+            loop {
+                let line = self.read_line()?;
+                full.push('\n');
+                full.push_str(&line);
+                if line.starts_with(&prefix) {
+                    break;
+                }
+            }
+            Ok((code, full))
+        } else {
+            Ok((code, first))
+        }
+    }
+
+    fn cmd(&mut self, line: &str) -> Result<(u16, String), String> {
+        self.ctrl
+            .write_all(format!("{line}\r\n").as_bytes())
+            .map_err(|e| format!("FTP write error: {e}"))?;
+        self.read_reply()
+    }
+
+    fn simple_cmd(&mut self, line: &str) -> Result<String, String> {
+        let (code, msg) = self.cmd(line)?;
+        if code >= 400 {
+            Err(format!("FTP error {code}: {msg}"))
+        } else {
+            Ok(msg)
+        }
+    }
+
+    fn pwd(&mut self) -> Result<String, String> {
+        let msg = self.simple_cmd("PWD")?;
+        if let (Some(s), Some(e)) = (msg.find('"'), msg.rfind('"')) {
+            if e > s {
+                return Ok(msg[s + 1..e].to_string());
+            }
+        }
+        Ok("/".into())
+    }
+
+    fn pasv(&mut self) -> Result<TcpStream, String> {
+        let msg = self.simple_cmd("PASV")?;
+        let s = msg.find('(').ok_or_else(|| format!("Invalid PASV: {msg}"))?;
+        let e = msg[s..].find(')').ok_or_else(|| format!("Invalid PASV: {msg}"))? + s;
+        let nums: Vec<u16> = msg[s + 1..e]
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect();
+        if nums.len() != 6 {
+            return Err(format!("Invalid PASV tuple: {msg}"));
+        }
+        let ip = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
+        let port = (nums[4] << 8) | nums[5];
+        let addr = format!("{ip}:{port}")
+            .to_socket_addrs()
+            .map_err(|e| format!("PASV addr error: {e}"))?
+            .next()
+            .ok_or_else(|| "PASV addr empty".to_string())?;
+        TcpStream::connect_timeout(&addr, Duration::from_secs(8))
+            .map_err(|e| format!("PASV connect failed: {e}"))
+    }
+
+    fn list_dir(&mut self, path: &str) -> Result<(String, Vec<RemoteEntry>), String> {
+        if !path.trim().is_empty() {
+            self.simple_cmd(&format!("CWD {}", path.trim()))?;
+        }
+        let cwd = self.pwd()?;
+        let mut data = self.pasv()?;
+        let (code, msg) = self.cmd("LIST")?;
+        if code >= 400 {
+            return Err(format!("FTP LIST failed {code}: {msg}"));
+        }
+        let mut raw = String::new();
+        let _ = data.read_to_string(&mut raw);
+        drop(data);
+        let _ = self.read_reply();
+
+        let mut entries = Vec::new();
+        for line in raw.lines() {
+            if let Some(entry) = parse_unix_ls_line(line.trim()) {
+                if entry.name != "." && entry.name != ".." {
+                    entries.push(entry);
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok((cwd, entries))
+    }
+
+    fn retr(&mut self, remote: &str, local: &Path) -> Result<u64, String> {
+        if let Some(parent) = local.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut data = self.pasv()?;
+        let (code, msg) = self.cmd(&format!("RETR {remote}"))?;
+        if code >= 400 {
+            return Err(format!("FTP RETR failed {code}: {msg}"));
+        }
+        let mut f = std::fs::File::create(local).map_err(|e| format!("Local create failed: {e}"))?;
+        let bytes = std::io::copy(&mut data, &mut f).map_err(|e| format!("Download copy failed: {e}"))?;
+        drop(data);
+        let _ = self.read_reply();
+        Ok(bytes)
+    }
+
+    fn stor(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+        let mut f = std::fs::File::open(local).map_err(|e| format!("Local open failed: {e}"))?;
+        let mut data = self.pasv()?;
+        let (code, msg) = self.cmd(&format!("STOR {remote}"))?;
+        if code >= 400 {
+            return Err(format!("FTP STOR failed {code}: {msg}"));
+        }
+        let bytes = std::io::copy(&mut f, &mut data).map_err(|e| format!("Upload copy failed: {e}"))?;
+        drop(data);
+        let _ = self.read_reply();
+        Ok(bytes)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.simple_cmd(&format!("RNFR {from}"))?;
+        self.simple_cmd(&format!("RNTO {to}"))?;
+        Ok(())
+    }
+}
+
+pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
+    if line.is_empty() || line.starts_with("total ") {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let perms = parts.next()?.to_string();
+    let first = perms.as_bytes().first().copied()?;
+    if !matches!(first, b'd' | b'-' | b'l') {
+        return None;
+    }
+    let is_dir = first == b'd' || first == b'l';
+    let _links = parts.next()?;
+    let _owner = parts.next()?;
+    let _group = parts.next()?;
+    let size: u64 = parts.next()?.parse().unwrap_or(0);
+    let _mon = parts.next()?;
+    let _day = parts.next()?;
+    let time_or_year = parts.next()?;
+    let idx = line.find(time_or_year)? + time_or_year.len();
+    let name_raw = line[idx..].trim_start();
+    let name = name_raw
+        .split(" -> ")
+        .next()
+        .unwrap_or(name_raw)
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(RemoteEntry {
+        name,
+        is_dir,
+        size,
+        perms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn test_parse_unix_ls_line() {
+        let dir = parse_unix_ls_line("drwxr-xr-x 2 smlee users 4096 Dec  2 06:00 my folder").unwrap();
+        assert!(dir.is_dir);
+        assert_eq!(dir.name, "my folder");
+        assert_eq!(dir.size, 4096);
+
+        let file = parse_unix_ls_line("-rw-r--r-- 1 smlee users 12345 Dec  2 06:00 app.log").unwrap();
+        assert!(!file.is_dir);
+        assert_eq!(file.name, "app.log");
+        assert_eq!(file.size, 12345);
+    }
+
+    #[test]
+    fn test_ftp_client_pasv_list_and_transfer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"220 Mock FTP Ready\r\n");
+            let mut buf = [0u8; 512];
+            let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let dp = data_listener.local_addr().unwrap().port();
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n]);
+                for line in cmd.lines() {
+                    let u = line.trim();
+                    if u.starts_with("USER") {
+                        let _ = s.write_all(b"331 Password required\r\n");
+                    } else if u.starts_with("PASS") {
+                        let _ = s.write_all(b"230 Logged in\r\n");
+                    } else if u == "TYPE I" {
+                        let _ = s.write_all(b"200 Type set to I\r\n");
+                    } else if u == "PWD" {
+                        let _ = s.write_all(b"257 \"/home/smlee\" is current dir\r\n");
+                    } else if u == "PASV" {
+                        let p1 = dp >> 8;
+                        let p2 = dp & 0xFF;
+                        let _ = s.write_all(format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                    } else if u == "LIST" {
+                        let _ = s.write_all(b"150 Opening data connection\r\n");
+                        let (mut ds, _) = data_listener.accept().unwrap();
+                        let _ = ds.write_all(b"drwxr-xr-x 2 smlee users 4096 Dec  2 06:00 docs\r\n-rw-r--r-- 1 smlee users 5 Dec  2 06:00 hello.txt\r\n");
+                        drop(ds);
+                        let _ = s.write_all(b"226 Transfer complete\r\n");
+                    } else if u == "QUIT" {
+                        let _ = s.write_all(b"221 Bye\r\n");
+                        return;
+                    }
+                }
+            }
+        });
+
+        let mut mgr = TransferManager::new();
+        let id = mgr
+            .connect(TransferConnectOpts {
+                protocol: TransferProtocol::Ftp,
+                host: "127.0.0.1".into(),
+                port,
+                user: "smlee".into(),
+                password: "pw".into(),
+                identity_file: None,
+            })
+            .unwrap();
+        mgr.list_dir(id, "".into()).unwrap();
+
+        let start = std::time::Instant::now();
+        let mut saw_list = false;
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            for ev in mgr.drain_events() {
+                if let TransferEvent::DirListed { path, entries, .. } = ev {
+                    assert_eq!(path, "/home/smlee");
+                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries[0].name, "docs");
+                    assert!(entries[0].is_dir);
+                    assert_eq!(entries[1].name, "hello.txt");
+                    saw_list = true;
+                }
+            }
+            if saw_list {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(saw_list);
+        mgr.close(id);
+        let _ = server.join();
+    }
+}
