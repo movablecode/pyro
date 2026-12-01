@@ -13,9 +13,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/movablecode/pyro/releases/latest"><img src="https://img.shields.io/github/v/release/movablecode/pyro?label=release" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform: Windows | Linux" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg" alt="Platform: Windows | Linux | macOS" />
 </p>
 
 <p align="center">
@@ -34,6 +35,12 @@
   - **Rich Ergonomics:** Auto-pairing & selection surround, `Ctrl+K` 2-key chords, progressive expand selection (`Ctrl+Shift+Space`), indent block selection (`Ctrl+Shift+J`), word wrap toggle (`Alt+Z`) with horizontal scrolling, and CRLF-safe editing.
 - **LuaJIT (FFI) + MoonScript Scripting:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/*.moon` / `*.lua`) with `pyro.*` APIs and built-in `__FFI`.
 - **Virtual TUI Subsystem:** Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from MoonScript/Lua via `pyro.tui.*` (see [`plugins/term_file_selector.moon`](plugins/term_file_selector.moon)).
+
+---
+
+## Download
+
+Pre-built binaries for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS (`arm64` / `x86_64`)** are available on the [GitHub Releases](https://github.com/movablecode/pyro/releases/latest) page.
 
 ---
 
