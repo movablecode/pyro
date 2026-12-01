@@ -7,6 +7,7 @@ mod lua_vm;
 mod menu;
 mod pnt;
 mod syntax;
+mod theme;
 mod tui;
 
 #[derive(Debug, Clone)]
@@ -20,7 +21,7 @@ use config::{
     default_keybindings_map, ensure_default_plugins, ensure_keybindings_file, ensure_settings_file,
     keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, plugins_dir_path,
     save_project_file, save_session_file, save_settings_file, session_file_path,
-    settings_file_path, syntax_dir_path, PyroConfig,
+    settings_file_path, syntax_dir_path, themes_dir_path, PyroConfig,
 };
 use cosmic_text::{
     fontdb, Attrs, Buffer as TextBuffer, Color as TextColor, Family, FontSystem, Metrics, Shaping,
@@ -42,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{IncrementalHighlightCache, SyntaxEngine};
+use theme::{discover_color_schemes, discover_ui_themes, ensure_default_themes, UiTheme};
 use tui::{dos_color, is_wide_char, TuiState};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -90,6 +92,7 @@ struct GpuState {
     last_viewport_h: f32,
     tui_buffer: TextBuffer,
     syntax_engine: SyntaxEngine,
+    ui_theme: UiTheme,
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +240,7 @@ impl GpuState {
             last_viewport_h: 100.0,
             tui_buffer,
             syntax_engine,
+            ui_theme: UiTheme::pyro_dark(),
         }
     }
 
@@ -753,14 +757,14 @@ impl GpuState {
                     y: tbar_top + 4.0,
                     w: tab_w,
                     h: 32.0,
-                    color: [cfg.bg_color[0] as f32, cfg.bg_color[1] as f32, cfg.bg_color[2] as f32, 1.0],
+                    color: self.ui_theme.tab_active_bg,
                 });
                 rects.push(Rect {
                     x: tx,
                     y: tbar_top + 4.0,
                     w: tab_w,
                     h: 2.0,
-                    color: if *preview { [0.45, 0.72, 0.95, 1.0] } else { [0.20, 0.55, 0.85, 1.0] },
+                    color: if *preview { [0.45, 0.72, 0.95, 1.0] } else { self.ui_theme.accent },
                 });
             } else {
                 rects.push(Rect {
@@ -768,7 +772,7 @@ impl GpuState {
                     y: tbar_top + 6.0,
                     w: tab_w,
                     h: 28.0,
-                    color: [0.010, 0.011, 0.013, 1.0],
+                    color: self.ui_theme.tab_inactive_bg,
                 });
             }
             tab_positions.push(tx);
@@ -1435,6 +1439,8 @@ impl GpuState {
                 PaletteMode::Files => format!("File: {}|", pal.query),
                 PaletteMode::Symbols => format!("@ {}|", pal.query),
                 PaletteMode::Commands => format!("> {}|", pal.query),
+                PaletteMode::ColorSchemes => format!("Color Scheme: {}|", pal.query),
+                PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -1876,9 +1882,9 @@ impl GpuState {
         let bw = self.width;
         let bh = self.height;
         let bg_u32 = rgba_to_u32(
-            linear_to_srgb_u8(cfg.bg_color[0] as f32),
-            linear_to_srgb_u8(cfg.bg_color[1] as f32),
-            linear_to_srgb_u8(cfg.bg_color[2] as f32),
+            linear_to_srgb_u8(self.ui_theme.editor_bg[0]),
+            linear_to_srgb_u8(self.ui_theme.editor_bg[1]),
+            linear_to_srgb_u8(self.ui_theme.editor_bg[2]),
         );
         frame.fill(bg_u32);
 
@@ -2538,6 +2544,8 @@ enum PaletteMode {
     Commands,
     Files,
     Symbols,
+    ColorSchemes,
+    UiThemes,
 }
 
 struct CommandPalette {
@@ -2654,6 +2662,7 @@ struct PyroApp {
     hover_dropdown: Option<usize>,
     modal: Option<ModalDialog>,
     palette: Option<CommandPalette>,
+    previous_theme_backup: Option<(String, String)>,
     search_bar: Option<SearchBar>,
     last_search_query: String,
     context_menu: Option<SidebarContextMenu>,
@@ -2755,6 +2764,7 @@ impl PyroApp {
 
         // Load portable plugins (plugins/*.moon, plugins/*.lua, plugins/*/init.moon)
         let _ = ensure_default_plugins();
+        let _ = ensure_default_themes(&themes_dir_path());
         let plugin_errors = lua_vm.load_plugins_dir(&plugins_dir_path());
         for (k, v) in lua_vm.collect_plugin_bindings() {
             key_bindings.insert(k, v);
@@ -2797,6 +2807,7 @@ impl PyroApp {
             hover_dropdown: None,
             modal: initial_modal,
             palette: None,
+            previous_theme_backup: None,
             search_bar: None,
             last_search_query: String::new(),
             context_menu: None,
@@ -2821,6 +2832,27 @@ impl PyroApp {
         let _ = save_session_file(&session);
     }
 
+    fn apply_active_themes(&mut self) {
+        let (scheme_name, ui_name, bg_cfg) = {
+            let cfg = self.config.borrow();
+            (cfg.color_scheme.clone(), cfg.theme.clone(), cfg.bg_color)
+        };
+        let t_dir = themes_dir_path();
+        let p_dir = plugins_dir_path();
+        let mut ui_theme = self.lua_vm.load_ui_theme(&ui_name, &t_dir, &p_dir);
+        if ui_name.eq_ignore_ascii_case("Pyro Dark") {
+            ui_theme.editor_bg = [bg_cfg[0] as f32, bg_cfg[1] as f32, bg_cfg[2] as f32, 1.0];
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.syntax_engine.set_color_scheme(&scheme_name, &t_dir, &p_dir);
+            if !scheme_name.eq_ignore_ascii_case("base16-ocean.dark") || !ui_name.eq_ignore_ascii_case("Pyro Dark") {
+                ui_theme.apply_color_scheme_canvas(gpu.syntax_engine.active_theme());
+            }
+            gpu.ui_theme = ui_theme;
+            gpu.editor_cache_key.0 = 0;
+        }
+    }
+
     fn flush_lua_effects(&mut self) {
         self.lua_vm.dispatch_pnt_events();
         if self.reload_syntax_flag.replace(false) {
@@ -2828,6 +2860,7 @@ impl PyroApp {
                 gpu.syntax_engine = SyntaxEngine::new(&syntax_dir_path());
                 gpu.editor_cache_key.0 = 0;
             }
+            self.apply_active_themes();
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.apply_config(&self.config.borrow());
@@ -3211,6 +3244,8 @@ impl PyroApp {
             PaletteItem { id: "clear_bookmarks".into(), label: "Bookmarks: Clear Bookmarks (Ctrl+Shift+F2)".into() },
             PaletteItem { id: "open_settings".into(), label: "Config: Settings...".into() },
             PaletteItem { id: "open_keybindings".into(), label: "Config: Key Bindings...".into() },
+            PaletteItem { id: "select_color_scheme".into(), label: "UI: Select Color Scheme...".into() },
+            PaletteItem { id: "select_ui_theme".into(), label: "UI: Select UI Theme...".into() },
             PaletteItem { id: "next_tab".into(), label: "Tab: Next Tab (Ctrl+PgDn)".into() },
             PaletteItem { id: "prev_tab".into(), label: "Tab: Previous Tab (Ctrl+PgUp)".into() },
             PaletteItem { id: "move_tab_left".into(), label: "Tab: Move Tab Left (Ctrl+Shift+PgUp)".into() },
@@ -3272,6 +3307,80 @@ impl PyroApp {
             .collect();
         self.palette = Some(CommandPalette::new(items, PaletteMode::Symbols));
         self.request_redraw();
+    }
+
+    fn open_color_scheme_picker(&mut self) {
+        let (cur_cs, cur_ui) = {
+            let cfg = self.config.borrow();
+            (cfg.color_scheme.clone(), cfg.theme.clone())
+        };
+        self.previous_theme_backup = Some((cur_cs.clone(), cur_ui));
+        let schemes = discover_color_schemes(&themes_dir_path(), &plugins_dir_path());
+        let mut selected = 0usize;
+        let items: Vec<PaletteItem> = schemes
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if s.name.eq_ignore_ascii_case(&cur_cs) {
+                    selected = i;
+                }
+                PaletteItem {
+                    id: s.name.clone(),
+                    label: s.name,
+                }
+            })
+            .collect();
+        let mut pal = CommandPalette::new(items, PaletteMode::ColorSchemes);
+        pal.selected = selected;
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    fn open_ui_theme_picker(&mut self) {
+        let (cur_cs, cur_ui) = {
+            let cfg = self.config.borrow();
+            (cfg.color_scheme.clone(), cfg.theme.clone())
+        };
+        self.previous_theme_backup = Some((cur_cs, cur_ui.clone()));
+        let themes = discover_ui_themes(&themes_dir_path(), &plugins_dir_path());
+        let mut selected = 0usize;
+        let items: Vec<PaletteItem> = themes
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if t.name.eq_ignore_ascii_case(&cur_ui) {
+                    selected = i;
+                }
+                PaletteItem {
+                    id: t.name.clone(),
+                    label: t.name,
+                }
+            })
+            .collect();
+        let mut pal = CommandPalette::new(items, PaletteMode::UiThemes);
+        pal.selected = selected;
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    fn preview_selected_theme_from_palette(&mut self) {
+        let Some(pal) = &self.palette else {
+            return;
+        };
+        let Some(chosen) = pal.filtered.get(pal.selected).map(|i| i.id.clone()) else {
+            return;
+        };
+        match pal.mode {
+            PaletteMode::ColorSchemes => {
+                self.config.borrow_mut().color_scheme = chosen;
+                self.apply_active_themes();
+            }
+            PaletteMode::UiThemes => {
+                self.config.borrow_mut().theme = chosen;
+                self.apply_active_themes();
+            }
+            _ => {}
+        }
     }
 
     fn current_nav_pos(&self) -> Option<(usize, usize, usize)> {
@@ -3907,6 +4016,8 @@ impl PyroApp {
             }
             "open_settings" => self.execute_action(MenuAction::OpenSettings, event_loop),
             "open_keybindings" => self.execute_action(MenuAction::OpenKeyBindings, event_loop),
+            "select_color_scheme" => self.open_color_scheme_picker(),
+            "select_ui_theme" => self.open_ui_theme_picker(),
             "check_updates" => self.execute_action(MenuAction::CheckUpdates, event_loop),
             "next_tab" => {
                 self.workspace.borrow_mut().next_tab();
@@ -4262,6 +4373,12 @@ impl PyroApp {
                     let _ = self.workspace.borrow_mut().open_file(path);
                 }
             }
+            MenuAction::SelectColorScheme => {
+                self.open_color_scheme_picker();
+            }
+            MenuAction::SelectUiTheme => {
+                self.open_ui_theme_picker();
+            }
             MenuAction::AddFolderToProject => {
                 if let Some(dir) = rfd::FileDialog::new().set_directory(&self.last_dir).pick_folder() {
                     self.last_dir = dir.clone();
@@ -4439,6 +4556,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             window.request_redraw();
             self.window = Some(window);
             self.gpu = Some(gpu);
+            self.apply_active_themes();
         }
     }
 
@@ -5495,6 +5613,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     match &event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             self.palette = None;
+                            if let Some((prev_cs, prev_ui)) = self.previous_theme_backup.take() {
+                                {
+                                    let mut cfg = self.config.borrow_mut();
+                                    cfg.color_scheme = prev_cs;
+                                    cfg.theme = prev_ui;
+                                }
+                                self.apply_active_themes();
+                            }
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::ArrowDown) => {
@@ -5502,6 +5628,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if max_vis > 0 {
                                 pal.selected = (pal.selected + 1) % max_vis;
                             }
+                            self.preview_selected_theme_from_palette();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::ArrowUp) => {
@@ -5509,6 +5636,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if max_vis > 0 {
                                 pal.selected = if pal.selected == 0 { max_vis - 1 } else { pal.selected - 1 };
                             }
+                            self.preview_selected_theme_from_palette();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::Tab) => {
@@ -5520,15 +5648,18 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     pal.selected = (pal.selected + 1) % max_vis;
                                 }
                             }
+                            self.preview_selected_theme_from_palette();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::Home) => {
                             pal.selected = 0;
+                            self.preview_selected_theme_from_palette();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::End) => {
                             let max_vis = pal.filtered.len().min(10);
                             pal.selected = max_vis.saturating_sub(1);
+                            self.preview_selected_theme_from_palette();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::Backspace) => {
@@ -5602,6 +5733,24 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     }
                                     PaletteMode::Commands => {
                                         self.execute_command(&cmd_id, event_loop);
+                                    }
+                                    PaletteMode::ColorSchemes => {
+                                        self.previous_theme_backup = None;
+                                        {
+                                            let mut cfg = self.config.borrow_mut();
+                                            cfg.color_scheme = cmd_id;
+                                            let _ = save_settings_file(&cfg);
+                                        }
+                                        self.apply_active_themes();
+                                    }
+                                    PaletteMode::UiThemes => {
+                                        self.previous_theme_backup = None;
+                                        {
+                                            let mut cfg = self.config.borrow_mut();
+                                            cfg.theme = cmd_id;
+                                            let _ = save_settings_file(&cfg);
+                                        }
+                                        self.apply_active_themes();
                                     }
                                 }
                             }

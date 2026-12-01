@@ -2,6 +2,17 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.0 (Milestone 5: Extensible Themes, ST Editing & FTM)
+
+### Added
+- **Sublime Text-Compatible Extensible Theme Architecture (`src/theme.rs`):**
+  - Two-layer theme model: `.tmTheme` Color Schemes (native `syntect` XML support, zero new crate dependencies) + `.pyro-theme.moon` UI Themes (MoonScript palette tables with fallback to `Pyro Dark`).
+  - **On-Demand Lazy Theme Loading:** Startup scans `themes/` and `plugins/*/themes/` filenames only (~0.1ms) and parses only the active Color Scheme and UI Theme.
+  - **Bundled Default ST Themes:** Automatically installs `Monokai.tmTheme`, `Dracula.tmTheme`, `One Dark.tmTheme`, `Nord.tmTheme`, `Gruvbox Dark.tmTheme`, `Midnight Blue.pyro-theme.moon`, and `Dracula UI.pyro-theme.moon` into `themes/` on first launch (alongside 7 built-in `syntect` schemes).
+  - **Live-Preview Pickers & Plugin API:** Added `Config -> Color Scheme...`, `Config -> UI Theme...`, Command Palette `UI: Select Color Scheme...` / `UI: Select UI Theme...` (with live preview on arrow keys and `Esc` revert), `color_scheme`/`theme` in `pyro_settings.moon`, and `pyro.theme.*` Lua APIs.
+
+---
+
 ## [2026-12-01] — v0.4.0 ~ v0.4.23
 
 ### Added & Fixed

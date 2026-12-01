@@ -12,6 +12,8 @@ pub struct PyroConfig {
     pub show_sidebar: bool,
     pub word_wrap: bool,
     pub check_update_on_startup: bool,
+    pub color_scheme: String,
+    pub theme: String,
     pub bg_color: [f64; 3],
     pub cursor_color: [f32; 3],
 }
@@ -28,6 +30,8 @@ impl Default for PyroConfig {
             show_sidebar: true,
             word_wrap: true,
             check_update_on_startup: true,
+            color_scheme: "base16-ocean.dark".to_string(),
+            theme: "Pyro Dark".to_string(),
             bg_color: [0.015, 0.017, 0.020],
             cursor_color: [0.95, 0.80, 0.35],
         }
@@ -105,6 +109,8 @@ pub const DEFAULT_SETTINGS_MOON: &str = r#"-- pyro settings (save with Ctrl+S to
   show_sidebar: true
   word_wrap: true
   check_update_on_startup: true
+  color_scheme: "base16-ocean.dark"
+  theme: "Pyro Dark"
   -- Linear RGB background color (Tango dark default)
   bg_r: 0.015
   bg_g: 0.017
@@ -342,6 +348,8 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
   show_sidebar: {}
   word_wrap: {}
   check_update_on_startup: {}
+  color_scheme: {}
+  theme: {}
   -- Linear RGB background color (Tango dark default)
   bg_r: {}
   bg_g: {}
@@ -361,6 +369,8 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
         cfg.show_sidebar,
         cfg.word_wrap,
         cfg.check_update_on_startup,
+        lua_quote(&cfg.color_scheme),
+        lua_quote(&cfg.theme),
         cfg.bg_color[0],
         cfg.bg_color[1],
         cfg.bg_color[2],
@@ -425,6 +435,10 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
 
 pub fn syntax_dir_path() -> PathBuf {
     exe_dir_file("syntax")
+}
+
+pub fn themes_dir_path() -> PathBuf {
+    exe_dir_file("themes")
 }
 
 pub fn lua_quote(s: &str) -> String {

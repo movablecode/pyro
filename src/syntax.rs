@@ -46,6 +46,32 @@ impl SyntaxEngine {
         Self { syntax_set, theme }
     }
 
+    pub fn active_theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Loads a single `.tmTheme` on demand by name (from `themes/`, `plugins/*/themes/`, or built-in defaults).
+    pub fn set_color_scheme(&mut self, name: &str, themes_dir: &Path, plugins_dir: &Path) -> bool {
+        let entries = crate::theme::discover_color_schemes(themes_dir, plugins_dir);
+        if let Some(entry) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+            if let Some(path) = entry.path {
+                if let Ok(xml) = std::fs::read_to_string(&path) {
+                    if let Some(loaded) = crate::theme::parse_tmtheme_str(&xml) {
+                        self.theme = loaded;
+                        return true;
+                    }
+                }
+            } else {
+                let mut ts = ThemeSet::load_defaults();
+                if let Some(loaded) = ts.themes.remove(&entry.name) {
+                    self.theme = loaded;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn syntax_name(&self, file_path: Option<&Path>) -> String {
         let Some(p) = file_path else {
             return "Plain Text".to_string();

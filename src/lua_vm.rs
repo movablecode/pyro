@@ -191,6 +191,7 @@ impl LuaVm {
                 buffer = {{}},
                 workspace = {{}},
                 view = {{}},
+                theme = {{}},
                 tui = {{}},
                 fs = {{}},
                 net = {{}},
@@ -1150,10 +1151,11 @@ impl LuaVm {
                 Ok(cfg_c.borrow().show_line_numbers)
             })?,
         )?;
+        let rsf = reload_syntax_flag.clone();
         view_tbl.set(
             "reload_syntax",
             self.lua.create_function(move |_, ()| {
-                reload_syntax_flag.set(true);
+                rsf.set(true);
                 Ok(())
             })?,
         )?;
@@ -1182,6 +1184,71 @@ impl LuaVm {
             "menu_bar",
             self.lua.create_function(move |_, ()| {
                 Ok(cfg_c.borrow().show_menu_bar)
+            })?,
+        )?;
+
+        // pyro.theme.* API
+        let theme_tbl: Table = pyro_tbl.get("theme")?;
+        theme_tbl.set(
+            "list_schemes",
+            self.lua.create_function(|lua, ()| {
+                let tbl = lua.create_table()?;
+                let list = crate::theme::discover_color_schemes(
+                    &crate::config::themes_dir_path(),
+                    &crate::config::plugins_dir_path(),
+                );
+                for (i, item) in list.into_iter().enumerate() {
+                    tbl.set(i + 1, item.name)?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        theme_tbl.set(
+            "list_ui_themes",
+            self.lua.create_function(|lua, ()| {
+                let tbl = lua.create_table()?;
+                let list = crate::theme::discover_ui_themes(
+                    &crate::config::themes_dir_path(),
+                    &crate::config::plugins_dir_path(),
+                );
+                for (i, item) in list.into_iter().enumerate() {
+                    tbl.set(i + 1, item.name)?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        theme_tbl.set(
+            "get_color_scheme",
+            self.lua.create_function(move |_, ()| Ok(cfg_c.borrow().color_scheme.clone()))?,
+        )?;
+        let cfg_c = config.clone();
+        let rsf = reload_syntax_flag.clone();
+        theme_tbl.set(
+            "set_color_scheme",
+            self.lua.create_function(move |_, name: String| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.color_scheme = name;
+                let _ = save_settings_file(&cfg);
+                rsf.set(true);
+                Ok(())
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        theme_tbl.set(
+            "get_ui_theme",
+            self.lua.create_function(move |_, ()| Ok(cfg_c.borrow().theme.clone()))?,
+        )?;
+        let cfg_c = config.clone();
+        let rsf = reload_syntax_flag.clone();
+        theme_tbl.set(
+            "set_ui_theme",
+            self.lua.create_function(move |_, name: String| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.theme = name;
+                let _ = save_settings_file(&cfg);
+                rsf.set(true);
+                Ok(())
             })?,
         )?;
         let cfg_c = config.clone();
@@ -1799,6 +1866,63 @@ impl LuaVm {
         }
     }
 
+    pub fn load_ui_theme(&self, name: &str, themes_dir: &Path, plugins_dir: &Path) -> crate::theme::UiTheme {
+        let mut out = crate::theme::UiTheme::pyro_dark();
+        let entries = crate::theme::discover_ui_themes(themes_dir, plugins_dir);
+        let Some(entry) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) else {
+            return out;
+        };
+        let Some(path) = entry.path else {
+            return out;
+        };
+        let Ok(code) = std::fs::read_to_string(&path) else {
+            return out;
+        };
+        let Ok(tbl) = self.eval_table(&code, true, "@pyro_theme") else {
+            return out;
+        };
+        if let Ok(n) = tbl.get::<String>("name") {
+            if !n.trim().is_empty() {
+                out.name = n;
+            }
+        }
+        if let Ok(cs) = tbl.get::<String>("default_color_scheme") {
+            if !cs.trim().is_empty() {
+                out.default_color_scheme = Some(cs);
+            }
+        }
+        if let Ok(ui) = tbl.get::<Table>("ui") {
+            let apply_rgba = |key: &str, dst: &mut [f32; 4]| {
+                if let Ok(hex) = ui.get::<String>(key) {
+                    if let Some(c) = crate::theme::parse_hex_rgba(&hex) {
+                        *dst = c;
+                    }
+                }
+            };
+            apply_rgba("menu_bar_bg", &mut out.menu_bar_bg);
+            apply_rgba("tab_bar_bg", &mut out.tab_bar_bg);
+            apply_rgba("tab_active_bg", &mut out.tab_active_bg);
+            apply_rgba("tab_inactive_bg", &mut out.tab_inactive_bg);
+            apply_rgba("sidebar_bg", &mut out.sidebar_bg);
+            apply_rgba("status_bar_bg", &mut out.status_bar_bg);
+            apply_rgba("modal_bg", &mut out.modal_bg);
+            apply_rgba("modal_border", &mut out.modal_border);
+            apply_rgba("hover_bg", &mut out.hover_bg);
+            apply_rgba("accent", &mut out.accent);
+            if let Ok(hex) = ui.get::<String>("text_primary") {
+                if let Some(c) = crate::theme::parse_hex_text_color(&hex) {
+                    out.text_primary = c;
+                }
+            }
+            if let Ok(hex) = ui.get::<String>("text_muted") {
+                if let Some(c) = crate::theme::parse_hex_text_color(&hex) {
+                    out.text_muted = c;
+                }
+            }
+        }
+        out
+    }
+
     pub fn load_config(&self, code: &str, is_moon: bool) -> LuaResult<PyroConfig> {
         let tbl: Table = self.eval_table(code, is_moon, "@pyro_settings")?;
         let mut cfg = PyroConfig::default();
@@ -1830,6 +1954,16 @@ impl LuaVm {
         }
         if let Ok(v) = tbl.get::<bool>("check_update_on_startup") {
             cfg.check_update_on_startup = v;
+        }
+        if let Ok(v) = tbl.get::<String>("color_scheme") {
+            if !v.trim().is_empty() {
+                cfg.color_scheme = v;
+            }
+        }
+        if let Ok(v) = tbl.get::<String>("theme") {
+            if !v.trim().is_empty() {
+                cfg.theme = v;
+            }
         }
         if let (Ok(r), Ok(g), Ok(b)) = (
             tbl.get::<f64>("bg_r"),

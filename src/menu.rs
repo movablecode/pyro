@@ -60,6 +60,8 @@ pub enum MenuAction {
     ToggleSidebar,
     OpenSettings,
     OpenKeyBindings,
+    SelectColorScheme,
+    SelectUiTheme,
     CommandPalette,
     DocumentStats,
     ToggleMenuBar,
@@ -142,6 +144,8 @@ pub const TOP_MENUS: &[TopMenu] = &[
         items: &[
             MenuItem { label: "Settings...", action: MenuAction::OpenSettings },
             MenuItem { label: "Key Bindings...", action: MenuAction::OpenKeyBindings },
+            MenuItem { label: "Color Scheme...", action: MenuAction::SelectColorScheme },
+            MenuItem { label: "UI Theme...", action: MenuAction::SelectUiTheme },
         ],
     },
     TopMenu {
