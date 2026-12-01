@@ -437,7 +437,7 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
         true
     } else {
         std::fs::read_to_string(&ssh_term)
-            .map(|s| s.contains("pyro.tui.line_v") || s.contains("pyro.tui.write"))
+            .map(|s| s.contains("pyro.tui.line_v") || s.contains("pyro.tui.write") || !s.contains("password:"))
             .unwrap_or(false)
     };
     if need_ssh_write {

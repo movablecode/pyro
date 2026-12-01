@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.10
+## [2026-12-02] — v0.5.6 ~ v0.5.11
 
 ### Added & Fixed
+- **SSH Password Storage, Edit Host & Auto-Auth (`v0.5.11`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
+  - Added masked `Password` field to `ssh_hosts.moon` and the New/Edit Host Sub-GUI (`Ctrl+N` / `Ctrl+E`), plus automatic `password:` prompt responder on SSH connect.
 - **Mouse Wheel `RefCell` Crash Fix, `Tools` Pulldown Menu & Tab Rename (`v0.5.10`, `src/main.rs`, `src/menu.rs`):**
   - Fixed `RefCell already borrowed` panic in `WindowEvent::MouseWheel` caused by Rust 2021 `else if let` temporary `RefMut<Workspace>` lifetime across branches.
   - Added top `Tools` pulldown menu exposing 1st-party plugins (`Open File TUI`, `SSH Terminals`, `SSH Quick Conn...`, `FTP / SFTP...`).

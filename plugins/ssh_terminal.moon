@@ -24,13 +24,14 @@ C =
 
 DEFAULT_HOSTS_MOON = [[-- pyro SSH Destinations
 {
-  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "" }
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
 }
 ]]
 
 state =
   open: false
   mode: "list" -- "list" | "quick" | "new"
+  edit_idx: nil
   hosts: {}
   filtered: {}
   selected: 1
@@ -44,6 +45,7 @@ state =
     host: ""
     port: "22"
     user: ""
+    password: ""
     identity_file: ""
   cols: 88
   rows: 26
@@ -59,7 +61,7 @@ save_hosts = ->
   lines = { "-- pyro SSH Destinations", "{" }
   for h in *state.hosts
     port_num = tonumber(h.port) or 22
-    table.insert lines, "  { name: #{quote_moon_str h.name}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, identity_file: #{quote_moon_str h.identity_file} }"
+    table.insert lines, "  { name: #{quote_moon_str h.name}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, password: #{quote_moon_str h.password}, identity_file: #{quote_moon_str h.identity_file} }"
   table.insert lines, "}"
   pyro.fs.write_text hosts_file_path!, table.concat(lines, "\n") .. "\n"
 
@@ -84,6 +86,7 @@ load_hosts = ->
           host: tostring(item.host)
           port: tonumber(item.port) or 22
           user: tostring(item.user or "")
+          password: tostring(item.password or "")
           identity_file: tostring(item.identity_file or "")
         }
   else
@@ -119,6 +122,9 @@ connect_host = (entry) ->
     entry.host
 
   conn_id = nil
+  sent_pw = false
+  prompt_tail = ""
+  saved_pw = entry.password or ""
   term_id = pyro.term.create
     title: "ssh: #{label}"
     cols: 100
@@ -143,6 +149,13 @@ connect_host = (entry) ->
       pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
     on_data: (id, bytes) ->
       pyro.term.write term_id, bytes
+      if saved_pw ~= "" and not sent_pw and conn_id
+        prompt_tail ..= bytes
+        if #prompt_tail > 256
+          prompt_tail = prompt_tail\sub(#prompt_tail - 255)
+        if prompt_tail\lower!\match("password:%s*$")
+          sent_pw = true
+          pyro.ssh.send conn_id, saved_pw .. "\r"
     on_close: (id, reason) ->
       conn_id = nil
       pyro.term.write term_id, "\r\n\x1b[33m[pyro] SSH session closed (#{reason or 'eof'}).\x1b[0m\r\n"
@@ -218,8 +231,10 @@ render = ->
       pyro.tui.print info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
       pyro.tui.print info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
       pyro.tui.print info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
+      pw_disp = if h.password and h.password ~= "" then string.rep("*", math.min(#h.password, 12)) else "(prompt)"
+      pyro.tui.print info_x + 1, 8, "Pass: #{pad_right(pw_disp, info_w - 8)}", C.LGRAY, C.BLUE
       key_disp = if h.identity_file ~= "" then h.identity_file else "(agent/default)"
-      pyro.tui.print info_x + 1, 8, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
+      pyro.tui.print info_x + 1, 9, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
     else
       pyro.tui.print info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
 
@@ -227,8 +242,9 @@ render = ->
     pyro.tui.print info_x + 1, 12, "[Enter]  Connect in Tab", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 13, "[Ctrl+Q] Quick Connect", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 14, "[Ctrl+N] New Host", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 15, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 16, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 15, "[Ctrl+E] Edit Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 16, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 17, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif state.mode == "quick"
     pyro.tui.print 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
@@ -237,21 +253,23 @@ render = ->
 
   elseif state.mode == "new"
     fields = {
-      { key: "name", label: "Profile Name  " }
-      { key: "host", label: "Host / IP     " }
-      { key: "port", label: "Port (22)     " }
-      { key: "user", label: "Username      " }
-      { key: "identity_file", label: "Key File Path " }
+      { key: "name", label: "Profile Name  ", secret: false }
+      { key: "host", label: "Host / IP     ", secret: false }
+      { key: "port", label: "Port (22)     ", secret: false }
+      { key: "user", label: "Username      ", secret: false }
+      { key: "password", label: "Password      ", secret: true }
+      { key: "identity_file", label: "Key File Path ", secret: false }
     }
     pyro.tui.print 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
     for i, f in ipairs fields
-      val = state.form[f.key] or ""
+      raw_val = state.form[f.key] or ""
+      disp_val = if f.secret then string.rep("*", #raw_val) else raw_val
       active = i == state.form_idx
       fg = if active then C.YELLOW else C.LGRAY
       bg = if active then C.CYAN else C.BLUE
       suffix = if active then "_" else ""
-      pyro.tui.print 4, 5 + (i - 1) * 2, "#{f.label}: #{pad_right(val .. suffix, cols - 24)}", fg, bg
-    pyro.tui.print 4, 17, "[Tab/Down] Next Field   [Enter] Save Destination   [Esc] Cancel", C.LCYAN, C.BLUE
+      pyro.tui.print 4, 5 + (i - 1) * 2, "#{f.label}: #{pad_right(disp_val .. suffix, cols - 24)}", fg, bg
+    pyro.tui.print 4, 18, "[Tab/Down] Next Field   [Enter] Save Destination   [Esc] Cancel", C.LCYAN, C.BLUE
 
   pyro.tui.hline 1, rows - 3, cols - 2, C.LCYAN, false
   msg = if state.status_msg ~= "" then state.status_msg else "Config: #{hosts_file_path!}"
@@ -284,9 +302,10 @@ on_key = (ev) ->
     return
 
   if state.mode == "new"
-    field_keys = { "name", "host", "port", "user", "identity_file" }
+    field_keys = { "name", "host", "port", "user", "password", "identity_file" }
     cur_k = field_keys[state.form_idx]
     if key == "Escape"
+      state.edit_idx = nil
       state.mode = "list"
     elseif key == "Tab" or key == "Down"
       state.form_idx = (state.form_idx % #field_keys) + 1
@@ -299,11 +318,16 @@ on_key = (ev) ->
           host: state.form.host\match "^%s*(.-)%s*$"
           port: tonumber(state.form.port) or 22
           user: state.form.user\match "^%s*(.-)%s*$"
+          password: state.form.password or ""
           identity_file: state.form.identity_file\match "^%s*(.-)%s*$"
-        table.insert state.hosts, entry
+        if state.edit_idx and state.hosts[state.edit_idx]
+          state.hosts[state.edit_idx] = entry
+        else
+          table.insert state.hosts, entry
+        state.edit_idx = nil
         save_hosts!
         apply_filter!
-        state.selected = #state.filtered
+        state.selected = #state.filtered if state.selected > #state.filtered
         state.mode = "list"
         state.status_msg = "Saved '#{entry.name}' to ssh_hosts.moon"
       else
@@ -336,8 +360,24 @@ on_key = (ev) ->
     state.quick_input = ""
   elseif ctrl_ch == "n"
     state.mode = "new"
+    state.edit_idx = nil
     state.form_idx = 1
-    state.form = { name: "", host: "", port: "22", user: "", identity_file: "" }
+    state.form = { name: "", host: "", port: "22", user: "", password: "", identity_file: "" }
+  elseif ctrl_ch == "e"
+    cur = state.filtered[state.selected]
+    if cur
+      h = cur.host
+      state.mode = "new"
+      state.edit_idx = cur.idx
+      state.form_idx = 1
+      state.form = {
+        name: h.name or ""
+        host: h.host or ""
+        port: tostring(h.port or 22)
+        user: h.user or ""
+        password: h.password or ""
+        identity_file: h.identity_file or ""
+      }
   elseif ctrl_ch == "d"
     cur = state.filtered[state.selected]
     if cur
