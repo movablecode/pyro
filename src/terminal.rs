@@ -219,6 +219,28 @@ impl TerminalSession {
         }
     }
 
+    #[inline]
+    fn put_ascii(&mut self, b: u8) {
+        if self.cursor_col >= self.cols {
+            self.cursor_col = 0;
+            self.line_feed();
+        }
+        let default_fg = TermCell::default().fg;
+        let cell = TermCell {
+            ch: b as char,
+            fg: self.cur_fg.unwrap_or(default_fg),
+            bg: self.cur_bg,
+            bold: self.cur_bold,
+            inverse: self.cur_inverse,
+        };
+        if let Some(row) = self.grid.get_mut(self.cursor_row) {
+            if let Some(slot) = row.get_mut(self.cursor_col) {
+                *slot = cell;
+            }
+        }
+        self.cursor_col += 1;
+    }
+
     fn put_char(&mut self, ch: char) {
         let wide = is_wide_term_char(ch);
         let needed = if wide { 2 } else { 1 };
@@ -279,7 +301,7 @@ impl TerminalSession {
                             self.cursor_col = next.min(self.cols - 1);
                         }
                         0x07 => {}
-                        0x20..=0x7E => self.put_char(b as char),
+                        0x20..=0x7E => self.put_ascii(b),
                         _ => {}
                     }
                 }

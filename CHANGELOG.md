@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.22
+## [2026-12-02] — v0.5.6 ~ v0.5.23
 
 ### Added & Fixed
+- **ASCII Terminal Fast-Path & Mixed-Tab Session Roundtrip (`v0.5.23`, `src/terminal.rs`, `src/editor/workspace.rs`):**
+  - Added inline `put_ascii` fast-path for `0x20..=0x7E` in `TerminalSession::write_bytes` (skipping wide-char range checks for printable ASCII).
+  - Added `test_workspace_session_roundtrip_with_terminal_tabs` verifying clean session save/restore when editor and terminal tabs coexist.
 - **CSI `ICH`/`DCH`/`ECH` (`@`, `P`, `X`) & Selection Auto-Clear (`v0.5.22`, `src/terminal.rs`, `src/main.rs`):**
   - Added CSI `@` (Insert Characters), `P` (Delete Characters), and `X` (Erase Characters) for full `vim`/`nano`/`bash` inline editing support, plus clearing terminal selection on keyboard input.
 - **PuTTY-Style Terminal Drag Selection & Auto-Copy (`v0.5.21`, `src/terminal.rs`, `src/main.rs`):**

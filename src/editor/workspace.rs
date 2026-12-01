@@ -851,4 +851,21 @@ mod tests {
         assert_eq!(ws.tabs.len(), 2);
         assert_eq!(ws.active_tab, 1);
     }
+
+    #[test]
+    fn test_workspace_session_roundtrip_with_terminal_tabs() {
+        let mut ws = Workspace::new(None);
+        ws.active_buffer_mut().unwrap().set_text("hello session");
+        ws.open_terminal_tab("ssh:prod", 80, 24);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab, 1);
+        let state = ws.to_session(Path::new("."));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab, 0);
+
+        let mut ws2 = Workspace::new(None);
+        ws2.restore_session(state);
+        assert_eq!(ws2.tabs.len(), 1);
+        assert_eq!(ws2.active_buffer().unwrap().rope.to_string(), "hello session");
+    }
 }
