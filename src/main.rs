@@ -1462,6 +1462,7 @@ impl GpuState {
                 PaletteMode::ColorSchemes => format!("Color Scheme: {}|", pal.query),
                 PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
                 PaletteMode::RenameTab(_) => format!("Rename Tab: {}|", pal.query),
+                PaletteMode::FindInFiles => format!("Find in Files: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -2908,6 +2909,7 @@ enum PaletteMode {
     ColorSchemes,
     UiThemes,
     RenameTab(usize),
+    FindInFiles,
 }
 
 struct CommandPalette {
@@ -2945,6 +2947,13 @@ impl CommandPalette {
 
     fn refilter(&mut self) {
         let raw_q = self.query.trim();
+        if self.mode == PaletteMode::FindInFiles {
+            self.filtered = search_files_for_query(&self.all_items, raw_q, 120);
+            if self.selected >= self.filtered.len() {
+                self.selected = 0;
+            }
+            return;
+        }
         let q = if self.mode == PaletteMode::Files {
             parse_goto_file_query(raw_q).0
         } else {
@@ -2978,6 +2987,48 @@ impl CommandPalette {
             self.selected = 0;
         }
     }
+}
+
+fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -> Vec<PaletteItem> {
+    let q = raw_q.trim();
+    if q.len() < 2 {
+        return Vec::new();
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for item in files {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let path = Path::new(&item.id);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > 1_048_576 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes[..bytes.len().min(512)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&q_lower) {
+                let trimmed = line.trim();
+                let snippet: String = trimmed.chars().take(72).collect();
+                hits.push(PaletteItem {
+                    id: format!("{}|{}", item.id, idx + 1),
+                    label: format!("{}:{}: {}", item.label, idx + 1, snippet),
+                });
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+    }
+    hits
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3847,6 +3898,7 @@ impl PyroApp {
             PaletteItem { id: "insert_line_below".into(), label: "Edit: Insert Line Below (Ctrl+Enter)".into() },
             PaletteItem { id: "insert_line_above".into(), label: "Edit: Insert Line Above (Ctrl+Shift+Enter)".into() },
             PaletteItem { id: "find".into(), label: "Find: Find in File (Ctrl+F)".into() },
+            PaletteItem { id: "find_in_files".into(), label: "Find: Find in Files (Ctrl+Shift+F)".into() },
             PaletteItem { id: "replace".into(), label: "Find: Find & Replace (Ctrl+H)".into() },
             PaletteItem { id: "goto_line".into(), label: "Find: Go to Line... (Ctrl+G)".into() },
             PaletteItem { id: "select_word".into(), label: "Edit: Add Next Occurrence / Select Word (Ctrl+D)".into() },
@@ -3996,6 +4048,35 @@ impl PyroApp {
         self.request_redraw();
     }
 
+    fn open_find_in_files_palette(&mut self) {
+        let mut files: Vec<PaletteItem> = {
+            let ws = self.workspace.borrow();
+            let mut list: Vec<PaletteItem> = ws
+                .collect_project_files(1500)
+                .into_iter()
+                .map(|(rel, p)| PaletteItem {
+                    id: p.to_string_lossy().into_owned(),
+                    label: rel,
+                })
+                .collect();
+            if list.is_empty() {
+                for b in &ws.buffers {
+                    if let Some(p) = &b.path {
+                        list.push(PaletteItem {
+                            id: p.to_string_lossy().into_owned(),
+                            label: b.title(),
+                        });
+                    }
+                }
+            }
+            list
+        };
+        let mut pal = CommandPalette::new(std::mem::take(&mut files), PaletteMode::FindInFiles);
+        pal.filtered.clear();
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
     fn preview_selected_theme_from_palette(&mut self) {
         let Some(pal) = &self.palette else {
             return;
@@ -4120,6 +4201,9 @@ impl PyroApp {
                 });
                 self.preferred_visual_x = None;
                 self.request_redraw();
+            }
+            "find_in_files" => {
+                self.open_find_in_files_palette();
             }
             "replace" => {
                 let init_query = self
@@ -6536,6 +6620,24 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if let Some(cmd_id) = chosen {
                                 match mode {
                                     PaletteMode::Files | PaletteMode::RenameTab(_) => {}
+                                    PaletteMode::FindInFiles => {
+                                        if let Some((path_s, line_s)) = cmd_id.rsplit_once('|') {
+                                            if let Ok(line_1) = line_s.parse::<usize>() {
+                                                self.record_nav_origin();
+                                                let p = PathBuf::from(path_s);
+                                                if self.workspace.borrow_mut().open_file(p).is_ok() {
+                                                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                                        buf.clear_extra_cursors();
+                                                        buf.selection_anchor = None;
+                                                        buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                                    }
+                                                    self.preferred_visual_x = None;
+                                                    self.ensure_cursor_visible = true;
+                                                    self.save_session();
+                                                }
+                                            }
+                                        }
+                                    }
                                     PaletteMode::Symbols => {
                                         if let Ok(line_1) = cmd_id.parse::<usize>() {
                                             self.record_nav_origin();
@@ -7859,5 +7961,24 @@ mod tests {
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
         buf.shape_until_scroll(&mut fs, false);
         assert!(t0.elapsed().as_millis() < 500, "CHANGELOG shaping took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn test_find_in_files_search_perf() {
+        let tmp = std::env::temp_dir().join("pyro_find_in_files_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let f1 = tmp.join("a.rs");
+        let f2 = tmp.join("b.bin");
+        std::fs::write(&f1, "fn alpha() {}\nfn pyro_find_target() { let x = 1; }\n").unwrap();
+        std::fs::write(&f2, b"\x00\x01\x02pyro_find_target\x00").unwrap();
+        let files = vec![
+            PaletteItem { id: f1.to_string_lossy().into_owned(), label: "a.rs".into() },
+            PaletteItem { id: f2.to_string_lossy().into_owned(), label: "b.bin".into() },
+        ];
+        let hits = search_files_for_query(&files, "PYRO_FIND_TARGET", 50);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].label.contains("a.rs:2:"));
+        assert!(hits[0].id.ends_with("|2"));
     }
 }

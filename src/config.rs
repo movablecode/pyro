@@ -166,6 +166,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+p"]: "goto_anything"
   ["ctrl+r"]: "goto_symbol"
   ["ctrl+f"]: "find"
+  ["ctrl+shift+f"]: "find_in_files"
   ["ctrl+h"]: "replace"
   ["ctrl+g"]: "goto_line"
   ["ctrl+d"]: "select_word"
@@ -260,6 +261,7 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+p", "goto_anything"),
         ("ctrl+r", "goto_symbol"),
         ("ctrl+f", "find"),
+        ("ctrl+shift+f", "find_in_files"),
         ("ctrl+h", "replace"),
         ("ctrl+g", "goto_line"),
         ("ctrl+d", "select_word"),

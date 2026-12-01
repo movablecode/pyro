@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.17
+## [2026-12-02] — v0.5.6 ~ v0.5.18
 
 ### Added & Fixed
+- **Find in Files (`Ctrl+Shift+F`, `v0.5.18`, `src/main.rs`, `src/config.rs`):**
+  - Added Sublime Text-style `Find in Files` (`PaletteMode::FindInFiles` via `Ctrl+Shift+F` and Command Palette) scanning project files (skipping binaries and files > 1 MB) and jumping directly to `file:line` on `Enter`.
 - **Interactive Status Bar Controls (`Spaces`, `LF↔CRLF`, `Wrap`) & CJK Terminal Tests (`v0.5.17`, `src/main.rs`, `src/editor/buffer.rs`, `src/terminal.rs`):**
   - Clicking `Spaces: N` in the status bar cycles `tab_size` (`2 -> 4 -> 8 -> 2`), clicking `LF` / `CRLF` toggles buffer line endings (`Buffer::toggle_line_ending`), and clicking `Wrap` / `NoWrap` toggles word wrap.
   - Added wide-CJK cell width and CSI erase tests (`test_terminal_wide_cjk_and_csi_erase`, `test_toggle_line_ending`).
