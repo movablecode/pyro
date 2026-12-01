@@ -1920,6 +1920,88 @@ impl Buffer {
 
     pub fn join_lines(&mut self) {
         let total_lines = self.rope.len_lines();
+        if total_lines <= 1 {
+            return;
+        }
+        if !self.extra_cursors.is_empty() {
+            let total_chars = self.rope.len_chars();
+            let list = self.all_cursors_sorted();
+            let mut ranges: Vec<(usize, usize)> = list
+                .iter()
+                .filter_map(|&(c, a, _)| {
+                    let (sl, el) = if let Some(anc) = a.filter(|&anc| anc != c) {
+                        let (s, e) = (anc.min(c), anc.max(c));
+                        let sl = self.rope.char_to_line(s.min(total_chars));
+                        let mut el = self.rope.char_to_line(e.min(total_chars));
+                        if e > s && e == self.rope.line_to_char(el) && el > sl {
+                            el -= 1;
+                        }
+                        if sl == el {
+                            (sl, (sl + 1).min(total_lines.saturating_sub(1)))
+                        } else {
+                            (sl, el)
+                        }
+                    } else {
+                        let l = self.rope.char_to_line(c.min(total_chars));
+                        (l, (l + 1).min(total_lines.saturating_sub(1)))
+                    };
+                    (sl < el).then_some((sl, el))
+                })
+                .collect();
+            if ranges.is_empty() {
+                return;
+            }
+            ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (sl, el) in ranges {
+                if let Some(last) = merged.last_mut() {
+                    if sl <= last.1 {
+                        last.1 = last.1.max(el);
+                        continue;
+                    }
+                }
+                merged.push((sl, el));
+            }
+            let gid = self.alloc_group_id(LastEditKind::None);
+            let before_cursor = (self.cursor_line, self.cursor_col);
+            let before_anchor = self.selection_anchor;
+            let mut new_cursors: Vec<(usize, Option<usize>, bool)> = Vec::new();
+            for (idx, (sl, el)) in merged.iter().rev().enumerate() {
+                let block_start = self.rope.line_to_char(*sl);
+                let block_end = self.rope.line_to_char(*el) + self.line_len_chars(*el);
+                let removed = self.rope.slice(block_start..block_end).to_string();
+                let removed_chars = removed.chars().count();
+                let mut joined = self.get_line_text(*sl).unwrap_or_default();
+                let mut join_cursor_col = joined.chars().count();
+                for l in (*sl + 1)..=*el {
+                    let next_txt = self.get_line_text(l).unwrap_or_default();
+                    let trimmed = next_txt.trim_start();
+                    if !joined.is_empty() && !trimmed.is_empty() && !joined.ends_with(' ') {
+                        joined.push(' ');
+                    }
+                    if l == *sl + 1 {
+                        join_cursor_col = joined.chars().count();
+                    }
+                    joined.push_str(trimmed);
+                }
+                let joined_chars = joined.chars().count();
+                self.rope.remove(block_start..block_end);
+                self.rope.insert(block_start, &joined);
+                self.push_undo_entry(block_start, removed, joined, before_cursor, before_anchor, gid);
+                let delta = joined_chars as isize - removed_chars as isize;
+                for c in &mut new_cursors {
+                    c.0 = (c.0 as isize + delta).max(0) as usize;
+                }
+                new_cursors.push((block_start + join_cursor_col, None, idx == merged.len() - 1));
+            }
+            new_cursors.reverse();
+            self.apply_cursors_list(new_cursors);
+            if let Some(last) = self.undo_stack.last_mut() {
+                last.after_cursor = (self.cursor_line, self.cursor_col);
+                last.after_anchor = self.selection_anchor;
+            }
+            return;
+        }
         let (start_line, end_line) = if let Some((start, end)) = self.selected_range() {
             let sl = self.rope.char_to_line(start);
             let mut el = self.rope.char_to_line(end);
@@ -2214,6 +2296,45 @@ impl Buffer {
     }
 
     pub fn insert_line_below(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            let total_chars = self.rope.len_chars();
+            let mut per_line: Vec<(usize, bool)> = Vec::new();
+            for (c, _, is_p) in self.all_cursors_sorted() {
+                let l = self.rope.char_to_line(c.min(total_chars));
+                if let Some(last) = per_line.last_mut() {
+                    if last.0 == l {
+                        last.1 |= is_p;
+                        continue;
+                    }
+                }
+                per_line.push((l, is_p));
+            }
+            let gid = self.alloc_group_id(LastEditKind::None);
+            let before_cursor = (self.cursor_line, self.cursor_col);
+            let before_anchor = self.selection_anchor;
+            let mut new_cursors: Vec<(usize, Option<usize>, bool)> = Vec::new();
+            for (l, is_p) in per_line.iter().rev() {
+                let line_text = self.get_line_text(*l).unwrap_or_default();
+                let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+                let indent_len = indent.chars().count();
+                let insert_pos = self.rope.line_to_char(*l) + self.line_len_chars(*l);
+                let inserted = format!("\n{indent}");
+                let ins_chars = inserted.chars().count();
+                self.rope.insert(insert_pos, &inserted);
+                self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
+                for c in &mut new_cursors {
+                    c.0 += ins_chars;
+                }
+                new_cursors.push((insert_pos + 1 + indent_len, None, *is_p));
+            }
+            new_cursors.reverse();
+            self.apply_cursors_list(new_cursors);
+            if let Some(last) = self.undo_stack.last_mut() {
+                last.after_cursor = (self.cursor_line, self.cursor_col);
+                last.after_anchor = self.selection_anchor;
+            }
+            return;
+        }
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
@@ -2230,6 +2351,45 @@ impl Buffer {
     }
 
     pub fn insert_line_above(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            let total_chars = self.rope.len_chars();
+            let mut per_line: Vec<(usize, bool)> = Vec::new();
+            for (c, _, is_p) in self.all_cursors_sorted() {
+                let l = self.rope.char_to_line(c.min(total_chars));
+                if let Some(last) = per_line.last_mut() {
+                    if last.0 == l {
+                        last.1 |= is_p;
+                        continue;
+                    }
+                }
+                per_line.push((l, is_p));
+            }
+            let gid = self.alloc_group_id(LastEditKind::None);
+            let before_cursor = (self.cursor_line, self.cursor_col);
+            let before_anchor = self.selection_anchor;
+            let mut new_cursors: Vec<(usize, Option<usize>, bool)> = Vec::new();
+            for (l, is_p) in per_line.iter().rev() {
+                let line_text = self.get_line_text(*l).unwrap_or_default();
+                let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+                let indent_len = indent.chars().count();
+                let insert_pos = self.rope.line_to_char(*l);
+                let inserted = format!("{indent}\n");
+                let ins_chars = inserted.chars().count();
+                self.rope.insert(insert_pos, &inserted);
+                self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
+                for c in &mut new_cursors {
+                    c.0 += ins_chars;
+                }
+                new_cursors.push((insert_pos + indent_len, None, *is_p));
+            }
+            new_cursors.reverse();
+            self.apply_cursors_list(new_cursors);
+            if let Some(last) = self.undo_stack.last_mut() {
+                last.after_cursor = (self.cursor_line, self.cursor_col);
+                last.after_anchor = self.selection_anchor;
+            }
+            return;
+        }
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
@@ -3619,5 +3779,27 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "    a\nb\n    c");
         buf.unindent(4);
         assert_eq!(buf.rope.to_string(), "a\nb\nc");
+    }
+
+    #[test]
+    fn test_multi_cursor_insert_below_above_and_join() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("  a\n  b");
+        buf.move_to_line_byte(0, 2, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.insert_line_below();
+        buf.insert_str("x");
+        assert_eq!(buf.rope.to_string(), "  a\n  x\n  b\n  x");
+        buf.undo();
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "  a\n  b");
+
+        buf.set_text("a\nb\nc\nd");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(2, 0);
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "a b\nc d");
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "a\nb\nc\nd");
     }
 }

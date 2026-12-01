@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.9
+## [2026-12-01] — v0.4.0 ~ v0.4.10
 
 ### Added
+- **Multi-Cursor Line Insertion & Join (`v0.4.10`):**
+  - Added multi-cursor support with atomic undo for `Ctrl+Enter` (`insert_line_below`), `Ctrl+Shift+Enter` (`insert_line_above`), and `Ctrl+J` (`join_lines`).
 - **Multi-Cursor Indent / Unindent Lines (`v0.4.9`):**
   - Added Sublime Text `Ctrl+]` (`indent_lines`) and `Ctrl+[` (`unindent_lines` / `Shift+Tab`) with full multi-cursor/multi-selection line deduplication and atomic undo, plus Command Palette entries and `pyro.buffer.indent_lines` / `pyro.buffer.unindent_lines`.
 - **Multi-Cursor Line Operations (`v0.4.8`):**
