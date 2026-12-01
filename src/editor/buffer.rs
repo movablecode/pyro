@@ -1597,23 +1597,15 @@ impl Buffer {
     pub fn toggle_comment(&mut self) {
         let prefix = self.comment_prefix();
         let prefix_len = prefix.chars().count();
-        let (start_line, end_line, had_sel, sel_start, sel_end) =
-            if let Some((start, end)) = self.selected_range() {
-                let sl = self.rope.char_to_line(start);
-                let mut el = self.rope.char_to_line(end);
-                if end > start && end == self.rope.line_to_char(el) && el > sl {
-                    el -= 1;
-                }
-                (sl, el, true, start, end)
-            } else {
-                let l = self.cursor_line.min(self.rope.len_lines().saturating_sub(1));
-                (l, l, false, self.cursor_char_idx(), self.cursor_char_idx())
-            };
+        let lines = self.affected_lines_sorted();
+        if lines.is_empty() {
+            return;
+        }
 
         let mut all_commented = true;
         let mut any_non_empty = false;
         let mut min_indent = usize::MAX;
-        for line_idx in start_line..=end_line {
+        for &line_idx in &lines {
             let line_str = self.get_line_text(line_idx).unwrap_or_default();
             if line_str.trim().is_empty() {
                 continue;
@@ -1634,10 +1626,9 @@ impl Buffer {
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
-        let mut new_start = sel_start;
-        let mut new_end = sel_end;
+        let mut list = self.all_cursors_sorted();
 
-        for line_idx in (start_line..=end_line).rev() {
+        for &line_idx in lines.iter().rev() {
             let line_str = self.get_line_text(line_idx).unwrap_or_default();
             if any_non_empty && line_str.trim().is_empty() {
                 continue;
@@ -1650,11 +1641,15 @@ impl Buffer {
                 let pos = line_start + indent_chars;
                 let removed = self.rope.slice(pos..(pos + del_chars)).to_string();
                 self.rope.remove(pos..(pos + del_chars));
-                if new_start > pos {
-                    new_start = new_start.saturating_sub(del_chars.min(new_start - pos));
-                }
-                if new_end > pos {
-                    new_end = new_end.saturating_sub(del_chars.min(new_end - pos));
+                for item in &mut list {
+                    if item.0 > pos {
+                        item.0 = item.0.saturating_sub(del_chars.min(item.0 - pos));
+                    }
+                    if let Some(anc) = item.1 {
+                        if anc > pos {
+                            item.1 = Some(anc.saturating_sub(del_chars.min(anc - pos)));
+                        }
+                    }
                 }
                 self.push_undo_entry(pos, removed, String::new(), before_cursor, before_anchor, gid);
             } else {
@@ -1662,28 +1657,21 @@ impl Buffer {
                 let ins = format!("{prefix} ");
                 let ins_chars = ins.chars().count();
                 self.rope.insert(pos, &ins);
-                if pos <= new_start {
-                    new_start += ins_chars;
-                }
-                if pos <= new_end {
-                    new_end += ins_chars;
+                for item in &mut list {
+                    if item.0 >= pos {
+                        item.0 += ins_chars;
+                    }
+                    if let Some(anc) = item.1 {
+                        if anc >= pos {
+                            item.1 = Some(anc + ins_chars);
+                        }
+                    }
                 }
                 self.push_undo_entry(pos, String::new(), ins, before_cursor, before_anchor, gid);
             }
         }
 
-        if had_sel {
-            let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
-            if was_forward {
-                self.selection_anchor = Some(new_start);
-                self.set_cursor_from_char_idx(new_end);
-            } else {
-                self.selection_anchor = Some(new_end);
-                self.set_cursor_from_char_idx(new_start);
-            }
-        } else {
-            self.set_cursor_from_char_idx(new_end);
-        }
+        self.apply_cursors_list(list);
         if let Some(last) = self.undo_stack.last_mut() {
             last.after_cursor = (self.cursor_line, self.cursor_col);
             last.after_anchor = self.selection_anchor;
@@ -2160,35 +2148,68 @@ impl Buffer {
         true
     }
 
-    pub fn transform_selection_case(&mut self, upper: bool) -> bool {
-        let Some((start, end)) = self.selected_range() else {
-            return false;
-        };
-        let orig = self.rope.slice(start..end).to_string();
-        let transformed = if upper {
-            orig.to_uppercase()
-        } else {
-            orig.to_lowercase()
-        };
-        if transformed == orig {
-            return false;
-        }
+    fn transform_selections_with<F>(&mut self, mut f: F) -> bool
+    where
+        F: FnMut(&str) -> String,
+    {
+        let mut list = self.all_cursors_sorted();
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
-        self.rope.remove(start..end);
-        self.rope.insert(start, &transformed);
-        let new_end = start + transformed.chars().count();
-        let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
-        if was_forward {
-            self.selection_anchor = Some(start);
-            self.set_cursor_from_char_idx(new_end);
-        } else {
-            self.selection_anchor = Some(new_end);
-            self.set_cursor_from_char_idx(start);
+        let mut changed = false;
+
+        for i in (0..list.len()).rev() {
+            let (c, a, _) = list[i];
+            let Some(anc) = a.filter(|&anc| anc != c) else {
+                continue;
+            };
+            let (start, end) = (anc.min(c), anc.max(c));
+            let orig = self.rope.slice(start..end).to_string();
+            let transformed = f(&orig);
+            if transformed == orig {
+                continue;
+            }
+            changed = true;
+            let old_len = end - start;
+            let new_len = transformed.chars().count();
+            self.rope.remove(start..end);
+            self.rope.insert(start, &transformed);
+            self.push_undo_entry(start, orig, transformed, before_cursor, before_anchor, gid);
+            let delta = new_len as isize - old_len as isize;
+            if anc <= c {
+                list[i].1 = Some(start);
+                list[i].0 = start + new_len;
+            } else {
+                list[i].1 = Some(start + new_len);
+                list[i].0 = start;
+            }
+            if delta != 0 {
+                for item in list.iter_mut().skip(i + 1) {
+                    item.0 = (item.0 as isize + delta).max(0) as usize;
+                    if let Some(a_pos) = item.1 {
+                        item.1 = Some((a_pos as isize + delta).max(0) as usize);
+                    }
+                }
+            }
         }
-        self.push_undo_entry(start, orig, transformed, before_cursor, before_anchor, gid);
-        true
+        if changed {
+            self.apply_cursors_list(list);
+            if let Some(last) = self.undo_stack.last_mut() {
+                last.after_cursor = (self.cursor_line, self.cursor_col);
+                last.after_anchor = self.selection_anchor;
+            }
+        }
+        changed
+    }
+
+    pub fn transform_selection_case(&mut self, upper: bool) -> bool {
+        self.transform_selections_with(|orig| {
+            if upper {
+                orig.to_uppercase()
+            } else {
+                orig.to_lowercase()
+            }
+        })
     }
 
     fn transform_line_block<F>(&mut self, mut transform: F) -> bool
@@ -2257,42 +2278,28 @@ impl Buffer {
     }
 
     pub fn to_title_case(&mut self) -> bool {
-        let Some((start, end)) = self.selected_range() else {
-            return false;
-        };
-        let orig = self.rope.slice(start..end).to_string();
-        let mut transformed = String::with_capacity(orig.len());
-        let mut new_word = true;
-        for ch in orig.chars() {
-            if ch.is_alphanumeric() {
-                if new_word {
-                    for uc in ch.to_uppercase() {
-                        transformed.push(uc);
+        self.transform_selections_with(|orig| {
+            let mut transformed = String::with_capacity(orig.len());
+            let mut new_word = true;
+            for ch in orig.chars() {
+                if ch.is_alphanumeric() {
+                    if new_word {
+                        for uc in ch.to_uppercase() {
+                            transformed.push(uc);
+                        }
+                        new_word = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            transformed.push(lc);
+                        }
                     }
-                    new_word = false;
                 } else {
-                    for lc in ch.to_lowercase() {
-                        transformed.push(lc);
-                    }
+                    transformed.push(ch);
+                    new_word = true;
                 }
-            } else {
-                transformed.push(ch);
-                new_word = true;
             }
-        }
-        if transformed == orig {
-            return false;
-        }
-        let gid = self.alloc_group_id(LastEditKind::None);
-        let before_cursor = (self.cursor_line, self.cursor_col);
-        let before_anchor = self.selection_anchor;
-        let new_end = start + transformed.chars().count();
-        self.rope.remove(start..end);
-        self.rope.insert(start, &transformed);
-        self.selection_anchor = Some(start);
-        self.set_cursor_from_char_idx(new_end);
-        self.push_undo_entry(start, orig, transformed, before_cursor, before_anchor, gid);
-        true
+            transformed
+        })
     }
 
     pub fn insert_line_below(&mut self) {
@@ -3801,5 +3808,32 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "a b\nc d");
         buf.undo();
         assert_eq!(buf.rope.to_string(), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn test_multi_cursor_comment_and_case_transforms() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo\nbar\nbaz");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(2, 0);
+        buf.toggle_comment();
+        assert_eq!(buf.rope.to_string(), "// foo\nbar\n// baz");
+        buf.toggle_comment();
+        assert_eq!(buf.rope.to_string(), "foo\nbar\nbaz");
+
+        buf.set_text("hello world\nfoo bar");
+        buf.move_to_line_byte(0, 0, false);
+        buf.select_word_at_cursor();
+        buf.add_cursor_at_line_byte(1, 0);
+        buf.select_next_occurrence();
+        // Actually test explicit multi-selection case transform
+        buf.clear_extra_cursors();
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(0, 5, true);
+        buf.extra_cursors.push((15, Some(12)));
+        assert!(buf.transform_selection_case(true));
+        assert_eq!(buf.rope.to_string(), "HELLO world\nFOO bar");
+        assert!(buf.to_title_case());
+        assert_eq!(buf.rope.to_string(), "Hello world\nFoo bar");
     }
 }
