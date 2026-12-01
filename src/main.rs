@@ -1552,8 +1552,7 @@ impl GpuState {
                 ));
             }
         } else if let Some(m_dlg) = modal {
-            let box_w = 460.0_f32.min(logical_w - 40.0);
-            let box_h = 240.0_f32;
+            let (box_w, box_h) = modal_box_dims(logical_w, logical_h);
             let bx = ((logical_w - box_w) * 0.5).max(16.0);
             let by = ((logical_h - box_h) * 0.5).max(40.0);
 
@@ -1597,15 +1596,38 @@ impl GpuState {
             self.dropdown_buffers[0].set_text(&mut self.font_system, &m_dlg.title, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
             self.dropdown_buffers[0].shape_until_scroll(&mut self.font_system, false);
 
-            self.dropdown_buffers[1].set_size(&mut self.font_system, Some(box_w - 32.0), Some(box_h - 80.0));
+            self.dropdown_buffers[1].set_size(&mut self.font_system, Some(box_w - 32.0), None);
             self.dropdown_buffers[1].set_text(&mut self.font_system, &m_dlg.body, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
             self.dropdown_buffers[1].shape_until_scroll(&mut self.font_system, false);
+
+            let mut modal_content_h = 0.0_f32;
+            for run in self.dropdown_buffers[1].layout_runs() {
+                modal_content_h = modal_content_h.max(run.line_top + run.line_height);
+            }
+            let body_vp_h = (box_h - 90.0).max(40.0);
+            let max_modal_scroll = (modal_content_h - body_vp_h).max(0.0);
+            let m_scroll = m_dlg.scroll_y.clamp(0.0, max_modal_scroll);
+            if max_modal_scroll > 0.0 {
+                let track_x = bx + box_w - 10.0;
+                let track_y = by + 40.0;
+                let track_h = (box_h - 86.0).max(20.0);
+                let thumb_h = ((body_vp_h / modal_content_h) * track_h).clamp(20.0, track_h);
+                let thumb_y = track_y + (m_scroll / max_modal_scroll) * (track_h - thumb_h);
+                overlay_rects_scaled.push(Rect {
+                    x: track_x * s,
+                    y: thumb_y * s,
+                    w: 5.0 * s,
+                    h: thumb_h * s,
+                    color: [0.18, 0.30, 0.45, 0.90],
+                });
+            }
 
             // Selection highlight in modal body
             if let Some((sel_s, sel_e)) = m_dlg.selection_range() {
                 let line_starts = line_byte_offsets(&m_dlg.body);
                 let body_x = bx + 14.0;
-                let body_y = by + 46.0;
+                let body_y = by + 46.0 - m_scroll;
+                let min_y = by + 34.0;
                 let max_y = by + box_h - 44.0;
                 for run in self.dropdown_buffers[1].layout_runs() {
                     let base = *line_starts.get(run.line_i).unwrap_or(&m_dlg.body.len());
@@ -1627,10 +1649,11 @@ impl GpuState {
                             }
                         }
                         let ry = body_y + run.line_top;
-                        if ry < max_y && xe > xs {
-                            let h = (run.line_height).min(max_y - ry).max(1.0);
+                        if ry + run.line_height > min_y && ry < max_y && xe > xs {
+                            let cy = ry.max(min_y);
+                            let h = ((ry + run.line_height).min(max_y) - cy).max(1.0);
                             overlay_rects_scaled.push(Rect {
-                                x: xs * s, y: ry * s, w: (xe - xs) * s, h: h * s,
+                                x: xs * s, y: cy * s, w: (xe - xs) * s, h: h * s,
                                 color: [0.22, 0.44, 0.72, 0.85],
                             });
                         }
@@ -1643,7 +1666,7 @@ impl GpuState {
             self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
 
             overlay_draws.push((0, (bx + 14.0) * s, (by + 7.0) * s, TextColor::rgb(235, 242, 250), ClipBounds { left: (bx * s) as i32, top: (by * s) as i32, right: ((bx + box_w) * s) as i32, bottom: ((by + 34.0) * s) as i32 }));
-            overlay_draws.push((1, (bx + 14.0) * s, (by + 46.0) * s, TextColor::rgb(205, 214, 224), ClipBounds { left: (bx * s) as i32, top: ((by + 34.0) * s) as i32, right: ((bx + box_w) * s) as i32, bottom: ((by + box_h - 44.0) * s) as i32 }));
+            overlay_draws.push((1, (bx + 14.0) * s, (by + 46.0 - m_scroll) * s, TextColor::rgb(205, 214, 224), ClipBounds { left: (bx * s) as i32, top: ((by + 34.0) * s) as i32, right: ((bx + box_w - 14.0) * s) as i32, bottom: ((by + box_h - 44.0) * s) as i32 }));
             overlay_draws.push((2, (bx + box_w - 64.0) * s, (by + box_h - 36.0) * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 92.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
         } else if let Some(cm) = context_menu {
             let cw = 156.0_f32;
@@ -2140,6 +2163,7 @@ struct ModalDialog {
     body: String,
     sel_anchor: Option<usize>,
     sel_cursor: Option<usize>,
+    scroll_y: f32,
     copied_feedback: bool,
 }
 
@@ -2150,6 +2174,7 @@ impl ModalDialog {
             body: body.into(),
             sel_anchor: None,
             sel_cursor: None,
+            scroll_y: 0.0,
             copied_feedback: false,
         }
     }
@@ -2176,6 +2201,13 @@ impl ModalDialog {
             }
         }
     }
+}
+
+#[inline]
+fn modal_box_dims(logical_w: f32, logical_h: f32) -> (f32, f32) {
+    let box_w = 560.0_f32.min(logical_w - 40.0).max(240.0);
+    let box_h = 280.0_f32.min(logical_h - 80.0).max(180.0);
+    (box_w, box_h)
 }
 
 fn line_byte_offsets(s: &str) -> Vec<usize> {
@@ -3809,7 +3841,7 @@ impl ApplicationHandler for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.modal.is_some() || self.palette.is_some() {
+                if self.palette.is_some() {
                     return;
                 }
                 let line_h = self.config.borrow().line_height;
@@ -3817,6 +3849,11 @@ impl ApplicationHandler for PyroApp {
                     MouseScrollDelta::LineDelta(x, y) => (-x * 32.0, -y * (line_h * 3.0)),
                     MouseScrollDelta::PixelDelta(pos) => (-(pos.x as f32), -(pos.y as f32)),
                 };
+                if let Some(m) = &mut self.modal {
+                    m.scroll_y = (m.scroll_y + dy).max(0.0);
+                    self.request_redraw();
+                    return;
+                }
                 let mut vert_dy = dy;
                 if self.modifiers.shift_key() && dx == 0.0 {
                     dx = dy;
@@ -3853,11 +3890,10 @@ impl ApplicationHandler for PyroApp {
                         let s = gpu.scale_factor;
                         let logical_w = gpu.width as f32 / s;
                         let logical_h = gpu.height as f32 / s;
-                        let box_w = 460.0_f32.min(logical_w - 40.0);
-                        let box_h = 240.0_f32;
+                        let (box_w, box_h) = modal_box_dims(logical_w, logical_h);
                         let bx = ((logical_w - box_w) * 0.5).max(16.0);
                         let by = ((logical_h - box_h) * 0.5).max(40.0);
-                        let b = hit_test_modal_body(&gpu.dropdown_buffers[1], &m.body, bx + 14.0, by + 46.0, x / s, y / s);
+                        let b = hit_test_modal_body(&gpu.dropdown_buffers[1], &m.body, bx + 14.0, by + 46.0 - m.scroll_y, x / s, y / s);
                         m.sel_cursor = Some(b);
                         self.request_redraw();
                     }
@@ -4141,8 +4177,7 @@ impl ApplicationHandler for PyroApp {
                     if let Some(gpu) = &self.gpu {
                         let logical_w = gpu.width as f32 / s;
                         let logical_h = gpu.height as f32 / s;
-                        let box_w = 460.0_f32.min(logical_w - 40.0);
-                        let box_h = 240.0_f32;
+                        let (box_w, box_h) = modal_box_dims(logical_w, logical_h);
                         let bx = ((logical_w - box_w) * 0.5).max(16.0);
                         let by = ((logical_h - box_h) * 0.5).max(40.0);
                         let copy_x = bx + box_w - 132.0;
@@ -4159,7 +4194,7 @@ impl ApplicationHandler for PyroApp {
                             self.request_redraw();
                         } else if lx >= bx + 10.0 && lx <= bx + box_w - 10.0 && ly >= by + 36.0 && ly <= by + box_h - 44.0 {
                             if let Some(m) = &mut self.modal {
-                                let b = hit_test_modal_body(&gpu.dropdown_buffers[1], &m.body, bx + 14.0, by + 46.0, lx, ly);
+                                let b = hit_test_modal_body(&gpu.dropdown_buffers[1], &m.body, bx + 14.0, by + 46.0 - m.scroll_y, lx, ly);
                                 m.sel_anchor = Some(b);
                                 m.sel_cursor = Some(b);
                                 m.copied_feedback = false;
