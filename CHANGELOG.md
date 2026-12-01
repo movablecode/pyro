@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date in this file.
 
-## [2026-12-01] — v0.3.31 ~ v0.4.0
+## [2026-12-01] — v0.3.31 ~ v0.4.1
 
 ### Added
+- **Unsaved Changes Confirmation Modal (`v0.4.1`):**
+  - Closing a modified (`dirty`) tab (`Ctrl+W`, middle-click, Tab Floating Menu `Close`, `Close Other Tabs`) or quitting the application (`Quit` / window close button) with unsaved buffers now prompts with a dark-themed 3-button modal (`Save` / `Don't Save` / `Cancel`, shortcuts `Y/S/Enter`, `N/D`, `Esc/C`).
 - **On-Demand Lazy PNT (Pyro Network Thread) & In-Process Pub/Sub (`v0.4.0`):**
   - Lazily spawns a dedicated OS thread running `tokio` (`current_thread` + `LocalSet`) and an independent PNT `LuaJIT` VM (with MoonScript + `__FFI`) **only** when a plugin first invokes `pyro.net.*` or `pyro.bus.*` (zero overhead during normal text editing).
   - Added `pyro.net.connect` (`raw`, `line`, `length_u16`, `length_u32` framing), `pyro.net.send`, `pyro.net.close`, and `pyro.net.is_active`.

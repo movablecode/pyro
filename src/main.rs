@@ -1548,38 +1548,48 @@ impl GpuState {
             let bx = ((logical_w - box_w) * 0.5).max(16.0);
             let by = ((logical_h - box_h) * 0.5).max(40.0);
 
-            let orects = vec![
+            let mut orects = vec![
                 Rect { x: 0.0, y: 0.0, w: logical_w, h: logical_h, color: [0.0, 0.0, 0.0, 0.55] },
                 Rect { x: bx - 1.0, y: by - 1.0, w: box_w + 2.0, h: box_h + 2.0, color: [0.20, 0.55, 0.85, 0.9] },
                 Rect { x: bx, y: by, w: box_w, h: box_h, color: [0.014, 0.016, 0.022, 0.98] },
                 Rect { x: bx, y: by, w: box_w, h: 34.0, color: [0.022, 0.028, 0.038, 1.0] },
-                // Copy-to-clipboard icon button
-                Rect { x: bx + box_w - 132.0, y: by + box_h - 40.0, w: 32.0, h: 28.0, color: if m_dlg.copied_feedback { [0.08, 0.34, 0.20, 1.0] } else { [0.06, 0.14, 0.24, 1.0] } },
-                // OK button
-                Rect { x: bx + box_w - 92.0, y: by + box_h - 40.0, w: 76.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] },
             ];
+            let is_close_confirm = m_dlg.close_action.is_some();
+            if is_close_confirm {
+                let btn_y = by + box_h - 40.0;
+                orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
+                orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
+                orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
+            } else {
+                // Copy-to-clipboard icon button
+                orects.push(Rect { x: bx + box_w - 132.0, y: by + box_h - 40.0, w: 32.0, h: 28.0, color: if m_dlg.copied_feedback { [0.08, 0.34, 0.20, 1.0] } else { [0.06, 0.14, 0.24, 1.0] } });
+                // OK button
+                orects.push(Rect { x: bx + box_w - 92.0, y: by + box_h - 40.0, w: 76.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
+            }
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            // Crisp pixel-art clipboard icon inside Copy button
-            let cbx = bx + box_w - 132.0;
-            let cby = by + box_h - 40.0;
-            let icon_col = if m_dlg.copied_feedback { [0.45, 0.95, 0.62, 1.0] } else { [0.78, 0.88, 0.98, 1.0] };
-            let icon_rects = [
-                // Back sheet
-                Rect { x: cbx + 9.0, y: cby + 6.0, w: 10.0, h: 1.0, color: icon_col },
-                Rect { x: cbx + 9.0, y: cby + 6.0, w: 1.0, h: 12.0, color: icon_col },
-                // Front sheet
-                Rect { x: cbx + 12.0, y: cby + 9.0, w: 11.0, h: 1.0, color: icon_col },
-                Rect { x: cbx + 12.0, y: cby + 21.0, w: 11.0, h: 1.0, color: icon_col },
-                Rect { x: cbx + 12.0, y: cby + 9.0, w: 1.0, h: 13.0, color: icon_col },
-                Rect { x: cbx + 22.0, y: cby + 9.0, w: 1.0, h: 13.0, color: icon_col },
-            ];
-            for r in icon_rects {
-                overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
+            if !is_close_confirm {
+                // Crisp pixel-art clipboard icon inside Copy button
+                let cbx = bx + box_w - 132.0;
+                let cby = by + box_h - 40.0;
+                let icon_col = if m_dlg.copied_feedback { [0.45, 0.95, 0.62, 1.0] } else { [0.78, 0.88, 0.98, 1.0] };
+                let icon_rects = [
+                    // Back sheet
+                    Rect { x: cbx + 9.0, y: cby + 6.0, w: 10.0, h: 1.0, color: icon_col },
+                    Rect { x: cbx + 9.0, y: cby + 6.0, w: 1.0, h: 12.0, color: icon_col },
+                    // Front sheet
+                    Rect { x: cbx + 12.0, y: cby + 9.0, w: 11.0, h: 1.0, color: icon_col },
+                    Rect { x: cbx + 12.0, y: cby + 21.0, w: 11.0, h: 1.0, color: icon_col },
+                    Rect { x: cbx + 12.0, y: cby + 9.0, w: 1.0, h: 13.0, color: icon_col },
+                    Rect { x: cbx + 22.0, y: cby + 9.0, w: 1.0, h: 13.0, color: icon_col },
+                ];
+                for r in icon_rects {
+                    overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
+                }
             }
 
-            while self.dropdown_buffers.len() < 3 {
+            while self.dropdown_buffers.len() < 5 {
                 let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
                 buf.set_size(&mut self.font_system, Some(box_w - 32.0), Some(box_h));
                 self.dropdown_buffers.push(buf);
@@ -1653,13 +1663,29 @@ impl GpuState {
                 }
             }
 
-            self.dropdown_buffers[2].set_size(&mut self.font_system, Some(76.0), Some(28.0));
-            self.dropdown_buffers[2].set_text(&mut self.font_system, "OK", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
-            self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
-
             overlay_draws.push((0, (bx + 14.0) * s, (by + 7.0) * s, TextColor::rgb(235, 242, 250), ClipBounds { left: (bx * s) as i32, top: (by * s) as i32, right: ((bx + box_w) * s) as i32, bottom: ((by + 34.0) * s) as i32 }));
             overlay_draws.push((1, (bx + 14.0) * s, (by + 46.0 - m_scroll) * s, TextColor::rgb(205, 214, 224), ClipBounds { left: (bx * s) as i32, top: ((by + 34.0) * s) as i32, right: ((bx + box_w - 14.0) * s) as i32, bottom: ((by + box_h - 44.0) * s) as i32 }));
-            overlay_draws.push((2, (bx + box_w - 64.0) * s, (by + box_h - 36.0) * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 92.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+            if is_close_confirm {
+                self.dropdown_buffers[2].set_size(&mut self.font_system, Some(72.0), Some(28.0));
+                self.dropdown_buffers[2].set_text(&mut self.font_system, "Save", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
+                self.dropdown_buffers[3].set_size(&mut self.font_system, Some(96.0), Some(28.0));
+                self.dropdown_buffers[3].set_text(&mut self.font_system, "Don't Save", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[3].shape_until_scroll(&mut self.font_system, false);
+                self.dropdown_buffers[4].set_size(&mut self.font_system, Some(70.0), Some(28.0));
+                self.dropdown_buffers[4].set_text(&mut self.font_system, "Cancel", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[4].shape_until_scroll(&mut self.font_system, false);
+
+                let btn_y = by + box_h - 36.0;
+                overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+                overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+                overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+            } else {
+                self.dropdown_buffers[2].set_size(&mut self.font_system, Some(76.0), Some(28.0));
+                self.dropdown_buffers[2].set_text(&mut self.font_system, "OK", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
+                overlay_draws.push((2, (bx + box_w - 64.0) * s, (by + box_h - 36.0) * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 92.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+            }
         } else if let Some(cm) = context_menu {
             let cw = 156.0_f32;
             let ch = DROPDOWN_ITEM_HEIGHT;
@@ -2150,6 +2176,20 @@ impl TuiWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingCloseAction {
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    QuitApp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseChoice {
+    Save,
+    DontSave,
+    Cancel,
+}
+
 struct ModalDialog {
     title: String,
     body: String,
@@ -2157,6 +2197,7 @@ struct ModalDialog {
     sel_cursor: Option<usize>,
     scroll_y: f32,
     copied_feedback: bool,
+    close_action: Option<PendingCloseAction>,
 }
 
 impl ModalDialog {
@@ -2168,6 +2209,23 @@ impl ModalDialog {
             sel_cursor: None,
             scroll_y: 0.0,
             copied_feedback: false,
+            close_action: None,
+        }
+    }
+
+    fn confirm_close(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        action: PendingCloseAction,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: Some(action),
         }
     }
 
@@ -2611,6 +2669,206 @@ impl PyroApp {
         }
     }
 
+    fn save_active_buffer_interactive(&mut self) -> bool {
+        let existing_path = self
+            .workspace
+            .borrow()
+            .active_buffer()
+            .and_then(|b| b.path.clone());
+        if let Some(path) = existing_path {
+            self.workspace.borrow_mut().promote_active_preview();
+            let res = self
+                .workspace
+                .borrow_mut()
+                .active_buffer_mut()
+                .map(|b| b.save());
+            if let Some(Err(e)) = res {
+                self.modal = Some(ModalDialog::new("Save Failed", e.to_string()));
+                return false;
+            }
+            self.reload_settings_if_matching(Some(&path));
+            let path_str = path.to_string_lossy().into_owned();
+            self.lua_vm.emit_event("on_save", Some(&path_str));
+            self.flush_lua_effects();
+            self.save_session();
+            true
+        } else {
+            let start_dir = self.last_dir.clone();
+            if let Some(path) = rfd::FileDialog::new().set_directory(start_dir).save_file() {
+                if let Some(parent) = path.parent() {
+                    self.last_dir = parent.to_path_buf();
+                }
+                self.workspace.borrow_mut().promote_active_preview();
+                let res = self
+                    .workspace
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.save_as(path.clone()));
+                if let Some(Err(e)) = res {
+                    self.modal = Some(ModalDialog::new("Save As Failed", e.to_string()));
+                    return false;
+                }
+                self.reload_settings_if_matching(Some(&path));
+                let path_str = path.to_string_lossy().into_owned();
+                self.lua_vm.emit_event("on_save", Some(&path_str));
+                self.flush_lua_effects();
+                self.save_session();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        let dirty_title = {
+            let ws = self.workspace.borrow();
+            ws.tabs.get(idx).and_then(|t| {
+                ws.buffers
+                    .iter()
+                    .find(|b| b.id == t.buffer_id && b.dirty)
+                    .map(|b| b.title())
+            })
+        };
+        if let Some(title) = dirty_title {
+            self.workspace.borrow_mut().switch_tab(idx);
+            self.preferred_visual_x = None;
+            self.modal = Some(ModalDialog::confirm_close(
+                "Unsaved Changes",
+                format!(
+                    "Save changes to '{title}' before closing?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
+                ),
+                PendingCloseAction::CloseTab(idx),
+            ));
+        } else {
+            self.workspace.borrow_mut().close_tab_at(idx);
+            self.preferred_visual_x = None;
+            self.save_session();
+        }
+        self.request_redraw();
+    }
+
+    fn request_close_other_tabs(&mut self) {
+        let (keep_id, dirty_other) = {
+            let ws = self.workspace.borrow();
+            let Some(cur) = ws.tabs.get(ws.active_tab) else {
+                return;
+            };
+            let keep_id = cur.buffer_id;
+            let dirty = ws
+                .tabs
+                .iter()
+                .enumerate()
+                .find_map(|(i, t)| {
+                    if t.buffer_id == keep_id {
+                        return None;
+                    }
+                    ws.buffers
+                        .iter()
+                        .find(|b| b.id == t.buffer_id && b.dirty)
+                        .map(|b| (i, b.title()))
+                });
+            (keep_id, dirty)
+        };
+        if let Some((idx, title)) = dirty_other {
+            self.workspace.borrow_mut().switch_tab(idx);
+            self.preferred_visual_x = None;
+            self.modal = Some(ModalDialog::confirm_close(
+                "Unsaved Changes",
+                format!(
+                    "Save changes to '{title}' before closing?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
+                ),
+                PendingCloseAction::CloseOtherTabs(keep_id),
+            ));
+        } else {
+            self.workspace.borrow_mut().close_other_tabs();
+            self.preferred_visual_x = None;
+            self.save_session();
+        }
+        self.request_redraw();
+    }
+
+    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+        let dirty_first = {
+            let ws = self.workspace.borrow();
+            ws.tabs.iter().enumerate().find_map(|(i, t)| {
+                ws.buffers
+                    .iter()
+                    .find(|b| b.id == t.buffer_id && b.dirty)
+                    .map(|b| (i, b.title()))
+            })
+        };
+        if let Some((idx, title)) = dirty_first {
+            self.workspace.borrow_mut().switch_tab(idx);
+            self.preferred_visual_x = None;
+            self.modal = Some(ModalDialog::confirm_close(
+                "Unsaved Changes",
+                format!(
+                    "Save changes to '{title}' before quitting?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
+                ),
+                PendingCloseAction::QuitApp,
+            ));
+            self.request_redraw();
+        } else {
+            self.save_session();
+            event_loop.exit();
+        }
+    }
+
+    fn resolve_close_modal(&mut self, choice: CloseChoice, event_loop: &ActiveEventLoop) {
+        let Some(action) = self.modal.as_ref().and_then(|m| m.close_action) else {
+            return;
+        };
+        if choice == CloseChoice::Cancel {
+            self.modal = None;
+            self.modal_dragging = false;
+            self.request_redraw();
+            return;
+        }
+        if choice == CloseChoice::Save {
+            if !self.save_active_buffer_interactive() {
+                self.request_redraw();
+                return;
+            }
+        }
+        self.modal = None;
+        self.modal_dragging = false;
+        match action {
+            PendingCloseAction::CloseTab(idx) => {
+                self.workspace.borrow_mut().close_tab_at(idx);
+                self.preferred_visual_x = None;
+                self.save_session();
+            }
+            PendingCloseAction::CloseOtherTabs(keep_id) => {
+                {
+                    let mut ws = self.workspace.borrow_mut();
+                    let cur_idx = ws.active_tab;
+                    if ws.tabs.get(cur_idx).is_some_and(|t| t.buffer_id != keep_id) {
+                        ws.close_tab_at(cur_idx);
+                    }
+                    if let Some(k_idx) = ws.tabs.iter().position(|t| t.buffer_id == keep_id) {
+                        ws.switch_tab(k_idx);
+                    }
+                }
+                self.request_close_other_tabs();
+                return;
+            }
+            PendingCloseAction::QuitApp => {
+                {
+                    let mut ws = self.workspace.borrow_mut();
+                    if ws.tabs.len() > 1 {
+                        ws.close_active_tab();
+                    } else if let Some(b) = ws.active_buffer_mut() {
+                        b.dirty = false;
+                    }
+                }
+                self.request_quit(event_loop);
+                return;
+            }
+        }
+        self.request_redraw();
+    }
+
     fn reload_settings_if_matching(&mut self, saved_path: Option<&PathBuf>) {
         if let Some(p) = saved_path {
             let is_moon = p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("moon")).unwrap_or(false);
@@ -2987,10 +3245,7 @@ impl PyroApp {
                 self.request_redraw();
             }
             "close_other_tabs" => {
-                self.workspace.borrow_mut().close_other_tabs();
-                self.preferred_visual_x = None;
-                self.save_session();
-                self.request_redraw();
+                self.request_close_other_tabs();
             }
             "save_all" => self.execute_action(MenuAction::SaveAll, event_loop),
             "toggle_bookmark" => {
@@ -3490,8 +3745,9 @@ impl PyroApp {
                 self.save_session();
             }
             MenuAction::CloseTab => {
-                self.workspace.borrow_mut().close_active_tab();
-                self.save_session();
+                let idx = self.workspace.borrow().active_tab;
+                self.request_close_tab(idx);
+                return;
             }
             MenuAction::Open => {
                 let start_dir = self
@@ -3597,8 +3853,8 @@ impl PyroApp {
                 }
             }
             MenuAction::Quit => {
-                self.save_session();
-                event_loop.exit();
+                self.request_quit(event_loop);
+                return;
             }
             MenuAction::SelectAll => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
@@ -3828,8 +4084,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.save_session();
-                event_loop.exit();
+                self.request_quit(event_loop);
             }
             WindowEvent::Focused(false) => {
                 self.save_session();
@@ -4112,10 +4367,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let tab_count = self.workspace.borrow().tabs.len();
                     for idx in 0..tab_count {
                         if lx >= tx && lx <= tx + tab_w {
-                            self.workspace.borrow_mut().close_tab_at(idx);
-                            self.preferred_visual_x = None;
-                            self.save_session();
-                            self.request_redraw();
+                            self.request_close_tab(idx);
                             return;
                         }
                         tx += tab_w + 4.0;
@@ -4140,8 +4392,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .unwrap_or((1200.0, 800.0));
                     match hit_tab_fm_item(&tfm, lw, lh, lx, ly) {
                         Some(0) => {
-                            self.workspace.borrow_mut().close_tab_at(tfm.tab_idx);
-                            self.save_session();
+                            self.request_close_tab(tfm.tab_idx);
+                            return;
                         }
                         Some(1) => {
                             {
@@ -4184,9 +4436,26 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let (box_w, box_h) = modal_box_dims(logical_w, logical_h);
                         let bx = ((logical_w - box_w) * 0.5).max(16.0);
                         let by = ((logical_h - box_h) * 0.5).max(40.0);
+                        let is_close_confirm = self
+                            .modal
+                            .as_ref()
+                            .is_some_and(|m| m.close_action.is_some());
+                        let btn_y = by + box_h - 40.0;
+                        if is_close_confirm {
+                            let save_x = bx + box_w - 270.0;
+                            let dont_x = bx + box_w - 190.0;
+                            let cancel_x = bx + box_w - 86.0;
+                            if lx >= save_x && lx <= save_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_close_modal(CloseChoice::Save, event_loop);
+                            } else if lx >= dont_x && lx <= dont_x + 96.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_close_modal(CloseChoice::DontSave, event_loop);
+                            } else if lx >= cancel_x && lx <= cancel_x + 70.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_close_modal(CloseChoice::Cancel, event_loop);
+                            }
+                            return;
+                        }
                         let copy_x = bx + box_w - 132.0;
                         let ok_x = bx + box_w - 92.0;
-                        let btn_y = by + box_h - 40.0;
                         if lx >= ok_x && lx <= ok_x + 76.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                             self.modal = None;
                             self.modal_dragging = false;
@@ -4772,6 +5041,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 }
                                 _ => {}
                             }
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.close_action.is_some()) {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_close_modal(CloseChoice::Save, event_loop),
+                            Key::Named(NamedKey::Escape) => self.resolve_close_modal(CloseChoice::Cancel, event_loop),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" | "s" => self.resolve_close_modal(CloseChoice::Save, event_loop),
+                                "n" | "d" => self.resolve_close_modal(CloseChoice::DontSave, event_loop),
+                                "c" => self.resolve_close_modal(CloseChoice::Cancel, event_loop),
+                                _ => {}
+                            },
+                            _ => {}
                         }
                         return;
                     }
