@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.9
+## [2026-12-02] — v0.5.6 ~ v0.5.10
 
-### Fixed
+### Added & Fixed
+- **Mouse Wheel `RefCell` Crash Fix, `Tools` Pulldown Menu & Tab Rename (`v0.5.10`, `src/main.rs`, `src/menu.rs`):**
+  - Fixed `RefCell already borrowed` panic in `WindowEvent::MouseWheel` caused by Rust 2021 `else if let` temporary `RefMut<Workspace>` lifetime across branches.
+  - Added top `Tools` pulldown menu exposing 1st-party plugins (`Open File TUI`, `SSH Terminals`, `SSH Quick Conn...`, `FTP / SFTP...`).
+  - Added Windows Terminal-style tab title editing via double-clicking terminal tabs or Tab FTM `Rename Tab...` (`PaletteMode::RenameTab`).
 - **Windows ConPTY `ssh.exe` Attachment & Crash Dialog (`v0.5.9`, `src/ssh.rs`, `src/main.rs`):**
   - Removed `CREATE_NO_WINDOW` from ConPTY `CreateProcessW` (`EXTENDED_STARTUPINFO_PRESENT` only) so `ssh.exe` attaches cleanly to the pseudo-console and streams prompts/output, with automatic fallback to `C:\Windows\System32\OpenSSH\ssh.exe`.
   - Added a Windows `rfd::MessageDialog` crash report popup alongside `pyro_crash.log` in `std::panic::set_hook`.

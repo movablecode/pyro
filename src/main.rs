@@ -1460,6 +1460,7 @@ impl GpuState {
                 PaletteMode::Commands => format!("> {}|", pal.query),
                 PaletteMode::ColorSchemes => format!("Color Scheme: {}|", pal.query),
                 PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
+                PaletteMode::RenameTab(_) => format!("Rename Tab: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -2784,6 +2785,8 @@ const TAB_FM_ENTRIES: &[FloatingMenuEntry] = &[
     FloatingMenuEntry::Item("Save"),
     FloatingMenuEntry::Item("Save As ..."),
     FloatingMenuEntry::Item("Copy File Path"),
+    FloatingMenuEntry::Separator,
+    FloatingMenuEntry::Item("Rename Tab..."),
 ];
 
 const EDITOR_FM_ENTRIES: &[FloatingMenuEntry] = &[
@@ -2903,6 +2906,7 @@ enum PaletteMode {
     Symbols,
     ColorSchemes,
     UiThemes,
+    RenameTab(usize),
 }
 
 struct CommandPalette {
@@ -3010,6 +3014,7 @@ struct PyroApp {
     sidebar_scroll_y: f32,
     selected_sidebar_idx: Option<usize>,
     last_sidebar_click: Option<(usize, std::time::Instant)>,
+    last_tab_click: Option<(usize, std::time::Instant)>,
     last_editor_click: Option<(std::time::Instant, usize, usize, u8)>,
     ensure_cursor_visible: bool,
     last_dir: PathBuf,
@@ -3155,6 +3160,7 @@ impl PyroApp {
             sidebar_scroll_y: 0.0,
             selected_sidebar_idx: None,
             last_sidebar_click: None,
+            last_tab_click: None,
             last_editor_click: None,
             ensure_cursor_visible: true,
             last_dir,
@@ -3973,6 +3979,18 @@ impl PyroApp {
             .collect();
         let mut pal = CommandPalette::new(items, PaletteMode::UiThemes);
         pal.selected = selected;
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    fn open_rename_tab_palette(&mut self, tab_idx: usize) {
+        let cur_title = {
+            let ws = self.workspace.borrow();
+            let titles = ws.tab_titles();
+            titles.get(tab_idx).map(|(t, _, _)| t.clone()).unwrap_or_default()
+        };
+        let mut pal = CommandPalette::new(Vec::new(), PaletteMode::RenameTab(tab_idx));
+        pal.query = cur_title;
         self.palette = Some(pal);
         self.request_redraw();
     }
@@ -5066,6 +5084,23 @@ impl PyroApp {
             MenuAction::ToggleMenuBar => {
                 self.execute_command("toggle_menu_bar", event_loop);
             }
+            MenuAction::OpenFileTui => {
+                self.execute_command("term_file_selector:open", event_loop);
+            }
+            MenuAction::SshTerminals => {
+                self.execute_command("ssh_terminal:open", event_loop);
+            }
+            MenuAction::SshQuickConnect => {
+                self.execute_command("ssh_terminal:quick", event_loop);
+            }
+            MenuAction::FtpSftp => {
+                if !self.execute_command("ftp_sftp:open", event_loop) {
+                    self.modal = Some(ModalDialog::new(
+                        "FTP / SFTP Client",
+                        "FTP/SFTP 1st-party plugin is being prepared in the next dev-iteration.\n\n[Enter / Esc / OK to close]",
+                    ));
+                }
+            }
             MenuAction::CheckUpdates => {
                 self.spawn_update_check(true);
             }
@@ -5306,21 +5341,25 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if show_sb && lx < SIDEBAR_WIDTH {
                     let max_sb = (self.workspace.borrow().sidebar_items.len() as f32 * SIDEBAR_ROW_H - vp_h).max(0.0);
                     self.sidebar_scroll_y = (self.sidebar_scroll_y + vert_dy).clamp(0.0, max_sb);
-                } else if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
-                    let lines = (vert_dy.abs() / line_h.max(1.0)).round().max(1.0) as usize;
-                    if vert_dy < 0.0 {
-                        term.scroll_offset = (term.scroll_offset + lines).min(term.scrollback.len());
-                    } else if vert_dy > 0.0 {
-                        term.scroll_offset = term.scroll_offset.saturating_sub(lines);
+                } else {
+                    let mut ws = self.workspace.borrow_mut();
+                    if let Some(term) = ws.active_terminal_mut() {
+                        let lines = (vert_dy.abs() / line_h.max(1.0)).round().max(1.0) as usize;
+                        if vert_dy < 0.0 {
+                            term.scroll_offset = (term.scroll_offset + lines).min(term.scrollback.len());
+                        } else if vert_dy > 0.0 {
+                            term.scroll_offset = term.scroll_offset.saturating_sub(lines);
+                        }
+                        drop(ws);
+                        self.request_redraw();
+                        return;
+                    } else if let Some(buf) = ws.active_buffer_mut() {
+                        buf.scroll_y = (buf.scroll_y + vert_dy).max(0.0);
+                        if !word_wrap && dx != 0.0 {
+                            buf.scroll_x = (buf.scroll_x + dx).max(0.0);
+                        }
+                        self.ensure_cursor_visible = false;
                     }
-                    self.request_redraw();
-                    return;
-                } else if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.scroll_y = (buf.scroll_y + vert_dy).max(0.0);
-                    if !word_wrap && dx != 0.0 {
-                        buf.scroll_x = (buf.scroll_x + dx).max(0.0);
-                    }
-                    self.ensure_cursor_visible = false;
                 }
                 self.request_redraw();
             }
@@ -5722,6 +5761,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 }
                             }
                         }
+                        Some(8) => {
+                            self.open_rename_tab_palette(tfm.tab_idx);
+                        }
                         _ => {}
                     }
                     self.request_redraw();
@@ -5908,8 +5950,26 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let tab_count = self.workspace.borrow().tabs.len();
                     for idx in 0..tab_count {
                         if lx >= tx && lx <= tx + tab_w {
+                            let now = std::time::Instant::now();
+                            let is_double = self
+                                .last_tab_click
+                                .map(|(prev_idx, prev_t)| {
+                                    prev_idx == idx && now.duration_since(prev_t).as_millis() <= 450
+                                })
+                                .unwrap_or(false);
+                            self.last_tab_click = Some((idx, now));
+                            let is_term = self
+                                .workspace
+                                .borrow()
+                                .tabs
+                                .get(idx)
+                                .is_some_and(|t| t.terminal_id().is_some());
                             self.workspace.borrow_mut().switch_tab(idx);
-                            self.request_redraw();
+                            if is_double && is_term {
+                                self.open_rename_tab_palette(idx);
+                            } else {
+                                self.request_redraw();
+                            }
                             break;
                         }
                         tx += tab_w + 4.0;
@@ -6362,6 +6422,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let raw_query = pal.query.clone();
                             let chosen = pal.filtered.get(pal.selected).map(|i| i.id.clone());
                             self.palette = None;
+                            if let PaletteMode::RenameTab(tab_idx) = mode {
+                                let new_title = raw_query.trim().to_string();
+                                if !new_title.is_empty() {
+                                    let mut ws = self.workspace.borrow_mut();
+                                    if let Some(tid) = ws.tabs.get(tab_idx).and_then(|t| t.terminal_id()) {
+                                        if let Some(term) = ws.terminal_by_id_mut(tid) {
+                                            term.title = new_title;
+                                        }
+                                    }
+                                }
+                                self.request_redraw();
+                                return;
+                            }
                             if mode == PaletteMode::Files {
                                 let (file_q, line_opt) = parse_goto_file_query(&raw_query);
                                 if file_q.is_empty() {
@@ -6404,7 +6477,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             if let Some(cmd_id) = chosen {
                                 match mode {
-                                    PaletteMode::Files => {}
+                                    PaletteMode::Files | PaletteMode::RenameTab(_) => {}
                                     PaletteMode::Symbols => {
                                         if let Ok(line_1) = cmd_id.parse::<usize>() {
                                             self.record_nav_origin();
@@ -7695,5 +7768,37 @@ mod tests {
         assert!(!bin.is_empty());
         let hdr = "HTTP/2 302\r\ncontent-length: 0\r\nHTTP/2 200\r\nContent-Length: 4194304\r\n";
         assert_eq!(extract_content_length_from_headers(hdr), Some(4_194_304));
+    }
+
+    #[test]
+    fn test_mouse_wheel_scroll_perf_and_tab_rename() {
+        let ws_rc = Rc::new(RefCell::new(Workspace::new(None)));
+        // Verify single-borrow scroll update on editor buffer does not double-borrow
+        {
+            let mut ws = ws_rc.borrow_mut();
+            if let Some(_t) = ws.active_terminal_mut() {
+                panic!("initial tab should be editor");
+            } else if let Some(b) = ws.active_buffer_mut() {
+                b.scroll_y = (b.scroll_y + 180.0).max(0.0);
+            }
+        }
+        // Verify terminal tab rename & Tools menu presence
+        let tid = ws_rc.borrow_mut().open_terminal_tab("ssh:old", 80, 24);
+        {
+            let mut ws = ws_rc.borrow_mut();
+            ws.terminal_by_id_mut(tid).unwrap().title = "ssh:prod-renamed".into();
+            let titles = ws.tab_titles();
+            assert!(titles.iter().any(|(t, _, _)| t == "ssh:prod-renamed"));
+        }
+        assert!(TOP_MENUS.iter().any(|m| m.title == "Tools"));
+
+        // Performance check: shaping CHANGELOG.md must remain fast
+        let t0 = std::time::Instant::now();
+        let mut fs = FontSystem::new();
+        let mut buf = TextBuffer::new(&mut fs, Metrics::new(16.0, 22.0));
+        buf.set_size(&mut fs, Some(900.0), None);
+        buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+        buf.shape_until_scroll(&mut fs, false);
+        assert!(t0.elapsed().as_millis() < 500, "CHANGELOG shaping took {:?}", t0.elapsed());
     }
 }
