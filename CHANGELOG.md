@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.15
+## [2026-12-01] — v0.4.0 ~ v0.4.16
 
 ### Added & Fixed
+- **`Selection` Pulldown Menu (`v0.4.16`):**
+  - Added a top-level `Selection` pulldown menu (`File | Edit | Selection | Project | Config | Help`) with `Split into Lines`, `Add Previous Line`, `Add Next Line`, `Expand to Line`, `Expand to Word`, `Expand to Bracket`, and `Single Selection`.
 - **Case Conversions & Case-Sensitive Sort (`v0.4.15`):**
   - Added `Ctrl+F9` (`sort_lines_case_sensitive`), plus multi-cursor-aware `swap_case`, `to_snake_case`, and `to_camel_case` via `transform_selections_with`.
   - Exposed Command Palette entries and `pyro.buffer.sort_lines_case_sensitive`, `swap_case`, `to_snake_case`, and `to_camel_case` APIs.

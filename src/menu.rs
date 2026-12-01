@@ -3,7 +3,7 @@ pub const TAB_BAR_HEIGHT: f32 = 36.0;
 pub const COLLAPSED_BTN_X: f32 = 6.0;
 pub const COLLAPSED_BTN_W: f32 = 32.0;
 pub const COLLAPSED_ROOT_W: f32 = 132.0;
-pub const DROPDOWN_WIDTH: f32 = 196.0;
+pub const DROPDOWN_WIDTH: f32 = 232.0;
 pub const DROPDOWN_ITEM_HEIGHT: f32 = 26.0;
 
 #[inline]
@@ -47,6 +47,13 @@ pub enum MenuAction {
     Find,
     Replace,
     GotoLine,
+    SplitIntoLines,
+    AddCursorUp,
+    AddCursorDown,
+    ExpandToLine,
+    ExpandToWord,
+    ExpandToBrackets,
+    SingleSelection,
     AddFolderToProject,
     OpenProject,
     SaveProjectAs,
@@ -104,8 +111,22 @@ pub const TOP_MENUS: &[TopMenu] = &[
         ],
     },
     TopMenu {
-        title: "Project",
+        title: "Selection",
         x: 120.0,
+        w: 84.0,
+        items: &[
+            MenuItem { label: "Split into Lines  Ctrl+Shift+L", action: MenuAction::SplitIntoLines },
+            MenuItem { label: "Add Previous Line Alt+Shift+Up", action: MenuAction::AddCursorUp },
+            MenuItem { label: "Add Next Line     Alt+Shift+Dn", action: MenuAction::AddCursorDown },
+            MenuItem { label: "Expand to Line    Ctrl+L", action: MenuAction::ExpandToLine },
+            MenuItem { label: "Expand to Word    Ctrl+D", action: MenuAction::ExpandToWord },
+            MenuItem { label: "Expand to Bracket Ctrl+Shift+M", action: MenuAction::ExpandToBrackets },
+            MenuItem { label: "Single Selection  Esc", action: MenuAction::SingleSelection },
+        ],
+    },
+    TopMenu {
+        title: "Project",
+        x: 208.0,
         w: 72.0,
         items: &[
             MenuItem { label: "Add Folder...", action: MenuAction::AddFolderToProject },
@@ -116,7 +137,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
     },
     TopMenu {
         title: "Config",
-        x: 196.0,
+        x: 284.0,
         w: 66.0,
         items: &[
             MenuItem { label: "Settings...", action: MenuAction::OpenSettings },
@@ -125,7 +146,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
     },
     TopMenu {
         title: "Help",
-        x: 266.0,
+        x: 354.0,
         w: 54.0,
         items: &[
             MenuItem { label: "Command Palette...", action: MenuAction::CommandPalette },

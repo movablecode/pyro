@@ -4245,6 +4245,29 @@ impl PyroApp {
                 cfg.show_sidebar = !cfg.show_sidebar;
                 let _ = save_settings_file(&cfg);
             }
+            MenuAction::SplitIntoLines => {
+                self.execute_command("split_selection_into_lines", event_loop);
+            }
+            MenuAction::AddCursorUp => {
+                self.execute_command("add_cursor_up", event_loop);
+            }
+            MenuAction::AddCursorDown => {
+                self.execute_command("add_cursor_down", event_loop);
+            }
+            MenuAction::ExpandToLine => {
+                self.execute_command("select_line", event_loop);
+            }
+            MenuAction::ExpandToWord => {
+                self.execute_command("select_word", event_loop);
+            }
+            MenuAction::ExpandToBrackets => {
+                self.execute_command("select_to_matching_bracket", event_loop);
+            }
+            MenuAction::SingleSelection => {
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.clear_extra_cursors();
+                }
+            }
             MenuAction::CommandPalette => {
                 self.execute_command("command_palette", event_loop);
             }
