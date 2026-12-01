@@ -109,7 +109,7 @@ render = ->
   cwd_disp = state.cwd
   if #cwd_disp > cols - 10
     cwd_disp = "..." .. cwd_disp\sub(#cwd_disp - (cols - 13) + 1)
-  pyro.tui.print 2, 1, "DIR: " .. cwd_disp, C.BLACK, C.CYAN
+  pyro.tui.print 2, 1, "DIR: " .. cwd_disp, C.WHITE, C.CYAN
 
   -- Column & footer dividers
   pyro.tui.hline 1, 2, cols - 2, C.LCYAN, false
@@ -132,7 +132,7 @@ render = ->
       is_sel = idx == state.selected
       bg = if is_sel then C.CYAN else C.BLUE
       fg = if is_sel
-        if e.is_dir then C.YELLOW else C.BLACK
+        if e.is_dir then C.YELLOW else C.WHITE
       else
         if e.is_dir then C.YELLOW else C.LGRAY
       tag = if e.is_dir then "<DIR>" else fmt_size(e.size)
@@ -173,10 +173,10 @@ render = ->
   pyro.tui.print info_x + 1, rows - 4, count_str, C.LCYAN, C.BLUE
 
   -- Footer shortcut bar
-  pyro.tui.fill 1, rows - 1, cols - 2, 1, " ", C.BLACK, C.LGRAY
+  pyro.tui.fill 1, rows - 1, cols - 2, 1, " ", C.LGRAY, C.BLACK
   help = "Enter:Open  Bksp:Up  Tab:Drive  Space:PickDir  .:Hidden  Esc:Close"
   help = help\sub(1, cols - 4) if #help > cols - 4
-  pyro.tui.print 2, rows - 1, help, C.BLACK, C.LGRAY
+  pyro.tui.print 2, rows - 1, help, C.LGRAY, C.BLACK
 
 finish_select = (item) ->
   cb = state.on_select

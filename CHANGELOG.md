@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.1
+
+### Changed
+- **Modern Dark TUI Palette (`src/tui.rs`, `plugins/term_file_selector.moon`):**
+  - Replaced the bright Turbo Pascal blue (`[0, 0, 170]`) TUI palette with a low-strain modern dark slate palette (`#0F141D` background, `#1E3A5F` selection/header highlight, `#C9D1D9` text, `#E5C07B` directory gold, `#7DD3FC` borders) for `Ctrl+Shift+O` (`Open File TUI`).
+
+---
+
 ## [2026-12-01] — v0.5.0 (Milestone 5: Extensible Themes, ST Editing & FTM)
 
 ### Added

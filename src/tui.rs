@@ -1,24 +1,24 @@
 use mlua::RegistryKey;
 
-/// Classic 16-color DOS / Turbo Pascal palette (RGB).
+/// Modern dark-themed 16-color TUI palette (RGB).
 pub fn dos_color(idx: u8) -> [u8; 3] {
     match idx & 0x0F {
-        0 => [0, 0, 0],         // Black
-        1 => [0, 0, 170],       // Blue (Turbo Pascal / MDIR)
-        2 => [0, 170, 0],       // Green
-        3 => [0, 170, 170],     // Cyan
-        4 => [170, 0, 0],       // Red
-        5 => [170, 0, 170],     // Magenta
-        6 => [170, 85, 0],      // Brown
-        7 => [170, 170, 170],   // LightGray
-        8 => [85, 85, 85],      // DarkGray
-        9 => [85, 85, 255],     // LightBlue
-        10 => [85, 255, 85],    // LightGreen
-        11 => [85, 255, 255],   // LightCyan
-        12 => [255, 85, 85],    // LightRed
-        13 => [255, 85, 255],   // LightMagenta
-        14 => [255, 255, 85],   // Yellow
-        _ => [255, 255, 255],   // White
+        0 => [11, 15, 22],      // Deep Dark (surface/text)
+        1 => [15, 20, 29],      // Slate Dark (main TUI background)
+        2 => [63, 185, 80],     // Green
+        3 => [30, 58, 95],      // Muted Navy (selection / header bar)
+        4 => [218, 54, 51],     // Red
+        5 => [188, 140, 255],   // Magenta
+        6 => [210, 153, 34],    // Amber
+        7 => [201, 209, 217],   // Soft LightGray (primary text)
+        8 => [110, 118, 129],   // Muted Gray
+        9 => [56, 139, 253],    // Accent Blue (dividers)
+        10 => [86, 211, 100],   // LightGreen
+        11 => [125, 211, 252],  // Soft Cyan (borders / labels)
+        12 => [248, 81, 73],    // LightRed
+        13 => [210, 168, 255],  // LightMagenta
+        14 => [229, 192, 123],  // Soft Gold (dirs / headings)
+        _ => [240, 246, 252],   // Crisp White
     }
 }
 
