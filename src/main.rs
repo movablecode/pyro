@@ -5736,6 +5736,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     self.mouse_dragging = click_count == 1 && !add_cursor && !col_box;
                     self.ensure_cursor_visible = true;
                     self.request_redraw();
+                } else if let Some(tag) = self.available_update.clone() {
+                    let lh = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| g.height as f32 / s)
+                        .unwrap_or(800.0);
+                    if ly >= lh - STATUS_BAR_HEIGHT {
+                        self.modal = Some(ModalDialog::update_prompt(&tag, env!("CARGO_PKG_VERSION")));
+                        self.request_redraw();
+                    }
                 }
             }
             WindowEvent::Ime(ime) => match ime {

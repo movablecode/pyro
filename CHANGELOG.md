@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.3
+
+### Added
+- **Clickable Status Bar Update Indicator (`src/main.rs`):**
+  - Clicking the bottom status bar when `Update: vX.Y.Z` is shown now directly opens the `[Update Now]` / `[Later]` self-update modal.
+
+---
+
 ## [2026-12-01] — v0.5.2
 
 ### Added
