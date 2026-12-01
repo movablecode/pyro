@@ -703,6 +703,87 @@ impl Buffer {
             '`' => Some(('`', '`')),
             _ => None,
         };
+        if !self.extra_cursors.is_empty() {
+            if let Some((open_c, close_c)) = pair {
+                let mut list = self.all_cursors_sorted();
+                let any_sel = list.iter().any(|&(c, a, _)| a.is_some_and(|anc| anc != c));
+                if any_sel {
+                    let gid = self.alloc_group_id(LastEditKind::None);
+                    let before_cursor = (self.cursor_line, self.cursor_col);
+                    let before_anchor = self.selection_anchor;
+                    let open_s = open_c.to_string();
+                    let close_s = close_c.to_string();
+                    for i in (0..list.len()).rev() {
+                        let (c, a, _) = list[i];
+                        let Some(anc) = a.filter(|&anc| anc != c) else {
+                            continue;
+                        };
+                        let (start, end) = (anc.min(c), anc.max(c));
+                        self.rope.insert(end, &close_s);
+                        self.rope.insert(start, &open_s);
+                        self.push_undo_entry(end, String::new(), close_s.clone(), before_cursor, before_anchor, gid);
+                        self.push_undo_entry(start, String::new(), open_s.clone(), before_cursor, before_anchor, gid);
+                        if anc <= c {
+                            list[i].1 = Some(start + 1);
+                            list[i].0 = end + 1;
+                        } else {
+                            list[i].1 = Some(end + 1);
+                            list[i].0 = start + 1;
+                        }
+                        for item in list.iter_mut().skip(i + 1) {
+                            item.0 += 2;
+                            if let Some(ap) = item.1 {
+                                item.1 = Some(ap + 2);
+                            }
+                        }
+                    }
+                    self.apply_cursors_list(list);
+                    if let Some(last) = self.undo_stack.last_mut() {
+                        last.after_cursor = (self.cursor_line, self.cursor_col);
+                        last.after_anchor = self.selection_anchor;
+                    }
+                    return;
+                }
+                let idx = self.cursor_char_idx();
+                let len = self.rope.len_chars();
+                let prev_ok = if open_c == '\'' || open_c == '"' || open_c == '`' {
+                    idx == 0 || {
+                        let p = self.rope.char(idx - 1);
+                        !p.is_alphanumeric() && p != '_' && p != open_c
+                    }
+                } else {
+                    true
+                };
+                let next_ok = idx == len || {
+                    let n = self.rope.char(idx);
+                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+                };
+                if prev_ok && next_ok {
+                    let gid = self.alloc_group_id(LastEditKind::None);
+                    let before_cursor = (self.cursor_line, self.cursor_col);
+                    let before_anchor = self.selection_anchor;
+                    let inserted = format!("{open_c}{close_c}");
+                    for i in (0..list.len()).rev() {
+                        let pos = list[i].0;
+                        self.rope.insert(pos, &inserted);
+                        self.push_undo_entry(pos, String::new(), inserted.clone(), before_cursor, before_anchor, gid);
+                        list[i].0 = pos + 1;
+                        list[i].1 = None;
+                        for item in list.iter_mut().skip(i + 1) {
+                            item.0 += 2;
+                        }
+                    }
+                    self.apply_cursors_list(list);
+                    if let Some(last) = self.undo_stack.last_mut() {
+                        last.after_cursor = (self.cursor_line, self.cursor_col);
+                        last.after_anchor = self.selection_anchor;
+                    }
+                    return;
+                }
+            }
+            self.insert_str(s);
+            return;
+        }
         // 1. Surround selection with pair
         if let (Some((open_c, close_c)), Some((start, end))) = (pair, self.selected_range()) {
             let gid = self.alloc_group_id(LastEditKind::None);
@@ -3911,5 +3992,25 @@ mod tests {
         assert_eq!(buf.selected_text().as_deref(), Some("bc\nfg\njk"));
         buf.insert_str("X");
         assert_eq!(buf.rope.to_string(), "aXd\neXh\niXl");
+    }
+
+    #[test]
+    fn test_multi_cursor_auto_pair_and_surround() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo bar foo");
+        buf.move_to_line_byte(0, 0, false);
+        buf.select_word_at_cursor();
+        assert!(buf.select_next_occurrence());
+        buf.insert_typing_str("\"");
+        assert_eq!(buf.rope.to_string(), "\"foo\" bar \"foo\"");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "foo bar foo");
+
+        buf.set_text("a\nb");
+        buf.move_to_line_byte(0, 1, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.insert_typing_str("(");
+        buf.insert_typing_str("1");
+        assert_eq!(buf.rope.to_string(), "a(1)\nb(1)");
     }
 }

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.13
+## [2026-12-01] — v0.4.0 ~ v0.4.14
 
 ### Added & Fixed
+- **Multi-Cursor Auto-Pair & Surround (`v0.4.14`):**
+  - Added multi-cursor/multi-selection support to `Buffer::insert_typing_str` so typing `(`, `[`, `{`, `"`, `'`, or `` ` `` surrounds every active selection or auto-pairs at every cursor atomically in one undo group.
 - **Column / Box Selection & Copy File Path (`v0.4.13`):**
   - Added Sublime Text-style rectangular column/box selection (`Buffer::select_column_box`) via `MiddleMouse` drag or `Shift+Alt+LeftMouse` drag in the editor.
   - Added Command Palette `File: Copy File Path` (`copy_file_path`).
