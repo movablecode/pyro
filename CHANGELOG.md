@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date in this file.
 
-## [2026-12-01] — v0.3.31 ~ v0.3.58
+## [2026-12-01] — v0.3.31 ~ v0.4.0
 
 ### Added
+- **On-Demand Lazy PNT (Pyro Network Thread) & In-Process Pub/Sub (`v0.4.0`):**
+  - Lazily spawns a dedicated OS thread running `tokio` (`current_thread` + `LocalSet`) and an independent PNT `LuaJIT` VM (with MoonScript + `__FFI`) **only** when a plugin first invokes `pyro.net.*` or `pyro.bus.*` (zero overhead during normal text editing).
+  - Added `pyro.net.connect` (`raw`, `line`, `length_u16`, `length_u32` framing), `pyro.net.send`, `pyro.net.close`, and `pyro.net.is_active`.
+  - Added `pyro.bus.publish`, `pyro.bus.subscribe` (with `*` and `prefix.*` wildcard matching), `pyro.bus.unsubscribe`, `NetValue` recursive Lua/Rust value bridge, and `AtomicBool` wake coalescing via `winit::EventLoopProxy`.
 - **Multi-Cursor & Multi-Selection:**
   - `Ctrl+D` (add next occurrence), `Ctrl+K, Ctrl+D` (skip & select next), `Alt+F3` (select all occurrences), `Ctrl+Shift+L` (split selection into lines), `Alt+Shift+Up/Down` / `Ctrl+Alt+Up/Down` (column cursors), `Ctrl+Click` (add cursor), `Esc` (collapse to primary cursor).
   - Simultaneous typing, `Backspace`, `Delete`, `Enter` (with per-line auto-indent), `Tab`, `←`/`→`, `Home`/`End`, `Ctrl+←`/`Ctrl+→`, multi-selection copy, and atomic Undo.

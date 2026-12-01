@@ -1,11 +1,15 @@
 use crate::config::{save_settings_file, ProjectConfig, PyroConfig, SessionState};
 use crate::editor::workspace::Workspace;
+use crate::pnt::{
+    bus::topic_matches, value::NetValue, FramingMode, PntCommand, PntManager, WakeCallback,
+};
 use crate::tui::TuiState;
-use mlua::{Function, Lua, Result as LuaResult, Table};
+use mlua::{Function, Lua, RegistryKey, Result as LuaResult, String as LuaString, Table, Value as LuaValue};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 extern "C-unwind" {
     fn luaopen_lpeg(L: *mut mlua::lua_State) -> std::os::raw::c_int;
@@ -45,6 +49,52 @@ const MOONSCRIPT_MODULES: &[(&str, &str)] = &[
 /// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
 pub struct LuaVm {
     pub lua: Lua,
+    pnt: Rc<RefCell<PntManager>>,
+    bus_subs: Rc<RefCell<Vec<(u64, String, RegistryKey)>>>,
+    next_sub_id: Rc<Cell<u64>>,
+}
+
+pub(crate) fn register_moonscript_on(lua: &Lua) -> LuaResult<()> {
+    let pkg: Table = lua.globals().get("package")?;
+    let preload: Table = pkg.get("preload")?;
+
+    // 1. Register native C module `lpeg`
+    let lpeg_loader = unsafe { lua.create_c_function(luaopen_lpeg)? };
+    preload.set("lpeg", lpeg_loader)?;
+
+    // 2. Register embedded MoonScript Lua modules
+    for &(mod_name, src) in MOONSCRIPT_MODULES {
+        let chunk = lua.load(src).set_name(mod_name).into_function()?;
+        preload.set(mod_name, chunk)?;
+    }
+
+    // 3. Initialize MoonScript & install `.moon` searcher into `package.loaders`
+    lua.load(
+        r#"
+        local ms = require("moonscript.base")
+        package.moonpath = ""
+        table.insert(package.loaders, 2, function(name)
+            local rel = name:gsub("%.", "/")
+            for entry in package.moonpath:gmatch("[^;]+") do
+                local path = entry:gsub("%?", rel)
+                local f = io.open(path, "r")
+                if f then
+                    local src = f:read("*a")
+                    f:close()
+                    local fn, err = ms.loadstring(src, "@" .. path)
+                    if not fn then
+                        return "\n\t[moonscript compile error in " .. path .. "]: " .. tostring(err)
+                    end
+                    return fn
+                end
+            end
+            return nil
+        end)
+        "#,
+    )
+    .exec()?;
+
+    Ok(())
 }
 
 impl LuaVm {
@@ -62,54 +112,61 @@ impl LuaVm {
             eprintln!("[pyro] Warning: LuaJIT FFI module could not be loaded.");
         }
 
-        let vm = Self { lua };
-        vm.register_moonscript()?;
+        let pnt = Rc::new(RefCell::new(PntManager::new(Arc::new(|| {}))));
+        let bus_subs = Rc::new(RefCell::new(Vec::new()));
+        let next_sub_id = Rc::new(Cell::new(1));
+        let vm = Self {
+            lua,
+            pnt,
+            bus_subs,
+            next_sub_id,
+        };
+        register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
         Ok(vm)
     }
 
-    fn register_moonscript(&self) -> LuaResult<()> {
-        let pkg: Table = self.lua.globals().get("package")?;
-        let preload: Table = pkg.get("preload")?;
+    pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
+        self.pnt.borrow_mut().set_wake_callback(wake_cb);
+    }
 
-        // 1. Register native C module `lpeg`
-        let lpeg_loader = unsafe { self.lua.create_c_function(luaopen_lpeg)? };
-        preload.set("lpeg", lpeg_loader)?;
+    pub fn is_pnt_active(&self) -> bool {
+        self.pnt.borrow().is_active()
+    }
 
-        // 2. Register embedded MoonScript Lua modules
-        for &(mod_name, src) in MOONSCRIPT_MODULES {
-            let chunk = self.lua.load(src).set_name(mod_name).into_function()?;
-            preload.set(mod_name, chunk)?;
+    /// Drains queued PNT/Bus events and invokes matching UI-thread Lua/MoonScript subscribers.
+    pub fn dispatch_pnt_events(&self) -> usize {
+        let events = self.pnt.borrow().drain_ui_events();
+        if events.is_empty() {
+            return 0;
         }
-
-        // 3. Initialize MoonScript & install `.moon` searcher into `package.loaders`
-        self.lua
-            .load(
-                r#"
-                local ms = require("moonscript.base")
-                package.moonpath = ""
-                table.insert(package.loaders, 2, function(name)
-                    local rel = name:gsub("%.", "/")
-                    for entry in package.moonpath:gmatch("[^;]+") do
-                        local path = entry:gsub("%?", rel)
-                        local f = io.open(path, "r")
-                        if f then
-                            local src = f:read("*a")
-                            f:close()
-                            local fn, err = ms.loadstring(src, "@" .. path)
-                            if not fn then
-                                return "\n\t[moonscript compile error in " .. path .. "]: " .. tostring(err)
-                            end
-                            return fn
-                        end
-                    end
-                    return nil
-                end)
-                "#,
-            )
-            .exec()?;
-
-        Ok(())
+        let mut dispatched = 0_usize;
+        for (topic, val) in events {
+            let matching_keys: Vec<usize> = {
+                let subs = self.bus_subs.borrow();
+                subs.iter()
+                    .enumerate()
+                    .filter(|(_, (_, pat, _))| topic_matches(pat, &topic))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
+            for idx in matching_keys {
+                let func_opt: Option<Function> = {
+                    let subs = self.bus_subs.borrow();
+                    subs.get(idx)
+                        .and_then(|(_, _, key)| self.lua.registry_value::<Function>(key).ok())
+                };
+                if let Some(f) = func_opt {
+                    if let Ok(lua_val) = val.to_lua(&self.lua) {
+                        if let Err(e) = f.call::<()>((topic.as_str(), lua_val)) {
+                            eprintln!("[pyro.bus] subscriber error on '{topic}': {e}");
+                        }
+                        dispatched += 1;
+                    }
+                }
+            }
+        }
+        dispatched
     }
 
     fn register_pyro_api(
@@ -135,6 +192,8 @@ impl LuaVm {
                 view = {{}},
                 tui = {{}},
                 fs = {{}},
+                net = {{}},
+                bus = {{}},
             }}
             local function qualify_cmd(name)
                 if pyro._current_plugin and not string.find(name, ":", 1, true) then
@@ -1308,6 +1367,105 @@ impl LuaVm {
             })?,
         )?;
 
+        // --- pyro.net.* (On-Demand Lazy PNT) ---
+        let net_tbl: Table = pyro_tbl.get("net")?;
+        let pnt_c = self.pnt.clone();
+        net_tbl.set(
+            "is_active",
+            self.lua.create_function(move |_, ()| Ok(pnt_c.borrow().is_active()))?,
+        )?;
+        let pnt_c = self.pnt.clone();
+        net_tbl.set(
+            "connect",
+            self.lua.create_function(move |_, opts: Table| {
+                let host: String = opts.get("host")?;
+                let port: u16 = opts.get("port")?;
+                let framing_s: String = opts.get("framing").unwrap_or_else(|_| "raw".into());
+                let framing = FramingMode::from_str(&framing_s);
+                let script: Option<String> = opts.get("script").ok();
+                let lang: String = opts.get("lang").unwrap_or_else(|_| "moon".into());
+                let is_moon = !lang.eq_ignore_ascii_case("lua");
+                let config_val = opts
+                    .get::<LuaValue>("config")
+                    .ok()
+                    .map(NetValue::from_lua)
+                    .transpose()?
+                    .unwrap_or(NetValue::Nil);
+
+                let mut mgr = pnt_c.borrow_mut();
+                let conn_id = mgr.alloc_conn_id();
+                mgr.ensure_pnt().send_cmd(PntCommand::Connect {
+                    conn_id,
+                    host,
+                    port,
+                    framing,
+                    script,
+                    is_moon,
+                    config: config_val,
+                });
+                Ok(conn_id)
+            })?,
+        )?;
+        let pnt_c = self.pnt.clone();
+        net_tbl.set(
+            "send",
+            self.lua.create_function(move |_, (conn_id, data): (u64, LuaString)| {
+                let mut mgr = pnt_c.borrow_mut();
+                mgr.ensure_pnt().send_cmd(PntCommand::Send {
+                    conn_id,
+                    data: data.as_bytes().to_vec(),
+                });
+                Ok(true)
+            })?,
+        )?;
+        let pnt_c = self.pnt.clone();
+        net_tbl.set(
+            "close",
+            self.lua.create_function(move |_, conn_id: u64| {
+                let mut mgr = pnt_c.borrow_mut();
+                if mgr.is_active() {
+                    mgr.ensure_pnt().send_cmd(PntCommand::Close { conn_id });
+                }
+                Ok(true)
+            })?,
+        )?;
+
+        // --- pyro.bus.* (In-Process Pub/Sub, triggers Lazy PNT) ---
+        let bus_tbl: Table = pyro_tbl.get("bus")?;
+        let pnt_c = self.pnt.clone();
+        bus_tbl.set(
+            "publish",
+            self.lua.create_function(move |_, (topic, val): (String, LuaValue)| {
+                let nv = NetValue::from_lua(val)?;
+                pnt_c.borrow_mut().ensure_pnt().publish_from_ui(topic, nv);
+                Ok(())
+            })?,
+        )?;
+        let pnt_c = self.pnt.clone();
+        let subs_c = self.bus_subs.clone();
+        let next_sub_c = self.next_sub_id.clone();
+        bus_tbl.set(
+            "subscribe",
+            self.lua.create_function(move |lua, (pattern, func): (String, Function)| {
+                pnt_c.borrow_mut().ensure_pnt();
+                let id = next_sub_c.get();
+                next_sub_c.set(id + 1);
+                let key = lua.create_registry_value(func)?;
+                subs_c.borrow_mut().push((id, pattern, key));
+                Ok(id)
+            })?,
+        )?;
+        let subs_c = self.bus_subs.clone();
+        bus_tbl.set(
+            "unsubscribe",
+            self.lua.create_function(move |_, sub_id: u64| {
+                let mut subs = subs_c.borrow_mut();
+                let before = subs.len();
+                subs.retain(|(id, _, _)| *id != sub_id);
+                Ok(subs.len() < before)
+            })?,
+        )?;
+
         Ok(())
     }
 
@@ -1744,9 +1902,123 @@ mod tests {
                 assert(pyro.view.zoom_reset() == 16)
                 assert(pyro.view.toggle_word_wrap() == false)
                 assert(pyro.view.toggle_word_wrap() == true)
+                -- PNT must remain lazy (inactive) during normal editor operations
+                assert(pyro.net.is_active() == false)
             "#,
             )
             .exec()
             .expect("Lua API integration test must pass");
+    }
+
+    #[test]
+    fn test_pnt_lazy_load_and_pubsub_dispatch() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        assert!(!vm.is_pnt_active(), "PNT must not spawn until pyro.net/bus is used");
+
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woke_c = woke.clone();
+        vm.set_pnt_wake_callback(Arc::new(move || {
+            woke_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        vm.lua
+            .load(
+                r#"
+                _received = {}
+                _sub_id = pyro.bus.subscribe("quote.*", function(topic, val)
+                    table.insert(_received, topic .. ":" .. tostring(val.price))
+                end)
+                pyro.bus.publish("quote.005930", { price = 75000 })
+                pyro.bus.publish("quote.000660", { price = 180000 })
+                pyro.bus.publish("other.ignored", { price = 1 })
+                assert(pyro.net.is_active() == true)
+            "#,
+            )
+            .exec()
+            .unwrap();
+
+        assert!(vm.is_pnt_active());
+        // Wake coalescing: multiple publishes before drain trigger only 1 wake callback
+        assert_eq!(woke.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let count = vm.dispatch_pnt_events();
+        assert_eq!(count, 2);
+
+        let out: String = vm
+            .lua
+            .load(r#"return table.concat(_received, ",")"#)
+            .eval()
+            .unwrap();
+        assert_eq!(out, "quote.005930:75000,quote.000660:180000");
+    }
+
+    #[test]
+    fn test_pnt_tcp_echo_with_moonscript_handler() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let reply = format!("ECHO:{}\n", line.trim());
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            }
+        });
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let code = format!(
+            r#"
+            _echo_msg = nil
+            pyro.bus.subscribe("echo.reply", function(topic, val)
+                _echo_msg = val.msg
+            end)
+            local handler_moon = [[
+                return {{
+                    on_connect: (conn_id, cfg) ->
+                        pyro.net.send(conn_id, "hello_pnt\n")
+                    on_receive: (conn_id, data, cfg) ->
+                        pyro.bus.publish("echo.reply", {{ msg: data }})
+                        pyro.net.close(conn_id)
+                }}
+            ]]
+            pyro.net.connect({{
+                host = "127.0.0.1",
+                port = {port},
+                framing = "line",
+                lang = "moon",
+                script = handler_moon,
+            }})
+        "#
+        );
+        vm.lua.load(&code).exec().unwrap();
+
+        let start = std::time::Instant::now();
+        let mut got: Option<String> = None;
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            vm.dispatch_pnt_events();
+            let v: Option<String> = vm.lua.globals().get("_echo_msg").unwrap();
+            if v.is_some() {
+                got = v;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(got.as_deref(), Some("ECHO:hello_pnt"));
+        let _ = server.join();
     }
 }

@@ -5,8 +5,14 @@ mod config;
 mod editor;
 mod lua_vm;
 mod menu;
+mod pnt;
 mod syntax;
 mod tui;
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    PntWake,
+}
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
 use config::{
@@ -2590,6 +2596,7 @@ impl PyroApp {
     }
 
     fn flush_lua_effects(&mut self) {
+        self.lua_vm.dispatch_pnt_events();
         if self.reload_syntax_flag.replace(false) {
             if let Some(gpu) = &mut self.gpu {
                 gpu.syntax_engine = SyntaxEngine::new(&syntax_dir_path());
@@ -3712,7 +3719,18 @@ impl PyroApp {
     }
 }
 
-impl ApplicationHandler for PyroApp {
+impl ApplicationHandler<UserEvent> for PyroApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PntWake => {
+                if self.lua_vm.dispatch_pnt_events() > 0 {
+                    self.flush_lua_effects();
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let title = self
@@ -5362,10 +5380,16 @@ fn main() {
         None => (None, None),
     };
 
-    let event_loop = EventLoop::new().expect("Failed to create event loop");
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .expect("Failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
 
     let mut app = PyroApp::new(project_root, initial_file, screenshot_out);
+    app.lua_vm.set_pnt_wake_callback(std::sync::Arc::new(move || {
+        let _ = proxy.send_event(UserEvent::PntWake);
+    }));
     event_loop.run_app(&mut app).expect("Event loop error");
 }
 
