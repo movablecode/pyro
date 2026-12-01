@@ -3170,10 +3170,14 @@ impl PyroApp {
             PaletteItem { id: "select_to_matching_bracket".into(), label: "Edit: Select to Matching Bracket (Ctrl+Shift+M)".into() },
             PaletteItem { id: "to_uppercase".into(), label: "Edit: Convert to Uppercase".into() },
             PaletteItem { id: "to_lowercase".into(), label: "Edit: Convert to Lowercase".into() },
-            PaletteItem { id: "sort_lines".into(), label: "Edit: Sort Lines".into() },
+            PaletteItem { id: "sort_lines".into(), label: "Edit: Sort Lines (F9)".into() },
+            PaletteItem { id: "sort_lines_case_sensitive".into(), label: "Edit: Sort Lines (Case Sensitive) (Ctrl+F9)".into() },
             PaletteItem { id: "unique_lines".into(), label: "Edit: Unique Lines (Deduplicate)".into() },
             PaletteItem { id: "reverse_lines".into(), label: "Edit: Reverse Lines".into() },
             PaletteItem { id: "to_title_case".into(), label: "Edit: Title Case".into() },
+            PaletteItem { id: "swap_case".into(), label: "Edit: Swap Case".into() },
+            PaletteItem { id: "to_snake_case".into(), label: "Edit: Convert to snake_case".into() },
+            PaletteItem { id: "to_camel_case".into(), label: "Edit: Convert to camelCase".into() },
             PaletteItem { id: "word_count".into(), label: "Edit: Word Count / Statistics".into() },
             PaletteItem { id: "insert_line_below".into(), label: "Edit: Insert Line Below (Ctrl+Enter)".into() },
             PaletteItem { id: "insert_line_above".into(), label: "Edit: Insert Line Above (Ctrl+Shift+Enter)".into() },
@@ -3717,10 +3721,17 @@ impl PyroApp {
                 self.ensure_cursor_visible = true;
                 self.request_redraw();
             }
-            "to_title_case" => {
+            "to_title_case" | "swap_case" | "to_snake_case" | "to_camel_case" | "sort_lines_case_sensitive" => {
                 self.workspace.borrow_mut().promote_active_preview();
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.to_title_case();
+                    match cmd {
+                        "to_title_case" => { buf.to_title_case(); }
+                        "swap_case" => { buf.swap_case(); }
+                        "to_snake_case" => { buf.to_snake_case(); }
+                        "to_camel_case" => { buf.to_camel_case(); }
+                        "sort_lines_case_sensitive" => { buf.sort_lines_case_sensitive(); }
+                        _ => {}
+                    }
                 }
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;

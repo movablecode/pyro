@@ -2343,6 +2343,10 @@ impl Buffer {
         })
     }
 
+    pub fn sort_lines_case_sensitive(&mut self) -> bool {
+        self.transform_line_block(|lines| lines.sort())
+    }
+
     pub fn reverse_lines(&mut self) -> bool {
         self.transform_line_block(|lines| lines.reverse())
     }
@@ -2380,6 +2384,79 @@ impl Buffer {
                 }
             }
             transformed
+        })
+    }
+
+    pub fn swap_case(&mut self) -> bool {
+        self.transform_selections_with(|orig| {
+            let mut out = String::with_capacity(orig.len());
+            for ch in orig.chars() {
+                if ch.is_lowercase() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                } else if ch.is_uppercase() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        })
+    }
+
+    pub fn to_snake_case(&mut self) -> bool {
+        self.transform_selections_with(|orig| {
+            let mut out = String::with_capacity(orig.len() + 4);
+            let mut prev_sep = true;
+            for ch in orig.chars() {
+                if ch == '-' || ch == ' ' || ch == '_' {
+                    if !prev_sep && !out.is_empty() {
+                        out.push('_');
+                    }
+                    prev_sep = true;
+                } else if ch.is_uppercase() {
+                    if !prev_sep && !out.is_empty() {
+                        out.push('_');
+                    }
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                    prev_sep = false;
+                } else {
+                    out.push(ch);
+                    prev_sep = false;
+                }
+            }
+            out
+        })
+    }
+
+    pub fn to_camel_case(&mut self) -> bool {
+        self.transform_selections_with(|orig| {
+            let mut out = String::with_capacity(orig.len());
+            let mut cap_next = false;
+            for ch in orig.chars() {
+                if ch == '_' || ch == '-' || ch == ' ' {
+                    if !out.is_empty() {
+                        cap_next = true;
+                    }
+                } else if cap_next {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                    cap_next = false;
+                } else if out.is_empty() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
         })
     }
 
@@ -4012,5 +4089,24 @@ mod tests {
         buf.insert_typing_str("(");
         buf.insert_typing_str("1");
         assert_eq!(buf.rope.to_string(), "a(1)\nb(1)");
+    }
+
+    #[test]
+    fn test_case_conversions_and_case_sensitive_sort() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("b\nA\na\nB");
+        assert!(buf.sort_lines_case_sensitive());
+        assert_eq!(buf.rope.to_string(), "A\nB\na\nb");
+
+        buf.set_text("HelloWorld\nfooBar");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(0, 10, true);
+        buf.extra_cursors.push((17, Some(11)));
+        assert!(buf.to_snake_case());
+        assert_eq!(buf.rope.to_string(), "hello_world\nfoo_bar");
+        assert!(buf.to_camel_case());
+        assert_eq!(buf.rope.to_string(), "helloWorld\nfooBar");
+        assert!(buf.swap_case());
+        assert_eq!(buf.rope.to_string(), "HELLOwORLD\nFOObAR");
     }
 }

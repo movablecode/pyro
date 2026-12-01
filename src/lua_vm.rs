@@ -719,6 +719,31 @@ impl LuaVm {
             })?,
         )?;
 
+        for (name, op) in [
+            ("sort_lines_case_sensitive", 0u8),
+            ("swap_case", 1),
+            ("to_snake_case", 2),
+            ("to_camel_case", 3),
+        ] {
+            let ws_c = workspace.clone();
+            buf_tbl.set(
+                name,
+                self.lua.create_function(move |_, ()| {
+                    let ok = ws_c
+                        .borrow_mut()
+                        .active_buffer_mut()
+                        .map(|b| match op {
+                            0 => b.sort_lines_case_sensitive(),
+                            1 => b.swap_case(),
+                            2 => b.to_snake_case(),
+                            _ => b.to_camel_case(),
+                        })
+                        .unwrap_or(false);
+                    Ok(ok)
+                })?,
+            )?;
+        }
+
         // pyro.buffer.toggle_bookmark()
         let ws_c = workspace.clone();
         buf_tbl.set(

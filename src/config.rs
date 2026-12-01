@@ -193,6 +193,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["alt+8"]: "switch_tab_8"
   ["alt+9"]: "switch_tab_9"
   ["f9"]: "sort_lines"
+  ["ctrl+f9"]: "sort_lines_case_sensitive"
   ["ctrl+f2"]: "toggle_bookmark"
   ["f2"]: "next_bookmark"
   ["shift+f2"]: "prev_bookmark"
@@ -280,6 +281,7 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("alt+8", "switch_tab_8"),
         ("alt+9", "switch_tab_9"),
         ("f9", "sort_lines"),
+        ("ctrl+f9", "sort_lines_case_sensitive"),
         ("ctrl+f2", "toggle_bookmark"),
         ("f2", "next_bookmark"),
         ("shift+f2", "prev_bookmark"),

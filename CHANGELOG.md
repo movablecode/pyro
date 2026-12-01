@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.14
+## [2026-12-01] — v0.4.0 ~ v0.4.15
 
 ### Added & Fixed
+- **Case Conversions & Case-Sensitive Sort (`v0.4.15`):**
+  - Added `Ctrl+F9` (`sort_lines_case_sensitive`), plus multi-cursor-aware `swap_case`, `to_snake_case`, and `to_camel_case` via `transform_selections_with`.
+  - Exposed Command Palette entries and `pyro.buffer.sort_lines_case_sensitive`, `swap_case`, `to_snake_case`, and `to_camel_case` APIs.
 - **Multi-Cursor Auto-Pair & Surround (`v0.4.14`):**
   - Added multi-cursor/multi-selection support to `Buffer::insert_typing_str` so typing `(`, `[`, `{`, `"`, `'`, or `` ` `` surrounds every active selection or auto-pairs at every cursor atomically in one undo group.
 - **Column / Box Selection & Copy File Path (`v0.4.13`):**
