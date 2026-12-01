@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-02] — v0.5.6
+
+### Fixed
+- **Windows ConPTY Exit & Output Drain (`src/ssh.rs`):**
+  - Updated `win_pty::pty_read_loop` to use `PeekNamedPipe` + `WaitForSingleObject(h_process)` so ConPTY reader threads detect child process exit without blocking on `ReadFile` before `ClosePseudoConsole`.
+
+---
+
 ## [2026-12-01] — v0.5.5
 
 ### Added

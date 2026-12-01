@@ -550,6 +550,15 @@ mod win_pty {
             lp_number_of_bytes_read: *mut DWORD,
             lp_overlapped: *mut c_void,
         ) -> BOOL;
+        fn PeekNamedPipe(
+            h_named_pipe: HANDLE,
+            lp_buffer: *mut c_void,
+            n_buffer_size: DWORD,
+            lp_bytes_read: *mut DWORD,
+            lp_total_bytes_avail: *mut DWORD,
+            lp_bytes_left_this_message: *mut DWORD,
+        ) -> BOOL;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
         fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
@@ -746,35 +755,87 @@ mod win_pty {
         wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
         wake_pending: Arc<AtomicBool>,
     ) {
-        let out_read = {
+        let (out_read, h_process) = {
             let Ok(g) = backend.lock() else {
                 return;
             };
-            g.out_read
+            (g.out_read, g.h_process)
         };
         let mut buf = [0u8; 4096];
         loop {
             if closed.load(Ordering::SeqCst) {
                 break;
             }
-            let mut read_bytes: DWORD = 0;
-            let ok = unsafe {
-                ReadFile(
-                    out_read,
-                    buf.as_mut_ptr(),
-                    buf.len() as DWORD,
-                    &mut read_bytes,
-                    null_mut(),
-                )
+            let mut avail: DWORD = 0;
+            let peek_ok = unsafe {
+                PeekNamedPipe(out_read, null_mut(), 0, null_mut(), &mut avail, null_mut())
             };
-            if ok == 0 || read_bytes == 0 {
+            if peek_ok == 0 {
                 break;
             }
-            let _ = tx.send(SshEvent::Data {
-                id,
-                bytes: buf[..read_bytes as usize].to_vec(),
-            });
-            SshManager::signal_wake(&wake_cb, &wake_pending);
+            if avail > 0 {
+                let mut read_bytes: DWORD = 0;
+                let to_read = (avail as usize).min(buf.len()) as DWORD;
+                let ok = unsafe {
+                    ReadFile(
+                        out_read,
+                        buf.as_mut_ptr(),
+                        to_read,
+                        &mut read_bytes,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 || read_bytes == 0 {
+                    break;
+                }
+                let _ = tx.send(SshEvent::Data {
+                    id,
+                    bytes: buf[..read_bytes as usize].to_vec(),
+                });
+                SshManager::signal_wake(&wake_cb, &wake_pending);
+                continue;
+            }
+            let wait_res = unsafe { WaitForSingleObject(h_process, 20) };
+            if wait_res == 0 {
+                // Child exited; drain any trailing ConPTY output flushed by conhost.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                loop {
+                    let mut tail_avail: DWORD = 0;
+                    let ok = unsafe {
+                        PeekNamedPipe(
+                            out_read,
+                            null_mut(),
+                            0,
+                            null_mut(),
+                            &mut tail_avail,
+                            null_mut(),
+                        )
+                    };
+                    if ok == 0 || tail_avail == 0 {
+                        break;
+                    }
+                    let mut read_bytes: DWORD = 0;
+                    let to_read = (tail_avail as usize).min(buf.len()) as DWORD;
+                    let rok = unsafe {
+                        ReadFile(
+                            out_read,
+                            buf.as_mut_ptr(),
+                            to_read,
+                            &mut read_bytes,
+                            null_mut(),
+                        )
+                    };
+                    if rok == 0 || read_bytes == 0 {
+                        break;
+                    }
+                    let _ = tx.send(SshEvent::Data {
+                        id,
+                        bytes: buf[..read_bytes as usize].to_vec(),
+                    });
+                    SshManager::signal_wake(&wake_cb, &wake_pending);
+                }
+                break;
+            }
         }
         let reason = backend
             .lock()
