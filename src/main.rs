@@ -6128,15 +6128,56 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     self.mouse_dragging = click_count == 1 && !add_cursor && !col_box;
                     self.ensure_cursor_visible = true;
                     self.request_redraw();
-                } else if let Some(tag) = self.available_update.clone() {
+                } else {
                     let lh = self
                         .gpu
                         .as_ref()
                         .map(|g| g.height as f32 / s)
                         .unwrap_or(800.0);
                     if ly >= lh - STATUS_BAR_HEIGHT {
-                        self.modal = Some(ModalDialog::update_prompt(&tag, env!("CARGO_PKG_VERSION")));
-                        self.request_redraw();
+                        let status_str = self
+                            .gpu
+                            .as_ref()
+                            .map(|g| g.cached_status_key.0.clone())
+                            .unwrap_or_default();
+                        let click_char = ((lx - 12.0).max(0.0) / 8.4) as usize;
+                        let hit_token = |tok: &str| -> bool {
+                            status_str.find(tok).is_some_and(|b_idx| {
+                                let c_start = status_str[..b_idx].chars().count();
+                                let c_end = c_start + tok.chars().count();
+                                click_char + 1 >= c_start && click_char <= c_end + 2
+                            })
+                        };
+                        if let Some(tag) = self.available_update.clone().filter(|_| hit_token("Update:")) {
+                            self.modal = Some(ModalDialog::update_prompt(&tag, env!("CARGO_PKG_VERSION")));
+                            self.request_redraw();
+                        } else if hit_token("Spaces:") {
+                            {
+                                let mut cfg = self.config.borrow_mut();
+                                cfg.tab_size = match cfg.tab_size {
+                                    2 => 4,
+                                    4 => 8,
+                                    _ => 2,
+                                };
+                                let _ = save_settings_file(&cfg);
+                            }
+                            self.request_redraw();
+                        } else if hit_token("CRLF") || hit_token("   LF") {
+                            if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                buf.toggle_line_ending();
+                            }
+                            self.request_redraw();
+                        } else if hit_token("NoWrap") || hit_token("   Wrap") {
+                            {
+                                let mut cfg = self.config.borrow_mut();
+                                cfg.word_wrap = !cfg.word_wrap;
+                                let _ = save_settings_file(&cfg);
+                            }
+                            self.request_redraw();
+                        } else if let Some(tag) = self.available_update.clone() {
+                            self.modal = Some(ModalDialog::update_prompt(&tag, env!("CARGO_PKG_VERSION")));
+                            self.request_redraw();
+                        }
                     }
                 }
             }

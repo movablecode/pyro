@@ -216,7 +216,9 @@ impl TerminalSession {
     }
 
     fn put_char(&mut self, ch: char) {
-        if self.cursor_col >= self.cols {
+        let wide = is_wide_term_char(ch);
+        let needed = if wide { 2 } else { 1 };
+        if self.cursor_col + needed > self.cols {
             self.cursor_col = 0;
             self.line_feed();
         }
@@ -232,8 +234,13 @@ impl TerminalSession {
             if let Some(slot) = row.get_mut(self.cursor_col) {
                 *slot = cell;
             }
+            if wide {
+                if let Some(cont) = row.get_mut(self.cursor_col + 1) {
+                    *cont = TermCell { ch: '\0', ..cell };
+                }
+            }
         }
-        self.cursor_col += 1;
+        self.cursor_col += needed;
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
@@ -573,6 +580,18 @@ impl TerminalSession {
     }
 }
 
+fn is_wide_term_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE6F).contains(&cp)
+        || (0xFF01..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +638,19 @@ mod tests {
         term.resize(120, 40);
         assert_eq!(term.cols, 120);
         assert_eq!(term.rows, 40);
+    }
+
+    #[test]
+    fn test_terminal_wide_cjk_and_csi_erase() {
+        let mut term = TerminalSession::new(1, "cjk", 20, 5);
+        term.write_bytes("가나ab".as_bytes());
+        assert_eq!(term.cursor_col, 6);
+        assert_eq!(term.grid[0][0].ch, '가');
+        assert_eq!(term.grid[0][1].ch, '\0');
+        assert_eq!(term.grid[0][2].ch, '나');
+        assert_eq!(term.grid[0][4].ch, 'a');
+        term.write_bytes(b"\x1b[1;3H\x1b[K");
+        assert_eq!(term.grid[0][0].ch, '가');
+        assert_eq!(term.grid[0][2].ch, ' ');
     }
 }

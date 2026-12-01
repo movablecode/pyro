@@ -3326,6 +3326,21 @@ impl Buffer {
         self.rope.chunks().any(|c| c.contains("\r\n"))
     }
 
+    pub fn toggle_line_ending(&mut self) -> bool {
+        let cur_crlf = self.has_crlf();
+        let text = self.rope.to_string();
+        let next = if cur_crlf {
+            text.replace("\r\n", "\n")
+        } else {
+            text.replace("\r\n", "\n").replace('\n', "\r\n")
+        };
+        self.rope = Rope::from_str(&next);
+        self.dirty = true;
+        self.edit_version += 1;
+        self.set_cursor_clamped(self.cursor_line, self.cursor_col);
+        !cur_crlf
+    }
+
     pub fn char_idx_to_render_byte(&self, char_idx: usize) -> usize {
         let clamped = char_idx.min(self.rope.len_chars());
         let raw_b = self.rope.char_to_byte(clamped);
@@ -4576,5 +4591,18 @@ mod tests {
         assert_eq!(buf.cursor_count(), 2);
         buf.move_lines_vertical(false);
         assert_eq!(buf.rope.to_string(), "top\none\ntwo\nbot");
+    }
+
+    #[test]
+    fn test_toggle_line_ending() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        assert!(!buf.has_crlf());
+        assert!(buf.toggle_line_ending());
+        assert!(buf.has_crlf());
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\nc");
+        assert!(!buf.toggle_line_ending());
+        assert!(!buf.has_crlf());
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
     }
 }

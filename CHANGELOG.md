@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.16
+## [2026-12-02] — v0.5.6 ~ v0.5.17
 
 ### Added & Fixed
+- **Interactive Status Bar Controls (`Spaces`, `LF↔CRLF`, `Wrap`) & CJK Terminal Tests (`v0.5.17`, `src/main.rs`, `src/editor/buffer.rs`, `src/terminal.rs`):**
+  - Clicking `Spaces: N` in the status bar cycles `tab_size` (`2 -> 4 -> 8 -> 2`), clicking `LF` / `CRLF` toggles buffer line endings (`Buffer::toggle_line_ending`), and clicking `Wrap` / `NoWrap` toggles word wrap.
+  - Added wide-CJK cell width and CSI erase tests (`test_terminal_wide_cjk_and_csi_erase`, `test_toggle_line_ending`).
 - **PuTTY-Style Terminal Right-Click Paste & SSH Session Reconnect (`v0.5.16`, `src/main.rs`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
   - Right-clicking inside an active terminal tab now pastes clipboard contents directly into the terminal (matching PuTTY).
   - Added `Press [r] or [Enter] to reconnect` session restart on disconnected SSH tabs in `plugins/ssh_terminal.moon`.
