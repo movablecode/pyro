@@ -168,6 +168,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+]"]: "indent_lines"
   ["ctrl+["]: "unindent_lines"
   ["alt+f3"]: "select_all_occurrences"
+  ["alt+q"]: "wrap_lines"
   ["ctrl+alt+m"]: "toggle_menu_bar"
   ["ctrl+b"]: "toggle_sidebar"
   ["ctrl+k ctrl+b"]: "toggle_sidebar"
@@ -259,6 +260,7 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+]", "indent_lines"),
         ("ctrl+[", "unindent_lines"),
         ("alt+f3", "select_all_occurrences"),
+        ("alt+q", "wrap_lines"),
         ("ctrl+alt+m", "toggle_menu_bar"),
         ("ctrl+b", "toggle_sidebar"),
         ("ctrl+k ctrl+b", "toggle_sidebar"),

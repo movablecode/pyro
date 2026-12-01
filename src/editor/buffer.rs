@@ -2536,6 +2536,127 @@ impl Buffer {
         })
     }
 
+    /// Sublime Text `Alt+Q` (`wrap_lines`): wraps selected lines (or current line) at `max_width` columns while preserving indentation.
+    pub fn wrap_lines(&mut self, max_width: usize) -> bool {
+        let width = max_width.max(20);
+        let (start_line, end_line) = if let Some((s, e)) = self.selected_range() {
+            let sl = self.rope.char_to_line(s);
+            let mut el = self.rope.char_to_line(e);
+            if e > s && e == self.rope.line_to_char(el) && el > sl {
+                el -= 1;
+            }
+            (sl, el)
+        } else {
+            let l = self.cursor_line.min(self.rope.len_lines().saturating_sub(1));
+            (l, l)
+        };
+        let block_start = self.rope.line_to_char(start_line);
+        let block_end = self.rope.line_to_char(end_line) + self.line_len_chars(end_line);
+        let orig = self.rope.slice(block_start..block_end).to_string();
+        let first_line = self.get_line_text(start_line).unwrap_or_default();
+        let indent: String = first_line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+        let indent_len = indent.chars().count();
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut cur = indent.clone();
+        let mut cur_len = indent_len;
+        let words: Vec<&str> = orig.split_whitespace().collect();
+        if words.is_empty() {
+            return false;
+        }
+        for w in words {
+            let w_len = w.chars().count();
+            if cur_len > indent_len && cur_len + 1 + w_len > width {
+                out_lines.push(cur);
+                cur = format!("{indent}{w}");
+                cur_len = indent_len + w_len;
+            } else {
+                if cur_len > indent_len {
+                    cur.push(' ');
+                    cur_len += 1;
+                }
+                cur.push_str(w);
+                cur_len += w_len;
+            }
+        }
+        out_lines.push(cur);
+        let joined = out_lines.join("\n");
+        if joined == orig {
+            return false;
+        }
+        let gid = self.alloc_group_id(LastEditKind::None);
+        let before_cursor = (self.cursor_line, self.cursor_col);
+        let before_anchor = self.selection_anchor;
+        self.rope.remove(block_start..block_end);
+        self.rope.insert(block_start, &joined);
+        self.selection_anchor = None;
+        self.set_cursor_from_char_idx(block_start + joined.chars().count());
+        self.push_undo_entry(block_start, orig, joined, before_cursor, before_anchor, gid);
+        true
+    }
+
+    /// Increments or decrements the integer under each active cursor.
+    pub fn adjust_number_at_cursors(&mut self, delta: i64) -> bool {
+        let total = self.rope.len_chars();
+        let mut list = self.all_cursors_sorted();
+        let mut ops: Vec<(usize, usize, String, String)> = Vec::new();
+        for &(c, _, _) in &list {
+            let pos = c.min(total);
+            let mut s = pos;
+            while s > 0 && self.rope.char(s - 1).is_ascii_digit() {
+                s -= 1;
+            }
+            if s > 0 && self.rope.char(s - 1) == '-' && s < total && self.rope.char(s).is_ascii_digit() {
+                s -= 1;
+            }
+            let mut e = pos;
+            if e < total && self.rope.char(e) == '-' && e + 1 < total && self.rope.char(e + 1).is_ascii_digit() {
+                e += 1;
+            }
+            while e < total && self.rope.char(e).is_ascii_digit() {
+                e += 1;
+            }
+            if s < e {
+                let raw = self.rope.slice(s..e).to_string();
+                if let Ok(val) = raw.parse::<i64>() {
+                    let next_val = val.saturating_add(delta).to_string();
+                    ops.push((s, e, raw, next_val));
+                    continue;
+                }
+            }
+            ops.push((pos, pos, String::new(), String::new()));
+        }
+        if ops.iter().all(|(_, _, r, n)| r == n) {
+            return false;
+        }
+        let gid = self.alloc_group_id(LastEditKind::None);
+        let before_cursor = (self.cursor_line, self.cursor_col);
+        let before_anchor = self.selection_anchor;
+        for i in (0..list.len()).rev() {
+            let (s, e, ref orig, ref next_val) = ops[i];
+            if orig == next_val {
+                continue;
+            }
+            let old_len = e - s;
+            let new_len = next_val.chars().count();
+            self.rope.remove(s..e);
+            self.rope.insert(s, next_val);
+            self.push_undo_entry(s, orig.clone(), next_val.clone(), before_cursor, before_anchor, gid);
+            list[i].0 = s + new_len;
+            list[i].1 = None;
+            let shift = new_len as isize - old_len as isize;
+            if shift != 0 {
+                for item in list.iter_mut().skip(i + 1) {
+                    item.0 = (item.0 as isize + shift).max(0) as usize;
+                    if let Some(anc) = item.1 {
+                        item.1 = Some((anc as isize + shift).max(0) as usize);
+                    }
+                }
+            }
+        }
+        self.apply_cursors_list(list);
+        true
+    }
+
     pub fn reverse_lines(&mut self) -> bool {
         self.transform_line_block(|lines| lines.reverse())
     }
@@ -4355,5 +4476,21 @@ mod tests {
             buf.rope.to_string(),
             "fn main() {\nlet x = 1;\nif true {\nlet y = 2;\n}\n}"
         );
+    }
+
+    #[test]
+    fn test_wrap_lines_and_adjust_number() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("  one two three four five six");
+        assert!(buf.wrap_lines(20));
+        assert_eq!(buf.rope.to_string(), "  one two three four\n  five six");
+
+        buf.set_text("a = 10\nb = 20");
+        buf.move_to_line_byte(0, 5, false);
+        assert!(buf.add_cursor_vertical(1));
+        assert!(buf.adjust_number_at_cursors(1));
+        assert_eq!(buf.rope.to_string(), "a = 11\nb = 21");
+        assert!(buf.adjust_number_at_cursors(-2));
+        assert_eq!(buf.rope.to_string(), "a = 9\nb = 19");
     }
 }

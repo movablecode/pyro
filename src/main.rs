@@ -3174,6 +3174,9 @@ impl PyroApp {
             PaletteItem { id: "indent_lines".into(), label: "Edit: Indent Lines (Ctrl+])".into() },
             PaletteItem { id: "unindent_lines".into(), label: "Edit: Unindent Lines (Ctrl+[)".into() },
             PaletteItem { id: "reindent_lines".into(), label: "Edit: Reindent Lines".into() },
+            PaletteItem { id: "wrap_lines".into(), label: "Edit: Wrap Lines at 80 Columns (Alt+Q)".into() },
+            PaletteItem { id: "increment_number".into(), label: "Edit: Increment Number".into() },
+            PaletteItem { id: "decrement_number".into(), label: "Edit: Decrement Number".into() },
             PaletteItem { id: "jump_to_matching_bracket".into(), label: "Edit: Jump to Matching Bracket (Ctrl+M)".into() },
             PaletteItem { id: "select_to_matching_bracket".into(), label: "Edit: Select to Matching Bracket (Ctrl+Shift+M)".into() },
             PaletteItem { id: "to_uppercase".into(), label: "Edit: Convert to Uppercase".into() },
@@ -3871,6 +3874,19 @@ impl PyroApp {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                     buf.reindent_lines(tab_size);
                 }
+                self.ensure_cursor_visible = true;
+                self.request_redraw();
+            }
+            "wrap_lines" | "increment_number" | "decrement_number" => {
+                self.workspace.borrow_mut().promote_active_preview();
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    match cmd {
+                        "wrap_lines" => { buf.wrap_lines(80); }
+                        "increment_number" => { buf.adjust_number_at_cursors(1); }
+                        _ => { buf.adjust_number_at_cursors(-1); }
+                    }
+                }
+                self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
                 self.request_redraw();
             }

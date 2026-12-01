@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.20
+## [2026-12-01] — v0.4.0 ~ v0.4.21
 
 ### Added & Fixed
+- **Wrap Lines (`Alt+Q`) & Multi-Cursor Number Increment/Decrement (`v0.4.21`):**
+  - Added Sublime Text `Alt+Q` (`wrap_lines` at 80 columns, `pyro.buffer.wrap_lines(width?)`) preserving leading indentation.
+  - Added multi-cursor `increment_number` / `decrement_number` (`adjust_number_at_cursors`) and `pyro.buffer.increment_number` / `decrement_number` APIs.
 - **Reindent Lines & Goto Anything `@symbol` (`v0.4.20`):**
   - Added `Buffer::reindent_lines` (Command Palette `Edit: Reindent Lines`, `pyro.buffer.reindent_lines(tab_size?)`) to reindent code blocks by `{`/`}` brace depth with atomic undo.
   - Typing `@` inside `Ctrl+P` (Goto Anything) now switches seamlessly into `Goto Symbol in File` mode, matching Sublime Text.

@@ -752,6 +752,8 @@ impl LuaVm {
             ("to_camel_case", 3),
             ("soft_undo", 4),
             ("soft_redo", 5),
+            ("increment_number", 6),
+            ("decrement_number", 7),
         ] {
             let ws_c = workspace.clone();
             buf_tbl.set(
@@ -766,13 +768,29 @@ impl LuaVm {
                             2 => b.to_snake_case(),
                             3 => b.to_camel_case(),
                             4 => b.soft_undo(),
-                            _ => b.soft_redo(),
+                            5 => b.soft_redo(),
+                            6 => b.adjust_number_at_cursors(1),
+                            _ => b.adjust_number_at_cursors(-1),
                         })
                         .unwrap_or(false);
                     Ok(ok)
                 })?,
             )?;
         }
+
+        // pyro.buffer.wrap_lines(width?)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "wrap_lines",
+            self.lua.create_function(move |_, width: Option<usize>| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.wrap_lines(width.unwrap_or(80)))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
 
         // pyro.buffer.toggle_bookmark()
         let ws_c = workspace.clone();
