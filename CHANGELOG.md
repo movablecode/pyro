@@ -1,10 +1,13 @@
 # Changelog
 
-All notable changes to `pyro` are grouped by release date in this file.
+All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.3.31 ~ v0.4.3
+## [2026-12-01] — v0.4.0 ~ v0.4.4
 
 ### Added
+- **Editor Floating Menu (FTM) (`v0.4.4`):**
+  - Right-clicking inside the editor opens a dark-themed Floating Menu (`Cut`, `Copy`, `Paste`, `Select All`, `Split into Lines`, `Toggle Comment`, `Find...`, `Command Palette...`), preserving existing single/multi selections when clicked inside a selection or moving the cursor when clicked outside.
+  - Unified `floating_menu_layout` and `hit_floating_menu_item` helpers shared by both Tab FTM and Editor FTM.
 - **Help Pulldown Menu (`v0.4.3`):**
   - Replaced the top-level `About` menu with a `Help` menu grouping utility and informational actions (`Command Palette...`, `Document Statistics`, `Toggle Menu Bar`, `Check for Updates...`, and `About pyro` at the bottom).
 - **Check Update on Startup (`v0.4.2`):**
@@ -15,6 +18,12 @@ All notable changes to `pyro` are grouped by release date in this file.
   - Lazily spawns a dedicated OS thread running `tokio` (`current_thread` + `LocalSet`) and an independent PNT `LuaJIT` VM (with MoonScript + `__FFI`) **only** when a plugin first invokes `pyro.net.*` or `pyro.bus.*` (zero overhead during normal text editing).
   - Added `pyro.net.connect` (`raw`, `line`, `length_u16`, `length_u32` framing), `pyro.net.send`, `pyro.net.close`, and `pyro.net.is_active`.
   - Added `pyro.bus.publish`, `pyro.bus.subscribe` (with `*` and `prefix.*` wildcard matching), `pyro.bus.unsubscribe`, `NetValue` recursive Lua/Rust value bridge, and `AtomicBool` wake coalescing via `winit::EventLoopProxy`.
+
+---
+
+## [2026-12-01] — v0.3.31 ~ v0.3.58
+
+### Added
 - **Multi-Cursor & Multi-Selection:**
   - `Ctrl+D` (add next occurrence), `Ctrl+K, Ctrl+D` (skip & select next), `Alt+F3` (select all occurrences), `Ctrl+Shift+L` (split selection into lines), `Alt+Shift+Up/Down` / `Ctrl+Alt+Up/Down` (column cursors), `Ctrl+Click` (add cursor), `Esc` (collapse to primary cursor).
   - Simultaneous typing, `Backspace`, `Delete`, `Enter` (with per-line auto-indent), `Tab`, `←`/`→`, `Home`/`End`, `Ctrl+←`/`Ctrl+→`, multi-selection copy, and atomic Undo.

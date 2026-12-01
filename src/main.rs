@@ -658,6 +658,8 @@ impl GpuState {
         context_menu: Option<&SidebarContextMenu>,
         tab_fm: Option<&TabFloatingMenu>,
         hover_tab_fm: Option<usize>,
+        editor_fm: Option<&EditorFloatingMenu>,
+        hover_editor_fm: Option<usize>,
         tui: &TuiState,
         screenshot_out: Option<&Path>,
         cfg: &PyroConfig,
@@ -1719,21 +1721,20 @@ impl GpuState {
                 TextColor::rgb(235, 240, 248),
                 ClipBounds { left: (cx * s) as i32, top: (cy * s) as i32, right: ((cx + cw) * s) as i32, bottom: ((cy + ch) * s) as i32 },
             ));
-        } else if let Some(tfm) = tab_fm {
-            let cw = TAB_FM_W;
-            let ch = TAB_FM_H;
-            let cx = tfm.x.min((logical_w - cw - 4.0).max(0.0));
-            let cy = tfm.y.min((logical_h - ch - 4.0).max(0.0));
+        } else if tab_fm.is_some() || editor_fm.is_some() {
+            let (fx, fy, cw, entries, hover_idx) = if let Some(tfm) = tab_fm {
+                (tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, hover_tab_fm)
+            } else {
+                let efm = editor_fm.unwrap();
+                (efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, hover_editor_fm)
+            };
+            let (cx, cy, ch, row_ys, sep_ys, item_labels) =
+                floating_menu_layout(fx, fy, cw, entries, logical_w, logical_h);
             let mut orects = vec![
                 Rect { x: cx - 1.0, y: cy - 1.0, w: cw + 2.0, h: ch + 2.0, color: [0.14, 0.30, 0.50, 1.0] },
                 Rect { x: cx, y: cy, w: cw, h: ch, color: [0.016, 0.020, 0.028, 0.98] },
             ];
-            let row_ys = [
-                cy,
-                cy + DROPDOWN_ITEM_HEIGHT + TAB_FM_SEP_H,
-                cy + DROPDOWN_ITEM_HEIGHT * 2.0 + TAB_FM_SEP_H,
-            ];
-            if let Some(h_idx) = hover_tab_fm {
+            if let Some(h_idx) = hover_idx {
                 if let Some(&ry) = row_ys.get(h_idx) {
                     orects.push(Rect {
                         x: cx + 2.0,
@@ -1744,24 +1745,24 @@ impl GpuState {
                     });
                 }
             }
-            // Separator line ("절취선") between Close and Save
-            orects.push(Rect {
-                x: cx + 8.0,
-                y: cy + DROPDOWN_ITEM_HEIGHT + (TAB_FM_SEP_H * 0.5).floor(),
-                w: cw - 16.0,
-                h: 1.0,
-                color: [0.16, 0.22, 0.30, 1.0],
-            });
+            for sy in sep_ys {
+                orects.push(Rect {
+                    x: cx + 8.0,
+                    y: sy,
+                    w: cw - 16.0,
+                    h: 1.0,
+                    color: [0.16, 0.22, 0.30, 1.0],
+                });
+            }
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            let labels = ["Close", "Save", "Save As ..."];
-            while self.dropdown_buffers.len() < labels.len() {
+            while self.dropdown_buffers.len() < item_labels.len() {
                 let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
                 buf.set_size(&mut self.font_system, Some(cw - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
                 self.dropdown_buffers.push(buf);
             }
-            for (i, label) in labels.iter().enumerate() {
+            for (i, label) in item_labels.iter().enumerate() {
                 let ry = row_ys[i];
                 let buf = &mut self.dropdown_buffers[i];
                 buf.set_size(&mut self.font_system, Some(cw - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
@@ -2388,34 +2389,100 @@ struct SidebarContextMenu {
     folder_path: PathBuf,
 }
 
+enum FloatingMenuEntry {
+    Item(&'static str),
+    Separator,
+}
+
 struct TabFloatingMenu {
     x: f32,
     y: f32,
     tab_idx: usize,
 }
 
-const TAB_FM_W: f32 = 156.0;
-const TAB_FM_SEP_H: f32 = 9.0;
-const TAB_FM_H: f32 = DROPDOWN_ITEM_HEIGHT * 3.0 + TAB_FM_SEP_H;
+struct EditorFloatingMenu {
+    x: f32,
+    y: f32,
+}
 
-fn hit_tab_fm_item(tfm: &TabFloatingMenu, logical_w: f32, logical_h: f32, lx: f32, ly: f32) -> Option<usize> {
-    let cx = tfm.x.min((logical_w - TAB_FM_W - 4.0).max(0.0));
-    let cy = tfm.y.min((logical_h - TAB_FM_H - 4.0).max(0.0));
-    if lx < cx || lx > cx + TAB_FM_W {
+const TAB_FM_W: f32 = 156.0;
+const EDITOR_FM_W: f32 = 184.0;
+const FM_SEP_H: f32 = 9.0;
+
+const TAB_FM_ENTRIES: &[FloatingMenuEntry] = &[
+    FloatingMenuEntry::Item("Close"),
+    FloatingMenuEntry::Separator,
+    FloatingMenuEntry::Item("Save"),
+    FloatingMenuEntry::Item("Save As ..."),
+];
+
+const EDITOR_FM_ENTRIES: &[FloatingMenuEntry] = &[
+    FloatingMenuEntry::Item("Cut"),
+    FloatingMenuEntry::Item("Copy"),
+    FloatingMenuEntry::Item("Paste"),
+    FloatingMenuEntry::Separator,
+    FloatingMenuEntry::Item("Select All"),
+    FloatingMenuEntry::Item("Split into Lines"),
+    FloatingMenuEntry::Item("Toggle Comment"),
+    FloatingMenuEntry::Separator,
+    FloatingMenuEntry::Item("Find..."),
+    FloatingMenuEntry::Item("Command Palette..."),
+];
+
+fn floating_menu_layout(
+    x: f32,
+    y: f32,
+    w: f32,
+    entries: &[FloatingMenuEntry],
+    logical_w: f32,
+    logical_h: f32,
+) -> (f32, f32, f32, Vec<f32>, Vec<f32>, Vec<&'static str>) {
+    let ch: f32 = entries
+        .iter()
+        .map(|e| match e {
+            FloatingMenuEntry::Item(_) => DROPDOWN_ITEM_HEIGHT,
+            FloatingMenuEntry::Separator => FM_SEP_H,
+        })
+        .sum();
+    let cx = x.min((logical_w - w - 4.0).max(0.0));
+    let cy = y.min((logical_h - ch - 4.0).max(0.0));
+    let mut row_ys = Vec::new();
+    let mut sep_ys = Vec::new();
+    let mut labels = Vec::new();
+    let mut cur_y = cy;
+    for entry in entries {
+        match entry {
+            FloatingMenuEntry::Item(label) => {
+                row_ys.push(cur_y);
+                labels.push(*label);
+                cur_y += DROPDOWN_ITEM_HEIGHT;
+            }
+            FloatingMenuEntry::Separator => {
+                sep_ys.push(cur_y + (FM_SEP_H * 0.5).floor());
+                cur_y += FM_SEP_H;
+            }
+        }
+    }
+    (cx, cy, ch, row_ys, sep_ys, labels)
+}
+
+fn hit_floating_menu_item(
+    x: f32,
+    y: f32,
+    w: f32,
+    entries: &[FloatingMenuEntry],
+    logical_w: f32,
+    logical_h: f32,
+    lx: f32,
+    ly: f32,
+) -> Option<usize> {
+    let (cx, _, _, row_ys, _, _) = floating_menu_layout(x, y, w, entries, logical_w, logical_h);
+    if lx < cx || lx > cx + w {
         return None;
     }
-    let row0_top = cy;
-    let row1_top = cy + DROPDOWN_ITEM_HEIGHT + TAB_FM_SEP_H;
-    let row2_top = row1_top + DROPDOWN_ITEM_HEIGHT;
-    if ly >= row0_top && ly < row0_top + DROPDOWN_ITEM_HEIGHT {
-        Some(0)
-    } else if ly >= row1_top && ly < row1_top + DROPDOWN_ITEM_HEIGHT {
-        Some(1)
-    } else if ly >= row2_top && ly < row2_top + DROPDOWN_ITEM_HEIGHT {
-        Some(2)
-    } else {
-        None
-    }
+    row_ys
+        .iter()
+        .position(|&ry| ly >= ry && ly < ry + DROPDOWN_ITEM_HEIGHT)
 }
 
 #[derive(Clone)]
@@ -2562,6 +2629,8 @@ struct PyroApp {
     context_menu: Option<SidebarContextMenu>,
     tab_fm: Option<TabFloatingMenu>,
     hover_tab_fm: Option<usize>,
+    editor_fm: Option<EditorFloatingMenu>,
+    hover_editor_fm: Option<usize>,
     tui: Rc<RefCell<TuiState>>,
     tui_window: Option<TuiWindow>,
     screenshot_out: Option<PathBuf>,
@@ -2702,6 +2771,8 @@ impl PyroApp {
             context_menu: None,
             tab_fm: None,
             hover_tab_fm: None,
+            editor_fm: None,
+            hover_editor_fm: None,
             tui,
             tui_window: None,
             screenshot_out,
@@ -4391,9 +4462,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    let new_hover = hit_tab_fm_item(tfm, lw, lh, lx, ly);
+                    let new_hover = hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly);
                     if new_hover != self.hover_tab_fm {
                         self.hover_tab_fm = new_hover;
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(efm) = &self.editor_fm {
+                    let (lw, lh) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| (g.width as f32 / s, g.height as f32 / s))
+                        .unwrap_or((1200.0, 800.0));
+                    let new_hover = hit_floating_menu_item(efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, lw, lh, lx, ly);
+                    if new_hover != self.hover_editor_fm {
+                        self.hover_editor_fm = new_hover;
                         self.request_redraw();
                     }
                     return;
@@ -4447,6 +4531,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     for idx in 0..tab_count {
                         if lx >= tx && lx <= tx + tab_w {
                             self.context_menu = None;
+                            self.editor_fm = None;
+                            self.hover_editor_fm = None;
                             self.tab_fm = Some(TabFloatingMenu { x: lx, y: ly, tab_idx: idx });
                             self.hover_tab_fm = None;
                             self.request_redraw();
@@ -4461,6 +4547,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if let Some(it) = item_opt {
                         self.selected_sidebar_idx = Some(idx);
                         self.tab_fm = None;
+                        self.hover_tab_fm = None;
+                        self.editor_fm = None;
+                        self.hover_editor_fm = None;
                         if it.is_dir && it.depth == 0 {
                             self.context_menu = Some(SidebarContextMenu {
                                 x: lx,
@@ -4474,10 +4563,44 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         return;
                     }
                 }
-                if self.context_menu.is_some() || self.tab_fm.is_some() {
+                // Right-click inside editor -> open Editor Floating Menu (FTM)
+                let show_ln = self.config.borrow().show_line_numbers;
+                let (lc, sy, sx, ends_nl) = self
+                    .workspace
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| {
+                        let len_chars = b.rope.len_chars();
+                        let e_nl = len_chars > 0 && b.rope.char(len_chars - 1) == '\n';
+                        (b.rope.len_lines(), b.scroll_y, b.scroll_x, e_nl)
+                    })
+                    .unwrap_or((1, 0.0, 0.0, false));
+                if let Some((line, byte_in_line)) = self
+                    .gpu
+                    .as_ref()
+                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
+                {
+                    let mut ws = self.workspace.borrow_mut();
+                    if let Some(buf) = ws.active_buffer_mut() {
+                        if !buf.is_line_byte_selected(line, byte_in_line) {
+                            buf.move_to_line_byte(line, byte_in_line, false);
+                        }
+                    }
+                    drop(ws);
                     self.context_menu = None;
                     self.tab_fm = None;
                     self.hover_tab_fm = None;
+                    self.editor_fm = Some(EditorFloatingMenu { x: lx, y: ly });
+                    self.hover_editor_fm = None;
+                    self.request_redraw();
+                    return;
+                }
+                if self.context_menu.is_some() || self.tab_fm.is_some() || self.editor_fm.is_some() {
+                    self.context_menu = None;
+                    self.tab_fm = None;
+                    self.hover_tab_fm = None;
+                    self.editor_fm = None;
+                    self.hover_editor_fm = None;
                     self.request_redraw();
                 }
             }
@@ -4525,7 +4648,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    match hit_tab_fm_item(&tfm, lw, lh, lx, ly) {
+                    match hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly) {
                         Some(0) => {
                             self.request_close_tab(tfm.tab_idx);
                             return;
@@ -4545,6 +4668,33 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 ws.promote_active_preview();
                             }
                             self.execute_action(MenuAction::SaveAs, event_loop);
+                        }
+                        _ => {}
+                    }
+                    self.request_redraw();
+                    return;
+                }
+                if let Some(efm) = self.editor_fm.take() {
+                    self.hover_editor_fm = None;
+                    let (lw, lh) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| (g.width as f32 / s, g.height as f32 / s))
+                        .unwrap_or((1200.0, 800.0));
+                    match hit_floating_menu_item(efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, lw, lh, lx, ly) {
+                        Some(0) => self.execute_action(MenuAction::Cut, event_loop),
+                        Some(1) => self.execute_action(MenuAction::Copy, event_loop),
+                        Some(2) => self.execute_action(MenuAction::Paste, event_loop),
+                        Some(3) => self.execute_action(MenuAction::SelectAll, event_loop),
+                        Some(4) => {
+                            self.execute_command("split_selection_into_lines", event_loop);
+                        }
+                        Some(5) => {
+                            self.execute_command("toggle_comment", event_loop);
+                        }
+                        Some(6) => self.execute_action(MenuAction::Find, event_loop),
+                        Some(7) => {
+                            self.execute_command("command_palette", event_loop);
                         }
                         _ => {}
                     }
@@ -5474,7 +5624,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                         match &event.logical_key {
                             Key::Named(NamedKey::Escape) => {
-                                buf.clear_extra_cursors();
+                                if self.editor_fm.is_some() || self.tab_fm.is_some() || self.context_menu.is_some() {
+                                    self.editor_fm = None;
+                                    self.hover_editor_fm = None;
+                                    self.tab_fm = None;
+                                    self.hover_tab_fm = None;
+                                    self.context_menu = None;
+                                } else {
+                                    buf.clear_extra_cursors();
+                                }
                             }
                             Key::Named(NamedKey::Enter) => { buf.insert_newline(); edited = true; }
                             Key::Named(NamedKey::Backspace) if ctrl && shift => { buf.delete_to_line_start(); edited = true; }
@@ -5645,6 +5803,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.context_menu.as_ref(),
                         self.tab_fm.as_ref(),
                         self.hover_tab_fm,
+                        self.editor_fm.as_ref(),
+                        self.hover_editor_fm,
                         &self.tui.borrow(),
                         shot_path.as_deref(),
                         &cfg,

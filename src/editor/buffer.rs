@@ -2148,9 +2148,7 @@ impl Buffer {
         self.cursor_col = self.line_len_chars(max_line);
     }
 
-    pub fn move_to_line_byte(&mut self, line: usize, byte_in_line: usize, extend: bool) {
-        self.extra_cursors.clear();
-        self.prepare_move(extend);
+    fn line_byte_to_line_col(&self, line: usize, byte_in_line: usize) -> (usize, usize) {
         let max_line = self.rope.len_lines().saturating_sub(1);
         let target_line = line.min(max_line);
         let line_slice = self.rope.line(target_line);
@@ -2163,6 +2161,32 @@ impl Buffer {
             clamped_byte -= 1;
         }
         let col_chars = line_str[..clamped_byte].chars().count();
+        (target_line, col_chars)
+    }
+
+    pub fn is_line_byte_selected(&self, line: usize, byte_in_line: usize) -> bool {
+        let (target_line, col_chars) = self.line_byte_to_line_col(line, byte_in_line);
+        let pos = self.rope.line_to_char(target_line) + col_chars;
+        if let Some((s, e)) = self.selected_range() {
+            if pos >= s && pos <= e {
+                return true;
+            }
+        }
+        for &(ec, anchor) in &self.extra_cursors {
+            if let Some(a) = anchor {
+                let (s, e) = if a <= ec { (a, ec) } else { (ec, a) };
+                if s != e && pos >= s && pos <= e {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn move_to_line_byte(&mut self, line: usize, byte_in_line: usize, extend: bool) {
+        self.extra_cursors.clear();
+        self.prepare_move(extend);
+        let (target_line, col_chars) = self.line_byte_to_line_col(line, byte_in_line);
         self.cursor_line = target_line;
         self.cursor_col = col_chars;
     }
