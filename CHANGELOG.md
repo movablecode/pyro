@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.6
+## [2026-12-01] — v0.4.0 ~ v0.4.7
 
 ### Added
+- **Goto Anything `:line` & Multi-Cursor Line-Edge Deletion (`v0.4.7`):**
+  - `Ctrl+P` (Goto Anything) now supports Sublime Text `:line` syntax (e.g., `main.rs:42` opens the file and jumps to line 42; `:42` jumps to line 42 in the current file).
+  - Added multi-cursor support for `delete_to_line_start` (`Ctrl+Shift+Backspace` / `Ctrl+K, Ctrl+Backspace`) and `delete_to_line_end` (`Ctrl+Shift+Delete` / `Ctrl+K, Ctrl+K`).
 - **Multi-Cursor Paste-Per-Cursor & Word Deletion (`v0.4.6`):**
   - Added Sublime Text-style per-cursor paste (`Buffer::paste_str`): when `N` cursors are active and clipboard text has `N` lines, each cursor receives its corresponding line atomically.
   - Added multi-cursor support for `Ctrl+Backspace` (`delete_word_left`) and `Ctrl+Delete` (`delete_word_right`) with atomic undo.

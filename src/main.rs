@@ -2544,6 +2544,19 @@ struct CommandPalette {
     filtered: Vec<PaletteItem>,
 }
 
+fn parse_goto_file_query(raw: &str) -> (&str, Option<usize>) {
+    let q = raw.trim();
+    if let Some((left, right)) = q.rsplit_once(':') {
+        let right = right.trim();
+        if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(line_1) = right.parse::<usize>() {
+                return (left.trim(), Some(line_1));
+            }
+        }
+    }
+    (q, None)
+}
+
 impl CommandPalette {
     fn new(all_items: Vec<PaletteItem>, mode: PaletteMode) -> Self {
         let filtered = all_items.clone();
@@ -2557,7 +2570,12 @@ impl CommandPalette {
     }
 
     fn refilter(&mut self) {
-        let q = self.query.trim();
+        let raw_q = self.query.trim();
+        let q = if self.mode == PaletteMode::Files {
+            parse_goto_file_query(raw_q).0
+        } else {
+            raw_q
+        };
         if q.is_empty() {
             self.filtered = self.all_items.clone();
         } else {
@@ -5345,23 +5363,52 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         Key::Named(NamedKey::Enter) => {
                             let mode = pal.mode;
+                            let raw_query = pal.query.clone();
                             let chosen = pal.filtered.get(pal.selected).map(|i| i.id.clone());
                             self.palette = None;
+                            if mode == PaletteMode::Files {
+                                let (file_q, line_opt) = parse_goto_file_query(&raw_query);
+                                if file_q.is_empty() {
+                                    if let Some(line_1) = line_opt {
+                                        self.record_nav_origin();
+                                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                            buf.clear_extra_cursors();
+                                            buf.selection_anchor = None;
+                                            buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                        }
+                                        self.preferred_visual_x = None;
+                                        self.ensure_cursor_visible = true;
+                                        self.request_redraw();
+                                    }
+                                    return;
+                                }
+                                if let Some(cmd_id) = chosen {
+                                    self.record_nav_origin();
+                                    let p = PathBuf::from(&cmd_id);
+                                    if let Some(parent) = p.parent() {
+                                        self.last_dir = parent.to_path_buf();
+                                    }
+                                    if self.workspace.borrow_mut().open_file(p).is_ok() {
+                                        self.lua_vm.emit_event("on_open", Some(&cmd_id));
+                                        self.flush_lua_effects();
+                                        if let Some(line_1) = line_opt {
+                                            if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                                buf.clear_extra_cursors();
+                                                buf.selection_anchor = None;
+                                                buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                            }
+                                            self.preferred_visual_x = None;
+                                        }
+                                        self.ensure_cursor_visible = true;
+                                        self.save_session();
+                                    }
+                                }
+                                self.request_redraw();
+                                return;
+                            }
                             if let Some(cmd_id) = chosen {
                                 match mode {
-                                    PaletteMode::Files => {
-                                        self.record_nav_origin();
-                                        let p = PathBuf::from(&cmd_id);
-                                        if let Some(parent) = p.parent() {
-                                            self.last_dir = parent.to_path_buf();
-                                        }
-                                        if self.workspace.borrow_mut().open_file(p).is_ok() {
-                                            self.lua_vm.emit_event("on_open", Some(&cmd_id));
-                                            self.flush_lua_effects();
-                                            self.ensure_cursor_visible = true;
-                                            self.save_session();
-                                        }
-                                    }
+                                    PaletteMode::Files => {}
                                     PaletteMode::Symbols => {
                                         if let Ok(line_1) = cmd_id.parse::<usize>() {
                                             self.record_nav_origin();
@@ -6075,6 +6122,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_goto_file_query_parsing() {
+        assert_eq!(parse_goto_file_query("main.rs:42"), ("main.rs", Some(42)));
+        assert_eq!(parse_goto_file_query(":120"), ("", Some(120)));
+        assert_eq!(parse_goto_file_query("buffer.rs"), ("buffer.rs", None));
+        assert_eq!(parse_goto_file_query("C:\\work\\foo.rs:15"), ("C:\\work\\foo.rs", Some(15)));
+    }
 
     #[test]
     fn test_find_visual_cursor_with_trailing_empty_line() {

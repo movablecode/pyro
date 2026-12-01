@@ -2048,6 +2048,17 @@ impl Buffer {
     }
 
     pub fn delete_to_line_start(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            self.delete_multi_cursor_with(|buf, c, a| {
+                if let Some(anc) = a.filter(|&anc| anc != c) {
+                    (anc.min(c), anc.max(c))
+                } else {
+                    let line_idx = buf.rope.char_to_line(c.min(buf.rope.len_chars()));
+                    (buf.rope.line_to_char(line_idx), c)
+                }
+            });
+            return;
+        }
         if self.selected_range().is_some() {
             self.delete_selection();
             return;
@@ -2066,6 +2077,18 @@ impl Buffer {
     }
 
     pub fn delete_to_line_end(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            self.delete_multi_cursor_with(|buf, c, a| {
+                if let Some(anc) = a.filter(|&anc| anc != c) {
+                    (anc.min(c), anc.max(c))
+                } else {
+                    let line_idx = buf.rope.char_to_line(c.min(buf.rope.len_chars()));
+                    let line_end = buf.rope.line_to_char(line_idx) + buf.line_len_chars(line_idx);
+                    (c, line_end)
+                }
+            });
+            return;
+        }
         if self.selected_range().is_some() {
             self.delete_selection();
             return;
@@ -3347,5 +3370,14 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "\n");
         buf.undo();
         assert_eq!(buf.rope.to_string(), "foo_one\nbar_two");
+
+        // Multi-cursor delete_to_line_end & delete_to_line_start
+        buf.set_text("abc def\n123 456");
+        buf.move_to_line_byte(0, 3, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.delete_to_line_end();
+        assert_eq!(buf.rope.to_string(), "abc\n123");
+        buf.delete_to_line_start();
+        assert_eq!(buf.rope.to_string(), "\n");
     }
 }
