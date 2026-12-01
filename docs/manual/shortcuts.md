@@ -7,6 +7,10 @@
 | `Ctrl+R` | Goto Symbol in file |
 | `Ctrl+G` | Go to Line |
 | `Ctrl+F` / `Ctrl+H` | Find / Replace (`Alt+C` case toggle, `Alt+Enter` Find All) |
+| `Ctrl+Shift+F` | Find in Files (project-wide search) |
+| `Ctrl+Shift+O` | Open File TUI (1st-plugin) |
+| `Ctrl+Alt+T` | SSH Terminals & Destinations (1st-plugin) |
+| `Ctrl+Alt+F` | FTP / SFTP Site Manager & Dual-Pane Client (1st-plugin) |
 | `Ctrl+D` / `Alt+F3` | Add next occurrence / Select all occurrences |
 | `Ctrl+K, Ctrl+D` | Skip current occurrence and select next |
 | `Ctrl+Shift+L` | Split selection into lines |

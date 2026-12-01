@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.18
+## [2026-12-02] — v0.5.6 ~ v0.5.19
 
 ### Added & Fixed
+- **VitePress Docs Sync & Release Verification (`v0.5.19`, `docs/manual/built-in-plugins.md`, `docs/manual/shortcuts.md`):**
+  - Updated GitHub Pages VitePress docs with `Ctrl+Shift+F` (Find in Files), `Ctrl+Alt+T` (SSH Terminals), `Ctrl+Alt+F` (FTP / SFTP), and 1st-plugin workflows; verified zero-warning `cargo test --offline` and `cargo build --release --offline`.
 - **Find in Files (`Ctrl+Shift+F`, `v0.5.18`, `src/main.rs`, `src/config.rs`):**
   - Added Sublime Text-style `Find in Files` (`PaletteMode::FindInFiles` via `Ctrl+Shift+F` and Command Palette) scanning project files (skipping binaries and files > 1 MB) and jumping directly to `file:line` on `Enter`.
 - **Interactive Status Bar Controls (`Spaces`, `LF↔CRLF`, `Wrap`) & CJK Terminal Tests (`v0.5.17`, `src/main.rs`, `src/editor/buffer.rs`, `src/terminal.rs`):**
