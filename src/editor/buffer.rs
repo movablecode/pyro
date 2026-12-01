@@ -846,6 +846,27 @@ impl Buffer {
         self.insert_str(s);
     }
 
+    fn smart_newline_payload(&self, pos: usize, indent: &str) -> (String, usize) {
+        let prev = pos.checked_sub(1).map(|i| self.rope.char(i));
+        let next = (pos < self.rope.len_chars()).then(|| self.rope.char(pos));
+        let indent_chars = indent.chars().count();
+        match (prev, next) {
+            (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')) => {
+                (format!("\n{indent}    \n{indent}"), 1 + indent_chars + 4)
+            }
+            (Some('{'), _) => {
+                let ins = format!("\n{indent}    ");
+                let c_off = ins.chars().count();
+                (ins, c_off)
+            }
+            _ => {
+                let ins = format!("\n{indent}");
+                let c_off = ins.chars().count();
+                (ins, c_off)
+            }
+        }
+    }
+
     pub fn insert_newline(&mut self) {
         if !self.extra_cursors.is_empty() {
             let gid = self.alloc_group_id(LastEditKind::None);
@@ -864,7 +885,6 @@ impl Buffer {
                     .take(col_i)
                     .take_while(|&ch| ch == ' ' || ch == '\t')
                     .collect();
-                let inserted = format!("\n{indent}");
                 let removed = if ds < de {
                     let s = self.rope.slice(ds..de).to_string();
                     self.rope.remove(ds..de);
@@ -872,11 +892,12 @@ impl Buffer {
                 } else {
                     String::new()
                 };
+                let (inserted, cur_off) = self.smart_newline_payload(ds, &indent);
                 self.rope.insert(ds, &inserted);
                 self.dirty = true;
                 self.push_undo_entry(ds, removed, inserted.clone(), before_cursor, before_anchor, gid);
                 let delta = inserted.chars().count() as isize - (de - ds) as isize;
-                list[i].0 = ds + inserted.chars().count();
+                list[i].0 = ds + cur_off;
                 list[i].1 = None;
                 for j in (i + 1)..list.len() {
                     list[j].0 = (list[j].0 as isize + delta).max(0) as usize;
@@ -898,11 +919,10 @@ impl Buffer {
             .take(self.cursor_col)
             .take_while(|&c| c == ' ' || c == '\t')
             .collect();
-        let inserted = format!("\n{indent}");
         let idx = self.cursor_char_idx();
+        let (inserted, cur_off) = self.smart_newline_payload(idx, &indent);
         self.rope.insert(idx, &inserted);
-        self.cursor_line += 1;
-        self.cursor_col = indent.chars().count();
+        self.set_cursor_from_char_idx(idx + cur_off);
         self.dirty = true;
         self.push_undo_entry(idx, String::new(), inserted, before_cursor, before_anchor, gid);
     }
@@ -4108,5 +4128,23 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "helloWorld\nfooBar");
         assert!(buf.swap_case());
         assert_eq!(buf.rope.to_string(), "HELLOwORLD\nFOObAR");
+    }
+
+    #[test]
+    fn test_smart_bracket_newline_single_and_multi() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("fn a() {}");
+        buf.move_to_line_byte(0, 8, false);
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "fn a() {\n    \n}");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 4));
+
+        // Multi-cursor smart newline inside {}
+        buf.set_text("a{}\nb{}");
+        buf.move_to_line_byte(0, 2, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.insert_newline();
+        buf.insert_str("x");
+        assert_eq!(buf.rope.to_string(), "a{\n    x\n}\nb{\n    x\n}");
     }
 }
