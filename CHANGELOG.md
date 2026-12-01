@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.19
+## [2026-12-02] — v0.5.6 ~ v0.5.20
 
 ### Added & Fixed
+- **Terminal `F1`–`F12` / `Alt+<key>` Sequences & FileZilla `F5` Refresh (`v0.5.20`, `src/main.rs`, `plugins/ftp_sftp.moon`, `src/config.rs`):**
+  - Added VT100/xterm `F1`–`F12` and `Alt+<char>` (`ESC <char>`) sequences in active terminal tabs for full `htop`/`vim`/`bash` readline compatibility.
+  - Added `F5` (`\x1b[15~`) and `Ctrl+R` (`\x12`) refresh shortcuts in `plugins/ftp_sftp.moon`.
 - **VitePress Docs Sync & Release Verification (`v0.5.19`, `docs/manual/built-in-plugins.md`, `docs/manual/shortcuts.md`):**
   - Updated GitHub Pages VitePress docs with `Ctrl+Shift+F` (Find in Files), `Ctrl+Alt+T` (SSH Terminals), `Ctrl+Alt+F` (FTP / SFTP), and 1st-plugin workflows; verified zero-warning `cargo test --offline` and `cargo build --release --offline`.
 - **Find in Files (`Ctrl+Shift+F`, `v0.5.18`, `src/main.rs`, `src/config.rs`):**

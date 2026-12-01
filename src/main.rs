@@ -6917,6 +6917,18 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         Key::Named(NamedKey::Delete) => bytes.extend_from_slice(b"\x1b[3~"),
                         Key::Named(NamedKey::PageUp) => bytes.extend_from_slice(b"\x1b[5~"),
                         Key::Named(NamedKey::PageDown) => bytes.extend_from_slice(b"\x1b[6~"),
+                        Key::Named(NamedKey::F1) => bytes.extend_from_slice(b"\x1bOP"),
+                        Key::Named(NamedKey::F2) => bytes.extend_from_slice(b"\x1bOQ"),
+                        Key::Named(NamedKey::F3) => bytes.extend_from_slice(b"\x1bOR"),
+                        Key::Named(NamedKey::F4) => bytes.extend_from_slice(b"\x1bOS"),
+                        Key::Named(NamedKey::F5) => bytes.extend_from_slice(b"\x1b[15~"),
+                        Key::Named(NamedKey::F6) => bytes.extend_from_slice(b"\x1b[17~"),
+                        Key::Named(NamedKey::F7) => bytes.extend_from_slice(b"\x1b[18~"),
+                        Key::Named(NamedKey::F8) => bytes.extend_from_slice(b"\x1b[19~"),
+                        Key::Named(NamedKey::F9) => bytes.extend_from_slice(b"\x1b[20~"),
+                        Key::Named(NamedKey::F10) => bytes.extend_from_slice(b"\x1b[21~"),
+                        Key::Named(NamedKey::F11) => bytes.extend_from_slice(b"\x1b[23~"),
+                        Key::Named(NamedKey::F12) => bytes.extend_from_slice(b"\x1b[24~"),
                         Key::Named(NamedKey::Space) => {
                             if ctrl {
                                 bytes.push(0x00);
@@ -6929,6 +6941,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if ('a'..='z').contains(&ch) {
                                 bytes.push((ch as u8) - b'a' + 1);
                             }
+                        }
+                        Key::Character(c) if alt && !ctrl => {
+                            bytes.push(0x1b);
+                            bytes.extend_from_slice(c.as_bytes());
                         }
                         _ => {
                             if let Some(text) = &event.text {

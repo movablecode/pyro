@@ -341,7 +341,7 @@ open_transfer_tab = (entry) ->
             lpath = pyro.fs.join sess.local_cwd, e.name
             sess.status = "Downloading #{e.name} -> #{lpath}..."
             pyro.sftp.get sess.xfer_id, rpath, lpath
-      elseif bytes == "r" or bytes == "R"
+      elseif bytes == "r" or bytes == "R" or bytes == "\x1b[15~" or bytes == "\x12"
         load_local sess.local_cwd
         if sess.xfer_id
           sess.status = "Refreshing #{sess.remote_cwd}..."

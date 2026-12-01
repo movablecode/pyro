@@ -457,7 +457,7 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
         true
     } else {
         std::fs::read_to_string(&ftp_sftp)
-            .map(|s| !s.contains("prompt_mode"))
+            .map(|s| !s.contains("prompt_mode") || !s.contains("15~"))
             .unwrap_or(false)
     };
     if need_ftp_write {
