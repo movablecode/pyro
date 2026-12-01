@@ -1,13 +1,54 @@
 use crate::config::{ProjectConfig, SessionState, SessionTab};
 use crate::editor::buffer::Buffer;
+use crate::terminal::TerminalSession;
 use ropey::Rope;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Discriminates editor document tabs from terminal emulator tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabKind {
+    Editor(usize),
+    Terminal(usize),
+}
+
 /// Represents a tab in the workspace.
+#[derive(Clone, Copy, Debug)]
 pub struct Tab {
-    pub buffer_id: usize,
+    pub kind: TabKind,
     pub is_preview: bool,
+}
+
+impl Tab {
+    pub fn editor(id: usize, is_preview: bool) -> Self {
+        Self {
+            kind: TabKind::Editor(id),
+            is_preview,
+        }
+    }
+
+    pub fn terminal(id: usize) -> Self {
+        Self {
+            kind: TabKind::Terminal(id),
+            is_preview: false,
+        }
+    }
+
+    #[inline]
+    pub fn buffer_id(&self) -> Option<usize> {
+        match self.kind {
+            TabKind::Editor(id) => Some(id),
+            TabKind::Terminal(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn terminal_id(&self) -> Option<usize> {
+        match self.kind {
+            TabKind::Terminal(id) => Some(id),
+            TabKind::Editor(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -27,10 +68,12 @@ pub struct Workspace {
     pub expanded_dirs: HashSet<PathBuf>,
     pub sidebar_items: Vec<SidebarItem>,
     pub buffers: Vec<Buffer>,
+    pub terminals: Vec<TerminalSession>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub closed_tabs: Vec<PathBuf>,
     next_buffer_id: usize,
+    next_terminal_id: usize,
 }
 
 impl Workspace {
@@ -50,10 +93,12 @@ impl Workspace {
             expanded_dirs,
             sidebar_items: Vec::new(),
             buffers: Vec::new(),
+            terminals: Vec::new(),
             tabs: Vec::new(),
             active_tab: 0,
             closed_tabs: Vec::new(),
             next_buffer_id: 1,
+            next_terminal_id: 1,
         };
         ws.new_tab();
         ws.refresh_sidebar();
@@ -174,12 +219,18 @@ impl Workspace {
         }
     }
 
+    fn retain_open_backing_stores(&mut self) {
+        self.buffers
+            .retain(|b| self.tabs.iter().any(|t| t.buffer_id() == Some(b.id)));
+        self.terminals
+            .retain(|term| self.tabs.iter().any(|t| t.terminal_id() == Some(term.id)));
+    }
+
     fn close_preview_tabs(&mut self) {
         let mut i = 0;
         while i < self.tabs.len() {
             if self.tabs[i].is_preview {
-                let removed = self.tabs.remove(i);
-                self.buffers.retain(|b| b.id != removed.buffer_id);
+                self.tabs.remove(i);
                 if self.active_tab > i {
                     self.active_tab -= 1;
                 } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
@@ -189,6 +240,7 @@ impl Workspace {
                 i += 1;
             }
         }
+        self.retain_open_backing_stores();
     }
 
     /// Switches to `idx` and closes any transient preview tab when focus moves to a non-preview tab.
@@ -200,8 +252,7 @@ impl Workspace {
             let mut i = 0;
             while i < self.tabs.len() {
                 if self.tabs[i].is_preview {
-                    let removed = self.tabs.remove(i);
-                    self.buffers.retain(|b| b.id != removed.buffer_id);
+                    self.tabs.remove(i);
                     if i < idx {
                         idx -= 1;
                     }
@@ -209,6 +260,7 @@ impl Workspace {
                     i += 1;
                 }
             }
+            self.retain_open_backing_stores();
         }
         self.active_tab = idx;
     }
@@ -218,58 +270,86 @@ impl Workspace {
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         self.buffers.push(Buffer::new(id));
-        self.tabs.push(Tab {
-            buffer_id: id,
-            is_preview: false,
-        });
+        self.tabs.push(Tab::editor(id, false));
         self.active_tab = self.tabs.len() - 1;
         id
     }
 
+    pub fn open_terminal_tab(&mut self, title: impl Into<String>, cols: usize, rows: usize) -> usize {
+        self.close_preview_tabs();
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        self.terminals.push(TerminalSession::new(id, title, cols, rows));
+        self.tabs.push(Tab::terminal(id));
+        self.active_tab = self.tabs.len() - 1;
+        id
+    }
+
+    pub fn active_terminal(&self) -> Option<&TerminalSession> {
+        let tid = self.tabs.get(self.active_tab)?.terminal_id()?;
+        self.terminals.iter().find(|t| t.id == tid)
+    }
+
+    pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalSession> {
+        let tid = self.tabs.get(self.active_tab)?.terminal_id()?;
+        self.terminals.iter_mut().find(|t| t.id == tid)
+    }
+
+    pub fn terminal_by_id_mut(&mut self, id: usize) -> Option<&mut TerminalSession> {
+        self.terminals.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn close_terminal_id(&mut self, id: usize) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.terminal_id() == Some(id)) {
+            self.close_tab_at(idx);
+        }
+    }
+
     pub fn open_file(&mut self, path: PathBuf) -> std::io::Result<usize> {
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
-            self.buffers
-                .iter()
-                .find(|b| b.id == t.buffer_id)
-                .and_then(|b| b.path.as_ref())
-                == Some(&path)
+            t.buffer_id().is_some_and(|bid| {
+                self.buffers
+                    .iter()
+                    .find(|b| b.id == bid)
+                    .and_then(|b| b.path.as_ref())
+                    == Some(&path)
+            })
         }) {
             self.tabs[existing_idx].is_preview = false;
             self.switch_tab(existing_idx);
-            return Ok(self.tabs[self.active_tab].buffer_id);
+            return Ok(self.tabs[self.active_tab].buffer_id().unwrap_or(0));
         }
         self.close_preview_tabs();
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buf = Buffer::from_file(id, path)?;
         self.buffers.push(buf);
-        self.tabs.push(Tab {
-            buffer_id: id,
-            is_preview: false,
-        });
+        self.tabs.push(Tab::editor(id, false));
         self.active_tab = self.tabs.len() - 1;
         Ok(id)
     }
 
     pub fn preview_file(&mut self, path: PathBuf) -> std::io::Result<usize> {
         if let Some(existing_idx) = self.tabs.iter().position(|t| {
-            self.buffers
-                .iter()
-                .find(|b| b.id == t.buffer_id)
-                .and_then(|b| b.path.as_ref())
-                == Some(&path)
+            t.buffer_id().is_some_and(|bid| {
+                self.buffers
+                    .iter()
+                    .find(|b| b.id == bid)
+                    .and_then(|b| b.path.as_ref())
+                    == Some(&path)
+            })
         }) {
             self.switch_tab(existing_idx);
-            return Ok(self.tabs[self.active_tab].buffer_id);
+            return Ok(self.tabs[self.active_tab].buffer_id().unwrap_or(0));
         }
-        if let Some(prev_idx) = self.tabs.iter().position(|t| t.is_preview) {
-            let old_buf_id = self.tabs[prev_idx].buffer_id;
+        if let Some(prev_idx) = self.tabs.iter().position(|t| t.is_preview && t.buffer_id().is_some()) {
+            let old_buf_id = self.tabs[prev_idx].buffer_id().unwrap_or(0);
             let new_id = self.next_buffer_id;
             self.next_buffer_id += 1;
             let buf = Buffer::from_file(new_id, path)?;
             self.buffers.retain(|b| b.id != old_buf_id);
             self.buffers.push(buf);
-            self.tabs[prev_idx].buffer_id = new_id;
+            self.tabs[prev_idx].kind = TabKind::Editor(new_id);
             self.active_tab = prev_idx;
             return Ok(new_id);
         }
@@ -277,10 +357,7 @@ impl Workspace {
         self.next_buffer_id += 1;
         let buf = Buffer::from_file(id, path)?;
         self.buffers.push(buf);
-        self.tabs.push(Tab {
-            buffer_id: id,
-            is_preview: true,
-        });
+        self.tabs.push(Tab::editor(id, true));
         self.active_tab = self.tabs.len() - 1;
         Ok(id)
     }
@@ -301,20 +378,22 @@ impl Workspace {
             if idx == self.active_tab {
                 saved_active = tabs.len();
             }
-            if let Some(buf) = self.buffers.iter().find(|b| b.id == tab.buffer_id) {
-                let path = buf.path.as_ref().map(|p| p.to_string_lossy().into_owned());
-                let content = if buf.dirty || buf.path.is_none() {
-                    Some(buf.rope.to_string())
-                } else {
-                    None
-                };
-                tabs.push(SessionTab {
-                    path,
-                    dirty: buf.dirty,
-                    cursor_line: buf.cursor_line,
-                    cursor_col: buf.cursor_col,
-                    content,
-                });
+            if let Some(bid) = tab.buffer_id() {
+                if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
+                    let path = buf.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                    let content = if buf.dirty || buf.path.is_none() {
+                        Some(buf.rope.to_string())
+                    } else {
+                        None
+                    };
+                    tabs.push(SessionTab {
+                        path,
+                        dirty: buf.dirty,
+                        cursor_line: buf.cursor_line,
+                        cursor_col: buf.cursor_col,
+                        content,
+                    });
+                }
             }
         }
         SessionState {
@@ -380,10 +459,7 @@ impl Workspace {
             let max_line = buf.rope.len_lines().saturating_sub(1);
             buf.cursor_line = buf.cursor_line.min(max_line);
             self.buffers.push(buf);
-            self.tabs.push(Tab {
-                buffer_id: id,
-                is_preview: false,
-            });
+            self.tabs.push(Tab::editor(id, false));
         }
         if self.tabs.is_empty() {
             self.new_tab();
@@ -393,14 +469,13 @@ impl Workspace {
     }
 
     pub fn active_buffer(&self) -> Option<&Buffer> {
-        let tab = self.tabs.get(self.active_tab)?;
-        self.buffers.iter().find(|b| b.id == tab.buffer_id)
+        let bid = self.tabs.get(self.active_tab)?.buffer_id()?;
+        self.buffers.iter().find(|b| b.id == bid)
     }
 
     pub fn active_buffer_mut(&mut self) -> Option<&mut Buffer> {
-        let tab = self.tabs.get(self.active_tab)?;
-        let id = tab.buffer_id;
-        self.buffers.iter_mut().find(|b| b.id == id)
+        let bid = self.tabs.get(self.active_tab)?.buffer_id()?;
+        self.buffers.iter_mut().find(|b| b.id == bid)
     }
 
     pub fn next_tab(&mut self) {
@@ -415,15 +490,17 @@ impl Workspace {
             return;
         }
         let removed = self.tabs.remove(idx);
-        if let Some(buf) = self.buffers.iter().find(|b| b.id == removed.buffer_id) {
-            if let Some(ref p) = buf.path {
-                self.closed_tabs.push(p.clone());
-                if self.closed_tabs.len() > 32 {
-                    self.closed_tabs.remove(0);
+        if let Some(bid) = removed.buffer_id() {
+            if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
+                if let Some(ref p) = buf.path {
+                    self.closed_tabs.push(p.clone());
+                    if self.closed_tabs.len() > 32 {
+                        self.closed_tabs.remove(0);
+                    }
                 }
             }
         }
-        self.buffers.retain(|b| b.id != removed.buffer_id);
+        self.retain_open_backing_stores();
         if self.tabs.is_empty() {
             self.new_tab();
         } else if self.active_tab > idx || self.active_tab >= self.tabs.len() {
@@ -441,21 +518,23 @@ impl Workspace {
         if self.tabs.len() <= 1 || self.active_tab >= self.tabs.len() {
             return;
         }
-        let keep_buf_id = self.tabs[self.active_tab].buffer_id;
+        let keep_kind = self.tabs[self.active_tab].kind;
         for (i, t) in self.tabs.iter().enumerate() {
             if i != self.active_tab {
-                if let Some(buf) = self.buffers.iter().find(|b| b.id == t.buffer_id) {
-                    if let Some(ref p) = buf.path {
-                        self.closed_tabs.push(p.clone());
-                        if self.closed_tabs.len() > 32 {
-                            self.closed_tabs.remove(0);
+                if let Some(bid) = t.buffer_id() {
+                    if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
+                        if let Some(ref p) = buf.path {
+                            self.closed_tabs.push(p.clone());
+                            if self.closed_tabs.len() > 32 {
+                                self.closed_tabs.remove(0);
+                            }
                         }
                     }
                 }
             }
         }
-        self.tabs.retain(|t| t.buffer_id == keep_buf_id);
-        self.buffers.retain(|b| b.id == keep_buf_id);
+        self.tabs.retain(|t| t.kind == keep_kind);
+        self.retain_open_backing_stores();
         self.active_tab = 0;
     }
 
@@ -466,17 +545,18 @@ impl Workspace {
         }
         let removed: Vec<_> = self.tabs.drain((tab_idx + 1)..).collect();
         for t in removed {
-            if let Some(buf) = self.buffers.iter().find(|b| b.id == t.buffer_id) {
-                if let Some(ref p) = buf.path {
-                    self.closed_tabs.push(p.clone());
-                    if self.closed_tabs.len() > 32 {
-                        self.closed_tabs.remove(0);
+            if let Some(bid) = t.buffer_id() {
+                if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
+                    if let Some(ref p) = buf.path {
+                        self.closed_tabs.push(p.clone());
+                        if self.closed_tabs.len() > 32 {
+                            self.closed_tabs.remove(0);
+                        }
                     }
                 }
             }
         }
-        self.buffers
-            .retain(|b| self.tabs.iter().any(|t| t.buffer_id == b.id));
+        self.retain_open_backing_stores();
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
@@ -593,11 +673,17 @@ impl Workspace {
         self.tabs
             .iter()
             .enumerate()
-            .filter_map(|(idx, tab)| {
-                self.buffers
+            .filter_map(|(idx, tab)| match tab.kind {
+                TabKind::Editor(bid) => self
+                    .buffers
                     .iter()
-                    .find(|b| b.id == tab.buffer_id)
-                    .map(|b| (b.title(), idx == self.active_tab, tab.is_preview))
+                    .find(|b| b.id == bid)
+                    .map(|b| (b.title(), idx == self.active_tab, tab.is_preview)),
+                TabKind::Terminal(tid) => self
+                    .terminals
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| (t.title.clone(), idx == self.active_tab, false)),
             })
             .collect()
     }

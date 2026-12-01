@@ -7,6 +7,7 @@ mod lua_vm;
 mod menu;
 mod pnt;
 mod syntax;
+mod terminal;
 mod theme;
 mod tui;
 
@@ -30,7 +31,8 @@ use cosmic_text::{
     fontdb, Attrs, Buffer as TextBuffer, Color as TextColor, Family, FontSystem, Metrics, Shaping,
     SwashCache,
 };
-use editor::workspace::{SidebarItem, Workspace};
+use editor::workspace::{SidebarItem, TabKind, Workspace};
+use terminal::TerminalSession;
 use lua_vm::LuaVm;
 use menu::{
     dropdown_origin, editor_top, hit_collapsed_menu_btn, hit_collapsed_root_item,
@@ -668,6 +670,7 @@ impl GpuState {
         editor_fm: Option<&EditorFloatingMenu>,
         hover_editor_fm: Option<usize>,
         tui: &TuiState,
+        active_terminal: Option<&TerminalSession>,
         screenshot_out: Option<&Path>,
         cfg: &PyroConfig,
     ) {
@@ -792,7 +795,7 @@ impl GpuState {
         let editor_w = (logical_w - editor_left - SCROLLBAR_W - 12.0).max(100.0);
         let cache_key = self.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, cfg);
         let editor_family = resolve_font_family(&cfg.font_family);
-        let editor_reshaped = cache_key != self.editor_cache_key;
+        let editor_reshaped = active_terminal.is_none() && cache_key != self.editor_cache_key;
         if editor_reshaped {
             self.editor_cache_key = cache_key;
             let wrap_w = if cfg.word_wrap { Some(editor_w) } else { None };
@@ -1034,6 +1037,7 @@ impl GpuState {
         let mut cursor_rect: Option<Rect> = None;
         let clip_top_y = tbar_top + TAB_BAR_HEIGHT;
 
+        if active_terminal.is_none() {
         // Subtle current-line highlight (when no multi-char selection is active)
         if selection.is_none() {
             if let Some((cy, ch)) = cursor_local_y {
@@ -1331,6 +1335,7 @@ impl GpuState {
                 color: [0.12, 0.17, 0.24, 0.85],
             });
         }
+        }
 
         // Bottom Status Bar
         let status_y = content_bottom;
@@ -1363,6 +1368,16 @@ impl GpuState {
             .unwrap_or_default();
         let status_text = if let Some(chord_prefix) = pending_chord {
             format!("({chord_prefix}) waiting for second key...  [Esc to cancel]")
+        } else if let Some(term) = active_terminal {
+            let sb_info = if term.scroll_offset > 0 {
+                format!("   |   Scroll: -{}", term.scroll_offset)
+            } else {
+                String::new()
+            };
+            format!(
+                "TERM   |   {}x{}   |   {}{}{}",
+                term.cols, term.rows, term.title, sb_info, update_suffix
+            )
         } else {
             format!(
                 "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}",
@@ -1962,20 +1977,42 @@ impl GpuState {
                 ClipBounds { left: 0, top: (sb_top * s) as i32, right: ((SIDEBAR_WIDTH - 4.0) * s) as i32, bottom: content_bottom_px },
             );
         }
-        if cfg.show_line_numbers {
+        if let Some(term) = active_terminal {
+            let term_x = sb_w + 8.0;
+            let term_y = tbar_top + TAB_BAR_HEIGHT + 4.0;
+            let term_w = (logical_w - term_x - 8.0).max(40.0);
+            let term_h = (content_bottom - term_y).max(20.0);
+            render_terminal_to_frame(
+                &mut frame,
+                bw,
+                bh,
+                s,
+                term_x,
+                term_y,
+                term_w,
+                term_h,
+                term,
+                &self.ui_theme,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &mut self.tui_buffer,
+            );
+        } else {
+            if cfg.show_line_numbers {
+                draw_text_buffer(
+                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    &self.gutter_buffer, (sb_w + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
+                    TextColor::rgb(105, 118, 138),
+                    ClipBounds { left: (sb_w * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: content_bottom_px },
+                );
+            }
             draw_text_buffer(
                 &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.gutter_buffer, (sb_w + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
-                TextColor::rgb(105, 118, 138),
-                ClipBounds { left: (sb_w * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: content_bottom_px },
+                &self.editor_buffer, editor_draw_x * s, (editor_top_val - cur_scroll_y) * s, s,
+                TextColor::rgb(225, 230, 238),
+                ClipBounds { left: (editor_clip_left * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: (editor_clip_right * s) as i32, bottom: content_bottom_px },
             );
         }
-        draw_text_buffer(
-            &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-            &self.editor_buffer, editor_draw_x * s, (editor_top_val - cur_scroll_y) * s, s,
-            TextColor::rgb(225, 230, 238),
-            ClipBounds { left: (editor_clip_left * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: (editor_clip_right * s) as i32, bottom: content_bottom_px },
-        );
         draw_text_buffer(
             &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
             &self.status_buffer, 12.0 * s, (status_y + 3.0) * s, s,
@@ -2185,6 +2222,209 @@ fn render_tui_to_frame(
     }
 }
 
+fn render_terminal_to_frame(
+    frame: &mut [u32],
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    term_w: f32,
+    term_h: f32,
+    term: &TerminalSession,
+    ui_theme: &theme::UiTheme,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    term_buffer: &mut TextBuffer,
+) {
+    let cell_w = 8.4_f32;
+    let cell_h = 20.0_f32;
+    fill_rect(
+        frame,
+        bw,
+        bh,
+        &Rect {
+            x: (tx0 - 4.0) * s,
+            y: ty0 * s,
+            w: (term_w + 4.0) * s,
+            h: term_h * s,
+            color: ui_theme.editor_bg,
+        },
+    );
+    let term_clip = ClipBounds {
+        left: (tx0 * s) as i32,
+        top: (ty0 * s) as i32,
+        right: ((tx0 + term_w) * s) as i32,
+        bottom: ((ty0 + term_h) * s) as i32,
+    };
+    let default_fg = ui_theme.editor_fg;
+    let default_bg = ui_theme.editor_bg;
+    let fg_to_rgba = |c: TextColor| -> [f32; 4] {
+        [
+            c.r() as f32 / 255.0,
+            c.g() as f32 / 255.0,
+            c.b() as f32 / 255.0,
+            1.0,
+        ]
+    };
+    let rgba_to_tc = |c: [f32; 4]| -> TextColor {
+        TextColor::rgb(
+            (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        )
+    };
+
+    for row in 0..term.rows {
+        let Some(cells) = term.visible_row(row) else {
+            continue;
+        };
+        let row_y = ty0 + row as f32 * cell_h;
+        if row_y >= ty0 + term_h {
+            break;
+        }
+        // Cell backgrounds (with inverse support)
+        let mut col = 0;
+        while col < cells.len() {
+            let c = cells[col];
+            let bg = if c.inverse {
+                Some(fg_to_rgba(c.fg))
+            } else {
+                c.bg
+            };
+            let Some(bg_col) = bg else {
+                col += 1;
+                continue;
+            };
+            let start = col;
+            col += 1;
+            while col < cells.len() {
+                let c2 = cells[col];
+                let bg2 = if c2.inverse {
+                    Some(fg_to_rgba(c2.fg))
+                } else {
+                    c2.bg
+                };
+                if bg2 != Some(bg_col) {
+                    break;
+                }
+                col += 1;
+            }
+            fill_rect(
+                frame,
+                bw,
+                bh,
+                &Rect {
+                    x: (tx0 + start as f32 * cell_w) * s,
+                    y: row_y * s,
+                    w: ((col - start) as f32 * cell_w).ceil() * s,
+                    h: cell_h * s,
+                    color: bg_col,
+                },
+            );
+        }
+
+        // Cell text spans grouped by foreground color
+        let mut col = 0;
+        while col < cells.len() {
+            let c = cells[col];
+            if c.ch == ' ' || c.ch == '\0' {
+                col += 1;
+                continue;
+            }
+            let start_col = col;
+            let fg = if c.inverse {
+                rgba_to_tc(c.bg.unwrap_or(default_bg))
+            } else if c.fg == TextColor::rgb(220, 228, 240) {
+                default_fg
+            } else {
+                c.fg
+            };
+            let mut span = String::new();
+            if is_wide_char(c.ch) {
+                span.push(c.ch);
+                col += 2;
+            } else {
+                while col < cells.len() {
+                    let c2 = cells[col];
+                    let fg2 = if c2.inverse {
+                        rgba_to_tc(c2.bg.unwrap_or(default_bg))
+                    } else if c2.fg == TextColor::rgb(220, 228, 240) {
+                        default_fg
+                    } else {
+                        c2.fg
+                    };
+                    if c2.ch == '\0' || fg2 != fg || is_wide_char(c2.ch) {
+                        break;
+                    }
+                    if c2.ch == ' ' {
+                        let next_same = cells.get(col + 1).map_or(false, |n| {
+                            let nfg = if n.inverse {
+                                rgba_to_tc(n.bg.unwrap_or(default_bg))
+                            } else if n.fg == TextColor::rgb(220, 228, 240) {
+                                default_fg
+                            } else {
+                                n.fg
+                            };
+                            n.ch != ' ' && n.ch != '\0' && nfg == fg && !is_wide_char(n.ch)
+                        });
+                        if !next_same {
+                            break;
+                        }
+                    }
+                    span.push(c2.ch);
+                    col += 1;
+                }
+            }
+            term_buffer.set_size(font_system, Some(term_w), Some(cell_h));
+            term_buffer.set_text(
+                font_system,
+                &span,
+                Attrs::new().family(Family::Name("Fira Code")),
+                Shaping::Advanced,
+            );
+            term_buffer.shape_until_scroll(font_system, false);
+            draw_text_buffer(
+                frame,
+                bw,
+                bh,
+                font_system,
+                swash_cache,
+                term_buffer,
+                (tx0 + start_col as f32 * cell_w) * s,
+                (row_y + 1.0) * s,
+                s,
+                fg,
+                term_clip,
+            );
+        }
+    }
+
+    if term.cursor_visible && term.scroll_offset == 0 && term.cursor_row < term.rows {
+        let cx = tx0 + (term.cursor_col.min(term.cols.saturating_sub(1)) as f32 * cell_w);
+        let cy = ty0 + (term.cursor_row as f32 * cell_h);
+        if cy < ty0 + term_h {
+            fill_rect(
+                frame,
+                bw,
+                bh,
+                &Rect {
+                    x: cx * s,
+                    y: (cy + 1.0) * s,
+                    w: (cell_w.max(2.0)) * s,
+                    h: (cell_h - 2.0).max(2.0) * s,
+                    color: [
+                        ui_theme.cursor_color[0],
+                        ui_theme.cursor_color[1],
+                        ui_theme.cursor_color[2],
+                        0.45,
+                    ],
+                },
+            );
+        }
+    }
+}
+
 struct TuiWindow {
     window: Arc<Window>,
     _context: SoftContext<Arc<Window>>,
@@ -2227,8 +2467,8 @@ impl TuiWindow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingCloseAction {
     CloseTab(usize),
-    CloseOtherTabs(usize),
-    CloseTabsToRight(usize),
+    CloseOtherTabs(TabKind),
+    CloseTabsToRight(TabKind),
     QuitApp,
 }
 
@@ -3037,14 +3277,28 @@ impl PyroApp {
         }
     }
 
+    fn close_tab_and_notify(&mut self, idx: usize) {
+        let term_id = {
+            let mut ws = self.workspace.borrow_mut();
+            let tid = ws.tabs.get(idx).and_then(|t| t.terminal_id());
+            ws.close_tab_at(idx);
+            tid
+        };
+        if let Some(tid) = term_id {
+            self.lua_vm.emit_term_close(tid);
+        }
+    }
+
     fn request_close_tab(&mut self, idx: usize) {
         let dirty_title = {
             let ws = self.workspace.borrow();
             ws.tabs.get(idx).and_then(|t| {
-                ws.buffers
-                    .iter()
-                    .find(|b| b.id == t.buffer_id && b.dirty)
-                    .map(|b| b.title())
+                t.buffer_id().and_then(|bid| {
+                    ws.buffers
+                        .iter()
+                        .find(|b| b.id == bid && b.dirty)
+                        .map(|b| b.title())
+                })
             })
         };
         if let Some(title) = dirty_title {
@@ -3058,7 +3312,7 @@ impl PyroApp {
                 PendingCloseAction::CloseTab(idx),
             ));
         } else {
-            self.workspace.borrow_mut().close_tab_at(idx);
+            self.close_tab_and_notify(idx);
             self.preferred_visual_x = None;
             self.save_session();
         }
@@ -3066,26 +3320,28 @@ impl PyroApp {
     }
 
     fn request_close_other_tabs(&mut self) {
-        let (keep_id, dirty_other) = {
+        let (keep_kind, dirty_other) = {
             let ws = self.workspace.borrow();
             let Some(cur) = ws.tabs.get(ws.active_tab) else {
                 return;
             };
-            let keep_id = cur.buffer_id;
+            let keep_kind = cur.kind;
             let dirty = ws
                 .tabs
                 .iter()
                 .enumerate()
                 .find_map(|(i, t)| {
-                    if t.buffer_id == keep_id {
+                    if t.kind == keep_kind {
                         return None;
                     }
-                    ws.buffers
-                        .iter()
-                        .find(|b| b.id == t.buffer_id && b.dirty)
-                        .map(|b| (i, b.title()))
+                    t.buffer_id().and_then(|bid| {
+                        ws.buffers
+                            .iter()
+                            .find(|b| b.id == bid && b.dirty)
+                            .map(|b| (i, b.title()))
+                    })
                 });
-            (keep_id, dirty)
+            (keep_kind, dirty)
         };
         if let Some((idx, title)) = dirty_other {
             self.workspace.borrow_mut().switch_tab(idx);
@@ -3095,10 +3351,24 @@ impl PyroApp {
                 format!(
                     "Save changes to '{title}' before closing?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
                 ),
-                PendingCloseAction::CloseOtherTabs(keep_id),
+                PendingCloseAction::CloseOtherTabs(keep_kind),
             ));
         } else {
-            self.workspace.borrow_mut().close_other_tabs();
+            let closed_terms: Vec<usize> = {
+                let mut ws = self.workspace.borrow_mut();
+                let active_tid = ws.tabs.get(ws.active_tab).and_then(|t| t.terminal_id());
+                let tids: Vec<usize> = ws
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.terminal_id())
+                    .filter(|tid| Some(*tid) != active_tid)
+                    .collect();
+                ws.close_other_tabs();
+                tids
+            };
+            for tid in closed_terms {
+                self.lua_vm.emit_term_close(tid);
+            }
             self.preferred_visual_x = None;
             self.save_session();
         }
@@ -3106,24 +3376,26 @@ impl PyroApp {
     }
 
     fn request_close_tabs_to_right(&mut self, tab_idx: usize) {
-        let (keep_id, dirty_right) = {
+        let (keep_kind, dirty_right) = {
             let ws = self.workspace.borrow();
             let Some(cur) = ws.tabs.get(tab_idx) else {
                 return;
             };
-            let keep_id = cur.buffer_id;
+            let keep_kind = cur.kind;
             let dirty = ws
                 .tabs
                 .iter()
                 .enumerate()
                 .skip(tab_idx + 1)
                 .find_map(|(i, t)| {
-                    ws.buffers
-                        .iter()
-                        .find(|b| b.id == t.buffer_id && b.dirty)
-                        .map(|b| (i, b.title()))
+                    t.buffer_id().and_then(|bid| {
+                        ws.buffers
+                            .iter()
+                            .find(|b| b.id == bid && b.dirty)
+                            .map(|b| (i, b.title()))
+                    })
                 });
-            (keep_id, dirty)
+            (keep_kind, dirty)
         };
         if let Some((idx, title)) = dirty_right {
             self.workspace.borrow_mut().switch_tab(idx);
@@ -3133,10 +3405,23 @@ impl PyroApp {
                 format!(
                     "Save changes to '{title}' before closing?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
                 ),
-                PendingCloseAction::CloseTabsToRight(keep_id),
+                PendingCloseAction::CloseTabsToRight(keep_kind),
             ));
         } else {
-            self.workspace.borrow_mut().close_tabs_to_right(tab_idx);
+            let closed_terms: Vec<usize> = {
+                let mut ws = self.workspace.borrow_mut();
+                let tids: Vec<usize> = ws
+                    .tabs
+                    .iter()
+                    .skip(tab_idx + 1)
+                    .filter_map(|t| t.terminal_id())
+                    .collect();
+                ws.close_tabs_to_right(tab_idx);
+                tids
+            };
+            for tid in closed_terms {
+                self.lua_vm.emit_term_close(tid);
+            }
             self.preferred_visual_x = None;
             self.save_session();
         }
@@ -3147,10 +3432,12 @@ impl PyroApp {
         let dirty_first = {
             let ws = self.workspace.borrow();
             ws.tabs.iter().enumerate().find_map(|(i, t)| {
-                ws.buffers
-                    .iter()
-                    .find(|b| b.id == t.buffer_id && b.dirty)
-                    .map(|b| (i, b.title()))
+                t.buffer_id().and_then(|bid| {
+                    ws.buffers
+                        .iter()
+                        .find(|b| b.id == bid && b.dirty)
+                        .map(|b| (i, b.title()))
+                })
             })
         };
         if let Some((idx, title)) = dirty_first {
@@ -3398,33 +3685,48 @@ impl PyroApp {
         self.modal_dragging = false;
         match action {
             PendingCloseAction::CloseTab(idx) => {
-                self.workspace.borrow_mut().close_tab_at(idx);
+                self.close_tab_and_notify(idx);
                 self.preferred_visual_x = None;
                 self.save_session();
             }
-            PendingCloseAction::CloseOtherTabs(keep_id) => {
-                {
+            PendingCloseAction::CloseOtherTabs(keep_kind) => {
+                let closed_tid = {
                     let mut ws = self.workspace.borrow_mut();
                     let cur_idx = ws.active_tab;
-                    if ws.tabs.get(cur_idx).is_some_and(|t| t.buffer_id != keep_id) {
+                    let tid = if ws.tabs.get(cur_idx).is_some_and(|t| t.kind != keep_kind) {
+                        let tid = ws.tabs.get(cur_idx).and_then(|t| t.terminal_id());
                         ws.close_tab_at(cur_idx);
-                    }
-                    if let Some(k_idx) = ws.tabs.iter().position(|t| t.buffer_id == keep_id) {
+                        tid
+                    } else {
+                        None
+                    };
+                    if let Some(k_idx) = ws.tabs.iter().position(|t| t.kind == keep_kind) {
                         ws.switch_tab(k_idx);
                     }
+                    tid
+                };
+                if let Some(tid) = closed_tid {
+                    self.lua_vm.emit_term_close(tid);
                 }
                 self.request_close_other_tabs();
                 return;
             }
-            PendingCloseAction::CloseTabsToRight(keep_id) => {
-                let anchor_idx = {
+            PendingCloseAction::CloseTabsToRight(keep_kind) => {
+                let (anchor_idx, closed_tid) = {
                     let mut ws = self.workspace.borrow_mut();
                     let cur_idx = ws.active_tab;
-                    if ws.tabs.get(cur_idx).is_some_and(|t| t.buffer_id != keep_id) {
+                    let tid = if ws.tabs.get(cur_idx).is_some_and(|t| t.kind != keep_kind) {
+                        let tid = ws.tabs.get(cur_idx).and_then(|t| t.terminal_id());
                         ws.close_tab_at(cur_idx);
-                    }
-                    ws.tabs.iter().position(|t| t.buffer_id == keep_id)
+                        tid
+                    } else {
+                        None
+                    };
+                    (ws.tabs.iter().position(|t| t.kind == keep_kind), tid)
                 };
+                if let Some(tid) = closed_tid {
+                    self.lua_vm.emit_term_close(tid);
+                }
                 if let Some(idx) = anchor_idx {
                     self.request_close_tabs_to_right(idx);
                 }
@@ -3716,7 +4018,7 @@ impl PyroApp {
     fn jump_to_nav_pos(&mut self, target: (usize, usize, usize)) -> bool {
         let (buf_id, line, col) = target;
         let mut ws = self.workspace.borrow_mut();
-        let Some(tab_idx) = ws.tabs.iter().position(|t| t.buffer_id == buf_id) else {
+        let Some(tab_idx) = ws.tabs.iter().position(|t| t.buffer_id() == Some(buf_id)) else {
             return false;
         };
         ws.switch_tab(tab_idx);
@@ -5002,6 +5304,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if show_sb && lx < SIDEBAR_WIDTH {
                     let max_sb = (self.workspace.borrow().sidebar_items.len() as f32 * SIDEBAR_ROW_H - vp_h).max(0.0);
                     self.sidebar_scroll_y = (self.sidebar_scroll_y + vert_dy).clamp(0.0, max_sb);
+                } else if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                    let lines = (vert_dy.abs() / line_h.max(1.0)).round().max(1.0) as usize;
+                    if vert_dy < 0.0 {
+                        term.scroll_offset = (term.scroll_offset + lines).min(term.scrollback.len());
+                    } else if vert_dy > 0.0 {
+                        term.scroll_offset = term.scroll_offset.saturating_sub(lines);
+                    }
+                    self.request_redraw();
+                    return;
                 } else if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                     buf.scroll_y = (buf.scroll_y + vert_dy).max(0.0);
                     if !word_wrap && dx != 0.0 {
@@ -5393,11 +5704,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let path_str = {
                                 let ws = self.workspace.borrow();
                                 ws.tabs.get(tfm.tab_idx).and_then(|t| {
-                                    ws.buffers.iter().find(|b| b.id == t.buffer_id).map(|b| {
-                                        b.path
-                                            .as_ref()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_else(|| b.title())
+                                    t.buffer_id().and_then(|bid| {
+                                        ws.buffers.iter().find(|b| b.id == bid).map(|b| {
+                                            b.path
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| b.title())
+                                        })
                                     })
                                 })
                             };
@@ -6303,6 +6616,99 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
 
+                let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
+                if let Some(tid) = active_tid {
+                    if let Some(chord) = format_key_chord(ctrl, shift, alt, &event.logical_key) {
+                        if let Some(cmd) = self.key_bindings.get(&chord).cloned() {
+                            let is_global_nav = matches!(
+                                cmd.as_str(),
+                                "close_tab"
+                                    | "next_tab"
+                                    | "prev_tab"
+                                    | "new_file"
+                                    | "open_file"
+                                    | "command_palette"
+                                    | "quick_open"
+                                    | "toggle_sidebar"
+                                    | "toggle_menu_bar"
+                                    | "quit"
+                            ) || cmd.starts_with("switch_tab_");
+                            if is_global_nav && self.execute_command(&cmd, event_loop) {
+                                return;
+                            }
+                        }
+                    }
+                    if ctrl && shift {
+                        if let Key::Character(c) = &event.logical_key {
+                            if c.eq_ignore_ascii_case("v") {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if let Ok(text) = cb.get_text() {
+                                        if !text.is_empty() {
+                                            if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                                term.scroll_offset = 0;
+                                            }
+                                            self.lua_vm.emit_term_input(tid, text.as_bytes());
+                                            self.request_redraw();
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    let mut bytes: Vec<u8> = Vec::new();
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Enter) => bytes.extend_from_slice(b"\r"),
+                        Key::Named(NamedKey::Backspace) => bytes.push(0x7f),
+                        Key::Named(NamedKey::Tab) => {
+                            if shift {
+                                bytes.extend_from_slice(b"\x1b[Z");
+                            } else {
+                                bytes.push(b'\t');
+                            }
+                        }
+                        Key::Named(NamedKey::Escape) => bytes.push(0x1b),
+                        Key::Named(NamedKey::ArrowUp) => bytes.extend_from_slice(b"\x1b[A"),
+                        Key::Named(NamedKey::ArrowDown) => bytes.extend_from_slice(b"\x1b[B"),
+                        Key::Named(NamedKey::ArrowRight) => bytes.extend_from_slice(b"\x1b[C"),
+                        Key::Named(NamedKey::ArrowLeft) => bytes.extend_from_slice(b"\x1b[D"),
+                        Key::Named(NamedKey::Home) => bytes.extend_from_slice(b"\x1b[H"),
+                        Key::Named(NamedKey::End) => bytes.extend_from_slice(b"\x1b[F"),
+                        Key::Named(NamedKey::Insert) => bytes.extend_from_slice(b"\x1b[2~"),
+                        Key::Named(NamedKey::Delete) => bytes.extend_from_slice(b"\x1b[3~"),
+                        Key::Named(NamedKey::PageUp) => bytes.extend_from_slice(b"\x1b[5~"),
+                        Key::Named(NamedKey::PageDown) => bytes.extend_from_slice(b"\x1b[6~"),
+                        Key::Named(NamedKey::Space) => {
+                            if ctrl {
+                                bytes.push(0x00);
+                            } else {
+                                bytes.push(b' ');
+                            }
+                        }
+                        Key::Character(c) if ctrl && !alt => {
+                            let ch = c.chars().next().unwrap_or('\0').to_ascii_lowercase();
+                            if ('a'..='z').contains(&ch) {
+                                bytes.push((ch as u8) - b'a' + 1);
+                            }
+                        }
+                        _ => {
+                            if let Some(text) = &event.text {
+                                if !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
+                                    bytes.extend_from_slice(text.as_bytes());
+                                }
+                            }
+                        }
+                    }
+                    if !bytes.is_empty() {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            term.scroll_offset = 0;
+                        }
+                        self.lua_vm.emit_term_input(tid, &bytes);
+                        self.request_redraw();
+                    }
+                    return;
+                }
+
                 if let Some(prefix) = self.pending_chord.clone() {
                     if let Some(chord) = format_key_chord(ctrl, shift, alt, &event.logical_key) {
                         self.pending_chord = None;
@@ -6577,6 +6983,35 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                let term_resize_event = if let Some(gpu) = &self.gpu {
+                    let cfg = self.config.borrow();
+                    let s = gpu.scale_factor.max(0.1);
+                    let logical_w = gpu.width as f32 / s;
+                    let logical_h = gpu.height as f32 / s;
+                    let sb_w = if cfg.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+                    let tbar_top = tab_bar_top(cfg.show_menu_bar);
+                    let term_w = (logical_w - sb_w - 16.0).max(40.0);
+                    let term_h = (logical_h - tbar_top - TAB_BAR_HEIGHT - 4.0 - STATUS_BAR_HEIGHT).max(20.0);
+                    let new_cols = (term_w / 8.4).floor().max(10.0) as usize;
+                    let new_rows = (term_h / 20.0).floor().max(2.0) as usize;
+                    let mut ws_mut = self.workspace.borrow_mut();
+                    if let Some(term) = ws_mut.active_terminal_mut() {
+                        if term.cols != new_cols || term.rows != new_rows {
+                            let tid = term.id;
+                            term.resize(new_cols, new_rows);
+                            Some((tid, new_cols, new_rows))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((tid, cols, rows)) = term_resize_event {
+                    self.lua_vm.emit_term_resize(tid, cols, rows);
+                }
                 let preedit_hash = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -6691,6 +7126,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.editor_fm.as_ref(),
                         self.hover_editor_fm,
                         &self.tui.borrow(),
+                        ws.active_terminal(),
                         shot_path.as_deref(),
                         &cfg,
                     );

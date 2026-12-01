@@ -46,12 +46,19 @@ const MOONSCRIPT_MODULES: &[(&str, &str)] = &[
     ("moonscript.version", include_str!("../vendor/moonscript/version.lua")),
 ];
 
+struct TermCallbacks {
+    on_input: Option<RegistryKey>,
+    on_resize: Option<RegistryKey>,
+    on_close: Option<RegistryKey>,
+}
+
 /// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
 pub struct LuaVm {
     pub lua: Lua,
     pnt: Rc<RefCell<PntManager>>,
     bus_subs: Rc<RefCell<Vec<(u64, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
+    term_callbacks: Rc<RefCell<std::collections::HashMap<usize, TermCallbacks>>>,
 }
 
 pub(crate) fn register_moonscript_on(lua: &Lua) -> LuaResult<()> {
@@ -115,11 +122,13 @@ impl LuaVm {
         let pnt = Rc::new(RefCell::new(PntManager::new(Arc::new(|| {}))));
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
+        let term_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
             bus_subs,
             next_sub_id,
+            term_callbacks,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -128,6 +137,47 @@ impl LuaVm {
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
         self.pnt.borrow_mut().set_wake_callback(wake_cb);
+    }
+
+    pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
+        let cb_opt = self
+            .term_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_input.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        if let Some(f) = cb_opt {
+            if let Ok(s) = self.lua.create_string(data) {
+                if let Err(e) = f.call::<()>((term_id, s)) {
+                    eprintln!("[pyro.term] on_input error: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn emit_term_resize(&self, term_id: usize, cols: usize, rows: usize) {
+        let cb_opt = self
+            .term_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_resize.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        if let Some(f) = cb_opt {
+            if let Err(e) = f.call::<()>((term_id, cols, rows)) {
+                eprintln!("[pyro.term] on_resize error: {e}");
+            }
+        }
+    }
+
+    pub fn emit_term_close(&self, term_id: usize) {
+        let cb = self.term_callbacks.borrow_mut().remove(&term_id);
+        if let Some(key) = cb.and_then(|c| c.on_close) {
+            if let Ok(f) = self.lua.registry_value::<Function>(&key) {
+                if let Err(e) = f.call::<()>(term_id) {
+                    eprintln!("[pyro.term] on_close error: {e}");
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -192,6 +242,7 @@ impl LuaVm {
                 workspace = {{}},
                 view = {{}},
                 theme = {{}},
+                term = {{}},
                 tui = {{}},
                 fs = {{}},
                 net = {{}},
@@ -1251,6 +1302,96 @@ impl LuaVm {
                 Ok(())
             })?,
         )?;
+
+        // pyro.term.* (VT100/ANSI terminal tab engine)
+        let term_tbl: Table = pyro_tbl.get("term")?;
+        let ws_c = workspace.clone();
+        let tcb_c = self.term_callbacks.clone();
+        term_tbl.set(
+            "create",
+            self.lua.create_function(move |lua, opts: Option<Table>| {
+                let mut title = "Terminal".to_string();
+                let mut cols = 80usize;
+                let mut rows = 24usize;
+                let mut cb = TermCallbacks {
+                    on_input: None,
+                    on_resize: None,
+                    on_close: None,
+                };
+                if let Some(t) = opts {
+                    if let Ok(s) = t.get::<String>("title") {
+                        if !s.trim().is_empty() {
+                            title = s;
+                        }
+                    }
+                    if let Ok(c) = t.get::<usize>("cols") {
+                        cols = c.max(10);
+                    }
+                    if let Ok(r) = t.get::<usize>("rows") {
+                        rows = r.max(4);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_input") {
+                        cb.on_input = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_resize") {
+                        cb.on_resize = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_close") {
+                        cb.on_close = Some(lua.create_registry_value(f)?);
+                    }
+                }
+                let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
+                tcb_c.borrow_mut().insert(term_id, cb);
+                Ok(term_id)
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "write",
+            self.lua.create_function(move |_, (term_id, data): (usize, mlua::String)| {
+                if let Some(term) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
+                    term.write_bytes(&data.as_bytes());
+                }
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "set_title",
+            self.lua.create_function(move |_, (term_id, title): (usize, String)| {
+                if let Some(term) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
+                    term.title = title;
+                }
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        let tcb_c = self.term_callbacks.clone();
+        term_tbl.set(
+            "close",
+            self.lua.create_function(move |_, term_id: usize| {
+                tcb_c.borrow_mut().remove(&term_id);
+                ws_c.borrow_mut().close_terminal_id(term_id);
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "list",
+            self.lua.create_function(move |lua, ()| {
+                let tbl = lua.create_table()?;
+                let ws = ws_c.borrow();
+                for (i, t) in ws.terminals.iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("id", t.id)?;
+                    row.set("title", t.title.clone())?;
+                    row.set("cols", t.cols)?;
+                    row.set("rows", t.rows)?;
+                    tbl.set(i + 1, row)?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
         let cfg_c = config.clone();
         view_tbl.set(
             "toggle_sidebar",
@@ -2267,5 +2408,74 @@ mod tests {
         }
         assert_eq!(got.as_deref(), Some("ECHO:hello_pnt"));
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_pyro_term_lua_api() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                _term_events = {}
+                local id = pyro.term.create({
+                    title = "ssh:prod",
+                    cols = 100,
+                    rows = 30,
+                    on_input = function(tid, data)
+                        table.insert(_term_events, "in:" .. tostring(tid) .. ":" .. data)
+                    end,
+                    on_resize = function(tid, c, r)
+                        table.insert(_term_events, "resize:" .. tostring(tid) .. ":" .. c .. "x" .. r)
+                    end,
+                    on_close = function(tid)
+                        table.insert(_term_events, "close:" .. tostring(tid))
+                    end,
+                })
+                _tid = id
+                assert(type(id) == "number" and id > 0)
+                pyro.term.write(id, "\x1b[32mhello\x1b[0m\r\n")
+                pyro.term.set_title(id, "ssh:staging")
+                local lst = pyro.term.list()
+                assert(#lst == 1)
+                assert(lst[1].id == id)
+                assert(lst[1].title == "ssh:staging")
+                assert(lst[1].cols == 100 and lst[1].rows == 30)
+                "#,
+            )
+            .exec()
+            .expect("pyro.term Lua API test must succeed");
+
+        let tid: usize = vm.lua.globals().get("_tid").unwrap();
+        {
+            let ws_ref = ws.borrow();
+            let term = ws_ref.active_terminal().expect("active terminal should exist");
+            assert_eq!(term.id, tid);
+            assert_eq!(term.title, "ssh:staging");
+            let row0: String = term.visible_row(0).unwrap().iter().take(5).map(|c| c.ch).collect();
+            assert_eq!(row0, "hello");
+        }
+
+        vm.emit_term_input(tid, b"ls\r");
+        vm.emit_term_resize(tid, 120, 40);
+        vm.emit_term_close(tid);
+
+        vm.lua
+            .load(
+                r#"
+                assert(#_term_events == 3)
+                assert(_term_events[1] == "in:" .. tostring(_tid) .. ":ls\r")
+                assert(_term_events[2] == "resize:" .. tostring(_tid) .. ":120x40")
+                assert(_term_events[3] == "close:" .. tostring(_tid))
+                pyro.term.close(_tid)
+                assert(#pyro.term.list() == 0)
+                "#,
+            )
+            .exec()
+            .expect("pyro.term callbacks and close must succeed");
     }
 }

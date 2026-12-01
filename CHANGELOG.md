@@ -2,6 +2,18 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.4
+
+### Added
+- **Tabbed VT100/ANSI Terminal Emulator Engine (`src/terminal.rs`, `src/editor/workspace.rs`, `src/main.rs`):**
+  - Added a zero-dependency pure-Rust VT100/ANSI/xterm-256color/TrueColor terminal screen buffer (`TerminalSession`) with 2,000-line scrollback, alternate screen (`?1049h` / `?1049l`), OSC title updates, and resize reflow.
+  - Extended `Workspace` tabs with `TabKind::Editor(buffer_id) | TabKind::Terminal(term_id)` so editor buffers and terminal sessions coexist seamlessly in the same tab bar and dark `UiTheme`.
+  - Wired terminal rendering (`render_terminal_to_frame`), status bar (`TERM | WxH | title`), keyboard/Ctrl-chord forwarding (`Ctrl+Shift+V` paste), mouse wheel scrollback, and viewport auto-resize.
+- **Terminal Plugin API (`src/lua_vm.rs`):**
+  - Exposed `pyro.term.create(opts)`, `pyro.term.write(term_id, bytes)`, `pyro.term.set_title(term_id, title)`, `pyro.term.close(term_id)`, and `pyro.term.list()` with `on_input`, `on_resize`, and `on_close` callbacks.
+
+---
+
 ## [2026-12-01] — v0.5.3
 
 ### Added
