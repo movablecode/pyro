@@ -3060,7 +3060,7 @@ impl PyroApp {
             PaletteItem { id: "check_updates".into(), label: "Help: Check for Updates...".into() },
             PaletteItem { id: "jump_back".into(), label: "Navigate: Jump Back (Alt+Left)".into() },
             PaletteItem { id: "jump_forward".into(), label: "Navigate: Jump Forward (Alt+Right)".into() },
-            PaletteItem { id: "about".into(), label: "About: About pyro".into() },
+            PaletteItem { id: "about".into(), label: "Help: About pyro".into() },
         ];
         for (id, desc) in self.lua_vm.list_plugin_commands() {
             let label = if desc.is_empty() {
@@ -4044,6 +4044,15 @@ impl PyroApp {
                 let mut cfg = self.config.borrow_mut();
                 cfg.show_sidebar = !cfg.show_sidebar;
                 let _ = save_settings_file(&cfg);
+            }
+            MenuAction::CommandPalette => {
+                self.execute_command("command_palette", event_loop);
+            }
+            MenuAction::DocumentStats => {
+                self.execute_command("word_count", event_loop);
+            }
+            MenuAction::ToggleMenuBar => {
+                self.execute_command("toggle_menu_bar", event_loop);
             }
             MenuAction::CheckUpdates => {
                 self.spawn_update_check(true);

@@ -2,11 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date in this file.
 
-## [2026-12-01] — v0.3.31 ~ v0.4.2
+## [2026-12-01] — v0.3.31 ~ v0.4.3
 
 ### Added
+- **Help Pulldown Menu (`v0.4.3`):**
+  - Replaced the top-level `About` menu with a `Help` menu grouping utility and informational actions (`Command Palette...`, `Document Statistics`, `Toggle Menu Bar`, `Check for Updates...`, and `About pyro` at the bottom).
 - **Check Update on Startup (`v0.4.2`):**
-  - Silently checks GitHub Releases (`https://github.com/movablecode/pyro/releases/latest`) in a background thread on startup (`check_update_on_startup: true` in `pyro_settings.moon`), displaying `[Update: vX.Y.Z]` in the status bar and a clickable download modal when a newer release exists. Also available via `About -> Check for Updates...` and the Command Palette (`Help: Check for Updates...`).
+  - Silently checks GitHub Releases (`https://github.com/movablecode/pyro/releases/latest`) in a background thread on startup (`check_update_on_startup: true` in `pyro_settings.moon`), displaying `[Update: vX.Y.Z]` in the status bar and a clickable download modal when a newer release exists. Also available via `Help -> Check for Updates...` and the Command Palette (`Help: Check for Updates...`).
 - **Unsaved Changes Confirmation Modal (`v0.4.1`):**
   - Closing a modified (`dirty`) tab (`Ctrl+W`, middle-click, Tab Floating Menu `Close`, `Close Other Tabs`) or quitting the application (`Quit` / window close button) with unsaved buffers now prompts with a dark-themed 3-button modal (`Save` / `Don't Save` / `Cancel`, shortcuts `Y/S/Enter`, `N/D`, `Esc/C`).
 - **On-Demand Lazy PNT (Pyro Network Thread) & In-Process Pub/Sub (`v0.4.0`):**

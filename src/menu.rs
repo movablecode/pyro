@@ -53,6 +53,9 @@ pub enum MenuAction {
     ToggleSidebar,
     OpenSettings,
     OpenKeyBindings,
+    CommandPalette,
+    DocumentStats,
+    ToggleMenuBar,
     CheckUpdates,
     About,
 }
@@ -121,10 +124,13 @@ pub const TOP_MENUS: &[TopMenu] = &[
         ],
     },
     TopMenu {
-        title: "About",
+        title: "Help",
         x: 266.0,
-        w: 62.0,
+        w: 54.0,
         items: &[
+            MenuItem { label: "Command Palette...", action: MenuAction::CommandPalette },
+            MenuItem { label: "Document Statistics", action: MenuAction::DocumentStats },
+            MenuItem { label: "Toggle Menu Bar", action: MenuAction::ToggleMenuBar },
             MenuItem { label: "Check for Updates...", action: MenuAction::CheckUpdates },
             MenuItem { label: "About pyro", action: MenuAction::About },
         ],
