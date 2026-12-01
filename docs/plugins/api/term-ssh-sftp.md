@@ -1,0 +1,35 @@
+# Terminal, SSH & SFTP APIs
+
+`pyro` exposes integrated PTY terminal management as well as async SSH and SFTP clients.
+
+## `pyro.term` (PTY Terminals)
+
+- `pyro.term.create(opts)` — Creates a new terminal session/tab.
+- `pyro.term.write(id, data)` — Writes data/bytes to the terminal.
+- `pyro.term.set_title(id, title)` — Updates the terminal tab title.
+- `pyro.term.list()` — Lists active terminal sessions (`{ id, title, cols, rows }`).
+- `pyro.term.close(id)` — Closes a terminal session.
+
+---
+
+## `pyro.ssh` (SSH Client)
+
+- `pyro.ssh.connect(opts)` — Starts an async SSH connection session.
+- `pyro.ssh.send(id, data)` — Sends input bytes to the remote shell.
+- `pyro.ssh.resize(id, cols, rows)` — Notifies the remote PTY of terminal dimension changes.
+- `pyro.ssh.list()` — Lists active SSH sessions.
+- `pyro.ssh.close(id)` — Closes an SSH session.
+
+---
+
+## `pyro.sftp` (SFTP Client)
+
+- `pyro.sftp.connect(opts)` — Connects to an SFTP server.
+- `pyro.sftp.list_dir(id, path)` — Lists a remote directory (emits `dir_listed` with `{ name, is_dir, size, perms }` entries).
+- `pyro.sftp.get(id, remote_path, local_path)` — Downloads a remote file.
+- `pyro.sftp.put(id, local_path, remote_path)` — Uploads a local file.
+- `pyro.sftp.mkdir(id, path)` — Creates a remote directory.
+- `pyro.sftp.rename(id, old_path, new_path)` — Renames/moves a remote path.
+- `pyro.sftp.remove(id, path)` — Removes a remote file.
+- `pyro.sftp.list()` — Lists active SFTP sessions.
+- `pyro.sftp.close(id)` — Closes an SFTP session.

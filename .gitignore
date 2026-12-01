@@ -5,3 +5,6 @@
 aidoc
 GEMINI.md
 testdoc
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/

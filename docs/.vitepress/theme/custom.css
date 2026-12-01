@@ -1,0 +1,101 @@
+:root {
+  /* Pyro Brand: Flame Amber + Electric Cyan */
+  --vp-c-brand-1: #d97706;
+  --vp-c-brand-2: #f59e0b;
+  --vp-c-brand-3: #b45309;
+  --vp-c-brand-soft: rgba(245, 158, 11, 0.14);
+
+  --pyro-cyan: #0ea5e9;
+  --pyro-amber: #f59e0b;
+  --pyro-flame: #f97316;
+
+  --vp-font-family-mono: 'Fira Code', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(135deg, #f59e0b 0%, #f97316 45%, #0ea5e9 100%);
+
+  --vp-home-hero-image-background-image: radial-gradient(circle at 50% 50%, rgba(245, 158, 11, 0.22), rgba(14, 165, 233, 0.14) 55%, transparent 72%);
+  --vp-home-hero-image-filter: blur(44px);
+}
+
+.dark {
+  --vp-c-bg: #0d1117;
+  --vp-c-bg-alt: #121821;
+  --vp-c-bg-elv: #161e29;
+  --vp-c-bg-soft: #141b24;
+
+  --vp-c-brand-1: #fbbf24;
+  --vp-c-brand-2: #f59e0b;
+  --vp-c-brand-3: #d97706;
+  --vp-c-brand-soft: rgba(251, 191, 36, 0.14);
+
+  --vp-c-divider: #212b38;
+  --vp-c-border: #263242;
+
+  --vp-home-hero-name-background: linear-gradient(135deg, #fbbf24 0%, #fb923c 48%, #38bdf8 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle at 50% 50%, rgba(251, 191, 36, 0.28), rgba(56, 189, 248, 0.2) 55%, transparent 72%);
+  --vp-home-hero-image-filter: blur(52px);
+}
+
+/* Primary CTA button with subtle flame gradient */
+.VPButton.brand {
+  border-color: transparent;
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
+  color: #0b0f14 !important;
+  font-weight: 600;
+}
+
+.VPButton.brand:hover {
+  background: linear-gradient(135deg, #fbbf24, #f97316);
+}
+
+/* Feature cards hover accent */
+.VPFeature {
+  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.VPFeature:hover {
+  border-color: var(--vp-c-brand-2) !important;
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+/* Home screenshot & sponsor section */
+.pyro-showcase {
+  max-width: 1152px;
+  margin: 2.5rem auto 1rem;
+  padding: 0 24px;
+  text-align: center;
+}
+
+.pyro-showcase img.pyro-screenshot {
+  width: 100%;
+  max-width: 960px;
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-border);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  margin: 0 auto;
+}
+
+.pyro-sponsor {
+  margin-top: 3rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--vp-c-divider);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--vp-c-text-2);
+  font-size: 0.9rem;
+}
+
+.pyro-sponsor img {
+  width: 56px;
+  border-radius: 8px;
+}
+
+/* Badges in tables or headings */
+.vp-doc table {
+  display: table;
+  width: 100%;
+}
