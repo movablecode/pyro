@@ -1,11 +1,11 @@
+use crate::ssh::{SshConnectOpts, SshEvent, SshManager};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferProtocol {
@@ -328,9 +328,8 @@ fn worker_loop(
             emit(TransferEvent::Closed { id });
         }
         TransferProtocol::Sftp => {
-            let sftp = SftpCliClient::new(opts);
-            match sftp.pwd() {
-                Ok(cwd) => emit(TransferEvent::Connected { id, cwd }),
+            let mut sftp = match SftpPtyClient::connect(&opts) {
+                Ok(c) => c,
                 Err(e) => {
                     emit(TransferEvent::Error {
                         id,
@@ -340,7 +339,9 @@ fn worker_loop(
                     emit(TransferEvent::Closed { id });
                     return;
                 }
-            }
+            };
+            let cwd = sftp.pwd().unwrap_or_else(|_| "/".into());
+            emit(TransferEvent::Connected { id, cwd });
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::ListDir { path } => match sftp.list_dir(&path) {
@@ -381,7 +382,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Mkdir { path } => match sftp.batch(&format!("mkdir \"{}\"\n", escape_sftp(&path))) {
+                    WorkerCmd::Mkdir { path } => match sftp.run_cmd(&format!("mkdir \"{}\"", escape_sftp(&path))) {
                         Ok(_) => emit(TransferEvent::OpOk {
                             id,
                             op: "mkdir".into(),
@@ -395,11 +396,11 @@ fn worker_loop(
                     },
                     WorkerCmd::Remove { path, is_dir } => {
                         let c = if is_dir {
-                            format!("rmdir \"{}\"\n", escape_sftp(&path))
+                            format!("rmdir \"{}\"", escape_sftp(&path))
                         } else {
-                            format!("rm \"{}\"\n", escape_sftp(&path))
+                            format!("rm \"{}\"", escape_sftp(&path))
                         };
-                        match sftp.batch(&c) {
+                        match sftp.run_cmd(&c) {
                             Ok(_) => emit(TransferEvent::OpOk {
                                 id,
                                 op: "remove".into(),
@@ -413,8 +414,8 @@ fn worker_loop(
                         }
                     }
                     WorkerCmd::Rename { from, to } => {
-                        let c = format!("rename \"{}\" \"{}\"\n", escape_sftp(&from), escape_sftp(&to));
-                        match sftp.batch(&c) {
+                        let c = format!("rename \"{}\" \"{}\"", escape_sftp(&from), escape_sftp(&to));
+                        match sftp.run_cmd(&c) {
                             Ok(_) => emit(TransferEvent::OpOk {
                                 id,
                                 op: "rename".into(),
@@ -430,6 +431,7 @@ fn worker_loop(
                     WorkerCmd::Close => break,
                 }
             }
+            sftp.close();
             emit(TransferEvent::Closed { id });
         }
     }
@@ -439,61 +441,89 @@ fn escape_sftp(s: &str) -> String {
     s.replace('"', "\\\"")
 }
 
-struct SftpCliClient {
-    opts: TransferConnectOpts,
+struct SftpPtyClient {
+    mgr: SshManager,
+    id: usize,
 }
 
-impl SftpCliClient {
-    fn new(opts: TransferConnectOpts) -> Self {
-        Self { opts }
-    }
-
-    fn batch(&self, script: &str) -> Result<String, String> {
+impl SftpPtyClient {
+    fn connect(opts: &TransferConnectOpts) -> Result<Self, String> {
         let bin = resolve_sftp_bin();
-        let mut cmd = Command::new(bin);
-        cmd.arg("-b").arg("-");
-        cmd.arg("-P").arg(self.opts.port.to_string());
-        cmd.arg("-o").arg("BatchMode=yes");
-        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        if let Some(id_file) = &self.opts.identity_file {
+        let mut args = vec![
+            "-P".to_string(),
+            opts.port.to_string(),
+            "-o".to_string(),
+            "StrictHostKeyChecking=accept-new".to_string(),
+        ];
+        if let Some(id_file) = &opts.identity_file {
             if !id_file.trim().is_empty() {
-                cmd.arg("-i").arg(id_file.trim());
+                args.push("-i".to_string());
+                args.push(id_file.trim().to_string());
             }
         }
-        let dest = if self.opts.user.trim().is_empty() {
-            self.opts.host.trim().to_string()
+        let dest = if opts.user.trim().is_empty() {
+            opts.host.trim().to_string()
         } else {
-            format!("{}@{}", self.opts.user.trim(), self.opts.host.trim())
+            format!("{}@{}", opts.user.trim(), opts.host.trim())
         };
-        cmd.arg(dest);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn sftp: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(script.as_bytes());
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("sftp wait error: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                format!("sftp failed ({})", out.status)
-            } else {
-                err
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        args.push(dest);
+
+        let mut mgr = SshManager::new();
+        let id = mgr.connect(SshConnectOpts {
+            program: Some(bin.to_string()),
+            extra_args: args,
+            cols: 160,
+            rows: 40,
+            ..Default::default()
+        })?;
+
+        let mut client = Self { mgr, id };
+        client.wait_for_prompt(&opts.password, Duration::from_secs(12))?;
+        Ok(client)
     }
 
-    fn pwd(&self) -> Result<String, String> {
-        let out = self.batch("pwd\n")?;
+    fn wait_for_prompt(&mut self, password: &str, timeout: Duration) -> Result<String, String> {
+        let start = Instant::now();
+        let mut acc = String::new();
+        let mut sent_pw = false;
+        while start.elapsed() < timeout {
+            for ev in self.mgr.drain_events() {
+                match ev {
+                    SshEvent::Data { id, bytes } if id == self.id => {
+                        acc.push_str(&String::from_utf8_lossy(&bytes));
+                        let clean = strip_ansi(&acc);
+                        let trimmed = clean.trim_end();
+                        if trimmed.ends_with("sftp>") {
+                            return Ok(clean);
+                        }
+                        if !sent_pw && !password.is_empty() && trimmed.to_ascii_lowercase().ends_with("password:") {
+                            sent_pw = true;
+                            let _ = self.mgr.send(self.id, format!("{password}\r").as_bytes());
+                        }
+                    }
+                    SshEvent::Closed { id, reason } if id == self.id => {
+                        let clean = strip_ansi(&acc);
+                        return Err(if clean.trim().is_empty() {
+                            format!("sftp closed ({reason})")
+                        } else {
+                            clean.trim().to_string()
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        Err("Timed out waiting for sftp> prompt".into())
+    }
+
+    fn run_cmd(&mut self, command: &str) -> Result<String, String> {
+        self.mgr.send(self.id, format!("{command}\r").as_bytes())?;
+        self.wait_for_prompt("", Duration::from_secs(30))
+    }
+
+    fn pwd(&mut self) -> Result<String, String> {
+        let out = self.run_cmd("pwd")?;
         for line in out.lines() {
             let t = line.trim();
             if let Some(rest) = t.strip_prefix("Remote working directory:") {
@@ -503,18 +533,15 @@ impl SftpCliClient {
         Ok("/".into())
     }
 
-    fn list_dir(&self, path: &str) -> Result<(String, Vec<RemoteEntry>), String> {
-        let target = if path.trim().is_empty() { "." } else { path.trim() };
-        let script = format!("cd \"{}\"\npwd\nls -la\n", escape_sftp(target));
-        let out = self.batch(&script)?;
-        let mut resolved = target.to_string();
+    fn list_dir(&mut self, path: &str) -> Result<(String, Vec<RemoteEntry>), String> {
+        if !path.trim().is_empty() {
+            let _ = self.run_cmd(&format!("cd \"{}\"", escape_sftp(path.trim())));
+        }
+        let resolved = self.pwd().unwrap_or_else(|_| path.to_string());
+        let out = self.run_cmd("ls -la")?;
         let mut entries = Vec::new();
         for line in out.lines() {
             let t = line.trim();
-            if let Some(rest) = t.strip_prefix("Remote working directory:") {
-                resolved = rest.trim().to_string();
-                continue;
-            }
             if t.starts_with("sftp>") || t.is_empty() {
                 continue;
             }
@@ -528,21 +555,63 @@ impl SftpCliClient {
         Ok((resolved, entries))
     }
 
-    fn get(&self, remote: &str, local: &Path) -> Result<u64, String> {
+    fn get(&mut self, remote: &str, local: &Path) -> Result<u64, String> {
         if let Some(parent) = local.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.batch(&format!("get \"{}\" \"{}\"\n", escape_sftp(remote), escape_sftp(&local_s)))?;
+        self.run_cmd(&format!("get \"{}\" \"{}\"", escape_sftp(remote), escape_sftp(&local_s)))?;
         Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
     }
 
-    fn put(&self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
         let sz = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.batch(&format!("put \"{}\" \"{}\"\n", escape_sftp(&local_s), escape_sftp(remote)))?;
+        self.run_cmd(&format!("put \"{}\" \"{}\"", escape_sftp(&local_s), escape_sftp(remote)))?;
         Ok(sz)
     }
+
+    fn close(&mut self) {
+        let _ = self.mgr.send(self.id, b"bye\r");
+        self.mgr.close(self.id);
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i += 1;
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    i += 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            i += 1;
+            continue;
+        }
+        let rest = &s[i..];
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn resolve_sftp_bin() -> &'static str {
@@ -805,6 +874,12 @@ mod tests {
         assert!(!file.is_dir);
         assert_eq!(file.name, "app.log");
         assert_eq!(file.size, 12345);
+    }
+
+    #[test]
+    fn test_strip_ansi_sequences() {
+        let raw = "\x1b[32msftp>\x1b[0m \x1b]0;title\x07ok\r\n";
+        assert_eq!(strip_ansi(raw), "sftp> ok\n");
     }
 
     #[test]

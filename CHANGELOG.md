@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.12
+## [2026-12-02] — v0.5.6 ~ v0.5.13
 
 ### Added & Fixed
+- **Persistent PTY SFTP Session & Saved Password Auto-Auth (`v0.5.13`, `src/sftp.rs`, `plugins/ftp_sftp.moon`):**
+  - Replaced per-command `sftp -b -` spawning with a persistent `SftpPtyClient` (`SshManager` PTY) that keeps a single authenticated SFTP session open across directory navigation and file transfers (eliminating repeated SSH handshakes) and automatically responds to `password:` prompts using saved Site Manager credentials.
+  - Added `Del` remote file/folder removal and `op_ok` auto-refresh in `plugins/ftp_sftp.moon`.
 - **FTP / SFTP Core Engine & FileZilla-Style `1st-plugin` (`v0.5.12`, `src/sftp.rs`, `src/lua_vm.rs`, `plugins/ftp_sftp.moon`, `src/config.rs`):**
   - Added zero-dependency `TransferManager` (`src/sftp.rs`) supporting SFTP (via OpenSSH `sftp` batch mode) and pure-Rust TCP PASV FTP (`USER`, `PASS`, `PWD`, `CWD`, `LIST`, `RETR`, `STOR`, `MKD`, `DELE`, `RMD`, `RNFR`/`RNTO`) with `UserEvent::PntWake` event delivery.
   - Exposed `pyro.sftp.{connect, list_dir, get, put, mkdir, remove, rename, close, list}`.

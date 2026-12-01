@@ -293,6 +293,13 @@ open_transfer_tab = (entry) ->
         if sess.xfer_id
           sess.status = "Refreshing #{sess.remote_cwd}..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+      elseif bytes == "\x1b[3~" -- Delete selected remote item
+        if sess.active_pane == "remote" and sess.xfer_id
+          e = sess.remote_entries[sess.remote_sel]
+          if e and e.name ~= ".."
+            rpath = join_remote sess.remote_cwd, e.name
+            sess.status = "Removing #{rpath}..."
+            pyro.sftp.remove sess.xfer_id, rpath, e.is_dir
       draw_tab!
 
   cid, err = pyro.sftp.connect
@@ -318,6 +325,9 @@ open_transfer_tab = (entry) ->
       elseif ev.type == "transfer_done"
         sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
         load_local sess.local_cwd
+        pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
+      elseif ev.type == "op_ok"
+        sess.status = "OK: #{ev.op} #{ev.detail}"
         pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
       elseif ev.type == "error"
         sess.status = "Error (#{ev.op}): #{ev.message}"
