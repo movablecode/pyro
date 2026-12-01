@@ -598,43 +598,72 @@ impl Buffer {
         Some(text)
     }
 
+    fn insert_multi_cursor_with<F>(&mut self, mut text_for_cursor: F)
+    where
+        F: FnMut(usize) -> String,
+    {
+        let gid = self.alloc_group_id(LastEditKind::None);
+        let before_cursor = (self.cursor_line, self.cursor_col);
+        let before_anchor = self.selection_anchor;
+        let mut list = self.all_cursors_sorted();
+        let texts: Vec<String> = (0..list.len()).map(&mut text_for_cursor).collect();
+        for i in (0..list.len()).rev() {
+            let (c, a, _) = list[i];
+            let (ds, de) = a.map_or((c, c), |anc| (anc.min(c), anc.max(c)));
+            let removed = if ds < de {
+                let r = self.rope.slice(ds..de).to_string();
+                self.rope.remove(ds..de);
+                r
+            } else {
+                String::new()
+            };
+            let ins = &texts[i];
+            let ins_chars = ins.chars().count();
+            if !ins.is_empty() {
+                self.rope.insert(ds, ins);
+            }
+            self.push_undo_entry(ds, removed, ins.clone(), before_cursor, before_anchor, gid);
+            let delta = ins_chars as isize - (de - ds) as isize;
+            list[i].0 = ds + ins_chars;
+            list[i].1 = None;
+            for item in list.iter_mut().skip(i + 1) {
+                item.0 = (item.0 as isize + delta).max(0) as usize;
+                if let Some(anc) = item.1 {
+                    item.1 = Some((anc as isize + delta).max(0) as usize);
+                }
+            }
+        }
+        self.apply_cursors_list(list);
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.after_cursor = (self.cursor_line, self.cursor_col);
+            last.after_anchor = self.selection_anchor;
+        }
+    }
+
+    pub fn paste_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if !self.extra_cursors.is_empty() {
+            let lines: Vec<&str> = s
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .collect();
+            let cursor_count = 1 + self.extra_cursors.len();
+            if lines.len() == cursor_count {
+                self.insert_multi_cursor_with(|i| lines[i].to_string());
+                return;
+            }
+        }
+        self.insert_str(s);
+    }
+
     pub fn insert_str(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
         if !self.extra_cursors.is_empty() {
-            let gid = self.alloc_group_id(LastEditKind::None);
-            let before_cursor = (self.cursor_line, self.cursor_col);
-            let before_anchor = self.selection_anchor;
-            let mut list = self.all_cursors_sorted();
-            let ins_chars = s.chars().count();
-            for i in (0..list.len()).rev() {
-                let (c, a, _) = list[i];
-                let (ds, de) = a.map_or((c, c), |anc| (anc.min(c), anc.max(c)));
-                let removed = if ds < de {
-                    let r = self.rope.slice(ds..de).to_string();
-                    self.rope.remove(ds..de);
-                    r
-                } else {
-                    String::new()
-                };
-                self.rope.insert(ds, s);
-                self.push_undo_entry(ds, removed, s.to_string(), before_cursor, before_anchor, gid);
-                let delta = ins_chars as isize - (de - ds) as isize;
-                list[i].0 = ds + ins_chars;
-                list[i].1 = None;
-                for item in list.iter_mut().skip(i + 1) {
-                    item.0 = (item.0 as isize + delta).max(0) as usize;
-                    if let Some(anc) = item.1 {
-                        item.1 = Some((anc as isize + delta).max(0) as usize);
-                    }
-                }
-            }
-            self.apply_cursors_list(list);
-            if let Some(last) = self.undo_stack.last_mut() {
-                last.after_cursor = (self.cursor_line, self.cursor_col);
-                last.after_anchor = self.selection_anchor;
-            }
+            self.insert_multi_cursor_with(|_| s.to_string());
             return;
         }
         let is_single_word_char = s.chars().count() == 1
@@ -1011,7 +1040,53 @@ impl Buffer {
         self.set_cursor_from_char_idx(target);
     }
 
+    fn delete_multi_cursor_with<F>(&mut self, mut range_for_cursor: F)
+    where
+        F: FnMut(&Self, usize, Option<usize>) -> (usize, usize),
+    {
+        let gid = self.alloc_group_id(LastEditKind::None);
+        let before_cursor = (self.cursor_line, self.cursor_col);
+        let before_anchor = self.selection_anchor;
+        let mut list = self.all_cursors_sorted();
+        let ranges: Vec<(usize, usize)> = list
+            .iter()
+            .map(|&(c, a, _)| range_for_cursor(self, c, a))
+            .collect();
+        for i in (0..list.len()).rev() {
+            let (ds, de) = ranges[i];
+            if ds < de {
+                let removed = self.rope.slice(ds..de).to_string();
+                self.rope.remove(ds..de);
+                self.push_undo_entry(ds, removed, String::new(), before_cursor, before_anchor, gid);
+                let delta = -((de - ds) as isize);
+                list[i].0 = ds;
+                list[i].1 = None;
+                for item in list.iter_mut().skip(i + 1) {
+                    item.0 = (item.0 as isize + delta).max(0) as usize;
+                    if let Some(anc) = item.1 {
+                        item.1 = Some((anc as isize + delta).max(0) as usize);
+                    }
+                }
+            }
+        }
+        self.apply_cursors_list(list);
+        if let Some(last) = self.undo_stack.last_mut() {
+            last.after_cursor = (self.cursor_line, self.cursor_col);
+            last.after_anchor = self.selection_anchor;
+        }
+    }
+
     pub fn delete_word_left(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            self.delete_multi_cursor_with(|buf, c, a| {
+                if let Some(anc) = a.filter(|&anc| anc != c) {
+                    (anc.min(c), anc.max(c))
+                } else {
+                    (buf.word_left_idx(c), c)
+                }
+            });
+            return;
+        }
         if self.selected_range().is_some() {
             self.delete_selection();
             return;
@@ -1031,6 +1106,16 @@ impl Buffer {
     }
 
     pub fn delete_word_right(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            self.delete_multi_cursor_with(|buf, c, a| {
+                if let Some(anc) = a.filter(|&anc| anc != c) {
+                    (anc.min(c), anc.max(c))
+                } else {
+                    (c, buf.word_right_idx(c))
+                }
+            });
+            return;
+        }
         if self.selected_range().is_some() {
             self.delete_selection();
             return;
@@ -3240,5 +3325,27 @@ mod tests {
         buf.select_all();
         assert!(buf.to_title_case());
         assert_eq!(buf.rope.to_string(), "Hello World_Test");
+    }
+
+    #[test]
+    fn test_multi_cursor_paste_per_cursor_and_word_delete() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        buf.select_all();
+        buf.split_selection_into_lines();
+        // 3 cursors at end of lines "a", "b", "c"
+        buf.paste_str("1\n2\n3");
+        assert_eq!(buf.rope.to_string(), "a1\nb2\nc3");
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+
+        // Multi-cursor word delete left
+        buf.set_text("foo_one\nbar_two");
+        buf.move_to_line_byte(0, 7, false);
+        assert!(buf.add_cursor_vertical(1));
+        buf.delete_word_left();
+        assert_eq!(buf.rope.to_string(), "\n");
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "foo_one\nbar_two");
     }
 }

@@ -4123,7 +4123,7 @@ impl PyroApp {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     if let Ok(text) = cb.get_text() {
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.insert_str(&text);
+                            buf.paste_str(&text);
                         }
                         self.workspace.borrow_mut().promote_active_preview();
                         self.ensure_cursor_visible = true;

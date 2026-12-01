@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.5
+## [2026-12-01] — v0.4.0 ~ v0.4.6
 
 ### Added
+- **Multi-Cursor Paste-Per-Cursor & Word Deletion (`v0.4.6`):**
+  - Added Sublime Text-style per-cursor paste (`Buffer::paste_str`): when `N` cursors are active and clipboard text has `N` lines, each cursor receives its corresponding line atomically.
+  - Added multi-cursor support for `Ctrl+Backspace` (`delete_word_left`) and `Ctrl+Delete` (`delete_word_right`) with atomic undo.
 - **Tab Floating Menu (FTM) Expansion (`v0.4.5`):**
   - Expanded Tab right-click Floating Menu to include `New File`, `Reopen Closed Tab`, `Close`, `Close Other Tabs`, `Close Tabs to the Right` (with unsaved-changes modal confirmation), `Save`, `Save As ...`, and `Copy File Path`.
   - Added `Workspace::close_tabs_to_right`, Command Palette `Tab: Close Tabs to the Right`, and `pyro.workspace.close_tabs_to_right()`.
