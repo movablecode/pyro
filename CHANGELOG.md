@@ -2,7 +2,7 @@
 
 All notable changes to `pyro` are grouped by release date in this file.
 
-## [2026-12-01] — v0.3.31 ~ v0.3.57
+## [2026-12-01] — v0.3.31 ~ v0.3.58
 
 ### Added
 - **Multi-Cursor & Multi-Selection:**
@@ -37,6 +37,7 @@ All notable changes to `pyro` are grouped by release date in this file.
 ### Changed & Fixed
 - Updated About dialog (`Author: movablecode / BillyCrew Inc.`, `GitHub`, `https://www.billycrew.com/` clickable browser links, enlarged `560x280` modal with mouse-wheel scroll & scrollbar thumb) and `Cargo.toml` Apache-2.0 metadata.
 - Fixed Windows `CRLF` (`\r\n`) rendering line-doubling in `cosmic-text` while preserving `\r\n` on save and atomic CRLF deletion.
+- Fixed long-document tail text disappearing after window resize (`GpuState::resize` no longer overwrites `editor_buffer`/`gutter_buffer` with a bounded viewport height, invalidating `editor_cache_key` for a clean full-height re-shape instead).
 - Fixed soft-wrap boundary vertical cursor navigation, `hit_test_editor` bottom clicks, scrollbar dragging, `Save` / `Save As` preview promotion and error handling, and eliminated all compiler warnings (50 passing tests).
 
 ---

@@ -185,17 +185,13 @@ impl GpuState {
         );
 
         let mut gutter_buffer = TextBuffer::new(&mut font_system, Metrics::new(16.0, 24.0));
-        gutter_buffer.set_size(
-            &mut font_system,
-            Some(64.0),
-            Some(((height as f32 / scale_factor) - ed_top - 8.0).max(100.0)),
-        );
+        gutter_buffer.set_size(&mut font_system, Some(64.0), None);
 
         let mut editor_buffer = TextBuffer::new(&mut font_system, Metrics::new(16.0, 24.0));
         editor_buffer.set_size(
             &mut font_system,
             Some(((width as f32 / scale_factor) - 32.0).max(100.0)),
-            Some(((height as f32 / scale_factor) - ed_top - 8.0).max(100.0)),
+            None,
         );
 
         let tui_buffer = TextBuffer::new(&mut font_system, Metrics::new(14.0, 20.0));
@@ -578,19 +574,9 @@ impl GpuState {
             if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
                 let _ = self.surface.resize(w, h);
             }
-            let lw = width as f32 / self.scale_factor;
-            let lh = height as f32 / self.scale_factor;
-            let ed_top = editor_top(true);
-            self.gutter_buffer.set_size(
-                &mut self.font_system,
-                Some(80.0),
-                Some((lh - ed_top - 8.0).max(100.0)),
-            );
-            self.editor_buffer.set_size(
-                &mut self.font_system,
-                Some((lw - 32.0).max(100.0)),
-                Some((lh - ed_top - 8.0).max(100.0)),
-            );
+            // Invalidate editor/gutter shaping cache so the next render() re-shapes
+            // with the exact wrap_w and unbounded height (None), preventing tail clipping.
+            self.editor_cache_key.0 = 0;
         }
     }
 
