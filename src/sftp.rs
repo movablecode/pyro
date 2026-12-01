@@ -961,4 +961,107 @@ mod tests {
         mgr.close(id);
         let _ = server.join();
     }
+
+    #[test]
+    fn test_ftp_full_e2e_mkdir_rename_transfer_remove() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"220 Mock FTP E2E\r\n");
+            let mut buf = [0u8; 512];
+            let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let dp = data_listener.local_addr().unwrap().port();
+            let mut stored = Vec::<u8>::new();
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let cmd = String::from_utf8_lossy(&buf[..n]);
+                for line in cmd.lines() {
+                    let u = line.trim();
+                    if u.starts_with("USER") {
+                        let _ = s.write_all(b"331 OK\r\n");
+                    } else if u.starts_with("PASS") {
+                        let _ = s.write_all(b"230 Logged in\r\n");
+                    } else if u == "TYPE I" {
+                        let _ = s.write_all(b"200 I\r\n");
+                    } else if u == "PWD" {
+                        let _ = s.write_all(b"257 \"/\" cwd\r\n");
+                    } else if u == "PASV" {
+                        let p1 = dp >> 8;
+                        let p2 = dp & 0xFF;
+                        let _ = s.write_all(format!("227 (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                    } else if u.starts_with("MKD ") || u.starts_with("RNFR ") || u.starts_with("RNTO ") || u.starts_with("DELE ") || u.starts_with("RMD ") {
+                        let _ = s.write_all(b"250 OK\r\n");
+                    } else if u.starts_with("STOR ") {
+                        let _ = s.write_all(b"150 Ready\r\n");
+                        let (mut ds, _) = data_listener.accept().unwrap();
+                        stored.clear();
+                        let _ = ds.read_to_end(&mut stored);
+                        let _ = s.write_all(b"226 Stored\r\n");
+                    } else if u.starts_with("RETR ") {
+                        let _ = s.write_all(b"150 Sending\r\n");
+                        let (mut ds, _) = data_listener.accept().unwrap();
+                        let _ = ds.write_all(&stored);
+                        drop(ds);
+                        let _ = s.write_all(b"226 Sent\r\n");
+                    } else if u == "QUIT" {
+                        let _ = s.write_all(b"221 Bye\r\n");
+                        return;
+                    }
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join("pyro_ftp_e2e");
+        let _ = std::fs::create_dir_all(&tmp);
+        let src_file = tmp.join("up.txt");
+        let dst_file = tmp.join("down.txt");
+        std::fs::write(&src_file, b"PYRO_FTP_E2E_PAYLOAD").unwrap();
+
+        let mut mgr = TransferManager::new();
+        let id = mgr
+            .connect(TransferConnectOpts {
+                protocol: TransferProtocol::Ftp,
+                host: "127.0.0.1".into(),
+                port,
+                user: "smlee".into(),
+                password: "pw".into(),
+                identity_file: None,
+            })
+            .unwrap();
+        mgr.mkdir(id, "/sub".to_string()).unwrap();
+        mgr.rename(id, "/sub".to_string(), "/sub2".to_string()).unwrap();
+        mgr.put(id, src_file.to_string_lossy().into_owned(), "/sub2/up.txt".into()).unwrap();
+        mgr.get(id, "/sub2/up.txt".into(), dst_file.to_string_lossy().into_owned()).unwrap();
+        mgr.remove(id, "/sub2/up.txt".into(), false).unwrap();
+        mgr.remove(id, "/sub2".into(), true).unwrap();
+
+        let start = Instant::now();
+        let mut op_oks = 0usize;
+        let mut xfer_done = 0usize;
+        while start.elapsed() < Duration::from_secs(4) {
+            for ev in mgr.drain_events() {
+                match ev {
+                    TransferEvent::OpOk { .. } => op_oks += 1,
+                    TransferEvent::TransferDone { .. } => xfer_done += 1,
+                    TransferEvent::Error { op, message, .. } => panic!("unexpected error {op}: {message}"),
+                    _ => {}
+                }
+            }
+            if op_oks >= 4 && xfer_done >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(op_oks, 4);
+        assert_eq!(xfer_done, 2);
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"PYRO_FTP_E2E_PAYLOAD");
+
+        mgr.close(id);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = server.join();
+    }
 }

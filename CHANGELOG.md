@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.14
+## [2026-12-02] — v0.5.6 ~ v0.5.15
 
 ### Added & Fixed
+- **FTP/SFTP Inline `mkdir`/`rename`, Paging & Full E2E (`v0.5.15`, `plugins/ftp_sftp.moon`, `src/sftp.rs`, `src/config.rs`):**
+  - Added inline `m` (New Remote Dir), `f` (Rename Remote Item), and `PageUp`/`PageDown`/`Home`/`End` navigation in the FileZilla-style Dual-Pane Tab (`plugins/ftp_sftp.moon`), with auto-upgrade in `ensure_default_plugins()`.
+  - Added full end-to-end FTP lifecycle test (`test_ftp_full_e2e_mkdir_rename_transfer_remove`).
 - **Terminal Renderer Optimization & Throughput Benchmark (`v0.5.14`, `src/main.rs`, `src/terminal.rs`):**
   - Hoisted `term_buffer.set_size` out of the per-span loop in `render_terminal_to_frame` and added a 5,000-line ANSI/TrueColor throughput & scrollback benchmark test (`test_terminal_throughput_and_scrollback_perf`).
 - **Persistent PTY SFTP Session & Saved Password Auto-Auth (`v0.5.13`, `src/sftp.rs`, `plugins/ftp_sftp.moon`):**

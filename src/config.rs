@@ -446,7 +446,14 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
         std::fs::write(&ssh_term, include_str!("../plugins/ssh_terminal.moon"))?;
     }
     let ftp_sftp = dir.join("ftp_sftp.moon");
-    if !ftp_sftp.exists() {
+    let need_ftp_write = if !ftp_sftp.exists() {
+        true
+    } else {
+        std::fs::read_to_string(&ftp_sftp)
+            .map(|s| !s.contains("prompt_mode"))
+            .unwrap_or(false)
+    };
+    if need_ftp_write {
         std::fs::write(&ftp_sftp, include_str!("../plugins/ftp_sftp.moon"))?;
     }
     Ok(())

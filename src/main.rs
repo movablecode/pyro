@@ -7794,9 +7794,9 @@ mod tests {
         }
         assert!(TOP_MENUS.iter().any(|m| m.title == "Tools"));
 
-        // Performance check: shaping CHANGELOG.md must remain fast
-        let t0 = std::time::Instant::now();
+        // Performance check: shaping CHANGELOG.md must remain fast (exclude cold FontSystem::new)
         let mut fs = FontSystem::new();
+        let t0 = std::time::Instant::now();
         let mut buf = TextBuffer::new(&mut fs, Metrics::new(16.0, 22.0));
         buf.set_size(&mut fs, Some(900.0), None);
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
