@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.12
+## [2026-12-01] — v0.4.0 ~ v0.4.13
 
 ### Added & Fixed
+- **Column / Box Selection & Copy File Path (`v0.4.13`):**
+  - Added Sublime Text-style rectangular column/box selection (`Buffer::select_column_box`) via `MiddleMouse` drag or `Shift+Alt+LeftMouse` drag in the editor.
+  - Added Command Palette `File: Copy File Path` (`copy_file_path`).
 - **Multi-Cursor Vertical Navigation (`v0.4.12`):**
   - Made `move_up` and `move_down` multi-cursor aware via `move_cursors_multi`, and preserved multiple cursors on `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown` in `PyroApp` instead of collapsing to a single cursor.
 - **Multi-Cursor Comment & Case Transforms (`v0.4.11`):**

@@ -2647,7 +2647,7 @@ impl Buffer {
         self.cursor_col = self.line_len_chars(max_line);
     }
 
-    fn line_byte_to_line_col(&self, line: usize, byte_in_line: usize) -> (usize, usize) {
+    pub fn line_byte_to_line_col(&self, line: usize, byte_in_line: usize) -> (usize, usize) {
         let max_line = self.rope.len_lines().saturating_sub(1);
         let target_line = line.min(max_line);
         let line_slice = self.rope.line(target_line);
@@ -2680,6 +2680,32 @@ impl Buffer {
             }
         }
         false
+    }
+
+    /// Selects a rectangular column box across lines `start_line..=end_line` between `start_col` and `end_col`.
+    pub fn select_column_box(
+        &mut self,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+    ) {
+        let max_line = self.rope.len_lines().saturating_sub(1);
+        let sl = start_line.min(max_line);
+        let el = end_line.min(max_line);
+        let (lo, hi) = if sl <= el { (sl, el) } else { (el, sl) };
+        let mut list = Vec::with_capacity(hi - lo + 1);
+        for l in lo..=hi {
+            let line_start = self.rope.line_to_char(l);
+            let line_len = self.line_len_chars(l);
+            let c1 = start_col.min(line_len);
+            let c2 = end_col.min(line_len);
+            let p1 = line_start + c1;
+            let p2 = line_start + c2;
+            let anchor = (p1 != p2).then_some(p1);
+            list.push((p2, anchor, l == el));
+        }
+        self.apply_cursors_list(list);
     }
 
     pub fn move_to_line_byte(&mut self, line: usize, byte_in_line: usize, extend: bool) {
@@ -3874,5 +3900,16 @@ mod tests {
         assert_eq!(buf.cursor_count(), 2);
         buf.insert_str("!");
         assert_eq!(buf.rope.to_string(), "a!a\nb!b\ncc\ndd");
+    }
+
+    #[test]
+    fn test_column_box_selection() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcd\nefgh\nijkl");
+        buf.select_column_box(0, 1, 2, 3);
+        assert_eq!(buf.cursor_count(), 3);
+        assert_eq!(buf.selected_text().as_deref(), Some("bc\nfg\njk"));
+        buf.insert_str("X");
+        assert_eq!(buf.rope.to_string(), "aXd\neXh\niXl");
     }
 }

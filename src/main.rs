@@ -2635,6 +2635,7 @@ struct PyroApp {
     ime_preedit: String,
     cursor_pos: (f32, f32),
     mouse_dragging: bool,
+    column_drag_anchor: Option<(usize, usize)>,
     modal_dragging: bool,
     scrollbar_dragging: bool,
     sidebar_scroll_y: f32,
@@ -2777,6 +2778,7 @@ impl PyroApp {
             ime_preedit: String::new(),
             cursor_pos: (0.0, 0.0),
             mouse_dragging: false,
+            column_drag_anchor: None,
             modal_dragging: false,
             scrollbar_dragging: false,
             sidebar_scroll_y: 0.0,
@@ -3145,6 +3147,7 @@ impl PyroApp {
             PaletteItem { id: "close_tab".into(), label: "File: Close Tab (Ctrl+W)".into() },
             PaletteItem { id: "close_other_tabs".into(), label: "Tab: Close Other Tabs".into() },
             PaletteItem { id: "close_tabs_to_right".into(), label: "Tab: Close Tabs to the Right".into() },
+            PaletteItem { id: "copy_file_path".into(), label: "File: Copy File Path".into() },
             PaletteItem { id: "open".into(), label: "File: Open... (Ctrl+O)".into() },
             PaletteItem { id: "save".into(), label: "File: Save (Ctrl+S)".into() },
             PaletteItem { id: "save_as".into(), label: "File: Save As... (Ctrl+Shift+S)".into() },
@@ -3481,6 +3484,19 @@ impl PyroApp {
             "close_tabs_to_right" => {
                 let idx = self.workspace.borrow().active_tab;
                 self.request_close_tabs_to_right(idx);
+            }
+            "copy_file_path" => {
+                let text = self.workspace.borrow().active_buffer().map(|b| {
+                    b.path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| b.title())
+                });
+                if let Some(t) = text {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(t);
+                    }
+                }
             }
             "save_all" => self.execute_action(MenuAction::SaveAll, event_loop),
             "toggle_bookmark" => {
@@ -4489,7 +4505,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                     return;
                 }
-                if self.mouse_dragging {
+                if self.mouse_dragging || self.column_drag_anchor.is_some() {
                     let (show_ln, show_mb, show_sb, line_h) = {
                         let c = self.config.borrow();
                         (c.show_line_numbers, c.show_menu_bar, c.show_sidebar, c.line_height)
@@ -4523,7 +4539,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, true))
                     {
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.move_to_line_byte(line, byte_in_line, true);
+                            if let Some((al, ac)) = self.column_drag_anchor {
+                                let (el, ec) = buf.line_byte_to_line_col(line, byte_in_line);
+                                buf.select_column_box(al, ac, el, ec);
+                            } else {
+                                buf.move_to_line_byte(line, byte_in_line, true);
+                            }
                             self.ensure_cursor_visible = true;
                         }
                         self.request_redraw();
@@ -4607,8 +4628,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 self.mouse_dragging = false;
+                self.column_drag_anchor = None;
                 self.modal_dragging = false;
                 self.scrollbar_dragging = false;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                self.column_drag_anchor = None;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -4732,6 +4761,31 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         tx += tab_w + 4.0;
                     }
+                }
+                // Middle-click inside editor -> start Sublime Text column/box selection
+                let show_ln = self.config.borrow().show_line_numbers;
+                let (lc, sy, sx, ends_nl) = self
+                    .workspace
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| {
+                        let len_chars = b.rope.len_chars();
+                        let e_nl = len_chars > 0 && b.rope.char(len_chars - 1) == '\n';
+                        (b.rope.len_lines(), b.scroll_y, b.scroll_x, e_nl)
+                    })
+                    .unwrap_or((1, 0.0, 0.0, false));
+                if let Some((line, byte_in_line)) = self
+                    .gpu
+                    .as_ref()
+                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
+                {
+                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
+                        self.column_drag_anchor = Some((tl, tc));
+                        buf.select_column_box(tl, tc, tl, tc);
+                    }
+                    self.ensure_cursor_visible = true;
+                    self.request_redraw();
                 }
             }
             WindowEvent::MouseInput {
@@ -5061,6 +5115,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
                 {
                     let extend = self.modifiers.shift_key();
+                    let col_box = extend && self.modifiers.alt_key();
                     let add_cursor = self.modifiers.control_key() && !extend;
                     let now = std::time::Instant::now();
                     let click_count = if !extend && !add_cursor {
@@ -5083,7 +5138,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     {
                         let mut ws = self.workspace.borrow_mut();
                         if let Some(buf) = ws.active_buffer_mut() {
-                            if add_cursor {
+                            if col_box {
+                                let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
+                                self.column_drag_anchor = Some((tl, tc));
+                                buf.select_column_box(tl, tc, tl, tc);
+                            } else if add_cursor {
                                 buf.add_cursor_at_line_byte(line, byte_in_line);
                             } else {
                                 buf.move_to_line_byte(line, byte_in_line, extend);
@@ -5095,7 +5154,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
-                    self.mouse_dragging = click_count == 1 && !add_cursor;
+                    self.mouse_dragging = click_count == 1 && !add_cursor && !col_box;
                     self.ensure_cursor_visible = true;
                     self.request_redraw();
                 }
