@@ -122,15 +122,54 @@ connect_host = (entry) ->
     entry.host
 
   conn_id = nil
+  disconnected = false
   sent_pw = false
   prompt_tail = ""
   saved_pw = entry.password or ""
+  term_id = nil
+
+  start_ssh = ->
+    sent_pw = false
+    prompt_tail = ""
+    disconnected = false
+    cid, err = pyro.ssh.connect
+      host: entry.host
+      port: tonumber(entry.port) or 22
+      user: if entry.user and entry.user ~= "" then entry.user else nil
+      identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
+      cols: 100
+      rows: 30
+      on_connect: (id) ->
+        pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+      on_data: (id, bytes) ->
+        pyro.term.write term_id, bytes
+        if saved_pw ~= "" and not sent_pw and conn_id
+          prompt_tail ..= bytes
+          if #prompt_tail > 256
+            prompt_tail = prompt_tail\sub(#prompt_tail - 255)
+          if prompt_tail\lower!\match("password:%s*$")
+            sent_pw = true
+            pyro.ssh.send conn_id, saved_pw .. "\r"
+      on_close: (id, reason) ->
+        conn_id = nil
+        disconnected = true
+        pyro.term.write term_id, "\r\n\x1b[33m[pyro] SSH session closed (#{reason or 'eof'}). Press [r] or [Enter] to reconnect.\x1b[0m\r\n"
+
+    if not cid
+      disconnected = true
+      pyro.term.write term_id, "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
+    else
+      conn_id = cid
+
   term_id = pyro.term.create
     title: "ssh: #{label}"
     cols: 100
     rows: 30
     on_input: (tid, bytes) ->
-      pyro.ssh.send(conn_id, bytes) if conn_id
+      if conn_id
+        pyro.ssh.send conn_id, bytes
+      elseif disconnected and (bytes == "r" or bytes == "R" or bytes == "\r")
+        start_ssh!
     on_resize: (tid, cols, rows) ->
       pyro.ssh.resize(conn_id, cols, rows) if conn_id
     on_close: (tid) ->
@@ -138,32 +177,7 @@ connect_host = (entry) ->
         pyro.ssh.close conn_id
         conn_id = nil
 
-  cid, err = pyro.ssh.connect
-    host: entry.host
-    port: tonumber(entry.port) or 22
-    user: if entry.user and entry.user ~= "" then entry.user else nil
-    identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
-    cols: 100
-    rows: 30
-    on_connect: (id) ->
-      pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
-    on_data: (id, bytes) ->
-      pyro.term.write term_id, bytes
-      if saved_pw ~= "" and not sent_pw and conn_id
-        prompt_tail ..= bytes
-        if #prompt_tail > 256
-          prompt_tail = prompt_tail\sub(#prompt_tail - 255)
-        if prompt_tail\lower!\match("password:%s*$")
-          sent_pw = true
-          pyro.ssh.send conn_id, saved_pw .. "\r"
-    on_close: (id, reason) ->
-      conn_id = nil
-      pyro.term.write term_id, "\r\n\x1b[33m[pyro] SSH session closed (#{reason or 'eof'}).\x1b[0m\r\n"
-
-  if not cid
-    pyro.term.write term_id, "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
-  else
-    conn_id = cid
+  start_ssh!
 
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"

@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.15
+## [2026-12-02] — v0.5.6 ~ v0.5.16
 
 ### Added & Fixed
+- **PuTTY-Style Terminal Right-Click Paste & SSH Session Reconnect (`v0.5.16`, `src/main.rs`, `plugins/ssh_terminal.moon`, `src/config.rs`):**
+  - Right-clicking inside an active terminal tab now pastes clipboard contents directly into the terminal (matching PuTTY).
+  - Added `Press [r] or [Enter] to reconnect` session restart on disconnected SSH tabs in `plugins/ssh_terminal.moon`.
 - **FTP/SFTP Inline `mkdir`/`rename`, Paging & Full E2E (`v0.5.15`, `plugins/ftp_sftp.moon`, `src/sftp.rs`, `src/config.rs`):**
   - Added inline `m` (New Remote Dir), `f` (Rename Remote Item), and `PageUp`/`PageDown`/`Home`/`End` navigation in the FileZilla-style Dual-Pane Tab (`plugins/ftp_sftp.moon`), with auto-upgrade in `ensure_default_plugins()`.
   - Added full end-to-end FTP lifecycle test (`test_ftp_full_e2e_mkdir_rename_transfer_remove`).

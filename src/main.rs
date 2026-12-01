@@ -5594,6 +5594,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         return;
                     }
                 }
+                // Right-click inside terminal -> PuTTY-style instant paste
+                let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
+                if let Some(tid) = active_tid {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if let Ok(text) = cb.get_text() {
+                            if !text.is_empty() {
+                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                    term.scroll_offset = 0;
+                                }
+                                self.lua_vm.emit_term_input(tid, text.as_bytes());
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
                 // Right-click inside editor -> open Editor Floating Menu (FTM)
                 let show_ln = self.config.borrow().show_line_numbers;
                 let (lc, sy, sx, ends_nl) = self
