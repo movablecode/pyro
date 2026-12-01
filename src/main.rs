@@ -2187,6 +2187,7 @@ impl TuiWindow {
 enum PendingCloseAction {
     CloseTab(usize),
     CloseOtherTabs(usize),
+    CloseTabsToRight(usize),
     QuitApp,
 }
 
@@ -2405,15 +2406,21 @@ struct EditorFloatingMenu {
     y: f32,
 }
 
-const TAB_FM_W: f32 = 156.0;
+const TAB_FM_W: f32 = 204.0;
 const EDITOR_FM_W: f32 = 184.0;
 const FM_SEP_H: f32 = 9.0;
 
 const TAB_FM_ENTRIES: &[FloatingMenuEntry] = &[
+    FloatingMenuEntry::Item("New File"),
+    FloatingMenuEntry::Item("Reopen Closed Tab"),
+    FloatingMenuEntry::Separator,
     FloatingMenuEntry::Item("Close"),
+    FloatingMenuEntry::Item("Close Other Tabs"),
+    FloatingMenuEntry::Item("Close Tabs to the Right"),
     FloatingMenuEntry::Separator,
     FloatingMenuEntry::Item("Save"),
     FloatingMenuEntry::Item("Save As ..."),
+    FloatingMenuEntry::Item("Copy File Path"),
 ];
 
 const EDITOR_FM_ENTRIES: &[FloatingMenuEntry] = &[
@@ -2925,6 +2932,44 @@ impl PyroApp {
         self.request_redraw();
     }
 
+    fn request_close_tabs_to_right(&mut self, tab_idx: usize) {
+        let (keep_id, dirty_right) = {
+            let ws = self.workspace.borrow();
+            let Some(cur) = ws.tabs.get(tab_idx) else {
+                return;
+            };
+            let keep_id = cur.buffer_id;
+            let dirty = ws
+                .tabs
+                .iter()
+                .enumerate()
+                .skip(tab_idx + 1)
+                .find_map(|(i, t)| {
+                    ws.buffers
+                        .iter()
+                        .find(|b| b.id == t.buffer_id && b.dirty)
+                        .map(|b| (i, b.title()))
+                });
+            (keep_id, dirty)
+        };
+        if let Some((idx, title)) = dirty_right {
+            self.workspace.borrow_mut().switch_tab(idx);
+            self.preferred_visual_x = None;
+            self.modal = Some(ModalDialog::confirm_close(
+                "Unsaved Changes",
+                format!(
+                    "Save changes to '{title}' before closing?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
+                ),
+                PendingCloseAction::CloseTabsToRight(keep_id),
+            ));
+        } else {
+            self.workspace.borrow_mut().close_tabs_to_right(tab_idx);
+            self.preferred_visual_x = None;
+            self.save_session();
+        }
+        self.request_redraw();
+    }
+
     fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
         let dirty_first = {
             let ws = self.workspace.borrow();
@@ -3003,6 +3048,20 @@ impl PyroApp {
                 self.request_close_other_tabs();
                 return;
             }
+            PendingCloseAction::CloseTabsToRight(keep_id) => {
+                let anchor_idx = {
+                    let mut ws = self.workspace.borrow_mut();
+                    let cur_idx = ws.active_tab;
+                    if ws.tabs.get(cur_idx).is_some_and(|t| t.buffer_id != keep_id) {
+                        ws.close_tab_at(cur_idx);
+                    }
+                    ws.tabs.iter().position(|t| t.buffer_id == keep_id)
+                };
+                if let Some(idx) = anchor_idx {
+                    self.request_close_tabs_to_right(idx);
+                }
+                return;
+            }
             PendingCloseAction::QuitApp => {
                 {
                     let mut ws = self.workspace.borrow_mut();
@@ -3067,6 +3126,7 @@ impl PyroApp {
             PaletteItem { id: "new_tab".into(), label: "File: New Tab (Ctrl+N)".into() },
             PaletteItem { id: "close_tab".into(), label: "File: Close Tab (Ctrl+W)".into() },
             PaletteItem { id: "close_other_tabs".into(), label: "Tab: Close Other Tabs".into() },
+            PaletteItem { id: "close_tabs_to_right".into(), label: "Tab: Close Tabs to the Right".into() },
             PaletteItem { id: "open".into(), label: "File: Open... (Ctrl+O)".into() },
             PaletteItem { id: "save".into(), label: "File: Save (Ctrl+S)".into() },
             PaletteItem { id: "save_as".into(), label: "File: Save As... (Ctrl+Shift+S)".into() },
@@ -3397,6 +3457,10 @@ impl PyroApp {
             }
             "close_other_tabs" => {
                 self.request_close_other_tabs();
+            }
+            "close_tabs_to_right" => {
+                let idx = self.workspace.borrow().active_tab;
+                self.request_close_tabs_to_right(idx);
             }
             "save_all" => self.execute_action(MenuAction::SaveAll, event_loop),
             "toggle_bookmark" => {
@@ -4650,10 +4714,27 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .unwrap_or((1200.0, 800.0));
                     match hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly) {
                         Some(0) => {
-                            self.request_close_tab(tfm.tab_idx);
+                            self.execute_action(MenuAction::NewTab, event_loop);
                             return;
                         }
                         Some(1) => {
+                            self.execute_command("reopen_closed_tab", event_loop);
+                            return;
+                        }
+                        Some(2) => {
+                            self.request_close_tab(tfm.tab_idx);
+                            return;
+                        }
+                        Some(3) => {
+                            self.workspace.borrow_mut().switch_tab(tfm.tab_idx);
+                            self.request_close_other_tabs();
+                            return;
+                        }
+                        Some(4) => {
+                            self.request_close_tabs_to_right(tfm.tab_idx);
+                            return;
+                        }
+                        Some(5) => {
                             {
                                 let mut ws = self.workspace.borrow_mut();
                                 ws.switch_tab(tfm.tab_idx);
@@ -4661,13 +4742,31 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             self.execute_action(MenuAction::Save, event_loop);
                         }
-                        Some(2) => {
+                        Some(6) => {
                             {
                                 let mut ws = self.workspace.borrow_mut();
                                 ws.switch_tab(tfm.tab_idx);
                                 ws.promote_active_preview();
                             }
                             self.execute_action(MenuAction::SaveAs, event_loop);
+                        }
+                        Some(7) => {
+                            let path_str = {
+                                let ws = self.workspace.borrow();
+                                ws.tabs.get(tfm.tab_idx).and_then(|t| {
+                                    ws.buffers.iter().find(|b| b.id == t.buffer_id).map(|b| {
+                                        b.path
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| b.title())
+                                    })
+                                })
+                            };
+                            if let Some(text) = path_str {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(text);
+                                }
+                            }
                         }
                         _ => {}
                     }

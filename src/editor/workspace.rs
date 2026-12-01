@@ -459,6 +459,29 @@ impl Workspace {
         self.active_tab = 0;
     }
 
+    /// Closes all tabs to the right of `tab_idx`.
+    pub fn close_tabs_to_right(&mut self, tab_idx: usize) {
+        if tab_idx + 1 >= self.tabs.len() {
+            return;
+        }
+        let removed: Vec<_> = self.tabs.drain((tab_idx + 1)..).collect();
+        for t in removed {
+            if let Some(buf) = self.buffers.iter().find(|b| b.id == t.buffer_id) {
+                if let Some(ref p) = buf.path {
+                    self.closed_tabs.push(p.clone());
+                    if self.closed_tabs.len() > 32 {
+                        self.closed_tabs.remove(0);
+                    }
+                }
+            }
+        }
+        self.buffers
+            .retain(|b| self.tabs.iter().any(|t| t.buffer_id == b.id));
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+    }
+
     pub fn reopen_closed_tab(&mut self) -> Option<PathBuf> {
         while let Some(path) = self.closed_tabs.pop() {
             if path.is_file() && self.open_file(path.clone()).is_ok() {
@@ -728,5 +751,18 @@ mod tests {
         assert_eq!(ws.tabs.len(), 1);
         assert_eq!(ws.active_tab, 0);
         assert_eq!(ws.active_buffer().unwrap().id, keep_id);
+    }
+
+    #[test]
+    fn test_close_tabs_to_right() {
+        let mut ws = Workspace::new(None);
+        ws.new_tab();
+        ws.new_tab();
+        ws.new_tab();
+        assert_eq!(ws.tabs.len(), 4);
+        ws.switch_tab(3);
+        ws.close_tabs_to_right(1);
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab, 1);
     }
 }

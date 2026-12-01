@@ -915,6 +915,18 @@ impl LuaVm {
             })?,
         )?;
 
+        // pyro.workspace.close_tabs_to_right()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "close_tabs_to_right",
+            self.lua.create_function(move |_, ()| {
+                let mut ws = ws_c.borrow_mut();
+                let idx = ws.active_tab;
+                ws.close_tabs_to_right(idx);
+                Ok(())
+            })?,
+        )?;
+
         // pyro.workspace.close_tab()
         let ws_c = workspace.clone();
         ws_tbl.set(

@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.4
+## [2026-12-01] — v0.4.0 ~ v0.4.5
 
 ### Added
+- **Tab Floating Menu (FTM) Expansion (`v0.4.5`):**
+  - Expanded Tab right-click Floating Menu to include `New File`, `Reopen Closed Tab`, `Close`, `Close Other Tabs`, `Close Tabs to the Right` (with unsaved-changes modal confirmation), `Save`, `Save As ...`, and `Copy File Path`.
+  - Added `Workspace::close_tabs_to_right`, Command Palette `Tab: Close Tabs to the Right`, and `pyro.workspace.close_tabs_to_right()`.
 - **Editor Floating Menu (FTM) (`v0.4.4`):**
   - Right-clicking inside the editor opens a dark-themed Floating Menu (`Cut`, `Copy`, `Paste`, `Select All`, `Split into Lines`, `Toggle Comment`, `Find...`, `Command Palette...`), preserving existing single/multi selections when clicked inside a selection or moving the cursor when clicked outside.
   - Unified `floating_menu_layout` and `hit_floating_menu_item` helpers shared by both Tab FTM and Editor FTM.
