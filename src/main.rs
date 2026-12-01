@@ -14,6 +14,9 @@ mod tui;
 enum UserEvent {
     PntWake,
     UpdateChecked { latest: Option<String>, manual: bool },
+    UpdateProgress { downloaded: u64, total: Option<u64>, status: String },
+    UpdateReadyToRelaunch { staged_bin: PathBuf },
+    UpdateFailed { error: String },
 }
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
@@ -1569,11 +1572,26 @@ impl GpuState {
                 Rect { x: bx, y: by, w: box_w, h: 34.0, color: [0.022, 0.028, 0.038, 1.0] },
             ];
             let is_close_confirm = m_dlg.close_action.is_some();
+            let is_update_prompt = m_dlg.update_prompt_tag.is_some();
+            let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
+            } else if is_update_prompt {
+                let btn_y = by + box_h - 40.0;
+                orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
+                orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
+            } else if let Some(pct) = update_progress {
+                let bar_x = bx + 16.0;
+                let bar_y = by + box_h - 54.0;
+                let bar_w = (box_w - 32.0).max(40.0);
+                let bar_h = 16.0;
+                orects.push(Rect { x: bar_x - 1.0, y: bar_y - 1.0, w: bar_w + 2.0, h: bar_h + 2.0, color: [0.18, 0.36, 0.56, 1.0] });
+                orects.push(Rect { x: bar_x, y: bar_y, w: bar_w, h: bar_h, color: [0.04, 0.06, 0.09, 1.0] });
+                let fill_w = (bar_w * pct.clamp(0.0, 1.0)).max(2.0);
+                orects.push(Rect { x: bar_x, y: bar_y, w: fill_w, h: bar_h, color: [0.22, 0.62, 0.96, 1.0] });
             } else {
                 // Copy-to-clipboard icon button
                 orects.push(Rect { x: bx + box_w - 132.0, y: by + box_h - 40.0, w: 32.0, h: 28.0, color: if m_dlg.copied_feedback { [0.08, 0.34, 0.20, 1.0] } else { [0.06, 0.14, 0.24, 1.0] } });
@@ -1583,7 +1601,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm {
+            if !is_close_confirm && !is_update_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1694,6 +1712,23 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+            } else if is_update_prompt {
+                self.dropdown_buffers[2].set_size(&mut self.font_system, Some(106.0), Some(28.0));
+                self.dropdown_buffers[2].set_text(&mut self.font_system, "Update Now", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
+                self.dropdown_buffers[3].set_size(&mut self.font_system, Some(72.0), Some(28.0));
+                self.dropdown_buffers[3].set_text(&mut self.font_system, "Later", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[3].shape_until_scroll(&mut self.font_system, false);
+
+                let btn_y = by + box_h - 36.0;
+                overlay_draws.push((2, (bx + box_w - 190.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 202.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 96.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+                overlay_draws.push((3, (bx + box_w - 72.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 88.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
+            } else if let Some(pct) = update_progress {
+                let pct_txt = format!("{:.0}%", (pct.clamp(0.0, 1.0) * 100.0).round());
+                self.dropdown_buffers[2].set_size(&mut self.font_system, Some(120.0), Some(24.0));
+                self.dropdown_buffers[2].set_text(&mut self.font_system, &pct_txt, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
+                overlay_draws.push((2, (bx + 16.0) * s, (by + box_h - 32.0) * s, TextColor::rgb(190, 215, 240), ClipBounds { left: ((bx + 16.0) * s) as i32, top: ((by + box_h - 36.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 8.0) * s) as i32 }));
             } else {
                 self.dropdown_buffers[2].set_size(&mut self.font_system, Some(76.0), Some(28.0));
                 self.dropdown_buffers[2].set_text(&mut self.font_system, "OK", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
@@ -2212,6 +2247,8 @@ struct ModalDialog {
     scroll_y: f32,
     copied_feedback: bool,
     close_action: Option<PendingCloseAction>,
+    update_prompt_tag: Option<String>,
+    progress: Option<f32>,
 }
 
 impl ModalDialog {
@@ -2224,6 +2261,8 @@ impl ModalDialog {
             scroll_y: 0.0,
             copied_feedback: false,
             close_action: None,
+            update_prompt_tag: None,
+            progress: None,
         }
     }
 
@@ -2240,6 +2279,38 @@ impl ModalDialog {
             scroll_y: 0.0,
             copied_feedback: false,
             close_action: Some(action),
+            update_prompt_tag: None,
+            progress: None,
+        }
+    }
+
+    fn update_prompt(tag: &str, current: &str) -> Self {
+        Self {
+            title: "Update Available".to_string(),
+            body: format!(
+                "A new version of pyro is available!\n\nCurrent : v{current}\nLatest  : {tag}\n\nClick [Update Now] to download and restart automatically."
+            ),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: Some(tag.to_string()),
+            progress: None,
+        }
+    }
+
+    fn update_progress(tag: &str) -> Self {
+        Self {
+            title: format!("Updating pyro to {tag}"),
+            body: "Preparing download...".to_string(),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            progress: Some(0.0),
         }
     }
 
@@ -2345,25 +2416,70 @@ fn extract_release_tag_from_headers(headers: &str) -> Option<String> {
     None
 }
 
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = &mut cmd;
+    cmd
+}
+
 fn fetch_latest_release_tag() -> Option<String> {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = hidden_command("curl");
     cmd.args([
         "-sI",
         "--max-time",
         "5",
         "https://github.com/movablecode/pyro/releases/latest",
     ]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
     let headers = String::from_utf8_lossy(&out.stdout);
     extract_release_tag_from_headers(&headers)
+}
+
+fn extract_content_length_from_headers(headers: &str) -> Option<u64> {
+    let mut found = None;
+    for line in headers.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("content-length:") {
+            if let Ok(len) = rest.trim().parse::<u64>() {
+                if len > 0 {
+                    found = Some(len);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn release_asset_info(tag: &str) -> (&'static str, &'static str, String) {
+    let label = if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "macos-arm64"
+        } else {
+            "macos-x86_64"
+        }
+    } else {
+        "linux-x86_64"
+    };
+    let (ext, bin_name) = if cfg!(target_os = "windows") {
+        ("zip", "pyro.exe")
+    } else {
+        ("tar.gz", "pyro")
+    };
+    let url = format!(
+        "https://github.com/movablecode/pyro/releases/download/{tag}/pyro-{tag}-{label}.{ext}"
+    );
+    (ext, bin_name, url)
 }
 
 fn hit_test_modal_body(buf: &TextBuffer, body: &str, body_x: f32, body_y: f32, lx: f32, ly: f32) -> usize {
@@ -3065,6 +3181,201 @@ impl PyroApp {
                 let _ = proxy.send_event(UserEvent::UpdateChecked { latest, manual });
             })
             .ok();
+    }
+
+    fn start_self_update(&mut self, tag: String) {
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        self.modal = Some(ModalDialog::update_progress(&tag));
+        self.modal_dragging = false;
+        self.request_redraw();
+
+        std::thread::Builder::new()
+            .name("pyro-self-update".into())
+            .spawn(move || {
+                let (ext, bin_name, url) = release_asset_info(&tag);
+                let update_dir = std::env::temp_dir().join("pyro_update");
+                let _ = std::fs::remove_dir_all(&update_dir);
+                if let Err(e) = std::fs::create_dir_all(&update_dir) {
+                    let _ = proxy.send_event(UserEvent::UpdateFailed {
+                        error: format!("Failed to create temp folder: {e}"),
+                    });
+                    return;
+                }
+                let archive_path = update_dir.join(format!("pyro-{tag}.{ext}"));
+                let extract_dir = update_dir.join("extract");
+                let _ = std::fs::create_dir_all(&extract_dir);
+
+                let _ = proxy.send_event(UserEvent::UpdateProgress {
+                    downloaded: 0,
+                    total: None,
+                    status: format!("Connecting to GitHub Releases ({tag})..."),
+                });
+
+                let mut head_cmd = hidden_command("curl");
+                head_cmd.args(["-sIL", "--max-time", "10", &url]);
+                let total_bytes = head_cmd
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        extract_content_length_from_headers(&String::from_utf8_lossy(&o.stdout))
+                    });
+
+                let mut dl_cmd = hidden_command("curl");
+                dl_cmd.args([
+                    "-sSL",
+                    "--fail",
+                    "--max-time",
+                    "180",
+                    "-o",
+                    &archive_path.to_string_lossy(),
+                    &url,
+                ]);
+                let mut child = match dl_cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = proxy.send_event(UserEvent::UpdateFailed {
+                            error: format!("Failed to launch curl: {e}"),
+                        });
+                        return;
+                    }
+                };
+
+                loop {
+                    let dl = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+                    let _ = proxy.send_event(UserEvent::UpdateProgress {
+                        downloaded: dl,
+                        total: total_bytes,
+                        status: format!("Downloading {tag}..."),
+                    });
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if !status.success() {
+                                let _ = proxy.send_event(UserEvent::UpdateFailed {
+                                    error: format!(
+                                        "Download failed (exit code {:?}).\nURL: {url}",
+                                        status.code()
+                                    ),
+                                });
+                                return;
+                            }
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+                        Err(e) => {
+                            let _ = proxy.send_event(UserEvent::UpdateFailed {
+                                error: format!("Download wait error: {e}"),
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                let final_dl = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+                let _ = proxy.send_event(UserEvent::UpdateProgress {
+                    downloaded: final_dl,
+                    total: Some(final_dl.max(1)),
+                    status: "Extracting update...".to_string(),
+                });
+
+                #[cfg(target_os = "windows")]
+                let extract_ok = {
+                    let ps = format!(
+                        "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                        archive_path.to_string_lossy().replace('\'', "''"),
+                        extract_dir.to_string_lossy().replace('\'', "''")
+                    );
+                    hidden_command("powershell")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let extract_ok = {
+                    hidden_command("tar")
+                        .args([
+                            "-xzf",
+                            &archive_path.to_string_lossy(),
+                            "-C",
+                            &extract_dir.to_string_lossy(),
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                };
+
+                if !extract_ok {
+                    let _ = proxy.send_event(UserEvent::UpdateFailed {
+                        error: "Failed to extract downloaded update archive.".to_string(),
+                    });
+                    return;
+                }
+
+                let staged_bin = extract_dir.join(bin_name);
+                if !staged_bin.is_file() {
+                    let _ = proxy.send_event(UserEvent::UpdateFailed {
+                        error: format!("Updated binary '{}' not found in archive.", bin_name),
+                    });
+                    return;
+                }
+                let _ = proxy.send_event(UserEvent::UpdateReadyToRelaunch { staged_bin });
+            })
+            .ok();
+    }
+
+    fn apply_staged_update_and_relaunch(
+        &mut self,
+        staged_bin: &Path,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), String> {
+        let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
+        self.save_session();
+
+        #[cfg(target_os = "windows")]
+        {
+            let script_path = std::env::temp_dir()
+                .join("pyro_update")
+                .join("apply_update.cmd");
+            let staged_s = staged_bin.to_string_lossy();
+            let cur_s = cur_exe.to_string_lossy();
+            let script = format!(
+                "@echo off\r\nsetlocal\r\nset /a tries=0\r\n:retry\r\ntimeout /t 1 /nobreak >nul\r\nmove /y \"{staged_s}\" \"{cur_s}\" >nul 2>&1\r\nif errorlevel 1 (\r\n  set /a tries+=1\r\n  if %tries% GEQ 15 exit /b 1\r\n  goto retry\r\n)\r\nstart \"\" \"{cur_s}\"\r\ndel \"%~f0\"\r\n"
+            );
+            std::fs::write(&script_path, script)
+                .map_err(|e| format!("Failed to write updater script: {e}"))?;
+            hidden_command("cmd")
+                .args(["/C", &script_path.to_string_lossy()])
+                .spawn()
+                .map_err(|e| format!("Failed to launch updater script: {e}"))?;
+            event_loop.exit();
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let backup = cur_exe.with_extension("old");
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&cur_exe, &backup)
+                .map_err(|e| format!("Failed to backup current binary: {e}"))?;
+            if let Err(e) = std::fs::copy(staged_bin, &cur_exe) {
+                let _ = std::fs::rename(&backup, &cur_exe);
+                return Err(format!("Failed to install updated binary: {e}"));
+            }
+            if let Ok(meta) = std::fs::metadata(&cur_exe) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&cur_exe, perms);
+            }
+            let _ = std::fs::remove_file(&backup);
+            std::process::Command::new(&cur_exe)
+                .spawn()
+                .map_err(|e| format!("Failed to relaunch pyro: {e}"))?;
+            event_loop.exit();
+            Ok(())
+        }
     }
 
     fn resolve_close_modal(&mut self, choice: CloseChoice, event_loop: &ActiveEventLoop) {
@@ -4480,12 +4791,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     Some(tag) if is_newer_version(&tag, current) => {
                         self.available_update = Some(tag.clone());
                         if self.modal.is_none() || manual {
-                            self.modal = Some(ModalDialog::new(
-                                "Update Available",
-                                format!(
-                                    "A new version of pyro is available!\n\nCurrent : v{current}\nLatest  : {tag}\n\nDownload: https://github.com/movablecode/pyro/releases/latest\n\n[Click URL to open | Enter / Esc / OK to close]"
-                                ),
-                            ));
+                            self.modal = Some(ModalDialog::update_prompt(&tag, current));
                         }
                         self.request_redraw();
                     }
@@ -4508,6 +4814,38 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                     }
                 }
+            }
+            UserEvent::UpdateProgress { downloaded, total, status } => {
+                if let Some(m) = &mut self.modal {
+                    if m.progress.is_some() {
+                        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                        let (pct, detail) = if let Some(tot) = total.filter(|&t| t > 0) {
+                            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                            ((downloaded as f32 / tot as f32).clamp(0.0, 1.0), format!("{status}\n\n{dl_mb:.2} MB / {tot_mb:.2} MB"))
+                        } else {
+                            (0.15, format!("{status}\n\n{dl_mb:.2} MB downloaded"))
+                        };
+                        m.progress = Some(pct);
+                        m.body = detail;
+                        self.request_redraw();
+                    }
+                }
+            }
+            UserEvent::UpdateReadyToRelaunch { staged_bin } => {
+                if let Err(err) = self.apply_staged_update_and_relaunch(&staged_bin, _event_loop) {
+                    self.modal = Some(ModalDialog::new(
+                        "Update Install Failed",
+                        format!("{err}\n\nYou can download manually from:\nhttps://github.com/movablecode/pyro/releases/latest"),
+                    ));
+                    self.request_redraw();
+                }
+            }
+            UserEvent::UpdateFailed { error } => {
+                self.modal = Some(ModalDialog::new(
+                    "Update Failed",
+                    format!("{error}\n\nManual download:\nhttps://github.com/movablecode/pyro/releases/latest"),
+                ));
+                self.request_redraw();
             }
         }
     }
@@ -5134,6 +5472,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             .modal
                             .as_ref()
                             .is_some_and(|m| m.close_action.is_some());
+                        let update_tag = self
+                            .modal
+                            .as_ref()
+                            .and_then(|m| m.update_prompt_tag.clone());
+                        let is_downloading = self
+                            .modal
+                            .as_ref()
+                            .is_some_and(|m| m.progress.is_some());
                         let btn_y = by + box_h - 40.0;
                         if is_close_confirm {
                             let save_x = bx + box_w - 270.0;
@@ -5146,6 +5492,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             } else if lx >= cancel_x && lx <= cancel_x + 70.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                                 self.resolve_close_modal(CloseChoice::Cancel, event_loop);
                             }
+                            return;
+                        }
+                        if let Some(tag) = update_tag {
+                            let upd_x = bx + box_w - 202.0;
+                            let later_x = bx + box_w - 88.0;
+                            if lx >= upd_x && lx <= upd_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.start_self_update(tag);
+                            } else if lx >= later_x && lx <= later_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.modal = None;
+                                self.modal_dragging = false;
+                                self.request_redraw();
+                            }
+                            return;
+                        }
+                        if is_downloading {
                             return;
                         }
                         let copy_x = bx + box_w - 132.0;
@@ -5824,6 +6185,30 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             },
                             _ => {}
                         }
+                        return;
+                    }
+                    if let Some(tag) = self.modal.as_ref().and_then(|m| m.update_prompt_tag.clone()) {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.start_self_update(tag),
+                            Key::Named(NamedKey::Escape) => {
+                                self.modal = None;
+                                self.modal_dragging = false;
+                                self.request_redraw();
+                            }
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "u" | "y" => self.start_self_update(tag),
+                                "l" | "n" => {
+                                    self.modal = None;
+                                    self.modal_dragging = false;
+                                    self.request_redraw();
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
                         return;
                     }
                     if matches!(
@@ -6831,5 +7216,15 @@ mod tests {
         assert!(!is_newer_version("v0.4.0", "0.4.2"));
         let hdr = "HTTP/2 302\r\nlocation: https://github.com/movablecode/pyro/releases/tag/v0.4.0\r\n";
         assert_eq!(extract_release_tag_from_headers(hdr).as_deref(), Some("v0.4.0"));
+    }
+
+    #[test]
+    fn test_release_asset_url_and_content_length_parsing() {
+        let (ext, bin, url) = release_asset_info("v0.5.2");
+        assert!(url.starts_with("https://github.com/movablecode/pyro/releases/download/v0.5.2/pyro-v0.5.2-"));
+        assert!(url.ends_with(ext));
+        assert!(!bin.is_empty());
+        let hdr = "HTTP/2 302\r\ncontent-length: 0\r\nHTTP/2 200\r\nContent-Length: 4194304\r\n";
+        assert_eq!(extract_content_length_from_headers(hdr), Some(4_194_304));
     }
 }

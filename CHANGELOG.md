@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-01] — v0.5.2
+
+### Added
+- **In-App Self-Updater with Progress Bar & Auto-Relaunch (`src/main.rs`):**
+  - Replaced the manual release-link prompt with an RPCS3-style `[Update Now]` / `[Later]` modal.
+  - Clicking `Update Now` downloads the platform-matching GitHub Release archive (`windows-x86_64.zip`, `linux-x86_64.tar.gz`, `macos-arm64.tar.gz`, `macos-x86_64.tar.gz`) in a background thread while rendering a live progress bar (`%` and `MB / MB`) in `pyro`'s dark modal UI.
+  - Automatically extracts, replaces the running executable (via a hidden `.cmd` helper on Windows or atomic `rename`+`copy` on Unix), preserves the active session, and relaunches the updated `pyro` binary.
+
+---
+
 ## [2026-12-01] — v0.5.1
 
 ### Changed
