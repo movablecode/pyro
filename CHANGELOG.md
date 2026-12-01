@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-01] — v0.4.0 ~ v0.4.11
+## [2026-12-01] — v0.4.0 ~ v0.4.12
 
-### Added
+### Added & Fixed
+- **Multi-Cursor Vertical Navigation (`v0.4.12`):**
+  - Made `move_up` and `move_down` multi-cursor aware via `move_cursors_multi`, and preserved multiple cursors on `ArrowUp`/`ArrowDown`/`PageUp`/`PageDown` in `PyroApp` instead of collapsing to a single cursor.
 - **Multi-Cursor Comment & Case Transforms (`v0.4.11`):**
   - Unified `toggle_comment` (`Ctrl+/`) via `affected_lines_sorted` for full multi-cursor/multi-selection line deduplication and atomic undo.
   - Unified `transform_selection_case` (`Ctrl+K, Ctrl+U/L`) and `to_title_case` (`Ctrl+K, Ctrl+T`) via `transform_selections_with` so all active selections transform atomically in one undo step.

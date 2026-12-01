@@ -5646,7 +5646,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let mut keep_pref_x = false;
                 let mut handled_visual = false;
                 if !ctrl && !alt {
-                    match &event.logical_key {
+                    let multi = self
+                        .workspace
+                        .borrow()
+                        .active_buffer()
+                        .map_or(false, |b| b.cursor_count() > 1);
+                    if !multi {
+                        match &event.logical_key {
                         Key::Named(NamedKey::ArrowUp) => {
                             keep_pref_x = true;
                             if let Some((line, byte, vx)) = self.gpu.as_ref().and_then(|g| {
@@ -5781,6 +5787,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                         _ => {}
+                        }
                     }
                 }
                 if !keep_pref_x {

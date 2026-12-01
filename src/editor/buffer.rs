@@ -2552,6 +2552,19 @@ impl Buffer {
     }
 
     pub fn move_up(&mut self, extend: bool) {
+        if !self.extra_cursors.is_empty() {
+            self.move_cursors_multi(extend, |b, idx| {
+                let l = b.rope.char_to_line(idx.min(b.rope.len_chars()));
+                if l > 0 {
+                    let col = idx.saturating_sub(b.rope.line_to_char(l));
+                    let target_col = col.min(b.line_len_chars(l - 1));
+                    b.rope.line_to_char(l - 1) + target_col
+                } else {
+                    idx
+                }
+            });
+            return;
+        }
         self.prepare_move(extend);
         if self.cursor_line > 0 {
             self.cursor_line -= 1;
@@ -2561,6 +2574,19 @@ impl Buffer {
     }
 
     pub fn move_down(&mut self, extend: bool) {
+        if !self.extra_cursors.is_empty() {
+            self.move_cursors_multi(extend, |b, idx| {
+                let l = b.rope.char_to_line(idx.min(b.rope.len_chars()));
+                if l + 1 < b.rope.len_lines() {
+                    let col = idx.saturating_sub(b.rope.line_to_char(l));
+                    let target_col = col.min(b.line_len_chars(l + 1));
+                    b.rope.line_to_char(l + 1) + target_col
+                } else {
+                    idx
+                }
+            });
+            return;
+        }
         self.prepare_move(extend);
         if self.cursor_line + 1 < self.rope.len_lines() {
             self.cursor_line += 1;
@@ -3835,5 +3861,18 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "HELLO world\nFOO bar");
         assert!(buf.to_title_case());
         assert_eq!(buf.rope.to_string(), "Hello world\nFoo bar");
+    }
+
+    #[test]
+    fn test_multi_cursor_up_down() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aa\nbb\ncc\ndd");
+        buf.move_to_line_byte(1, 1, false);
+        assert!(buf.add_cursor_vertical(1));
+        assert_eq!(buf.cursor_count(), 2);
+        buf.move_up(false);
+        assert_eq!(buf.cursor_count(), 2);
+        buf.insert_str("!");
+        assert_eq!(buf.rope.to_string(), "a!a\nb!b\ncc\ndd");
     }
 }
