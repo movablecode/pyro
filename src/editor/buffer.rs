@@ -37,6 +37,15 @@ fn classify_char(ch: char) -> CharClass {
     }
 }
 
+#[derive(Clone)]
+struct CursorSnapshot {
+    cursor_line: usize,
+    cursor_col: usize,
+    selection_anchor: Option<usize>,
+    extra_cursors: Vec<(usize, Option<usize>)>,
+    edit_version: u64,
+}
+
 /// Represents a single open document buffer.
 pub struct Buffer {
     pub id: usize,
@@ -53,6 +62,8 @@ pub struct Buffer {
     pub edit_version: u64,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
+    soft_undo_stack: Vec<CursorSnapshot>,
+    soft_redo_stack: Vec<CursorSnapshot>,
     next_group_id: u64,
     last_edit_kind: LastEditKind,
     clean_undo_len: Option<usize>,
@@ -75,6 +86,8 @@ impl Buffer {
             edit_version: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            soft_undo_stack: Vec::new(),
+            soft_redo_stack: Vec::new(),
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
@@ -98,10 +111,71 @@ impl Buffer {
             edit_version: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            soft_undo_stack: Vec::new(),
+            soft_redo_stack: Vec::new(),
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
         })
+    }
+
+    fn snapshot_cursor_state(&self) -> CursorSnapshot {
+        CursorSnapshot {
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            selection_anchor: self.selection_anchor,
+            extra_cursors: self.extra_cursors.clone(),
+            edit_version: self.edit_version,
+        }
+    }
+
+    fn restore_cursor_state(&mut self, snap: CursorSnapshot) {
+        self.cursor_line = snap.cursor_line.min(self.rope.len_lines().saturating_sub(1));
+        self.cursor_col = snap.cursor_col.min(self.line_len_chars(self.cursor_line));
+        let max_c = self.rope.len_chars();
+        self.selection_anchor = snap.selection_anchor.map(|a| a.min(max_c));
+        self.extra_cursors = snap
+            .extra_cursors
+            .into_iter()
+            .map(|(c, a)| (c.min(max_c), a.map(|x| x.min(max_c))))
+            .collect();
+    }
+
+    pub fn push_soft_undo(&mut self) {
+        let snap = self.snapshot_cursor_state();
+        self.soft_undo_stack.push(snap);
+        if self.soft_undo_stack.len() > 64 {
+            self.soft_undo_stack.remove(0);
+        }
+        self.soft_redo_stack.clear();
+    }
+
+    /// Sublime Text `Ctrl+U` (`soft_undo`): steps back through cursor/selection history before falling back to `undo`.
+    pub fn soft_undo(&mut self) -> bool {
+        if let Some(top) = self.soft_undo_stack.last() {
+            if top.edit_version == self.edit_version {
+                let snap = self.soft_undo_stack.pop().unwrap();
+                let cur = self.snapshot_cursor_state();
+                self.soft_redo_stack.push(cur);
+                self.restore_cursor_state(snap);
+                return true;
+            }
+        }
+        self.undo()
+    }
+
+    /// Sublime Text `Ctrl+Shift+U` (`soft_redo`): steps forward through cursor/selection history before falling back to `redo`.
+    pub fn soft_redo(&mut self) -> bool {
+        if let Some(top) = self.soft_redo_stack.last() {
+            if top.edit_version == self.edit_version {
+                let snap = self.soft_redo_stack.pop().unwrap();
+                let cur = self.snapshot_cursor_state();
+                self.soft_undo_stack.push(cur);
+                self.restore_cursor_state(snap);
+                return true;
+            }
+        }
+        self.redo()
     }
 
     pub fn mark_session_dirty(&mut self, dirty: bool) {
@@ -252,6 +326,7 @@ impl Buffer {
     }
 
     pub fn select_next_occurrence(&mut self) -> bool {
+        self.push_soft_undo();
         let primary_sel = self
             .selected_range()
             .map(|(s, e)| self.rope.slice(s..e).to_string());
@@ -373,6 +448,7 @@ impl Buffer {
 
     /// Splits the current selection into one cursor at the end of each selected line (Ctrl+Shift+L).
     pub fn split_selection_into_lines(&mut self) -> usize {
+        self.push_soft_undo();
         let Some((s, e)) = self.selected_range() else {
             return self.cursor_count();
         };
@@ -1504,6 +1580,7 @@ impl Buffer {
     }
 
     pub fn select_line_extend(&mut self) {
+        self.push_soft_undo();
         self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
             let total_lines = self.rope.len_lines();
@@ -3343,6 +3420,7 @@ impl Buffer {
 
     /// Progressively expands selection: word -> line -> indentation block -> all (Ctrl+Shift+Space).
     pub fn expand_selection(&mut self) -> bool {
+        self.push_soft_undo();
         let total = self.rope.len_chars();
         if total == 0 {
             return false;
@@ -4209,5 +4287,19 @@ mod tests {
         buf.move_to_line_byte(0, 4, false);
         buf.paste_and_indent("        let a = 1;\n        let b = 2;");
         assert_eq!(buf.rope.to_string(), "    let a = 1;\n    let b = 2;");
+    }
+
+    #[test]
+    fn test_soft_undo_and_soft_redo() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo bar foo baz foo");
+        buf.move_to_line_byte(0, 0, false);
+        assert!(buf.select_next_occurrence()); // selects first "foo"
+        assert!(buf.select_next_occurrence()); // adds second "foo"
+        assert_eq!(buf.cursor_count(), 2);
+        assert!(buf.soft_undo()); // steps back to 1 cursor
+        assert_eq!(buf.cursor_count(), 1);
+        assert!(buf.soft_redo()); // steps forward to 2 cursors
+        assert_eq!(buf.cursor_count(), 2);
     }
 }

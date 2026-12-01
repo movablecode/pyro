@@ -3158,6 +3158,8 @@ impl PyroApp {
             PaletteItem { id: "quit".into(), label: "File: Quit".into() },
             PaletteItem { id: "undo".into(), label: "Edit: Undo (Ctrl+Z)".into() },
             PaletteItem { id: "redo".into(), label: "Edit: Redo (Ctrl+Y)".into() },
+            PaletteItem { id: "soft_undo".into(), label: "Edit: Soft Undo (Ctrl+U)".into() },
+            PaletteItem { id: "soft_redo".into(), label: "Edit: Soft Redo (Ctrl+Shift+U)".into() },
             PaletteItem { id: "cut".into(), label: "Edit: Cut (Ctrl+X)".into() },
             PaletteItem { id: "copy".into(), label: "Edit: Copy (Ctrl+C)".into() },
             PaletteItem { id: "paste".into(), label: "Edit: Paste (Ctrl+V)".into() },
@@ -3611,6 +3613,18 @@ impl PyroApp {
                     gpu.syntax_engine = SyntaxEngine::new(&syntax_dir_path());
                     gpu.editor_cache_key.0 = 0;
                 }
+                self.request_redraw();
+            }
+            "soft_undo" | "soft_redo" => {
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    if cmd == "soft_undo" {
+                        buf.soft_undo();
+                    } else {
+                        buf.soft_redo();
+                    }
+                }
+                self.preferred_visual_x = None;
+                self.ensure_cursor_visible = true;
                 self.request_redraw();
             }
             "about" => self.execute_action(MenuAction::About, event_loop),

@@ -736,6 +736,8 @@ impl LuaVm {
             ("swap_case", 1),
             ("to_snake_case", 2),
             ("to_camel_case", 3),
+            ("soft_undo", 4),
+            ("soft_redo", 5),
         ] {
             let ws_c = workspace.clone();
             buf_tbl.set(
@@ -748,7 +750,9 @@ impl LuaVm {
                             0 => b.sort_lines_case_sensitive(),
                             1 => b.swap_case(),
                             2 => b.to_snake_case(),
-                            _ => b.to_camel_case(),
+                            3 => b.to_camel_case(),
+                            4 => b.soft_undo(),
+                            _ => b.soft_redo(),
                         })
                         .unwrap_or(false);
                     Ok(ok)

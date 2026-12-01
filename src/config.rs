@@ -139,6 +139,8 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+z"]: "undo"
   ["ctrl+y"]: "redo"
   ["ctrl+shift+z"]: "redo"
+  ["ctrl+u"]: "soft_undo"
+  ["ctrl+shift+u"]: "soft_redo"
   ["ctrl+c"]: "copy"
   ["ctrl+x"]: "cut"
   ["ctrl+v"]: "paste"
@@ -228,6 +230,8 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+z", "undo"),
         ("ctrl+y", "redo"),
         ("ctrl+shift+z", "redo"),
+        ("ctrl+u", "soft_undo"),
+        ("ctrl+shift+u", "soft_redo"),
         ("ctrl+c", "copy"),
         ("ctrl+x", "cut"),
         ("ctrl+v", "paste"),
