@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to `pyro` are grouped by release date in this file.
+
+## [2026-12-01] — v0.3.31 ~ v0.3.56
+
+### Added
+- **Multi-Cursor & Multi-Selection:**
+  - `Ctrl+D` (add next occurrence), `Ctrl+K, Ctrl+D` (skip & select next), `Alt+F3` (select all occurrences), `Ctrl+Shift+L` (split selection into lines), `Alt+Shift+Up/Down` / `Ctrl+Alt+Up/Down` (column cursors), `Ctrl+Click` (add cursor), `Esc` (collapse to primary cursor).
+  - Simultaneous typing, `Backspace`, `Delete`, `Enter` (with per-line auto-indent), `Tab`, `←`/`→`, `Home`/`End`, `Ctrl+←`/`Ctrl+→`, multi-selection copy, and atomic Undo.
+- **Sublime Text Navigation & Quick Pickers:**
+  - `Ctrl+P`: Goto Anything fuzzy file picker across project folders (respecting exclude patterns).
+  - `Ctrl+Shift+P`: Dedicated Command Palette with fuzzy subsequence ranking.
+  - `Ctrl+R`: Goto Symbol in File (functions, structs, enums, traits, impls, classes, Markdown headings).
+  - `Alt+Left` / `Alt+Right`: Cursor jump history across tabs and positions.
+  - `Alt+1`..`Alt+9`: Quick tab switching.
+  - `Ctrl+F2` / `F2` / `Shift+F2` / `Ctrl+Shift+F2`: Bookmarks with cyan gutter indicators.
+- **Editing, Selection & Chord Shortcuts (`Ctrl+K` prefix):**
+  - Auto-pairing & surround (`(`, `[`, `{`, `"`, `'`, `` ` ``), overtype skip, atomic empty-pair `Backspace`.
+  - `Ctrl+K, Ctrl+B` (sidebar), `Ctrl+K, Ctrl+U/L/T` (Upper/Lower/Title case), `Ctrl+K, Ctrl+K/Backspace` (delete to line end/start), `Ctrl+K, Ctrl+C` (center cursor), `Ctrl+K, Ctrl+D` (skip next).
+  - `Ctrl+Shift+Space` (progressive expand selection: word → line → indentation → all), `Ctrl+Shift+J` (expand to indentation), `Ctrl+T` (transpose characters / swap selections).
+  - Line operations (`Ctrl+L`, `Ctrl+Shift+K`, `Ctrl+Shift+D`, `Ctrl+/`, `Alt+Up/Down`, `Ctrl+Shift+Up/Down`, `Ctrl+J`, `Ctrl+Enter`, `Ctrl+Shift+Enter`, `F9` sort, `Unique Lines`, `Reverse Lines`, `Title Case`, trim trailing whitespace).
+  - Bracket matching highlight & `Ctrl+M` / `Ctrl+Shift+M` jump/select.
+- **Find, Replace & View:**
+  - `Ctrl+F`, `Ctrl+H`, `Ctrl+G`, `F3`/`Shift+F3` with `Alt+C` (`[Aa]`/`[aa]`) case-sensitivity toggle, `Alt+Enter` Find All (multi-cursor), and viewport match highlights.
+  - `Alt+Z` Word Wrap toggle with horizontal scrolling (`scroll_x`), gutter-safe clipping, `Shift+MouseWheel` / touchpad horizontal scroll, and bottom horizontal scrollbar thumb.
+  - Vertical 1px indent guides, current-line highlight, font zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), `Ctrl+Shift+T` reopen closed tab, `File -> Save All`, `Close Other Tabs`.
+  - Windows PowerShell helper script `sync_build.ps1`.
+- **Undo / Redo:** Coalesced typing/backspace undo groups with clean-point `dirty` flag tracking.
+
+### Performance
+- Added `Buffer::edit_version` and cached `VisualRunInfo`, `line_starts`, `line_indents`, and `content_h` so cursor moves, scrolling, and hovers skip full-document text cloning and re-shaping.
+- Cached tab bar (`cached_tab_titles`), sidebar (`cached_sidebar_key`, zero-clone `&ws.sidebar_items`), and status bar (`cached_status_key`) `TextBuffer` shaping.
+- Switched `GpuState::render` viewport culling, `hit_test_editor`, and `find_visual_cursor` to `partition_point` O(log N) binary search.
+- Added Plain-Text fast path in `SyntaxEngine::highlight` to bypass `set_rich_text()` span allocations on `.txt`/`.log` buffers.
+
+### Changed & Fixed
+- Updated About dialog (`Author: movablecode / BillyCrew Inc.`, `GitHub`, `https://www.billycrew.com/` clickable browser links) and `Cargo.toml` Apache-2.0 metadata.
+- Fixed Windows `CRLF` (`\r\n`) rendering line-doubling in `cosmic-text` while preserving `\r\n` on save and atomic CRLF deletion.
+- Fixed soft-wrap boundary vertical cursor navigation, `hit_test_editor` bottom clicks, scrollbar dragging, `Save` / `Save As` preview promotion and error handling, and eliminated all compiler warnings (50 passing tests).
+
+---
+
+## [2026-11-26] — v0.3.1 ~ v0.3.14
+
+### Added
+- Sublime Text-style layout (`Sidebar | Tab Bar + Editor`), sidebar tree (`Ctrl+B`), `.pyro-project.moon` project menus, Tab right-click Floating Menu, bottom Status Bar, mouse wheel & scrollbar dragging.
+- Preview (`~`) vs promoted Open tab lifecycle and session persistence.
+- Visual soft-wrap cursor navigation (`ArrowUp`/`ArrowDown` with `preferred_visual_x`, `Home`/`End` visual-first) and `--screenshot <path>` CLI export.
+- **Virtual TUI Engine (`pyro.tui.*`, `pyro.fs.*`)** and `term_file_selector.moon` plugin (`Ctrl+Shift+O`), including independent OS window mode (`window = true`).
+- Modal dialog drag-selection and clipboard copy button.
+
+### Performance & Fixed
+- Cached `editor_buffer` and `gutter_buffer` shaping across frames, added viewport Y-culling in `draw_text_buffer`, enabled `opt-level = 3` for `syntect`/`cosmic-text` in dev builds, and implemented incremental line-state syntax caching (`IncrementalHighlightCache`).
+- Switched active build/launch to `--release` (`lto = true`).
+
+---
+
+## [2026-11-25] — v0.1.0 ~ v0.3.0
+
+### Added & Changed
+- Initial Rust + `winit` + `cosmic-text` + `ropey` + `mlua` (LuaJIT/FFI + MoonScript) editor core with tabs, workspaces, pulldown/collapsible menu bar (`Ctrl+Alt+M`), native file dialogs, and Korean IME support.
+- Switched main renderer from `wgpu`+`glyphon` to `softbuffer`+`cosmic-text` CPU 2D blitting (~33MB footprint) with `pyro_settings.moon`, `pyro_keybindings.moon`, `pyro.*` plugin APIs, and `syntect` syntax highlighting.

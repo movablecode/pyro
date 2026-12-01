@@ -1,0 +1,481 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct PyroConfig {
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub tab_size: usize,
+    pub show_line_numbers: bool,
+    pub show_menu_bar: bool,
+    pub show_sidebar: bool,
+    pub word_wrap: bool,
+    pub bg_color: [f64; 3],
+    pub cursor_color: [f32; 3],
+}
+
+impl Default for PyroConfig {
+    fn default() -> Self {
+        Self {
+            font_family: "Fira Code".to_string(),
+            font_size: 16.0,
+            line_height: 24.0,
+            tab_size: 4,
+            show_line_numbers: true,
+            show_menu_bar: true,
+            show_sidebar: true,
+            word_wrap: true,
+            bg_color: [0.015, 0.017, 0.020],
+            cursor_color: [0.95, 0.80, 0.35],
+        }
+    }
+}
+
+impl PyroConfig {
+    pub fn zoom_font(&mut self, delta: Option<f32>) {
+        match delta {
+            Some(d) => {
+                self.font_size = (self.font_size + d).clamp(9.0, 36.0);
+                self.line_height = (self.font_size * 1.5).round();
+            }
+            None => {
+                self.font_size = 16.0;
+                self.line_height = 24.0;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectConfig {
+    pub folders: Vec<PathBuf>,
+    pub folder_exclude_patterns: Vec<String>,
+    pub file_exclude_patterns: Vec<String>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            folder_exclude_patterns: vec![
+                ".git".into(),
+                "target".into(),
+                "node_modules".into(),
+                "__pycache__".into(),
+                ".idea".into(),
+            ],
+            file_exclude_patterns: vec![
+                "*.pdb".into(),
+                "*.exe".into(),
+                "*.dll".into(),
+                "*.o".into(),
+            ],
+        }
+    }
+}
+
+pub fn save_project_file(path: &std::path::Path, proj: &ProjectConfig) -> std::io::Result<()> {
+    let mut out = String::from("-- pyro project / workspace configuration\n{\n  folders: {\n");
+    for f in &proj.folders {
+        out.push_str(&format!("    {}\n", lua_quote(&f.to_string_lossy())));
+    }
+    out.push_str("  }\n  folder_exclude_patterns: {\n");
+    for p in &proj.folder_exclude_patterns {
+        out.push_str(&format!("    {}\n", lua_quote(p)));
+    }
+    out.push_str("  }\n  file_exclude_patterns: {\n");
+    for p in &proj.file_exclude_patterns {
+        out.push_str(&format!("    {}\n", lua_quote(p)));
+    }
+    out.push_str("  }\n}\n");
+    std::fs::write(path, out)
+}
+
+pub const DEFAULT_SETTINGS_MOON: &str = r#"-- pyro settings (save with Ctrl+S to apply immediately)
+{
+  font_family: "Fira Code"
+  font_size: 16.0
+  line_height: 24.0
+  tab_size: 4
+  show_line_numbers: true
+  show_menu_bar: true
+  show_sidebar: true
+  word_wrap: true
+  -- Linear RGB background color (Tango dark default)
+  bg_r: 0.015
+  bg_g: 0.017
+  bg_b: 0.020
+  -- Cursor RGB color
+  cursor_r: 0.95
+  cursor_g: 0.80
+  cursor_b: 0.35
+}
+"#;
+
+pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ctrl+S to apply immediately)
+-- Format: ["ctrl+shift+key"]: "command_name"
+{
+  ["ctrl+n"]: "new_tab"
+  ["ctrl+w"]: "close_tab"
+  ["ctrl+shift+t"]: "reopen_closed_tab"
+  ["ctrl+o"]: "open"
+  ["ctrl+shift+o"]: "term_file_selector:open"
+  ["ctrl+s"]: "save"
+  ["ctrl+shift+s"]: "save_as"
+  ["ctrl+a"]: "select_all"
+  ["ctrl+l"]: "select_line"
+  ["ctrl+shift+k"]: "delete_line"
+  ["ctrl+shift+d"]: "duplicate_line"
+  ["ctrl+j"]: "join_lines"
+  ["ctrl+enter"]: "insert_line_below"
+  ["ctrl+shift+enter"]: "insert_line_above"
+  ["ctrl+m"]: "jump_to_matching_bracket"
+  ["ctrl+shift+m"]: "select_to_matching_bracket"
+  ["ctrl+/"]: "toggle_comment"
+  ["ctrl+z"]: "undo"
+  ["ctrl+y"]: "redo"
+  ["ctrl+shift+z"]: "redo"
+  ["ctrl+c"]: "copy"
+  ["ctrl+x"]: "cut"
+  ["ctrl+v"]: "paste"
+  ["ctrl+pagedown"]: "next_tab"
+  ["ctrl+pageup"]: "prev_tab"
+  ["ctrl+shift+pagedown"]: "move_tab_right"
+  ["ctrl+shift+pageup"]: "move_tab_left"
+  ["ctrl+tab"]: "next_tab"
+  ["ctrl+home"]: "doc_start"
+  ["ctrl+shift+home"]: "doc_start_select"
+  ["ctrl+end"]: "doc_end"
+  ["ctrl+shift+end"]: "doc_end_select"
+  ["ctrl+shift+p"]: "command_palette"
+  ["ctrl+p"]: "goto_anything"
+  ["ctrl+r"]: "goto_symbol"
+  ["ctrl+f"]: "find"
+  ["ctrl+h"]: "replace"
+  ["ctrl+g"]: "goto_line"
+  ["ctrl+d"]: "select_word"
+  ["ctrl+shift+l"]: "split_selection_into_lines"
+  ["ctrl+shift+j"]: "expand_selection_to_indentation"
+  ["ctrl+shift+space"]: "expand_selection"
+  ["ctrl+t"]: "transpose"
+  ["alt+f3"]: "select_all_occurrences"
+  ["ctrl+alt+m"]: "toggle_menu_bar"
+  ["ctrl+b"]: "toggle_sidebar"
+  ["ctrl+k ctrl+b"]: "toggle_sidebar"
+  ["ctrl+k ctrl+u"]: "to_uppercase"
+  ["ctrl+k ctrl+l"]: "to_lowercase"
+  ["ctrl+k ctrl+t"]: "to_title_case"
+  ["ctrl+k ctrl+k"]: "delete_to_line_end"
+  ["ctrl+k ctrl+backspace"]: "delete_to_line_start"
+  ["ctrl+k ctrl+c"]: "center_cursor"
+  ["ctrl+k ctrl+d"]: "skip_and_select_next"
+  ["ctrl+shift+up"]: "move_line_up"
+  ["ctrl+shift+down"]: "move_line_down"
+  ["alt+shift+up"]: "add_cursor_up"
+  ["alt+shift+down"]: "add_cursor_down"
+  ["ctrl+alt+up"]: "add_cursor_up"
+  ["ctrl+alt+down"]: "add_cursor_down"
+  ["alt+left"]: "jump_back"
+  ["alt+right"]: "jump_forward"
+  ["alt+1"]: "switch_tab_1"
+  ["alt+2"]: "switch_tab_2"
+  ["alt+3"]: "switch_tab_3"
+  ["alt+4"]: "switch_tab_4"
+  ["alt+5"]: "switch_tab_5"
+  ["alt+6"]: "switch_tab_6"
+  ["alt+7"]: "switch_tab_7"
+  ["alt+8"]: "switch_tab_8"
+  ["alt+9"]: "switch_tab_9"
+  ["f9"]: "sort_lines"
+  ["ctrl+f2"]: "toggle_bookmark"
+  ["f2"]: "next_bookmark"
+  ["shift+f2"]: "prev_bookmark"
+  ["ctrl+shift+f2"]: "clear_bookmarks"
+  ["ctrl+="]: "zoom_in"
+  ["ctrl+-"]: "zoom_out"
+  ["ctrl+0"]: "zoom_reset"
+  ["alt+z"]: "toggle_word_wrap"
+}
+"#;
+
+pub fn default_keybindings_map() -> HashMap<String, String> {
+    [
+        ("ctrl+n", "new_tab"),
+        ("ctrl+w", "close_tab"),
+        ("ctrl+shift+t", "reopen_closed_tab"),
+        ("ctrl+o", "open"),
+        ("ctrl+shift+o", "term_file_selector:open"),
+        ("ctrl+s", "save"),
+        ("ctrl+shift+s", "save_as"),
+        ("ctrl+a", "select_all"),
+        ("ctrl+l", "select_line"),
+        ("ctrl+shift+k", "delete_line"),
+        ("ctrl+shift+d", "duplicate_line"),
+        ("ctrl+j", "join_lines"),
+        ("ctrl+enter", "insert_line_below"),
+        ("ctrl+shift+enter", "insert_line_above"),
+        ("ctrl+m", "jump_to_matching_bracket"),
+        ("ctrl+shift+m", "select_to_matching_bracket"),
+        ("ctrl+/", "toggle_comment"),
+        ("ctrl+z", "undo"),
+        ("ctrl+y", "redo"),
+        ("ctrl+shift+z", "redo"),
+        ("ctrl+c", "copy"),
+        ("ctrl+x", "cut"),
+        ("ctrl+v", "paste"),
+        ("ctrl+pagedown", "next_tab"),
+        ("ctrl+pageup", "prev_tab"),
+        ("ctrl+shift+pagedown", "move_tab_right"),
+        ("ctrl+shift+pageup", "move_tab_left"),
+        ("ctrl+tab", "next_tab"),
+        ("ctrl+home", "doc_start"),
+        ("ctrl+shift+home", "doc_start_select"),
+        ("ctrl+end", "doc_end"),
+        ("ctrl+shift+end", "doc_end_select"),
+        ("ctrl+shift+p", "command_palette"),
+        ("ctrl+p", "goto_anything"),
+        ("ctrl+r", "goto_symbol"),
+        ("ctrl+f", "find"),
+        ("ctrl+h", "replace"),
+        ("ctrl+g", "goto_line"),
+        ("ctrl+d", "select_word"),
+        ("ctrl+shift+l", "split_selection_into_lines"),
+        ("ctrl+shift+j", "expand_selection_to_indentation"),
+        ("ctrl+shift+space", "expand_selection"),
+        ("ctrl+t", "transpose"),
+        ("alt+f3", "select_all_occurrences"),
+        ("ctrl+alt+m", "toggle_menu_bar"),
+        ("ctrl+b", "toggle_sidebar"),
+        ("ctrl+k ctrl+b", "toggle_sidebar"),
+        ("ctrl+k ctrl+u", "to_uppercase"),
+        ("ctrl+k ctrl+l", "to_lowercase"),
+        ("ctrl+k ctrl+t", "to_title_case"),
+        ("ctrl+k ctrl+k", "delete_to_line_end"),
+        ("ctrl+k ctrl+backspace", "delete_to_line_start"),
+        ("ctrl+k ctrl+c", "center_cursor"),
+        ("ctrl+k ctrl+d", "skip_and_select_next"),
+        ("ctrl+shift+up", "move_line_up"),
+        ("ctrl+shift+down", "move_line_down"),
+        ("alt+shift+up", "add_cursor_up"),
+        ("alt+shift+down", "add_cursor_down"),
+        ("ctrl+alt+up", "add_cursor_up"),
+        ("ctrl+alt+down", "add_cursor_down"),
+        ("alt+left", "jump_back"),
+        ("alt+right", "jump_forward"),
+        ("alt+1", "switch_tab_1"),
+        ("alt+2", "switch_tab_2"),
+        ("alt+3", "switch_tab_3"),
+        ("alt+4", "switch_tab_4"),
+        ("alt+5", "switch_tab_5"),
+        ("alt+6", "switch_tab_6"),
+        ("alt+7", "switch_tab_7"),
+        ("alt+8", "switch_tab_8"),
+        ("alt+9", "switch_tab_9"),
+        ("f9", "sort_lines"),
+        ("ctrl+f2", "toggle_bookmark"),
+        ("f2", "next_bookmark"),
+        ("shift+f2", "prev_bookmark"),
+        ("ctrl+shift+f2", "clear_bookmarks"),
+        ("ctrl+=", "zoom_in"),
+        ("ctrl+-", "zoom_out"),
+        ("ctrl+0", "zoom_reset"),
+        ("alt+z", "toggle_word_wrap"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn exe_dir_file(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join(name);
+        }
+    }
+    PathBuf::from(name)
+}
+
+pub fn settings_file_path() -> PathBuf {
+    exe_dir_file("pyro_settings.moon")
+}
+
+pub fn legacy_settings_lua_path() -> PathBuf {
+    exe_dir_file("pyro_settings.lua")
+}
+
+pub fn ensure_settings_file() -> std::io::Result<PathBuf> {
+    let path = settings_file_path();
+    if !path.exists() {
+        std::fs::write(&path, DEFAULT_SETTINGS_MOON)?;
+    }
+    Ok(path)
+}
+
+pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
+    let content = format!(
+        r#"-- pyro settings (save with Ctrl+S to apply immediately)
+{{
+  font_family: {}
+  font_size: {}
+  line_height: {}
+  tab_size: {}
+  show_line_numbers: {}
+  show_menu_bar: {}
+  show_sidebar: {}
+  word_wrap: {}
+  -- Linear RGB background color (Tango dark default)
+  bg_r: {}
+  bg_g: {}
+  bg_b: {}
+  -- Cursor RGB color
+  cursor_r: {}
+  cursor_g: {}
+  cursor_b: {}
+}}
+"#,
+        lua_quote(&cfg.font_family),
+        cfg.font_size,
+        cfg.line_height,
+        cfg.tab_size,
+        cfg.show_line_numbers,
+        cfg.show_menu_bar,
+        cfg.show_sidebar,
+        cfg.word_wrap,
+        cfg.bg_color[0],
+        cfg.bg_color[1],
+        cfg.bg_color[2],
+        cfg.cursor_color[0],
+        cfg.cursor_color[1],
+        cfg.cursor_color[2],
+    );
+    std::fs::write(settings_file_path(), content)
+}
+
+pub fn keybindings_file_path() -> PathBuf {
+    exe_dir_file("pyro_keybindings.moon")
+}
+
+pub fn legacy_keybindings_lua_path() -> PathBuf {
+    exe_dir_file("pyro_keybindings.lua")
+}
+
+pub fn ensure_keybindings_file() -> std::io::Result<PathBuf> {
+    let path = keybindings_file_path();
+    if !path.exists() {
+        std::fs::write(&path, DEFAULT_KEYBINDINGS_MOON)?;
+    }
+    Ok(path)
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionTab {
+    pub path: Option<String>,
+    pub dirty: bool,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub content: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionState {
+    pub active_tab: usize,
+    pub last_dir: Option<String>,
+    pub project_file: Option<String>,
+    pub folders: Vec<String>,
+    pub tabs: Vec<SessionTab>,
+}
+
+pub fn session_file_path() -> PathBuf {
+    exe_dir_file("pyro_session.lua")
+}
+
+pub fn plugins_dir_path() -> PathBuf {
+    exe_dir_file("plugins")
+}
+
+pub fn ensure_default_plugins() -> std::io::Result<()> {
+    let dir = plugins_dir_path();
+    std::fs::create_dir_all(&dir)?;
+    let tfs = dir.join("term_file_selector.moon");
+    if !tfs.exists() {
+        std::fs::write(&tfs, include_str!("../plugins/term_file_selector.moon"))?;
+    }
+    Ok(())
+}
+
+pub fn syntax_dir_path() -> PathBuf {
+    exe_dir_file("syntax")
+}
+
+pub fn lua_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\{:03}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
+    let mut out = String::from("-- pyro portable session state\nreturn {\n");
+    out.push_str(&format!("    active_tab = {},\n", session.active_tab));
+    if let Some(dir) = &session.last_dir {
+        out.push_str(&format!("    last_dir = {},\n", lua_quote(dir)));
+    }
+    if let Some(pf) = &session.project_file {
+        out.push_str(&format!("    project_file = {},\n", lua_quote(pf)));
+    }
+    out.push_str("    folders = {\n");
+    for f in &session.folders {
+        out.push_str(&format!("        {},\n", lua_quote(f)));
+    }
+    out.push_str("    },\n");
+    out.push_str("    tabs = {\n");
+    for tab in &session.tabs {
+        out.push_str("        {\n");
+        if let Some(p) = &tab.path {
+            out.push_str(&format!("            path = {},\n", lua_quote(p)));
+        }
+        out.push_str(&format!("            dirty = {},\n", tab.dirty));
+        out.push_str(&format!("            cursor_line = {},\n", tab.cursor_line));
+        out.push_str(&format!("            cursor_col = {},\n", tab.cursor_col));
+        if let Some(content) = &tab.content {
+            out.push_str(&format!("            content = {},\n", lua_quote(content)));
+        }
+        out.push_str("        },\n");
+    }
+    out.push_str("    },\n}\n");
+    std::fs::write(session_file_path(), out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zoom_font_clamping_and_reset() {
+        let mut cfg = PyroConfig::default();
+        assert_eq!(cfg.font_size, 16.0);
+        cfg.zoom_font(Some(2.0));
+        assert_eq!(cfg.font_size, 18.0);
+        assert_eq!(cfg.line_height, 27.0);
+        cfg.zoom_font(Some(100.0));
+        assert_eq!(cfg.font_size, 36.0);
+        cfg.zoom_font(Some(-100.0));
+        assert_eq!(cfg.font_size, 9.0);
+        cfg.zoom_font(None);
+        assert_eq!((cfg.font_size, cfg.line_height), (16.0, 24.0));
+    }
+}

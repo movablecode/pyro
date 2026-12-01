@@ -1,0 +1,1752 @@
+use crate::config::{save_settings_file, ProjectConfig, PyroConfig, SessionState};
+use crate::editor::workspace::Workspace;
+use crate::tui::TuiState;
+use mlua::{Function, Lua, Result as LuaResult, Table};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+extern "C-unwind" {
+    fn luaopen_lpeg(L: *mut mlua::lua_State) -> std::os::raw::c_int;
+}
+
+const MOONSCRIPT_MODULES: &[(&str, &str)] = &[
+    ("moonscript", include_str!("../vendor/moonscript/init.lua")),
+    ("moonscript.base", include_str!("../vendor/moonscript/base.lua")),
+    ("moonscript.compile", include_str!("../vendor/moonscript/compile.lua")),
+    ("moonscript.compile.statement", include_str!("../vendor/moonscript/compile/statement.lua")),
+    ("moonscript.compile.value", include_str!("../vendor/moonscript/compile/value.lua")),
+    ("moonscript.data", include_str!("../vendor/moonscript/data.lua")),
+    ("moonscript.dump", include_str!("../vendor/moonscript/dump.lua")),
+    ("moonscript.errors", include_str!("../vendor/moonscript/errors.lua")),
+    ("moonscript.line_tables", include_str!("../vendor/moonscript/line_tables.lua")),
+    ("moonscript.parse", include_str!("../vendor/moonscript/parse.lua")),
+    ("moonscript.parse.errors", include_str!("../vendor/moonscript/parse/errors.lua")),
+    ("moonscript.parse.grammar", include_str!("../vendor/moonscript/parse/grammar.lua")),
+    ("moonscript.parse.native", include_str!("../vendor/moonscript/parse/slow.lua")),
+    ("moonscript.parse.slow", include_str!("../vendor/moonscript/parse/slow.lua")),
+    ("moonscript.parse.tree", include_str!("../vendor/moonscript/parse/tree.lua")),
+    ("moonscript.transform", include_str!("../vendor/moonscript/transform.lua")),
+    ("moonscript.transform.accumulator", include_str!("../vendor/moonscript/transform/accumulator.lua")),
+    ("moonscript.transform.class", include_str!("../vendor/moonscript/transform/class.lua")),
+    ("moonscript.transform.comprehension", include_str!("../vendor/moonscript/transform/comprehension.lua")),
+    ("moonscript.transform.destructure", include_str!("../vendor/moonscript/transform/destructure.lua")),
+    ("moonscript.transform.names", include_str!("../vendor/moonscript/transform/names.lua")),
+    ("moonscript.transform.statement", include_str!("../vendor/moonscript/transform/statement.lua")),
+    ("moonscript.transform.statements", include_str!("../vendor/moonscript/transform/statements.lua")),
+    ("moonscript.transform.transformer", include_str!("../vendor/moonscript/transform/transformer.lua")),
+    ("moonscript.transform.value", include_str!("../vendor/moonscript/transform/value.lua")),
+    ("moonscript.types", include_str!("../vendor/moonscript/types.lua")),
+    ("moonscript.util", include_str!("../vendor/moonscript/util.lua")),
+    ("moonscript.version", include_str!("../vendor/moonscript/version.lua")),
+];
+
+/// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
+pub struct LuaVm {
+    pub lua: Lua,
+}
+
+impl LuaVm {
+    pub fn new(
+        workspace: Rc<RefCell<Workspace>>,
+        config: Rc<RefCell<PyroConfig>>,
+        reload_syntax_flag: Rc<Cell<bool>>,
+        tui: Rc<RefCell<TuiState>>,
+    ) -> LuaResult<Self> {
+        let lua = unsafe { Lua::unsafe_new() };
+        let has_ffi: bool = lua
+            .load("local ok, f = pcall(require, 'ffi'); if ok then __FFI = f end; return ok")
+            .eval()?;
+        if !has_ffi {
+            eprintln!("[pyro] Warning: LuaJIT FFI module could not be loaded.");
+        }
+
+        let vm = Self { lua };
+        vm.register_moonscript()?;
+        vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
+        Ok(vm)
+    }
+
+    fn register_moonscript(&self) -> LuaResult<()> {
+        let pkg: Table = self.lua.globals().get("package")?;
+        let preload: Table = pkg.get("preload")?;
+
+        // 1. Register native C module `lpeg`
+        let lpeg_loader = unsafe { self.lua.create_c_function(luaopen_lpeg)? };
+        preload.set("lpeg", lpeg_loader)?;
+
+        // 2. Register embedded MoonScript Lua modules
+        for &(mod_name, src) in MOONSCRIPT_MODULES {
+            let chunk = self.lua.load(src).set_name(mod_name).into_function()?;
+            preload.set(mod_name, chunk)?;
+        }
+
+        // 3. Initialize MoonScript & install `.moon` searcher into `package.loaders`
+        self.lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                package.moonpath = ""
+                table.insert(package.loaders, 2, function(name)
+                    local rel = name:gsub("%.", "/")
+                    for entry in package.moonpath:gmatch("[^;]+") do
+                        local path = entry:gsub("%?", rel)
+                        local f = io.open(path, "r")
+                        if f then
+                            local src = f:read("*a")
+                            f:close()
+                            local fn, err = ms.loadstring(src, "@" .. path)
+                            if not fn then
+                                return "\n\t[moonscript compile error in " .. path .. "]: " .. tostring(err)
+                            end
+                            return fn
+                        end
+                    end
+                    return nil
+                end)
+                "#,
+            )
+            .exec()?;
+
+        Ok(())
+    }
+
+    fn register_pyro_api(
+        &self,
+        workspace: Rc<RefCell<Workspace>>,
+        config: Rc<RefCell<PyroConfig>>,
+        reload_syntax_flag: Rc<Cell<bool>>,
+        tui: Rc<RefCell<TuiState>>,
+    ) -> LuaResult<()> {
+        let ver = env!("CARGO_PKG_VERSION");
+        let setup = format!(
+            r#"
+            pyro = {{
+                version = "{ver}",
+                _current_plugin = nil,
+                _commands = {{}},
+                _command_meta = {{}},
+                _bindings = {{}},
+                _hooks = {{}},
+                _pending_alerts = {{}},
+                buffer = {{}},
+                workspace = {{}},
+                view = {{}},
+                tui = {{}},
+                fs = {{}},
+            }}
+            local function qualify_cmd(name)
+                if pyro._current_plugin and not string.find(name, ":", 1, true) then
+                    return pyro._current_plugin .. ":" .. name
+                end
+                return name
+            end
+            function pyro.command(name, fn, desc)
+                local full = qualify_cmd(name)
+                pyro._commands[full] = fn
+                pyro._command_meta[full] = {{ id = full, desc = desc or "" }}
+            end
+            function pyro.bind(chord, target)
+                if type(target) == "string" then
+                    pyro._bindings[string.lower(chord)] = qualify_cmd(target)
+                else
+                    pyro._bindings[string.lower(chord)] = target
+                end
+            end
+            function pyro.on(event, fn)
+                if not pyro._hooks[event] then
+                    pyro._hooks[event] = {{}}
+                end
+                table.insert(pyro._hooks[event], fn)
+            end
+            function pyro.emit(event, ...)
+                local list = pyro._hooks[event]
+                if list then
+                    for _, fn in ipairs(list) do
+                        local ok, err = pcall(fn, ...)
+                        if not ok then
+                            pyro.alert("Plugin Error (" .. tostring(event) .. ")", tostring(err))
+                        end
+                    end
+                end
+            end
+            function pyro.alert(title, body)
+                table.insert(pyro._pending_alerts, {{ title = tostring(title), body = tostring(body) }})
+            end
+            "#
+        );
+        self.lua.load(&setup).exec()?;
+
+        let pyro_tbl: Table = self.lua.globals().get("pyro")?;
+        let buf_tbl: Table = pyro_tbl.get("buffer")?;
+        let ws_tbl: Table = pyro_tbl.get("workspace")?;
+
+        // pyro.insert(text) & pyro.buffer.insert(text)
+        let ws_c = workspace.clone();
+        let insert_fn = self.lua.create_function(move |_, text: String| {
+            if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+                buf.insert_str(&text);
+            }
+            Ok(())
+        })?;
+        pyro_tbl.set("insert", insert_fn.clone())?;
+        buf_tbl.set("insert", insert_fn.clone())?;
+        buf_tbl.set("replace_selection", insert_fn)?;
+
+        // pyro.buffer.get_text()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "get_text",
+            self.lua.create_function(move |_, ()| {
+                let text = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| b.rope.to_string())
+                    .unwrap_or_default();
+                Ok(text)
+            })?,
+        )?;
+
+        // pyro.buffer.set_text(text)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "set_text",
+            self.lua.create_function(move |_, text: String| {
+                if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+                    buf.set_text(&text);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.get_selection()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "get_selection",
+            self.lua.create_function(move |_, ()| {
+                let sel = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .and_then(|b| b.selected_text());
+                Ok(sel)
+            })?,
+        )?;
+
+        // pyro.buffer.line_count()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "line_count",
+            self.lua.create_function(move |_, ()| {
+                let n = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| b.rope.len_lines())
+                    .unwrap_or(0);
+                Ok(n)
+            })?,
+        )?;
+
+        // pyro.buffer.get_line(1-based line_num)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "get_line",
+            self.lua.create_function(move |_, line_num: usize| {
+                if line_num == 0 {
+                    return Ok(None);
+                }
+                let res = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .and_then(|b| b.get_line_text(line_num - 1));
+                Ok(res)
+            })?,
+        )?;
+
+        // pyro.buffer.set_line(1-based line_num, text)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "set_line",
+            self.lua
+                .create_function(move |_, (line_num, text): (usize, String)| {
+                    if line_num == 0 {
+                        return Ok(false);
+                    }
+                    let ok = ws_c
+                        .borrow_mut()
+                        .active_buffer_mut()
+                        .map(|b| b.set_line_text(line_num - 1, &text))
+                        .unwrap_or(false);
+                    Ok(ok)
+                })?,
+        )?;
+
+        // pyro.buffer.cursor() -> 1-based line, col
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "cursor",
+            self.lua.create_function(move |_, ()| {
+                let (l, c) = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| (b.cursor_line + 1, b.cursor_col + 1))
+                    .unwrap_or((1, 1));
+                Ok((l, c))
+            })?,
+        )?;
+
+        // pyro.buffer.set_cursor(1-based line, col)
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "set_cursor",
+            self.lua
+                .create_function(move |_, (line, col): (usize, usize)| {
+                    if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+                        buf.set_cursor_clamped(line.saturating_sub(1), col.saturating_sub(1));
+                    }
+                    Ok(())
+                })?,
+        )?;
+
+        // pyro.buffer.path()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "path",
+            self.lua.create_function(move |_, ()| {
+                let p = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .and_then(|b| b.path.as_ref())
+                    .map(|p| p.to_string_lossy().into_owned());
+                Ok(p)
+            })?,
+        )?;
+
+        // pyro.buffer.is_dirty()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "is_dirty",
+            self.lua.create_function(move |_, ()| {
+                let dirty = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| b.dirty)
+                    .unwrap_or(false);
+                Ok(dirty)
+            })?,
+        )?;
+
+        // pyro.buffer.save()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "save",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.path.is_some() && b.save().is_ok())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.undo()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "undo",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.undo())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.redo()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "redo",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.redo())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.delete_line()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "delete_line",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.delete_line();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.duplicate_line()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "duplicate_line",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.duplicate_line();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.select_line()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "select_line",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.select_line_extend();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.toggle_comment()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "toggle_comment",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.toggle_comment();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.move_line_up()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "move_line_up",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.move_lines_vertical(true);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.move_line_down()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "move_line_down",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.move_lines_vertical(false);
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.join_lines()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "join_lines",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.join_lines();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.trim_trailing_whitespace()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "trim_trailing_whitespace",
+            self.lua.create_function(move |_, ()| {
+                let count = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.trim_trailing_whitespace())
+                    .unwrap_or(0);
+                Ok(count)
+            })?,
+        )?;
+
+        // pyro.buffer.jump_to_matching_bracket()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "jump_to_matching_bracket",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.jump_to_matching_bracket(false))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.select_to_matching_bracket()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "select_to_matching_bracket",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.jump_to_matching_bracket(true))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.to_uppercase()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "to_uppercase",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.transform_selection_case(true))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.to_lowercase()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "to_lowercase",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.transform_selection_case(false))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.sort_lines()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "sort_lines",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.sort_lines())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.insert_line_below()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "insert_line_below",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.insert_line_below();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.insert_line_above()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "insert_line_above",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.insert_line_above();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.delete_to_line_start()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "delete_to_line_start",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.delete_to_line_start();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.delete_to_line_end()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "delete_to_line_end",
+            self.lua.create_function(move |_, ()| {
+                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                    b.delete_to_line_end();
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.buffer.cursor_count()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "cursor_count",
+            self.lua.create_function(move |_, ()| {
+                let count = ws_c
+                    .borrow()
+                    .active_buffer()
+                    .map(|b| b.cursor_count())
+                    .unwrap_or(1);
+                Ok(count)
+            })?,
+        )?;
+
+        // pyro.buffer.select_all_occurrences()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "select_all_occurrences",
+            self.lua.create_function(move |_, ()| {
+                let count = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.select_all_occurrences())
+                    .unwrap_or(0);
+                Ok(count)
+            })?,
+        )?;
+
+        // pyro.buffer.split_selection_into_lines()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "split_selection_into_lines",
+            self.lua.create_function(move |_, ()| {
+                let count = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.split_selection_into_lines())
+                    .unwrap_or(1);
+                Ok(count)
+            })?,
+        )?;
+
+        // pyro.buffer.toggle_bookmark()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "toggle_bookmark",
+            self.lua.create_function(move |_, ()| {
+                let added = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.toggle_bookmark())
+                    .unwrap_or(false);
+                Ok(added)
+            })?,
+        )?;
+
+        // pyro.buffer.next_bookmark()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "next_bookmark",
+            self.lua.create_function(move |_, ()| {
+                let moved = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.next_bookmark())
+                    .unwrap_or(false);
+                Ok(moved)
+            })?,
+        )?;
+
+        // pyro.buffer.prev_bookmark()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "prev_bookmark",
+            self.lua.create_function(move |_, ()| {
+                let moved = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.prev_bookmark())
+                    .unwrap_or(false);
+                Ok(moved)
+            })?,
+        )?;
+
+        // pyro.buffer.clear_bookmarks()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "clear_bookmarks",
+            self.lua.create_function(move |_, ()| {
+                let count = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.clear_bookmarks())
+                    .unwrap_or(0);
+                Ok(count)
+            })?,
+        )?;
+
+        // pyro.buffer.expand_selection_to_indentation()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "expand_selection_to_indentation",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.expand_selection_to_indentation())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.add_cursor_up()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "add_cursor_up",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.add_cursor_vertical(-1))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.add_cursor_down()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "add_cursor_down",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.add_cursor_vertical(1))
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.transpose()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "transpose",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.transpose())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.expand_selection()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "expand_selection",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.expand_selection())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.unique_lines()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "unique_lines",
+            self.lua.create_function(move |_, ()| {
+                let removed = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.unique_lines())
+                    .unwrap_or(0);
+                Ok(removed)
+            })?,
+        )?;
+
+        // pyro.buffer.reverse_lines()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "reverse_lines",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.reverse_lines())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.buffer.to_title_case()
+        let ws_c = workspace.clone();
+        buf_tbl.set(
+            "to_title_case",
+            self.lua.create_function(move |_, ()| {
+                let ok = ws_c
+                    .borrow_mut()
+                    .active_buffer_mut()
+                    .map(|b| b.to_title_case())
+                    .unwrap_or(false);
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.workspace.open(path)
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "open",
+            self.lua.create_function(move |_, path: String| {
+                let ok = ws_c.borrow_mut().open_file(PathBuf::from(path)).is_ok();
+                Ok(ok)
+            })?,
+        )?;
+
+        // pyro.workspace.new_tab()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "new_tab",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().new_tab();
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.workspace.reopen_closed_tab()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "reopen_closed_tab",
+            self.lua.create_function(move |_, ()| {
+                let reopened = ws_c.borrow_mut().reopen_closed_tab().is_some();
+                Ok(reopened)
+            })?,
+        )?;
+
+        // pyro.workspace.save_all()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "save_all",
+            self.lua.create_function(move |_, ()| {
+                match ws_c.borrow_mut().save_all() {
+                    Ok(n) => Ok(n),
+                    Err(e) => Err(mlua::Error::RuntimeError(e)),
+                }
+            })?,
+        )?;
+
+        // pyro.workspace.close_other_tabs()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "close_other_tabs",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().close_other_tabs();
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.workspace.close_tab()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "close_tab",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().close_active_tab();
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.workspace.next_tab() / prev_tab()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "next_tab",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().next_tab();
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "prev_tab",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().prev_tab();
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "move_tab_left",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().move_tab_left();
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "move_tab_right",
+            self.lua.create_function(move |_, ()| {
+                ws_c.borrow_mut().move_tab_right();
+                Ok(())
+            })?,
+        )?;
+
+        // pyro.workspace.tab_count() / active_tab() / project_root()
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "tab_count",
+            self.lua.create_function(move |_, ()| Ok(ws_c.borrow().tabs.len()))?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "active_tab",
+            self.lua
+                .create_function(move |_, ()| Ok(ws_c.borrow().active_tab + 1))?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "project_root",
+            self.lua.create_function(move |_, ()| {
+                let p = ws_c
+                    .borrow()
+                    .project_root
+                    .as_ref()
+                    .map(|d| d.to_string_lossy().into_owned());
+                Ok(p)
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "add_folder",
+            self.lua.create_function(move |_, path: String| {
+                ws_c.borrow_mut().add_folder(PathBuf::from(path));
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "remove_folder",
+            self.lua.create_function(move |_, path: String| {
+                ws_c.borrow_mut().remove_folder(Path::new(&path));
+                Ok(())
+            })?,
+        )?;
+        let ws_c = workspace.clone();
+        ws_tbl.set(
+            "folders",
+            self.lua.create_function(move |lua, ()| {
+                let tbl = lua.create_table()?;
+                for (i, f) in ws_c.borrow().project.folders.iter().enumerate() {
+                    tbl.set(i + 1, f.to_string_lossy().into_owned())?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+
+        // pyro.view.*
+        let view_tbl: Table = pyro_tbl.get("view")?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "toggle_line_numbers",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_line_numbers = !cfg.show_line_numbers;
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.show_line_numbers)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "set_line_numbers",
+            self.lua.create_function(move |_, enabled: bool| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_line_numbers = enabled;
+                let _ = save_settings_file(&cfg);
+                Ok(())
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "line_numbers",
+            self.lua.create_function(move |_, ()| {
+                Ok(cfg_c.borrow().show_line_numbers)
+            })?,
+        )?;
+        view_tbl.set(
+            "reload_syntax",
+            self.lua.create_function(move |_, ()| {
+                reload_syntax_flag.set(true);
+                Ok(())
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "toggle_menu_bar",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_menu_bar = !cfg.show_menu_bar;
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.show_menu_bar)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "set_menu_bar",
+            self.lua.create_function(move |_, enabled: bool| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_menu_bar = enabled;
+                let _ = save_settings_file(&cfg);
+                Ok(())
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "menu_bar",
+            self.lua.create_function(move |_, ()| {
+                Ok(cfg_c.borrow().show_menu_bar)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "toggle_sidebar",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_sidebar = !cfg.show_sidebar;
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.show_sidebar)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "set_sidebar",
+            self.lua.create_function(move |_, enabled: bool| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.show_sidebar = enabled;
+                let _ = save_settings_file(&cfg);
+                Ok(())
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "sidebar",
+            self.lua.create_function(move |_, ()| {
+                Ok(cfg_c.borrow().show_sidebar)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "zoom_in",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.zoom_font(Some(1.0));
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.font_size)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "zoom_out",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.zoom_font(Some(-1.0));
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.font_size)
+            })?,
+        )?;
+        let cfg_c = config.clone();
+        view_tbl.set(
+            "zoom_reset",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.zoom_font(None);
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.font_size)
+            })?,
+        )?;
+        let cfg_c = config;
+        view_tbl.set(
+            "toggle_word_wrap",
+            self.lua.create_function(move |_, ()| {
+                let mut cfg = cfg_c.borrow_mut();
+                cfg.word_wrap = !cfg.word_wrap;
+                let _ = save_settings_file(&cfg);
+                Ok(cfg.word_wrap)
+            })?,
+        )?;
+
+        // --- pyro.tui.* ---
+        let tui_tbl: Table = pyro_tbl.get("tui")?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "open",
+            self.lua.create_function(move |lua, (opts, cb): (Option<Table>, Option<mlua::Function>)| {
+                let cols = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<usize>("cols").ok())
+                    .unwrap_or(88);
+                let rows = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<usize>("rows").ok())
+                    .unwrap_or(26);
+                let is_window = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<bool>("window").ok())
+                    .unwrap_or(false);
+                let title = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<String>("title").ok())
+                    .unwrap_or_else(|| "pyro TUI".to_string());
+                let key = match cb {
+                    Some(f) => Some(lua.create_registry_value(f)?),
+                    None => opts
+                        .as_ref()
+                        .and_then(|t| t.get::<mlua::Function>("on_key").ok())
+                        .and_then(|f| lua.create_registry_value(f).ok()),
+                };
+                tui_c.borrow_mut().open(cols, rows, is_window, title, key);
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "close",
+            self.lua.create_function(move |_, ()| {
+                tui_c.borrow_mut().close();
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "size",
+            self.lua.create_function(move |_, ()| {
+                let t = tui_c.borrow();
+                Ok((t.cols, t.rows))
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "clear",
+            self.lua.create_function(move |_, (fg, bg): (Option<u8>, Option<u8>)| {
+                tui_c.borrow_mut().clear(fg.unwrap_or(7), bg.unwrap_or(1));
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "fill",
+            self.lua.create_function(
+                move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, u8, u8)| {
+                    let c = ch.chars().next().unwrap_or(' ');
+                    tui_c.borrow_mut().fill(x, y, w, h, c, fg, bg);
+                    Ok(())
+                },
+            )?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "print",
+            self.lua.create_function(move |_, (x, y, text, fg, bg): (usize, usize, String, u8, u8)| {
+                tui_c.borrow_mut().print(x, y, &text, fg, bg);
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "box",
+            self.lua.create_function(
+                move |_,
+                      (x, y, w, h, title, fg, bg, dbl): (
+                    usize,
+                    usize,
+                    usize,
+                    usize,
+                    Option<String>,
+                    u8,
+                    u8,
+                    Option<bool>,
+                )| {
+                    tui_c.borrow_mut().draw_box(
+                        x,
+                        y,
+                        w,
+                        h,
+                        title.as_deref(),
+                        fg,
+                        bg,
+                        dbl.unwrap_or(false),
+                    );
+                    Ok(())
+                },
+            )?,
+        )?;
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "hline",
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+                tui_c.borrow_mut().draw_line(x, y, len, true, fg, dbl.unwrap_or(false));
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui;
+        tui_tbl.set(
+            "vline",
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+                tui_c.borrow_mut().draw_line(x, y, len, false, fg, dbl.unwrap_or(false));
+                Ok(())
+            })?,
+        )?;
+
+        // --- pyro.fs.* ---
+        let fs_tbl: Table = pyro_tbl.get("fs")?;
+        fs_tbl.set(
+            "cwd",
+            self.lua.create_function(|_, ()| {
+                let p = std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(p)
+            })?,
+        )?;
+        fs_tbl.set(
+            "parent",
+            self.lua.create_function(|_, path: String| {
+                let p = PathBuf::from(&path);
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                let out = canon
+                    .parent()
+                    .map(|pp| clean_display_path(pp));
+                Ok(out)
+            })?,
+        )?;
+        fs_tbl.set(
+            "join",
+            self.lua.create_function(|_, (a, b): (String, String)| {
+                let joined = PathBuf::from(a).join(b);
+                Ok(clean_display_path(&joined))
+            })?,
+        )?;
+        fs_tbl.set(
+            "drives",
+            self.lua.create_function(|lua, ()| {
+                let tbl = lua.create_table()?;
+                #[cfg(target_os = "windows")]
+                {
+                    let mut idx = 1;
+                    for b in b'A'..=b'Z' {
+                        let root = format!("{}:\\", b as char);
+                        if Path::new(&root).exists() {
+                            tbl.set(idx, root)?;
+                            idx += 1;
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    tbl.set(1, "/")?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        fs_tbl.set(
+            "list_dir",
+            self.lua.create_function(|lua, path: String| {
+                let tbl = lua.create_table()?;
+                let p = PathBuf::from(&path);
+                let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                let Ok(rd) = std::fs::read_dir(&resolved) else {
+                    tbl.set("ok", false)?;
+                    return Ok(tbl);
+                };
+                let mut dirs: Vec<(String, u64)> = Vec::new();
+                let mut files: Vec<(String, u64)> = Vec::new();
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let meta = entry.metadata().ok();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    if is_dir {
+                        dirs.push((name, 0));
+                    } else {
+                        files.push((name, size));
+                    }
+                }
+                dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+                let entries = lua.create_table()?;
+                let mut idx = 1;
+                for (name, _) in dirs {
+                    let row = lua.create_table()?;
+                    row.set("name", name)?;
+                    row.set("is_dir", true)?;
+                    row.set("size", 0)?;
+                    entries.set(idx, row)?;
+                    idx += 1;
+                }
+                for (name, size) in files {
+                    let row = lua.create_table()?;
+                    row.set("name", name)?;
+                    row.set("is_dir", false)?;
+                    row.set("size", size)?;
+                    entries.set(idx, row)?;
+                    idx += 1;
+                }
+                tbl.set("ok", true)?;
+                tbl.set("path", clean_display_path(&resolved))?;
+                tbl.set("entries", entries)?;
+                Ok(tbl)
+            })?,
+        )?;
+
+        Ok(())
+    }
+
+    pub fn load_plugins_dir(&self, plugins_dir: &Path) -> Vec<(String, String)> {
+        let mut errors = Vec::new();
+        if !plugins_dir.exists() {
+            let _ = std::fs::create_dir_all(plugins_dir);
+            return errors;
+        }
+
+        let dir_str = plugins_dir.to_string_lossy().replace('\\', "/");
+        let add_root_paths = format!(
+            r#"
+            package.moonpath = "{dir_str}/?.moon;{dir_str}/?/init.moon;" .. (package.moonpath or "")
+            package.path = "{dir_str}/?.lua;{dir_str}/?/init.lua;" .. package.path
+            "#
+        );
+        if let Err(e) = self.lua.load(&add_root_paths).exec() {
+            errors.push(("plugins_init".to_string(), e.to_string()));
+            return errors;
+        }
+
+        let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+            return errors;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            if path.is_dir() {
+                let plugin_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("plugin")
+                    .to_string();
+                let sub_str = path.to_string_lossy().replace('\\', "/");
+                let add_sub = format!(
+                    r#"
+                    package.moonpath = "{sub_str}/?.moon;" .. package.moonpath
+                    package.path = "{sub_str}/?.lua;" .. package.path
+                    "#
+                );
+                let _ = self.lua.load(&add_sub).exec();
+
+                let init_moon = path.join("init.moon");
+                let init_lua = path.join("init.lua");
+                let _ = self.set_current_plugin(Some(&plugin_name));
+                if init_moon.exists() {
+                    if let Err(e) = self.exec_moon_file(&init_moon) {
+                        errors.push((init_moon.display().to_string(), e));
+                    }
+                } else if init_lua.exists() {
+                    if let Err(e) = self.exec_lua_file(&init_lua) {
+                        errors.push((init_lua.display().to_string(), e));
+                    }
+                }
+                let _ = self.set_current_plugin(None);
+            } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                let plugin_name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("plugin")
+                    .to_string();
+                let _ = self.set_current_plugin(Some(&plugin_name));
+                if ext.eq_ignore_ascii_case("moon") {
+                    if let Err(e) = self.exec_moon_file(&path) {
+                        errors.push((path.display().to_string(), e));
+                    }
+                } else if ext.eq_ignore_ascii_case("lua") {
+                    if let Err(e) = self.exec_lua_file(&path) {
+                        errors.push((path.display().to_string(), e));
+                    }
+                }
+                let _ = self.set_current_plugin(None);
+            }
+        }
+        errors
+    }
+
+    fn set_current_plugin(&self, name: Option<&str>) -> LuaResult<()> {
+        let pyro_tbl: Table = self.lua.globals().get("pyro")?;
+        match name {
+            Some(n) => pyro_tbl.set("_current_plugin", n),
+            None => pyro_tbl.set("_current_plugin", mlua::Value::Nil),
+        }
+    }
+
+    pub fn list_plugin_commands(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
+            return out;
+        };
+        let Ok(meta) = pyro_tbl.get::<Table>("_command_meta") else {
+            return out;
+        };
+        for pair in meta.pairs::<String, Table>() {
+            if let Ok((id, info)) = pair {
+                let desc = info.get::<String>("desc").unwrap_or_default();
+                out.push((id, desc));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn exec_moon_file(&self, path: &Path) -> Result<(), String> {
+        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let chunk_name = format!("@{}", path.display());
+        let ms: Table = self
+            .lua
+            .load("return require('moonscript.base')")
+            .eval()
+            .map_err(|e| e.to_string())?;
+        let loadstring: Function = ms.get("loadstring").map_err(|e| e.to_string())?;
+        let (fn_opt, err_opt): (Option<Function>, Option<String>) = loadstring
+            .call((src, chunk_name))
+            .map_err(|e| e.to_string())?;
+        match fn_opt {
+            Some(func) => func.call::<()>(()).map_err(|e| e.to_string()),
+            None => Err(err_opt.unwrap_or_else(|| "Unknown MoonScript compile error".into())),
+        }
+    }
+
+    pub fn exec_lua_file(&self, path: &Path) -> Result<(), String> {
+        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let chunk_name = format!("@{}", path.display());
+        self.lua
+            .load(&src)
+            .set_name(&chunk_name)
+            .exec()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn collect_plugin_bindings(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
+            return map;
+        };
+        let Ok(bindings) = pyro_tbl.get::<Table>("_bindings") else {
+            return map;
+        };
+        for pair in bindings.pairs::<String, mlua::Value>() {
+            if let Ok((chord, val)) = pair {
+                match val {
+                    mlua::Value::String(s) => {
+                        if let Ok(cmd) = s.to_str() {
+                            map.insert(chord, cmd.to_string());
+                        }
+                    }
+                    mlua::Value::Function(_) => {
+                        let cmd_name = format!("__lua_bind:{chord}");
+                        if let Ok(cmds) = pyro_tbl.get::<Table>("_commands") {
+                            let _ = cmds.set(cmd_name.as_str(), val);
+                            map.insert(chord, cmd_name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        map
+    }
+
+    pub fn run_command(&self, name: &str) -> Result<bool, String> {
+        let pyro_tbl: Table = self
+            .lua
+            .globals()
+            .get("pyro")
+            .map_err(|e| e.to_string())?;
+        let cmds: Table = pyro_tbl.get("_commands").map_err(|e| e.to_string())?;
+        if let Ok(func) = cmds.get::<Function>(name) {
+            func.call::<()>(()).map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn emit_event(&self, event: &str, arg: Option<&str>) {
+        let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
+            return;
+        };
+        let Ok(emit_fn) = pyro_tbl.get::<Function>("emit") else {
+            return;
+        };
+        let _ = match arg {
+            Some(a) => emit_fn.call::<()>((event, a)),
+            None => emit_fn.call::<()>(event),
+        };
+    }
+
+    pub fn drain_pending_alerts(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
+            return out;
+        };
+        let Ok(alerts) = pyro_tbl.get::<Table>("_pending_alerts") else {
+            return out;
+        };
+        for item in alerts.sequence_values::<Table>().flatten() {
+            if let (Ok(t), Ok(b)) = (item.get::<String>("title"), item.get::<String>("body")) {
+                out.push((t, b));
+            }
+        }
+        let _ = pyro_tbl.set("_pending_alerts", self.lua.create_table().unwrap());
+        out
+    }
+
+    fn eval_table(&self, code: &str, is_moon: bool, chunk_name: &str) -> LuaResult<Table> {
+        if !is_moon {
+            return self.lua.load(code).set_name(chunk_name).eval();
+        }
+        let ms: Table = self.lua.load("return require('moonscript.base')").eval()?;
+        let loadstring: Function = ms.get("loadstring")?;
+        let (fn_opt, err_opt): (Option<Function>, Option<String>) =
+            loadstring.call((code, chunk_name))?;
+        match fn_opt {
+            Some(func) => func.call::<Table>(()),
+            None => Err(mlua::Error::RuntimeError(
+                err_opt.unwrap_or_else(|| "MoonScript compile error".into()),
+            )),
+        }
+    }
+
+    pub fn load_config(&self, code: &str, is_moon: bool) -> LuaResult<PyroConfig> {
+        let tbl: Table = self.eval_table(code, is_moon, "@pyro_settings")?;
+        let mut cfg = PyroConfig::default();
+        if let Ok(v) = tbl.get::<String>("font_family") {
+            if !v.trim().is_empty() {
+                cfg.font_family = v;
+            }
+        }
+        if let Ok(v) = tbl.get::<f32>("font_size") {
+            cfg.font_size = v.clamp(8.0, 48.0);
+        }
+        if let Ok(v) = tbl.get::<f32>("line_height") {
+            cfg.line_height = v.clamp(12.0, 72.0);
+        }
+        if let Ok(v) = tbl.get::<usize>("tab_size") {
+            cfg.tab_size = v.clamp(1, 16);
+        }
+        if let Ok(v) = tbl.get::<bool>("show_line_numbers") {
+            cfg.show_line_numbers = v;
+        }
+        if let Ok(v) = tbl.get::<bool>("show_menu_bar") {
+            cfg.show_menu_bar = v;
+        }
+        if let Ok(v) = tbl.get::<bool>("show_sidebar") {
+            cfg.show_sidebar = v;
+        }
+        if let Ok(v) = tbl.get::<bool>("word_wrap") {
+            cfg.word_wrap = v;
+        }
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            tbl.get::<f64>("bg_r"),
+            tbl.get::<f64>("bg_g"),
+            tbl.get::<f64>("bg_b"),
+        ) {
+            cfg.bg_color = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        }
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            tbl.get::<f32>("cursor_r"),
+            tbl.get::<f32>("cursor_g"),
+            tbl.get::<f32>("cursor_b"),
+        ) {
+            cfg.cursor_color = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        }
+        Ok(cfg)
+    }
+
+    pub fn load_keybindings(&self, code: &str, is_moon: bool) -> LuaResult<HashMap<String, String>> {
+        let tbl: Table = self.eval_table(code, is_moon, "@pyro_keybindings")?;
+        let mut map = HashMap::new();
+        for pair in tbl.pairs::<String, String>() {
+            let (k, v) = pair?;
+            map.insert(k.to_ascii_lowercase(), v);
+        }
+        Ok(map)
+    }
+
+    pub fn load_project(&self, code: &str, is_moon: bool) -> LuaResult<ProjectConfig> {
+        let tbl: Table = self.eval_table(code, is_moon, "@pyro_project")?;
+        let mut proj = ProjectConfig::default();
+        if let Ok(folders_tbl) = tbl.get::<Table>("folders") {
+            proj.folders.clear();
+            for item in folders_tbl.sequence_values::<String>() {
+                proj.folders.push(PathBuf::from(item?));
+            }
+        }
+        if let Ok(ex_tbl) = tbl.get::<Table>("folder_exclude_patterns") {
+            proj.folder_exclude_patterns.clear();
+            for item in ex_tbl.sequence_values::<String>() {
+                proj.folder_exclude_patterns.push(item?);
+            }
+        }
+        if let Ok(ex_tbl) = tbl.get::<Table>("file_exclude_patterns") {
+            proj.file_exclude_patterns.clear();
+            for item in ex_tbl.sequence_values::<String>() {
+                proj.file_exclude_patterns.push(item?);
+            }
+        }
+        Ok(proj)
+    }
+
+    pub fn load_session(&self, code: &str) -> LuaResult<SessionState> {
+        let tbl: Table = self.lua.load(code).eval()?;
+        let mut state = SessionState::default();
+        if let Ok(active) = tbl.get::<usize>("active_tab") {
+            state.active_tab = active;
+        }
+        if let Ok(dir) = tbl.get::<String>("last_dir") {
+            state.last_dir = Some(dir);
+        }
+        if let Ok(pf) = tbl.get::<String>("project_file") {
+            state.project_file = Some(pf);
+        }
+        if let Ok(folders_tbl) = tbl.get::<Table>("folders") {
+            for item in folders_tbl.sequence_values::<String>() {
+                state.folders.push(item?);
+            }
+        }
+        if let Ok(tabs_tbl) = tbl.get::<Table>("tabs") {
+            for item in tabs_tbl.sequence_values::<Table>() {
+                let t = item?;
+                let path = t.get::<String>("path").ok();
+                let dirty = t.get::<bool>("dirty").unwrap_or(false);
+                let cursor_line = t.get::<usize>("cursor_line").unwrap_or(0);
+                let cursor_col = t.get::<usize>("cursor_col").unwrap_or(0);
+                let content = t.get::<String>("content").ok();
+                state.tabs.push(crate::config::SessionTab {
+                    path,
+                    dirty,
+                    cursor_line,
+                    cursor_col,
+                    content,
+                });
+            }
+        }
+        Ok(state)
+    }
+
+    pub fn dispatch_tui_key(
+        &self,
+        tui: &Rc<RefCell<TuiState>>,
+        key: &str,
+        text: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) {
+        // Extract Lua callback without holding a borrow across Lua execution
+        let func_opt: Option<Function> = {
+            let t = tui.borrow();
+            t.on_key_cb
+                .as_ref()
+                .and_then(|rk| self.lua.registry_value::<Function>(rk).ok())
+        };
+        let Some(func) = func_opt else {
+            return;
+        };
+        if let Ok(ev) = self.lua.create_table() {
+            let _ = ev.set("key", key);
+            if let Some(txt) = text {
+                let _ = ev.set("text", txt);
+            }
+            let _ = ev.set("ctrl", ctrl);
+            let _ = ev.set("shift", shift);
+            let _ = ev.set("alt", alt);
+            if let Err(e) = func.call::<()>(ev) {
+                if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                    if let Ok(alert) = pyro.get::<Function>("alert") {
+                        let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clean_display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    s.into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DEFAULT_KEYBINDINGS_MOON, DEFAULT_SETTINGS_MOON};
+    use std::cell::Cell;
+
+    #[test]
+    fn test_moonscript_settings_and_keybindings_load() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg_rc = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg_rc, reload_flag, tui).expect("LuaVm::new must succeed");
+        let cfg = vm.load_config(DEFAULT_SETTINGS_MOON, true).expect("MoonScript settings must load");
+        assert_eq!(cfg.tab_size, 4);
+        assert_eq!(cfg.font_size, 16.0);
+        assert!(cfg.word_wrap);
+        let kb = vm.load_keybindings(DEFAULT_KEYBINDINGS_MOON, true).expect("MoonScript keybindings must load");
+        assert_eq!(kb.get("ctrl+f").map(String::as_str), Some("find"));
+        assert_eq!(kb.get("ctrl+h").map(String::as_str), Some("replace"));
+        assert_eq!(kb.get("ctrl+z").map(String::as_str), Some("undo"));
+    }
+
+    #[test]
+    fn test_pyro_buffer_and_view_lua_api() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                pyro.buffer.insert("alpha  \n  beta ")
+                assert(pyro.buffer.line_count() == 2)
+                assert(pyro.buffer.trim_trailing_whitespace() == 2)
+                pyro.buffer.set_cursor(1, 1)
+                pyro.buffer.join_lines()
+                assert(pyro.buffer.get_text() == "alpha beta")
+                assert(pyro.buffer.undo() == true)
+                assert(pyro.buffer.redo() == true)
+                local sz = pyro.view.zoom_in()
+                assert(sz == 17)
+                assert(pyro.view.zoom_reset() == 16)
+                assert(pyro.view.toggle_word_wrap() == false)
+                assert(pyro.view.toggle_word_wrap() == true)
+            "#,
+            )
+            .exec()
+            .expect("Lua API integration test must pass");
+    }
+}

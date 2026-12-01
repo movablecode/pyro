@@ -1,0 +1,732 @@
+use crate::config::{ProjectConfig, SessionState, SessionTab};
+use crate::editor::buffer::Buffer;
+use ropey::Rope;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+/// Represents a tab in the workspace.
+pub struct Tab {
+    pub buffer_id: usize,
+    pub is_preview: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub expanded: bool,
+}
+
+/// Manages open buffers, tabs, and the project/workspace folders & exclude rules.
+pub struct Workspace {
+    pub project_root: Option<PathBuf>,
+    pub project: ProjectConfig,
+    pub project_file: Option<PathBuf>,
+    pub expanded_dirs: HashSet<PathBuf>,
+    pub sidebar_items: Vec<SidebarItem>,
+    pub buffers: Vec<Buffer>,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+    pub closed_tabs: Vec<PathBuf>,
+    next_buffer_id: usize,
+}
+
+impl Workspace {
+    pub fn new(project_root: Option<PathBuf>) -> Self {
+        let mut project = ProjectConfig::default();
+        let mut expanded_dirs = HashSet::new();
+        if let Some(ref root) = project_root {
+            if root.is_dir() {
+                project.folders.push(root.clone());
+                expanded_dirs.insert(root.clone());
+            }
+        }
+        let mut ws = Self {
+            project_root,
+            project,
+            project_file: None,
+            expanded_dirs,
+            sidebar_items: Vec::new(),
+            buffers: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            closed_tabs: Vec::new(),
+            next_buffer_id: 1,
+        };
+        ws.new_tab();
+        ws.refresh_sidebar();
+        ws
+    }
+
+    pub fn add_folder(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            return;
+        }
+        if !self.project.folders.contains(&dir) {
+            self.project.folders.push(dir.clone());
+        }
+        if self.project_root.is_none() {
+            self.project_root = Some(dir.clone());
+        }
+        self.expanded_dirs.insert(dir);
+        self.refresh_sidebar();
+    }
+
+    pub fn remove_folder(&mut self, dir: &Path) {
+        self.project.folders.retain(|f| f != dir);
+        self.expanded_dirs.remove(dir);
+        self.project_root = self.project.folders.first().cloned();
+        self.refresh_sidebar();
+    }
+
+    pub fn set_project(&mut self, proj: ProjectConfig, proj_file: Option<PathBuf>) {
+        self.project_root = proj.folders.first().cloned();
+        self.expanded_dirs.clear();
+        for f in &proj.folders {
+            self.expanded_dirs.insert(f.clone());
+        }
+        self.project = proj;
+        self.project_file = proj_file;
+        self.refresh_sidebar();
+    }
+
+    pub fn toggle_sidebar_dir(&mut self, path: &Path) {
+        if self.expanded_dirs.contains(path) {
+            self.expanded_dirs.remove(path);
+        } else {
+            self.expanded_dirs.insert(path.to_path_buf());
+        }
+        self.refresh_sidebar();
+    }
+
+    pub fn refresh_sidebar(&mut self) {
+        self.sidebar_items.clear();
+        let folders = self.project.folders.clone();
+        for root in folders {
+            if !root.is_dir() {
+                continue;
+            }
+            let name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| root.to_string_lossy().into_owned());
+            let expanded = self.expanded_dirs.contains(&root);
+            self.sidebar_items.push(SidebarItem {
+                name,
+                path: root.clone(),
+                is_dir: true,
+                depth: 0,
+                expanded,
+            });
+            if expanded {
+                self.collect_dir(&root, 1);
+            }
+        }
+    }
+
+    fn collect_dir(&mut self, dir: &Path, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if !is_excluded(&name, &self.project.folder_exclude_patterns) {
+                    dirs.push((name, p));
+                }
+            } else if !is_excluded(&name, &self.project.file_exclude_patterns) {
+                files.push((name, p));
+            }
+        }
+        dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+        for (name, p) in dirs {
+            let expanded = self.expanded_dirs.contains(&p);
+            self.sidebar_items.push(SidebarItem {
+                name,
+                path: p.clone(),
+                is_dir: true,
+                depth,
+                expanded,
+            });
+            if expanded {
+                self.collect_dir(&p, depth + 1);
+            }
+        }
+        for (name, p) in files {
+            self.sidebar_items.push(SidebarItem {
+                name,
+                path: p,
+                is_dir: false,
+                depth,
+                expanded: false,
+            });
+        }
+    }
+
+    fn close_preview_tabs(&mut self) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].is_preview {
+                let removed = self.tabs.remove(i);
+                self.buffers.retain(|b| b.id != removed.buffer_id);
+                if self.active_tab > i {
+                    self.active_tab -= 1;
+                } else if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Switches to `idx` and closes any transient preview tab when focus moves to a non-preview tab.
+    pub fn switch_tab(&mut self, mut idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if !self.tabs[idx].is_preview {
+            let mut i = 0;
+            while i < self.tabs.len() {
+                if self.tabs[i].is_preview {
+                    let removed = self.tabs.remove(i);
+                    self.buffers.retain(|b| b.id != removed.buffer_id);
+                    if i < idx {
+                        idx -= 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.active_tab = idx;
+    }
+
+    pub fn new_tab(&mut self) -> usize {
+        self.close_preview_tabs();
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        self.buffers.push(Buffer::new(id));
+        self.tabs.push(Tab {
+            buffer_id: id,
+            is_preview: false,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        id
+    }
+
+    pub fn open_file(&mut self, path: PathBuf) -> std::io::Result<usize> {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            self.buffers
+                .iter()
+                .find(|b| b.id == t.buffer_id)
+                .and_then(|b| b.path.as_ref())
+                == Some(&path)
+        }) {
+            self.tabs[existing_idx].is_preview = false;
+            self.switch_tab(existing_idx);
+            return Ok(self.tabs[self.active_tab].buffer_id);
+        }
+        self.close_preview_tabs();
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        let buf = Buffer::from_file(id, path)?;
+        self.buffers.push(buf);
+        self.tabs.push(Tab {
+            buffer_id: id,
+            is_preview: false,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        Ok(id)
+    }
+
+    pub fn preview_file(&mut self, path: PathBuf) -> std::io::Result<usize> {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            self.buffers
+                .iter()
+                .find(|b| b.id == t.buffer_id)
+                .and_then(|b| b.path.as_ref())
+                == Some(&path)
+        }) {
+            self.switch_tab(existing_idx);
+            return Ok(self.tabs[self.active_tab].buffer_id);
+        }
+        if let Some(prev_idx) = self.tabs.iter().position(|t| t.is_preview) {
+            let old_buf_id = self.tabs[prev_idx].buffer_id;
+            let new_id = self.next_buffer_id;
+            self.next_buffer_id += 1;
+            let buf = Buffer::from_file(new_id, path)?;
+            self.buffers.retain(|b| b.id != old_buf_id);
+            self.buffers.push(buf);
+            self.tabs[prev_idx].buffer_id = new_id;
+            self.active_tab = prev_idx;
+            return Ok(new_id);
+        }
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        let buf = Buffer::from_file(id, path)?;
+        self.buffers.push(buf);
+        self.tabs.push(Tab {
+            buffer_id: id,
+            is_preview: true,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        Ok(id)
+    }
+
+    pub fn promote_active_preview(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.is_preview = false;
+        }
+    }
+
+    pub fn to_session(&self, last_dir: &Path) -> SessionState {
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut saved_active = 0usize;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if tab.is_preview {
+                continue;
+            }
+            if idx == self.active_tab {
+                saved_active = tabs.len();
+            }
+            if let Some(buf) = self.buffers.iter().find(|b| b.id == tab.buffer_id) {
+                let path = buf.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let content = if buf.dirty || buf.path.is_none() {
+                    Some(buf.rope.to_string())
+                } else {
+                    None
+                };
+                tabs.push(SessionTab {
+                    path,
+                    dirty: buf.dirty,
+                    cursor_line: buf.cursor_line,
+                    cursor_col: buf.cursor_col,
+                    content,
+                });
+            }
+        }
+        SessionState {
+            active_tab: saved_active.min(tabs.len().saturating_sub(1)),
+            last_dir: Some(last_dir.to_string_lossy().into_owned()),
+            project_file: self.project_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            folders: self
+                .project
+                .folders
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            tabs,
+        }
+    }
+
+    pub fn restore_session(&mut self, session: SessionState) {
+        if !session.folders.is_empty() {
+            self.project.folders.clear();
+            self.expanded_dirs.clear();
+            for f in &session.folders {
+                let p = PathBuf::from(f);
+                if p.is_dir() {
+                    self.project.folders.push(p.clone());
+                    self.expanded_dirs.insert(p);
+                }
+            }
+            self.project_root = self.project.folders.first().cloned();
+            self.refresh_sidebar();
+        }
+        if let Some(pf) = session.project_file {
+            self.project_file = Some(PathBuf::from(pf));
+        }
+        if session.tabs.is_empty() {
+            return;
+        }
+        self.buffers.clear();
+        self.tabs.clear();
+        for st in session.tabs {
+            let id = self.next_buffer_id;
+            self.next_buffer_id += 1;
+            let path = st.path.map(PathBuf::from);
+            let mut buf = if let Some(content) = st.content {
+                let mut b = Buffer::new(id);
+                b.path = path;
+                b.rope = Rope::from_str(&content);
+                b.mark_session_dirty(st.dirty);
+                b.cursor_line = st.cursor_line;
+                b.cursor_col = st.cursor_col;
+                b
+            } else if let Some(p) = &path {
+                match Buffer::from_file(id, p.clone()) {
+                    Ok(mut b) => {
+                        b.cursor_line = st.cursor_line;
+                        b.cursor_col = st.cursor_col;
+                        b
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                Buffer::new(id)
+            };
+            let max_line = buf.rope.len_lines().saturating_sub(1);
+            buf.cursor_line = buf.cursor_line.min(max_line);
+            self.buffers.push(buf);
+            self.tabs.push(Tab {
+                buffer_id: id,
+                is_preview: false,
+            });
+        }
+        if self.tabs.is_empty() {
+            self.new_tab();
+        } else {
+            self.active_tab = session.active_tab.min(self.tabs.len() - 1);
+        }
+    }
+
+    pub fn active_buffer(&self) -> Option<&Buffer> {
+        let tab = self.tabs.get(self.active_tab)?;
+        self.buffers.iter().find(|b| b.id == tab.buffer_id)
+    }
+
+    pub fn active_buffer_mut(&mut self) -> Option<&mut Buffer> {
+        let tab = self.tabs.get(self.active_tab)?;
+        let id = tab.buffer_id;
+        self.buffers.iter_mut().find(|b| b.id == id)
+    }
+
+    pub fn next_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            let next = (self.active_tab + 1) % self.tabs.len();
+            self.switch_tab(next);
+        }
+    }
+
+    pub fn close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(idx);
+        if let Some(buf) = self.buffers.iter().find(|b| b.id == removed.buffer_id) {
+            if let Some(ref p) = buf.path {
+                self.closed_tabs.push(p.clone());
+                if self.closed_tabs.len() > 32 {
+                    self.closed_tabs.remove(0);
+                }
+            }
+        }
+        self.buffers.retain(|b| b.id != removed.buffer_id);
+        if self.tabs.is_empty() {
+            self.new_tab();
+        } else if self.active_tab > idx || self.active_tab >= self.tabs.len() {
+            self.active_tab = self.active_tab.saturating_sub(1).min(self.tabs.len() - 1);
+        }
+    }
+
+    pub fn close_active_tab(&mut self) {
+        let idx = self.active_tab;
+        self.close_tab_at(idx);
+    }
+
+    /// Closes all tabs except the currently active tab.
+    pub fn close_other_tabs(&mut self) {
+        if self.tabs.len() <= 1 || self.active_tab >= self.tabs.len() {
+            return;
+        }
+        let keep_buf_id = self.tabs[self.active_tab].buffer_id;
+        for (i, t) in self.tabs.iter().enumerate() {
+            if i != self.active_tab {
+                if let Some(buf) = self.buffers.iter().find(|b| b.id == t.buffer_id) {
+                    if let Some(ref p) = buf.path {
+                        self.closed_tabs.push(p.clone());
+                        if self.closed_tabs.len() > 32 {
+                            self.closed_tabs.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+        self.tabs.retain(|t| t.buffer_id == keep_buf_id);
+        self.buffers.retain(|b| b.id == keep_buf_id);
+        self.active_tab = 0;
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Option<PathBuf> {
+        while let Some(path) = self.closed_tabs.pop() {
+            if path.is_file() && self.open_file(path.clone()).is_ok() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    pub fn save_all(&mut self) -> Result<usize, String> {
+        let mut saved = 0_usize;
+        for buf in &mut self.buffers {
+            if buf.dirty && buf.path.is_some() {
+                buf.save().map_err(|e| format!("{}: {e}", buf.title()))?;
+                saved += 1;
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Collects all non-excluded files across project folders (or project_root) for Goto Anything (Ctrl+P).
+    pub fn collect_project_files(&self, limit: usize) -> Vec<(String, PathBuf)> {
+        let mut roots: Vec<PathBuf> = self
+            .project
+            .folders
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+        if roots.is_empty() {
+            if let Some(ref root) = self.project_root {
+                if root.is_dir() {
+                    roots.push(root.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for root in &roots {
+            self.walk_project_files(root, root, 0, limit, &mut out);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out
+    }
+
+    fn walk_project_files(
+        &self,
+        base: &Path,
+        dir: &Path,
+        depth: usize,
+        limit: usize,
+        out: &mut Vec<(String, PathBuf)>,
+    ) {
+        if depth > 8 || out.len() >= limit {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= limit {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if !is_excluded(&name, &self.project.folder_exclude_patterns) {
+                    self.walk_project_files(base, &p, depth + 1, limit, out);
+                }
+            } else if !is_excluded(&name, &self.project.file_exclude_patterns) {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, p));
+            }
+        }
+    }
+
+    pub fn prev_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            let prev = if self.active_tab == 0 {
+                self.tabs.len() - 1
+            } else {
+                self.active_tab - 1
+            };
+            self.switch_tab(prev);
+        }
+    }
+
+    pub fn move_tab_left(&mut self) {
+        if self.tabs.len() > 1 && self.active_tab > 0 {
+            self.tabs.swap(self.active_tab, self.active_tab - 1);
+            self.active_tab -= 1;
+        }
+    }
+
+    pub fn move_tab_right(&mut self) {
+        if self.tabs.len() > 1 && self.active_tab + 1 < self.tabs.len() {
+            self.tabs.swap(self.active_tab, self.active_tab + 1);
+            self.active_tab += 1;
+        }
+    }
+
+    pub fn tab_titles(&self) -> Vec<(String, bool, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                self.buffers
+                    .iter()
+                    .find(|b| b.id == tab.buffer_id)
+                    .map(|b| (b.title(), idx == self.active_tab, tab.is_preview))
+            })
+            .collect()
+    }
+}
+
+fn is_excluded(name: &str, patterns: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    patterns.iter().any(|pat| {
+        let p = pat.to_ascii_lowercase();
+        if let Some(suffix) = p.strip_prefix('*') {
+            lower.ends_with(suffix)
+        } else if let Some(prefix) = p.strip_suffix('*') {
+            lower.starts_with(prefix)
+        } else {
+            lower == p
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_workspace_tabs_move_and_close_keeps_non_empty() {
+        let mut ws = Workspace::new(None);
+        assert_eq!(ws.tabs.len(), 1);
+        ws.new_tab();
+        ws.new_tab();
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(ws.active_tab, 2);
+
+        ws.move_tab_left();
+        assert_eq!(ws.active_tab, 1);
+        ws.move_tab_right();
+        assert_eq!(ws.active_tab, 2);
+
+        ws.close_active_tab();
+        ws.close_active_tab();
+        assert_eq!(ws.tabs.len(), 1);
+        // Closing last tab automatically creates a fresh empty tab
+        ws.close_active_tab();
+        assert_eq!(ws.tabs.len(), 1);
+    }
+
+    #[test]
+    fn test_workspace_preview_promote_and_switch() {
+        let dir = std::env::temp_dir().join("pyro_ws_test_preview");
+        let _ = std::fs::create_dir_all(&dir);
+        let f1 = dir.join("a.txt");
+        let f2 = dir.join("b.txt");
+        std::fs::write(&f1, "hello").unwrap();
+        std::fs::write(&f2, "world").unwrap();
+
+        let mut ws = Workspace::new(None);
+        assert!(ws.preview_file(f1.clone()).is_ok());
+        assert_eq!(ws.tabs.len(), 2);
+        assert!(ws.tabs[1].is_preview);
+
+        // Previewing another file reuses the preview tab
+        assert!(ws.preview_file(f2.clone()).is_ok());
+        assert_eq!(ws.tabs.len(), 2);
+        assert!(ws.tabs[1].is_preview);
+
+        // Promote preview tab, then switch to tab 0 -> promoted tab stays
+        ws.promote_active_preview();
+        assert!(!ws.tabs[1].is_preview);
+        ws.switch_tab(0);
+        assert_eq!(ws.tabs.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_session_roundtrip_excludes_preview() {
+        let mut ws = Workspace::new(None);
+        if let Some(b) = ws.active_buffer_mut() {
+            b.insert_str("hello\nworld");
+            b.set_cursor_clamped(1, 3);
+        }
+        ws.new_tab();
+        if let Some(b) = ws.active_buffer_mut() {
+            b.insert_str("second tab");
+        }
+        // Mark tab 1 as transient preview
+        ws.tabs[1].is_preview = true;
+        ws.active_tab = 0;
+
+        let sess = ws.to_session(Path::new("."));
+        assert_eq!(sess.tabs.len(), 1);
+        assert_eq!(sess.tabs[0].content.as_deref(), Some("hello\nworld"));
+        assert_eq!((sess.tabs[0].cursor_line, sess.tabs[0].cursor_col), (1, 3));
+
+        let mut ws2 = Workspace::new(None);
+        ws2.restore_session(sess);
+        assert_eq!(ws2.tabs.len(), 1);
+        let b2 = ws2.active_buffer().unwrap();
+        assert_eq!(b2.rope.to_string(), "hello\nworld");
+        assert_eq!((b2.cursor_line, b2.cursor_col), (1, 3));
+        assert!(b2.dirty);
+    }
+
+    #[test]
+    fn test_reopen_closed_tab_and_save_all() {
+        let tmp = std::env::temp_dir().join("pyro_test_reopen_save_all.txt");
+        let _ = std::fs::write(&tmp, "initial");
+        let mut ws = Workspace::new(None);
+        ws.open_file(tmp.clone()).unwrap();
+        if let Some(b) = ws.active_buffer_mut() {
+            b.insert_str("!");
+            assert!(b.dirty);
+        }
+        assert_eq!(ws.save_all().unwrap(), 1);
+        assert!(!ws.active_buffer().unwrap().dirty);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "!initial");
+
+        ws.close_active_tab();
+        assert_eq!(ws.tabs.len(), 1);
+        let reopened = ws.reopen_closed_tab();
+        assert_eq!(reopened.as_deref(), Some(tmp.as_path()));
+        assert_eq!(ws.tabs.len(), 2);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_collect_project_files_respects_excludes() {
+        let root = std::env::temp_dir().join("pyro_test_collect_files");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("target/ignored.bin"), "x").unwrap();
+
+        let ws = Workspace::new(Some(root.clone()));
+        let files = ws.collect_project_files(100);
+        assert!(files.iter().any(|(rel, _)| rel == "src/main.rs"));
+        assert!(!files.iter().any(|(rel, _)| rel.contains("ignored.bin")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_close_other_tabs() {
+        let mut ws = Workspace::new(None);
+        ws.new_tab();
+        ws.new_tab();
+        assert_eq!(ws.tabs.len(), 3);
+        ws.switch_tab(1);
+        let keep_id = ws.active_buffer().unwrap().id;
+        ws.close_other_tabs();
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.active_tab, 0);
+        assert_eq!(ws.active_buffer().unwrap().id, keep_id);
+    }
+}
