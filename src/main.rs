@@ -7124,65 +7124,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             return;
                         }
                     }
-                    let mut bytes: Vec<u8> = Vec::new();
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Enter) => bytes.extend_from_slice(b"\r"),
-                        Key::Named(NamedKey::Backspace) => bytes.push(0x7f),
-                        Key::Named(NamedKey::Tab) => {
-                            if shift {
-                                bytes.extend_from_slice(b"\x1b[Z");
-                            } else {
-                                bytes.push(b'\t');
-                            }
-                        }
-                        Key::Named(NamedKey::Escape) => bytes.push(0x1b),
-                        Key::Named(NamedKey::ArrowUp) => bytes.extend_from_slice(b"\x1b[A"),
-                        Key::Named(NamedKey::ArrowDown) => bytes.extend_from_slice(b"\x1b[B"),
-                        Key::Named(NamedKey::ArrowRight) => bytes.extend_from_slice(b"\x1b[C"),
-                        Key::Named(NamedKey::ArrowLeft) => bytes.extend_from_slice(b"\x1b[D"),
-                        Key::Named(NamedKey::Home) => bytes.extend_from_slice(b"\x1b[H"),
-                        Key::Named(NamedKey::End) => bytes.extend_from_slice(b"\x1b[F"),
-                        Key::Named(NamedKey::Insert) => bytes.extend_from_slice(b"\x1b[2~"),
-                        Key::Named(NamedKey::Delete) => bytes.extend_from_slice(b"\x1b[3~"),
-                        Key::Named(NamedKey::PageUp) => bytes.extend_from_slice(b"\x1b[5~"),
-                        Key::Named(NamedKey::PageDown) => bytes.extend_from_slice(b"\x1b[6~"),
-                        Key::Named(NamedKey::F1) => bytes.extend_from_slice(b"\x1bOP"),
-                        Key::Named(NamedKey::F2) => bytes.extend_from_slice(b"\x1bOQ"),
-                        Key::Named(NamedKey::F3) => bytes.extend_from_slice(b"\x1bOR"),
-                        Key::Named(NamedKey::F4) => bytes.extend_from_slice(b"\x1bOS"),
-                        Key::Named(NamedKey::F5) => bytes.extend_from_slice(b"\x1b[15~"),
-                        Key::Named(NamedKey::F6) => bytes.extend_from_slice(b"\x1b[17~"),
-                        Key::Named(NamedKey::F7) => bytes.extend_from_slice(b"\x1b[18~"),
-                        Key::Named(NamedKey::F8) => bytes.extend_from_slice(b"\x1b[19~"),
-                        Key::Named(NamedKey::F9) => bytes.extend_from_slice(b"\x1b[20~"),
-                        Key::Named(NamedKey::F10) => bytes.extend_from_slice(b"\x1b[21~"),
-                        Key::Named(NamedKey::F11) => bytes.extend_from_slice(b"\x1b[23~"),
-                        Key::Named(NamedKey::F12) => bytes.extend_from_slice(b"\x1b[24~"),
-                        Key::Named(NamedKey::Space) => {
-                            if ctrl {
-                                bytes.push(0x00);
-                            } else {
-                                bytes.push(b' ');
-                            }
-                        }
-                        Key::Character(c) if ctrl && !alt => {
-                            let ch = c.chars().next().unwrap_or('\0').to_ascii_lowercase();
-                            if ('a'..='z').contains(&ch) {
-                                bytes.push((ch as u8) - b'a' + 1);
-                            }
-                        }
-                        Key::Character(c) if alt && !ctrl => {
-                            bytes.push(0x1b);
-                            bytes.extend_from_slice(c.as_bytes());
-                        }
-                        _ => {
-                            if let Some(text) = &event.text {
-                                if !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
-                                    bytes.extend_from_slice(text.as_bytes());
-                                }
-                            }
-                        }
-                    }
+                    let bytes = encode_terminal_key_bytes(
+                        &event.logical_key,
+                        event.text.as_deref(),
+                        ctrl,
+                        shift,
+                        alt,
+                    );
                     if !bytes.is_empty() {
                         if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
                             term.scroll_offset = 0;
@@ -7797,6 +7745,103 @@ fn main() {
     event_loop.run_app(&mut app).expect("Event loop error");
 }
 
+fn encode_terminal_key_bytes(key: &Key, text: Option<&str>, ctrl: bool, shift: bool, alt: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let xterm_mod = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 });
+    let push_arrow = |b: &mut Vec<u8>, dir: char| {
+        if xterm_mod == 1 {
+            b.extend_from_slice(format!("\x1b[{dir}").as_bytes());
+        } else {
+            b.extend_from_slice(format!("\x1b[1;{xterm_mod}{dir}").as_bytes());
+        }
+    };
+    match key {
+        Key::Named(NamedKey::Enter) => bytes.extend_from_slice(b"\r"),
+        Key::Named(NamedKey::Backspace) => {
+            if ctrl {
+                bytes.push(0x17);
+            } else if alt {
+                bytes.extend_from_slice(b"\x1b\x7f");
+            } else {
+                bytes.push(0x7f);
+            }
+        }
+        Key::Named(NamedKey::Tab) => {
+            if shift {
+                bytes.extend_from_slice(b"\x1b[Z");
+            } else {
+                bytes.push(b'\t');
+            }
+        }
+        Key::Named(NamedKey::Escape) => bytes.push(0x1b),
+        Key::Named(NamedKey::ArrowUp) => push_arrow(&mut bytes, 'A'),
+        Key::Named(NamedKey::ArrowDown) => push_arrow(&mut bytes, 'B'),
+        Key::Named(NamedKey::ArrowRight) => push_arrow(&mut bytes, 'C'),
+        Key::Named(NamedKey::ArrowLeft) => push_arrow(&mut bytes, 'D'),
+        Key::Named(NamedKey::Home) => {
+            if ctrl {
+                bytes.extend_from_slice(b"\x1b[1;5H");
+            } else {
+                bytes.extend_from_slice(b"\x1b[H");
+            }
+        }
+        Key::Named(NamedKey::End) => {
+            if ctrl {
+                bytes.extend_from_slice(b"\x1b[1;5F");
+            } else {
+                bytes.extend_from_slice(b"\x1b[F");
+            }
+        }
+        Key::Named(NamedKey::Insert) => bytes.extend_from_slice(b"\x1b[2~"),
+        Key::Named(NamedKey::Delete) => {
+            if ctrl {
+                bytes.extend_from_slice(b"\x1b[3;5~");
+            } else {
+                bytes.extend_from_slice(b"\x1b[3~");
+            }
+        }
+        Key::Named(NamedKey::PageUp) => bytes.extend_from_slice(b"\x1b[5~"),
+        Key::Named(NamedKey::PageDown) => bytes.extend_from_slice(b"\x1b[6~"),
+        Key::Named(NamedKey::F1) => bytes.extend_from_slice(b"\x1bOP"),
+        Key::Named(NamedKey::F2) => bytes.extend_from_slice(b"\x1bOQ"),
+        Key::Named(NamedKey::F3) => bytes.extend_from_slice(b"\x1bOR"),
+        Key::Named(NamedKey::F4) => bytes.extend_from_slice(b"\x1bOS"),
+        Key::Named(NamedKey::F5) => bytes.extend_from_slice(b"\x1b[15~"),
+        Key::Named(NamedKey::F6) => bytes.extend_from_slice(b"\x1b[17~"),
+        Key::Named(NamedKey::F7) => bytes.extend_from_slice(b"\x1b[18~"),
+        Key::Named(NamedKey::F8) => bytes.extend_from_slice(b"\x1b[19~"),
+        Key::Named(NamedKey::F9) => bytes.extend_from_slice(b"\x1b[20~"),
+        Key::Named(NamedKey::F10) => bytes.extend_from_slice(b"\x1b[21~"),
+        Key::Named(NamedKey::F11) => bytes.extend_from_slice(b"\x1b[23~"),
+        Key::Named(NamedKey::F12) => bytes.extend_from_slice(b"\x1b[24~"),
+        Key::Named(NamedKey::Space) => {
+            if ctrl {
+                bytes.push(0x00);
+            } else {
+                bytes.push(b' ');
+            }
+        }
+        Key::Character(c) if ctrl && !alt => {
+            let ch = c.chars().next().unwrap_or('\0').to_ascii_lowercase();
+            if ('a'..='z').contains(&ch) {
+                bytes.push((ch as u8) - b'a' + 1);
+            }
+        }
+        Key::Character(c) if alt && !ctrl => {
+            bytes.push(0x1b);
+            bytes.extend_from_slice(c.as_bytes());
+        }
+        _ => {
+            if let Some(t) = text {
+                if !ctrl && !alt && !t.chars().any(|ch| ch.is_control()) {
+                    bytes.extend_from_slice(t.as_bytes());
+                }
+            }
+        }
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8247,5 +8292,18 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].label.contains("a.rs:2:"));
         assert!(hits[0].id.ends_with("|2"));
+    }
+
+    #[test]
+    fn test_encode_terminal_key_bytes_modifiers() {
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::ArrowLeft), None, true, false, false), b"\x1b[1;5D");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::ArrowRight), None, true, false, false), b"\x1b[1;5C");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::ArrowLeft), None, false, false, true), b"\x1b[1;3D");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::Backspace), None, true, false, false), b"\x17");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::Backspace), None, false, false, true), b"\x1b\x7f");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::Delete), None, true, false, false), b"\x1b[3;5~");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::Home), None, true, false, false), b"\x1b[1;5H");
+        assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::F5), None, false, false, false), b"\x1b[15~");
+        assert_eq!(encode_terminal_key_bytes(&Key::Character("b".into()), None, false, false, true), b"\x1bb");
     }
 }

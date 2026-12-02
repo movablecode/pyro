@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.60
+## [2026-12-02] — v0.5.6 ~ v0.5.61
 
 ### Added & Fixed
+- **Xterm Terminal Word-Jump & Modifier Key Encoding (`v0.5.61`, `src/main.rs`):**
+  - Extracted `encode_terminal_key_bytes` and added xterm modifier encoding for `Ctrl`/`Alt`/`Shift` arrows (`\x1b[1;5D`/`C`), `Ctrl+Backspace` (`\x17`), `Alt+Backspace` (`\x1b\x7f`), `Ctrl+Delete` (`\x1b[3;5~`), and `Ctrl+Home`/`End`, verified in `test_encode_terminal_key_bytes_modifiers`.
 - **Final Release LTO & Full 102-Test Verification (`v0.5.60`):**
   - Verified full 102-test suite (`cargo test --offline`), `--all-targets` check (0 warnings), and Release LTO binary (`target/release/pyro`, 15 MB).
 - **`Find in Files` Match-Column Jump & Selection (`v0.5.59`, `src/main.rs`):**
