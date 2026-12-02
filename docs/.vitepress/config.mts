@@ -25,10 +25,9 @@ export default defineConfig({
     nav: [
       { text: 'User Manual', link: '/manual/getting-started/installation', activeMatch: '/manual/' },
       { text: 'Plugin Reference', link: '/plugins/overview', activeMatch: '/plugins/' },
-      {
-        text: 'Releases',
-        link: 'https://github.com/movablecode/pyro/releases/latest',
-      },
+      { text: 'GitHub', link: 'https://github.com/movablecode/pyro' },
+      { text: 'Releases', link: 'https://github.com/movablecode/pyro/releases/latest' },
+      { text: 'Changelog', link: 'https://github.com/movablecode/pyro/blob/main/CHANGELOG.md' },
     ],
 
     sidebar: {

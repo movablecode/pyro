@@ -13,8 +13,17 @@
 </p>
 
 <p align="center">
+  <a href="https://movablecode.github.io/pyro/">Website / Docs</a> ·
+  <a href="https://github.com/movablecode/pyro/releases/latest">Download</a> ·
+  <a href="docs/manual/shortcuts.md">Shortcuts</a> (<a href="https://movablecode.github.io/pyro/manual/shortcuts">Online</a>) ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/movablecode/pyro/releases/latest"><img src="https://img.shields.io/github/v/release/movablecode/pyro?label=release" alt="Latest Release" /></a>
+  <a href="https://github.com/movablecode/pyro/actions/workflows/release.yml"><img src="https://img.shields.io/github/actions/workflow/status/movablecode/pyro/release.yml?label=CI" alt="CI Status" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
+  <a href="https://movablecode.github.io/pyro/"><img src="https://img.shields.io/badge/docs-movablecode.github.io%2Fpyro-brightgreen.svg" alt="Docs" /></a>
   <img src="https://img.shields.io/badge/rust-2021-orange.svg" alt="Rust 2021" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg" alt="Platform: Windows | Linux | macOS" />
 </p>
@@ -39,13 +48,6 @@
 - **LuaJIT (FFI) + MoonScript Plugins & Lazy Loading:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/builtin`, `plugins/installed`, `plugins/local`) with `pyro-plugin.moon` manifests for on-demand lazy loading (`on_command`, `on_event`, `on_filetype`, `on_key`), package management (`Package: Install / Update / Remove / Refresh Index / Install from Local Archive`), and built-in `__FFI`.
 - **PNT Network Thread & Pub/Sub Bus:** Dedicated on-demand async network thread (`tokio` + isolated LuaJIT VM) for non-blocking TCP/TLS networking (`pyro.net.*`) and wildcard pub/sub messaging (`pyro.bus.*`) between plugins and the editor UI.
 - **In-App Auto-Updater:** Checks GitHub Releases on startup or manually (`About -> Check for Updates...`) with in-app download progress and self-relaunch.
-
----
-
-## Documentation & Shortcuts
-
-- **User Manual & Plugin API:** [https://movablecode.github.io/pyro/](https://movablecode.github.io/pyro/)
-- **Full Shortcuts Cheat Sheet:** [docs/manual/shortcuts.md](docs/manual/shortcuts.md) · [Online Docs](https://movablecode.github.io/pyro/manual/shortcuts)
 
 ---
 
