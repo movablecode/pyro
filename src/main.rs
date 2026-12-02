@@ -8346,7 +8346,8 @@ mod tests {
         buf.set_size(&mut fs, Some(900.0), None);
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
         buf.shape_until_scroll(&mut fs, false);
-        assert!(t0.elapsed().as_millis() < 1500, "CHANGELOG shaping took {:?}", t0.elapsed());
+        let dbg = cfg!(debug_assertions);
+        assert!(t0.elapsed().as_millis() < if dbg { 5000 } else { 500 }, "CHANGELOG shaping took {:?}", t0.elapsed());
 
         // Verify ASCII Shaping::Basic fast-path on 2,000-line Rust code
         let mut ascii_src = String::new();
@@ -8356,7 +8357,7 @@ mod tests {
         let t1 = std::time::Instant::now();
         buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Basic);
         buf.shape_until_scroll(&mut fs, false);
-        assert!(t1.elapsed().as_millis() < 1000, "2k ASCII basic shaping took {:?}", t1.elapsed());
+        assert!(t1.elapsed().as_millis() < if dbg { 3000 } else { 500 }, "2k ASCII basic shaping took {:?}", t1.elapsed());
     }
 
     #[test]

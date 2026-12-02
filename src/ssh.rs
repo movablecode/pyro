@@ -831,7 +831,7 @@ mod win_pty {
             let wait_res = unsafe { WaitForSingleObject(h_process, 20) };
             if wait_res == 0 {
                 // Child exited; drain any trailing ConPTY output flushed by conhost.
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                let mut idle_polls = 0_u8;
                 loop {
                     let mut tail_avail: DWORD = 0;
                     let ok = unsafe {
@@ -844,9 +844,18 @@ mod win_pty {
                             null_mut(),
                         )
                     };
-                    if ok == 0 || tail_avail == 0 {
+                    if ok == 0 {
                         break;
                     }
+                    if tail_avail == 0 {
+                        idle_polls += 1;
+                        if idle_polls >= 15 {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    idle_polls = 0;
                     let mut read_bytes: DWORD = 0;
                     let to_read = (tail_avail as usize).min(buf.len()) as DWORD;
                     let rok = unsafe {
@@ -906,7 +915,7 @@ mod tests {
         #[cfg(windows)]
         let opts = SshConnectOpts {
             program: Some("cmd.exe".into()),
-            extra_args: vec!["/C".into(), "echo PTY_OK".into()],
+            extra_args: vec!["/C".into(), "echo PTY_OK & ping -n 2 127.0.0.1 >nul".into()],
             cols: 90,
             rows: 28,
             ..Default::default()

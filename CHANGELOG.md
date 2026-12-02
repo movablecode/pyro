@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.66
+## [2026-12-02] — v0.5.6 ~ v0.5.67
 
 ### Added & Fixed
+- **Windows ConPTY Drain & macOS/CI Debug Test Stability (`v0.5.67`, `src/ssh.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Extended Windows `pty_read_loop` exit drain to poll `PeekNamedPipe` up to 150ms idle so short-lived ConPTY commands never drop trailing stdout.
+  - Stabilized Windows ConPTY echo tests and relaxed debug-mode CI shaping timing thresholds for `macos-arm64` / `windows-x86_64` runners.
 - **Terminal IME Hangul Input/Preedit & FTP/SFTP `Enter` Upload/Download Confirmation (`v0.5.66`, `src/main.rs`, `plugins/ftp_sftp.moon`, `docs/manual/built-in-plugins.md`):**
   - Routed `WindowEvent::Ime(Ime::Commit)` to active terminal tabs via `emit_term_input` and rendered `Ime::Preedit` composition inline at the terminal cursor so Korean/CJK IME input works directly inside SSH/terminal tabs.
   - Updated `Enter` on regular files in `plugins/ftp_sftp.moon` to prompt for Upload (Local pane) or Download (Remote pane) confirmation (`Enter`/`y` to transfer, `Esc`/`n` to cancel) alongside direct `u`/`d` shortcuts.
