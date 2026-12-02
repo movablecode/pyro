@@ -456,17 +456,35 @@ impl TerminalSession {
                 }
             }
             'L' => {
-                let n = p(0, 1).min(self.rows - self.cursor_row);
-                for _ in 0..n {
-                    self.grid.remove(self.scroll_bottom.min(self.rows - 1));
-                    self.grid.insert(self.cursor_row, vec![self.blank_cell(); self.cols]);
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    let bot = self.scroll_bottom.min(self.rows - 1);
+                    let n = p(0, 1).min(bot - self.cursor_row + 1);
+                    for _ in 0..n {
+                        self.grid.remove(bot);
+                        self.grid.insert(self.cursor_row, vec![self.blank_cell(); self.cols]);
+                    }
                 }
             }
             'M' => {
-                let n = p(0, 1).min(self.rows - self.cursor_row);
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    let bot = self.scroll_bottom.min(self.rows - 1);
+                    let n = p(0, 1).min(bot - self.cursor_row + 1);
+                    for _ in 0..n {
+                        self.grid.remove(self.cursor_row);
+                        self.grid.insert(bot, vec![self.blank_cell(); self.cols]);
+                    }
+                }
+            }
+            'S' => {
+                let n = p(0, 1).min(self.rows);
                 for _ in 0..n {
-                    self.grid.remove(self.cursor_row);
-                    self.grid.insert(self.scroll_bottom.min(self.rows - 1), vec![self.blank_cell(); self.cols]);
+                    self.scroll_up_region();
+                }
+            }
+            'T' => {
+                let n = p(0, 1).min(self.rows);
+                for _ in 0..n {
+                    self.scroll_down_region();
                 }
             }
             '@' => {
@@ -873,5 +891,22 @@ mod tests {
         term.scroll_offset = 0;
         let bot_row: String = term.visible_row(2).unwrap().iter().take(6).map(|c| c.ch).collect();
         assert_eq!(bot_row, "line 9");
+    }
+
+    #[test]
+    fn test_terminal_csi_scroll_su_sd_and_region_guards() {
+        let mut term = TerminalSession::new(1, "su_sd", 10, 4);
+        term.write_bytes(b"r0\r\nr1\r\nr2\r\nr3");
+        // CSI 1 S (Scroll Up 1)
+        term.write_bytes(b"\x1b[1S");
+        assert_eq!(term.grid[0][0].ch, 'r');
+        assert_eq!(term.grid[0][1].ch, '1');
+        // CSI 1 T (Scroll Down 1)
+        term.write_bytes(b"\x1b[1T");
+        assert_eq!(term.grid[0][0].ch, ' ');
+        assert_eq!(term.grid[1][1].ch, '1');
+        // Out-of-region CSI L/M must not panic
+        term.write_bytes(b"\x1b[2;3r\x1b[1;1H\x1b[2L\x1b[2M");
+        assert_eq!(term.grid.len(), 4);
     }
 }
