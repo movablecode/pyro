@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.57
+## [2026-12-02] — v0.5.6 ~ v0.5.58
 
 ### Added & Fixed
+- **Unified `Workspace::record_closed_tab` Helper (`v0.5.58`, `src/editor/workspace.rs`):**
+  - Deduplicated closed-tab history tracking across `close_tab_at`, `close_other_tabs`, and `close_tabs_to_right` into `Workspace::record_closed_tab`.
 - **Terminal Alt-Screen Resize Synchronization (`v0.5.57`, `src/terminal.rs`):**
   - Updated `TerminalSession::resize` to also resize the saved `alt_grid` and clear stale selection bounds, preventing grid dimension mismatch after exiting `vim`/`htop` following a window resize.
 - **5k-Line Trim+Sort Benchmark & CRLF Edge-Case Verification (`v0.5.56`, `src/editor/buffer.rs`):**

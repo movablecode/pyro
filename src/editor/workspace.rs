@@ -486,12 +486,8 @@ impl Workspace {
         }
     }
 
-    pub fn close_tab_at(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
-            return;
-        }
-        let removed = self.tabs.remove(idx);
-        if let Some(bid) = removed.buffer_id() {
+    fn record_closed_tab(&mut self, tab: &Tab) {
+        if let Some(bid) = tab.buffer_id() {
             if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
                 if let Some(ref p) = buf.path {
                     self.closed_tabs.push(p.clone());
@@ -501,6 +497,14 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    pub fn close_tab_at(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let removed = self.tabs.remove(idx);
+        self.record_closed_tab(&removed);
         self.retain_open_backing_stores();
         if self.tabs.is_empty() {
             self.new_tab();
@@ -520,19 +524,15 @@ impl Workspace {
             return;
         }
         let keep_kind = self.tabs[self.active_tab].kind;
-        for (i, t) in self.tabs.iter().enumerate() {
-            if i != self.active_tab {
-                if let Some(bid) = t.buffer_id() {
-                    if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
-                        if let Some(ref p) = buf.path {
-                            self.closed_tabs.push(p.clone());
-                            if self.closed_tabs.len() > 32 {
-                                self.closed_tabs.remove(0);
-                            }
-                        }
-                    }
-                }
-            }
+        let to_record: Vec<Tab> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != self.active_tab)
+            .map(|(_, t)| t.clone())
+            .collect();
+        for t in &to_record {
+            self.record_closed_tab(t);
         }
         self.tabs.retain(|t| t.kind == keep_kind);
         self.retain_open_backing_stores();
@@ -545,17 +545,8 @@ impl Workspace {
             return;
         }
         let removed: Vec<_> = self.tabs.drain((tab_idx + 1)..).collect();
-        for t in removed {
-            if let Some(bid) = t.buffer_id() {
-                if let Some(buf) = self.buffers.iter().find(|b| b.id == bid) {
-                    if let Some(ref p) = buf.path {
-                        self.closed_tabs.push(p.clone());
-                        if self.closed_tabs.len() > 32 {
-                            self.closed_tabs.remove(0);
-                        }
-                    }
-                }
-            }
+        for t in &removed {
+            self.record_closed_tab(t);
         }
         self.retain_open_backing_stores();
         if self.active_tab >= self.tabs.len() {
