@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.69
+## [2026-12-02] — v0.5.6 ~ v0.5.70
 
 ### Added & Fixed
+- **`Ctrl+X` (`MenuAction::Cut`) & `MenuAction::SaveAll` `RefCell` Double-Borrow Fix (`v0.5.70`, `src/main.rs`):**
+  - Fixed `RefCell already borrowed` panic when pressing `Ctrl+X` (`MenuAction::Cut`) with an active selection by binding `cut_selected_text()` to a local `let` before calling `self.workspace.borrow_mut().promote_active_preview()`.
+  - Fixed the same scrutinee `RefMut` lifetime hazard in `MenuAction::SaveAll` before calling `self.save_session()` in the `else` branch.
+  - Added `test_all_menu_actions_and_palette_commands_no_double_borrow` to exercise every non-dialog `MenuAction` and Command Palette command with an active buffer selection.
 - **Windows ConPTY `STARTF_USESTDHANDLES` Fix & Deterministic/Perf-Separated Test Suite (`v0.5.69`, `src/ssh.rs`, `src/editor/buffer.rs`, `src/syntax.rs`, `src/terminal.rs`, `src/main.rs`, `src/lua_vm.rs`, `src/sftp.rs`):**
   - Set `STARTF_USESTDHANDLES` with null standard handles in Windows `CreateProcessW` (`STARTUPINFOEXW`) so children spawned under redirected parent stdio (such as `cargo test` / CI runners) bind strictly to ConPTY instead of inheriting the parent's redirected stdout pipe.
   - Removed all wall-clock millisecond assertions from normal `cargo test` runs, separating 5 release-only `#[ignore]` performance/linearity benchmarks (`perf_*`).

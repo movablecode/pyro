@@ -3631,7 +3631,7 @@ impl PyroApp {
         self.request_redraw();
     }
 
-    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+    fn request_quit(&mut self, event_loop: Option<&ActiveEventLoop>) {
         let dirty_first = {
             let ws = self.workspace.borrow();
             ws.tabs.iter().enumerate().find_map(|(i, t)| {
@@ -3656,7 +3656,9 @@ impl PyroApp {
             self.request_redraw();
         } else {
             self.save_session();
-            event_loop.exit();
+            if let Some(el) = event_loop {
+                el.exit();
+            }
         }
     }
 
@@ -3944,7 +3946,7 @@ impl PyroApp {
                         b.dirty = false;
                     }
                 }
-                self.request_quit(event_loop);
+                self.request_quit(Some(event_loop));
                 return;
             }
         }
@@ -4311,7 +4313,7 @@ impl PyroApp {
         }
     }
 
-    fn execute_command(&mut self, cmd: &str, event_loop: &ActiveEventLoop) -> bool {
+    fn execute_command(&mut self, cmd: &str, event_loop: Option<&ActiveEventLoop>) -> bool {
         match cmd {
             "command_palette" => self.open_command_palette(),
             "goto_anything" => self.open_goto_anything(),
@@ -4961,7 +4963,7 @@ impl PyroApp {
         true
     }
 
-    fn sync_tui_window(&mut self, event_loop: &ActiveEventLoop) {
+    fn sync_tui_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
         let (want_close, want_open, cols, rows, title) = {
             let mut t = self.tui.borrow_mut();
             let c = t.pending_close_window;
@@ -4992,7 +4994,7 @@ impl PyroApp {
                 if let Some(tb_icon) = load_window_icon(48) {
                     attrs = attrs.with_taskbar_icon(Some(tb_icon));
                 }
-                if let Ok(win) = event_loop.create_window(attrs) {
+                if let Some(win) = event_loop.and_then(|el| el.create_window(attrs).ok()) {
                     let win = Arc::new(win);
                     win.set_window_icon(load_window_icon(32));
                     #[cfg(target_os = "windows")]
@@ -5034,7 +5036,7 @@ impl PyroApp {
         };
         self.lua_vm.dispatch_tui_key(&self.tui, key_name, text_opt, ctrl, shift, alt);
         self.flush_lua_effects();
-        self.sync_tui_window(event_loop);
+        self.sync_tui_window(Some(event_loop));
         self.request_redraw();
     }
 
@@ -5047,7 +5049,7 @@ impl PyroApp {
         }
     }
 
-    fn execute_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
+    fn execute_action(&mut self, action: MenuAction, event_loop: Option<&ActiveEventLoop>) {
         match action {
             MenuAction::NewTab => {
                 self.workspace.borrow_mut().new_tab();
@@ -5127,7 +5129,8 @@ impl PyroApp {
                 self.save_session();
             }
             MenuAction::SaveAll => {
-                if let Err(e) = self.workspace.borrow_mut().save_all() {
+                let save_res = self.workspace.borrow_mut().save_all();
+                if let Err(e) = save_res {
                     self.modal = Some(ModalDialog::new("Save All Failed", e));
                 } else {
                     self.save_session();
@@ -5201,12 +5204,12 @@ impl PyroApp {
                 self.ensure_cursor_visible = true;
             }
             MenuAction::Cut => {
-                if let Some(text) = self
+                let cut_text = self
                     .workspace
                     .borrow_mut()
                     .active_buffer_mut()
-                    .and_then(|b| b.cut_selected_text())
-                {
+                    .and_then(|b| b.cut_selected_text());
+                if let Some(text) = cut_text {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         let _ = cb.set_text(text);
                     }
@@ -5523,7 +5526,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.request_quit(event_loop);
+                self.request_quit(Some(event_loop));
             }
             WindowEvent::Focused(false) => {
                 self.save_session();
@@ -5979,11 +5982,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .unwrap_or((1200.0, 800.0));
                     match hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly) {
                         Some(0) => {
-                            self.execute_action(MenuAction::NewTab, event_loop);
+                            self.execute_action(MenuAction::NewTab, Some(event_loop));
                             return;
                         }
                         Some(1) => {
-                            self.execute_command("reopen_closed_tab", event_loop);
+                            self.execute_command("reopen_closed_tab", Some(event_loop));
                             return;
                         }
                         Some(2) => {
@@ -6005,7 +6008,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 ws.switch_tab(tfm.tab_idx);
                                 ws.promote_active_preview();
                             }
-                            self.execute_action(MenuAction::Save, event_loop);
+                            self.execute_action(MenuAction::Save, Some(event_loop));
                         }
                         Some(6) => {
                             {
@@ -6013,7 +6016,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 ws.switch_tab(tfm.tab_idx);
                                 ws.promote_active_preview();
                             }
-                            self.execute_action(MenuAction::SaveAs, event_loop);
+                            self.execute_action(MenuAction::SaveAs, Some(event_loop));
                         }
                         Some(7) => {
                             let path_str = {
@@ -6051,28 +6054,28 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
                     match hit_floating_menu_item(efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, lw, lh, lx, ly) {
-                        Some(0) => self.execute_action(MenuAction::Cut, event_loop),
-                        Some(1) => self.execute_action(MenuAction::Copy, event_loop),
-                        Some(2) => self.execute_action(MenuAction::Paste, event_loop),
-                        Some(3) => self.execute_action(MenuAction::SelectAll, event_loop),
+                        Some(0) => self.execute_action(MenuAction::Cut, Some(event_loop)),
+                        Some(1) => self.execute_action(MenuAction::Copy, Some(event_loop)),
+                        Some(2) => self.execute_action(MenuAction::Paste, Some(event_loop)),
+                        Some(3) => self.execute_action(MenuAction::SelectAll, Some(event_loop)),
                         Some(4) => {
-                            self.execute_command("split_selection_into_lines", event_loop);
+                            self.execute_command("split_selection_into_lines", Some(event_loop));
                         }
                         Some(5) => {
-                            self.execute_command("toggle_comment", event_loop);
+                            self.execute_command("toggle_comment", Some(event_loop));
                         }
                         Some(6) => {
-                            self.execute_command("duplicate_line", event_loop);
+                            self.execute_command("duplicate_line", Some(event_loop));
                         }
                         Some(7) => {
-                            self.execute_command("to_uppercase", event_loop);
+                            self.execute_command("to_uppercase", Some(event_loop));
                         }
                         Some(8) => {
-                            self.execute_command("to_lowercase", event_loop);
+                            self.execute_command("to_lowercase", Some(event_loop));
                         }
-                        Some(9) => self.execute_action(MenuAction::Find, event_loop),
+                        Some(9) => self.execute_action(MenuAction::Find, Some(event_loop)),
                         Some(10) => {
-                            self.execute_command("command_palette", event_loop);
+                            self.execute_command("command_palette", Some(event_loop));
                         }
                         _ => {}
                     }
@@ -6202,7 +6205,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.open_menu = None;
                         self.collapsed_menu_open = false;
                         self.hover_dropdown = None;
-                        self.execute_action(action, event_loop);
+                        self.execute_action(action, Some(event_loop));
                         return;
                     }
                     self.open_menu = None;
@@ -6911,7 +6914,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                         }
                                     }
                                     PaletteMode::Commands => {
-                                        self.execute_command(&cmd_id, event_loop);
+                                        self.execute_command(&cmd_id, Some(event_loop));
                                     }
                                     PaletteMode::ColorSchemes => {
                                         self.previous_theme_backup = None;
@@ -7104,7 +7107,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             self.open_menu = None;
                             self.collapsed_menu_open = false;
                             self.hover_dropdown = None;
-                            self.execute_action(action, event_loop);
+                            self.execute_action(action, Some(event_loop));
                             return;
                         }
                         _ => {}
@@ -7132,7 +7135,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "ftp_sftp:open"
                                     | "term_file_selector:open"
                             ) || cmd.starts_with("switch_tab_");
-                            if is_global_nav && self.execute_command(&cmd, event_loop) {
+                            if is_global_nav && self.execute_command(&cmd, Some(event_loop)) {
                                 return;
                             }
                         }
@@ -7227,7 +7230,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.pending_chord = None;
                         let full = format!("{prefix} {chord}");
                         if let Some(cmd) = self.key_bindings.get(&full).cloned() {
-                            self.execute_command(&cmd, event_loop);
+                            self.execute_command(&cmd, Some(event_loop));
                         }
                         self.request_redraw();
                         return;
@@ -7250,7 +7253,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         return;
                     }
                     if let Some(cmd) = self.key_bindings.get(&chord).cloned() {
-                        if self.execute_command(&cmd, event_loop) {
+                        if self.execute_command(&cmd, Some(event_loop)) {
                             return;
                         }
                     }
@@ -8419,5 +8422,99 @@ mod tests {
         assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::Home), None, true, false, false), b"\x1b[1;5H");
         assert_eq!(encode_terminal_key_bytes(&Key::Named(NamedKey::F5), None, false, false, false), b"\x1b[15~");
         assert_eq!(encode_terminal_key_bytes(&Key::Character("b".into()), None, false, false, true), b"\x1bb");
+    }
+
+    #[test]
+    fn test_all_menu_actions_and_palette_commands_no_double_borrow() {
+        let tmp = std::env::temp_dir().join("pyro_menu_palette_regression");
+        let _ = std::fs::create_dir_all(&tmp);
+        let sample_file = tmp.join("sample.rs");
+        std::fs::write(&sample_file, "fn alpha() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+
+        let mut app = PyroApp::new(None, Some(sample_file.clone()), None);
+
+        let seed_selection = |app: &mut PyroApp| {
+            let mut ws = app.workspace.borrow_mut();
+            if ws.active_buffer().is_none() {
+                let _ = ws.open_file(sample_file.clone());
+            }
+            if let Some(buf) = ws.active_buffer_mut() {
+                if buf.rope.len_lines() < 2 {
+                    buf.set_text("fn alpha() {\n    let x = 1;\n    let y = 2;\n}\n");
+                }
+                buf.select_all();
+            }
+        };
+
+        // Every MenuAction except blocking OS native file-dialog pickers (rfd::FileDialog)
+        let all_menu_actions = [
+            MenuAction::NewTab,
+            MenuAction::CloseTab,
+            MenuAction::SaveAll,
+            MenuAction::Quit,
+            MenuAction::Undo,
+            MenuAction::Redo,
+            MenuAction::Cut,
+            MenuAction::Copy,
+            MenuAction::Paste,
+            MenuAction::SelectAll,
+            MenuAction::Find,
+            MenuAction::Replace,
+            MenuAction::GotoLine,
+            MenuAction::SplitIntoLines,
+            MenuAction::AddCursorUp,
+            MenuAction::AddCursorDown,
+            MenuAction::ExpandToLine,
+            MenuAction::ExpandToWord,
+            MenuAction::ExpandToBrackets,
+            MenuAction::SingleSelection,
+            MenuAction::ToggleSidebar,
+            MenuAction::OpenSettings,
+            MenuAction::OpenKeyBindings,
+            MenuAction::SelectColorScheme,
+            MenuAction::SelectUiTheme,
+            MenuAction::CommandPalette,
+            MenuAction::DocumentStats,
+            MenuAction::ToggleMenuBar,
+            MenuAction::OpenFileTui,
+            MenuAction::SshTerminals,
+            MenuAction::SshQuickConnect,
+            MenuAction::FtpSftp,
+            MenuAction::CheckUpdates,
+            MenuAction::About,
+        ];
+        for action in all_menu_actions {
+            seed_selection(&mut app);
+            app.modal = None;
+            app.palette = None;
+            app.execute_action(action, None);
+        }
+
+        // Every built-in Command Palette command except blocking OS file-dialog pickers
+        app.open_command_palette();
+        let palette_ids: Vec<String> = app
+            .palette
+            .as_ref()
+            .expect("palette should open")
+            .all_items
+            .iter()
+            .map(|it| it.id.clone())
+            .collect();
+        app.palette = None;
+
+        for cmd_id in palette_ids {
+            if matches!(
+                cmd_id.as_str(),
+                "open" | "save" | "save_as" | "add_folder" | "open_project" | "save_project"
+            ) {
+                continue;
+            }
+            seed_selection(&mut app);
+            app.modal = None;
+            app.palette = None;
+            let _ = app.execute_command(&cmd_id, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
