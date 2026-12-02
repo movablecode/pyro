@@ -438,14 +438,20 @@ impl LuaVm {
             let conn_owner = ev.conn_owner;
             let val = ev.val;
             let visibility = self.topic_visibility(&publisher_id, &topic);
-            let matching_ids: Vec<(u64, String)> = {
+            let matching: Vec<(String, Function)> = {
                 let subs = self.bus_subs.borrow();
                 subs.iter()
                     .filter(|(_, _, pat, _)| topic_matches(pat, &topic))
-                    .map(|(id, pid, _, _)| (*id, pid.clone()))
+                    .filter_map(|(_, pid, _, key)| {
+                        self.lua
+                            .registry_value::<Function>(key)
+                            .ok()
+                            .map(|f| (pid.clone(), f))
+                    })
                     .collect()
             };
-            for (sub_id, plugin_id) in matching_ids {
+            let mut cached_lua_val: Option<LuaValue> = None;
+            for (plugin_id, f) in matching {
                 if !self.can_deliver_bus_event(
                     &plugin_id,
                     &publisher_id,
@@ -460,22 +466,19 @@ impl LuaVm {
                     );
                     continue;
                 }
-                let func_opt: Option<Function> = {
-                    let subs = self.bus_subs.borrow();
-                    subs.iter()
-                        .find(|(id, _, _, _)| *id == sub_id)
-                        .and_then(|(_, _, _, key)| self.lua.registry_value::<Function>(key).ok())
-                };
-                if let Some(f) = func_opt {
-                    if let Ok(lua_val) = val.to_lua(&self.lua) {
-                        invoke_lua_callback(
-                            &plugin_id,
-                            &format!("pyro.bus('{topic}')"),
-                            &f,
-                            (topic.as_str(), lua_val),
-                        );
-                        dispatched += 1;
+                if cached_lua_val.is_none() {
+                    if let Ok(v) = val.to_lua(&self.lua) {
+                        cached_lua_val = Some(v);
                     }
+                }
+                if let Some(ref lua_val) = cached_lua_val {
+                    invoke_lua_callback(
+                        &plugin_id,
+                        &format!("pyro.bus('{topic}')"),
+                        &f,
+                        (topic.as_str(), lua_val.clone()),
+                    );
+                    dispatched += 1;
                 }
             }
         }
@@ -2840,9 +2843,19 @@ impl LuaVm {
         out
     }
 
-    pub fn exec_moon_file_for_plugin(&self, plugin_id: &str, path: &Path) -> Result<(), String> {
-        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let chunk_name = format!("@{}", path.display());
+    fn moonscript_table(&self) -> LuaResult<Table> {
+        if let Ok(pkg) = self.lua.globals().get::<Table>("package") {
+            if let Ok(loaded) = pkg.get::<Table>("loaded") {
+                if let Ok(ms) = loaded.get::<Table>("moonscript.base") {
+                    return Ok(ms);
+                }
+            }
+        }
+        let req: Function = self.lua.globals().get("require")?;
+        req.call("moonscript.base")
+    }
+
+    fn prepare_plugin_env(&self, plugin_id: &str, path: &Path) -> Result<Table, String> {
         let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
         let (origin, perms) = self
             .plugin_permissions
@@ -2855,14 +2868,19 @@ impl LuaVm {
             ));
         let allow_ffi = origin != crate::plugin_manifest::PluginOrigin::Installed || perms.ffi;
         if let Some(parent) = path.parent() {
-            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi);
+            crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi)
+                .map_err(|e| e.to_string())?;
         }
-        let _ = crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms);
-        let ms: Table = self
-            .lua
-            .load("return require('moonscript.base')")
-            .eval()
+        crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms)
             .map_err(|e| e.to_string())?;
+        Ok(env)
+    }
+
+    pub fn exec_moon_file_for_plugin(&self, plugin_id: &str, path: &Path) -> Result<(), String> {
+        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let chunk_name = format!("@{}", path.display());
+        let env = self.prepare_plugin_env(plugin_id, path)?;
+        let ms = self.moonscript_table().map_err(|e| e.to_string())?;
         let loadstring: Function = ms.get("loadstring").map_err(|e| e.to_string())?;
         let (fn_opt, err_opt): (Option<Function>, Option<String>) = loadstring
             .call((src, chunk_name))
@@ -2881,21 +2899,7 @@ impl LuaVm {
     pub fn exec_lua_file_for_plugin(&self, plugin_id: &str, path: &Path) -> Result<(), String> {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
-        let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
-        let (origin, perms) = self
-            .plugin_permissions
-            .borrow()
-            .get(plugin_id)
-            .cloned()
-            .unwrap_or((
-                crate::plugin_manifest::PluginOrigin::Local,
-                crate::plugin_manifest::ManifestPermissions::default(),
-            ));
-        let allow_ffi = origin != crate::plugin_manifest::PluginOrigin::Installed || perms.ffi;
-        if let Some(parent) = path.parent() {
-            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi);
-        }
-        let _ = crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms);
+        let env = self.prepare_plugin_env(plugin_id, path)?;
         let ret: LuaValue = self
             .lua
             .load(&src)
@@ -2926,11 +2930,7 @@ impl LuaVm {
     pub fn exec_moon_file(&self, path: &Path) -> Result<(), String> {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
-        let ms: Table = self
-            .lua
-            .load("return require('moonscript.base')")
-            .eval()
-            .map_err(|e| e.to_string())?;
+        let ms = self.moonscript_table().map_err(|e| e.to_string())?;
         let loadstring: Function = ms.get("loadstring").map_err(|e| e.to_string())?;
         let (fn_opt, err_opt): (Option<Function>, Option<String>) = loadstring
             .call((src, chunk_name))
@@ -3223,7 +3223,7 @@ impl LuaVm {
         if !is_moon {
             return self.lua.load(code).set_name(chunk_name).eval();
         }
-        let ms: Table = self.lua.load("return require('moonscript.base')").eval()?;
+        let ms = self.moonscript_table()?;
         let loadstring: Function = ms.get("loadstring")?;
         let (fn_opt, err_opt): (Option<Function>, Option<String>) =
             loadstring.call((code, chunk_name))?;
@@ -4774,5 +4774,47 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(accounts.len().unwrap(), 1, "revoked subscription must not receive");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_bus_multi_subscriber_and_unsubscribe_during_dispatch() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+
+        vm.lua
+            .load(
+                r#"
+                _G.__hits_a = 0
+                _G.__hits_b = 0
+                local id_a
+                id_a = pyro.bus.subscribe("tick.*", function(t, v)
+                    _G.__hits_a = _G.__hits_a + v.n
+                    pyro.bus.unsubscribe(id_a)
+                end)
+                pyro.bus.subscribe("tick.*", function(t, v)
+                    _G.__hits_b = _G.__hits_b + v.n
+                end)
+                pyro.bus.publish("tick.1", { n = 10 })
+                pyro.bus.publish("tick.2", { n = 5 })
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let dispatched = vm.dispatch_pnt_events();
+        // tick.1 hits both A & B (2), then A unsubscribes itself; tick.2 hits both snapshots or B (at least B gets 15, A gets 10 or 15; second dispatch after unsub hits only B)
+        assert!(dispatched >= 3);
+        assert_eq!(vm.lua.globals().get::<i64>("__hits_b").unwrap(), 15);
+
+        vm.lua
+            .load(r#"pyro.bus.publish("tick.3", { n = 7 })"#)
+            .exec()
+            .unwrap();
+        let d2 = vm.dispatch_pnt_events();
+        assert_eq!(d2, 1);
+        assert_eq!(vm.lua.globals().get::<i64>("__hits_b").unwrap(), 22);
     }
 }

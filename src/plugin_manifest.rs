@@ -105,19 +105,28 @@ impl Default for PluginManifest {
 
 /// Compiles MoonScript manifest source to Lua source without executing it.
 fn compile_moon_to_lua(compiler_lua: &Lua, moon_src: &str) -> Result<String, String> {
-    let compile_fn: LuaFunction = compiler_lua
-        .load(
-            r#"
-            local ms = require("moonscript.base")
-            return function(src)
-                local code, err = ms.to_lua(src)
-                if not code then return nil, tostring(err) end
-                return code, nil
-            end
-            "#,
-        )
-        .eval()
-        .map_err(|e| format!("MoonScript compiler init failed: {e}"))?;
+    let compile_fn: LuaFunction = if let Ok(f) = compiler_lua
+        .globals()
+        .get::<LuaFunction>("__pyro_moon_to_lua")
+    {
+        f
+    } else {
+        let f: LuaFunction = compiler_lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                return function(src)
+                    local code, err = ms.to_lua(src)
+                    if not code then return nil, tostring(err) end
+                    return code, nil
+                end
+                "#,
+            )
+            .eval()
+            .map_err(|e| format!("MoonScript compiler init failed: {e}"))?;
+        let _ = compiler_lua.globals().set("__pyro_moon_to_lua", f.clone());
+        f
+    };
 
     let (code_opt, err_opt): (Option<String>, Option<String>) = compile_fn
         .call(moon_src)

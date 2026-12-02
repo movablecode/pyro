@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.82
+## [2026-12-02] — v0.5.6 ~ v0.5.83
 
 ### Added & Fixed
+- **Lua VM & Manifest Refinement Round 2 (`v0.5.83`, `src/lua_vm.rs`, `src/plugin_manifest.rs`):**
+  - Replaced O(S^2) `bus_subs` double scan and per-subscriber `NetValue::to_lua` conversion in `dispatch_pnt_events` with a single-pass snapshot and once-per-event Lua value conversion.
+  - Added `moonscript_table`, `prepare_plugin_env`, and `__pyro_moon_to_lua` caching to eliminate repeated MoonScript compiler chunk recompilations and propagate permission-gate errors instead of ignoring them.
 - **PNT Refinement Round 1 (`v0.5.82`, `src/pnt/mod.rs`, `src/pnt/value.rs`):**
   - Fixed Lua registry key leak on natural TCP close / connect error by sharing `remove_conn_handler` across `release_all_for_plugin` and async task exit paths.
   - Cached `__pyro_apply_process_gate` and `moonscript_loadstring` lookups to avoid recompiling Lua helper chunks on every plugin/module load, and removed an unnecessary `Table::clone()` in `NetValue::from_lua`.
