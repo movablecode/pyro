@@ -49,6 +49,7 @@ pub struct TerminalSession {
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
     alt_cursor: (usize, usize),
+    saved_cursor: (usize, usize),
     scroll_top: usize,
     scroll_bottom: usize,
     cur_fg: Option<TextColor>,
@@ -127,6 +128,7 @@ impl TerminalSession {
             scrollback: VecDeque::new(),
             alt_grid: None,
             alt_cursor: (0, 0),
+            saved_cursor: (0, 0),
             scroll_top: 0,
             scroll_bottom: rows - 1,
             cur_fg: None,
@@ -322,6 +324,15 @@ impl TerminalSession {
                         } else {
                             self.cursor_row -= 1;
                         }
+                        self.parse_state = AnsiParseState::Normal;
+                    }
+                    b'7' => {
+                        self.saved_cursor = (self.cursor_col, self.cursor_row);
+                        self.parse_state = AnsiParseState::Normal;
+                    }
+                    b'8' => {
+                        self.cursor_col = self.saved_cursor.0.min(self.cols - 1);
+                        self.cursor_row = self.saved_cursor.1.min(self.rows - 1);
                         self.parse_state = AnsiParseState::Normal;
                     }
                     b'c' => {
@@ -567,6 +578,13 @@ impl TerminalSession {
                 }
             }
             'm' => self.handle_sgr(&params),
+            's' if !private => {
+                self.saved_cursor = (self.cursor_col, self.cursor_row);
+            }
+            'u' if !private => {
+                self.cursor_col = self.saved_cursor.0.min(self.cols - 1);
+                self.cursor_row = self.saved_cursor.1.min(self.rows - 1);
+            }
             _ => {}
         }
     }
@@ -908,5 +926,14 @@ mod tests {
         // Out-of-region CSI L/M must not panic
         term.write_bytes(b"\x1b[2;3r\x1b[1;1H\x1b[2L\x1b[2M");
         assert_eq!(term.grid.len(), 4);
+    }
+
+    #[test]
+    fn test_terminal_cursor_save_restore() {
+        let mut term = TerminalSession::new(1, "decsc", 20, 10);
+        term.write_bytes(b"\x1b[4;7H\x1b7\x1b[1;1H\x1b8X");
+        assert_eq!(term.grid[3][6].ch, 'X');
+        term.write_bytes(b"\x1b[6;9H\x1b[s\x1b[2;2H\x1b[uY");
+        assert_eq!(term.grid[5][8].ch, 'Y');
     }
 }

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.44
+## [2026-12-02] — v0.5.6 ~ v0.5.45
 
 ### Added & Fixed
+- **Terminal Cursor Save/Restore (`ESC 7`/`8`, `CSI s`/`u`) (`v0.5.45`, `src/terminal.rs`):**
+  - Added DECSC/DECRC (`ESC 7`/`ESC 8`) and SCOSC/SCORC (`CSI s`/`CSI u`) cursor save/restore sequences for full `vim`/`tmux`/`bash` compatibility, verified in `test_terminal_cursor_save_restore`.
 - **Zero-Alloc Terminal Span Buffer & `Shaping::Basic` ASCII Fast-Path (`v0.5.44`, `src/main.rs`):**
   - Reused a hoisted `String::with_capacity(128)` span buffer across all terminal rows/spans in `render_terminal_to_frame` and selected `Shaping::Basic` for ASCII-only spans to reduce per-frame terminal rendering overhead.
 - **Terminal CSI `S`/`T` (Scroll Up/Down) & `L`/`M` Region Guards (`v0.5.43`, `src/terminal.rs`):**
