@@ -288,5 +288,13 @@ pyro.command "open_window", (-> M.open { mode: "file", window: true }), "MDIR: O
 
 pyro.command "open_folder", (-> M.open { mode: "folder" }), "MDIR: Add Folder to Project (TUI Selector)"
 
+M.on_deactivate = ->
+  if state.open
+    state.open = false
+    pyro.tui.close!
+  state.entries = {}
+  state.filtered = {}
+  state.on_select = nil
+
 _G.term_file_selector = M
 M

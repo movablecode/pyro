@@ -192,6 +192,8 @@ open_transfer_tab = (entry) ->
     elseif sess.remote_sel >= sess.remote_scroll + list_h
       sess.remote_scroll = sess.remote_sel - list_h + 1
 
+    blank_l = string.rep(" ", math.max(half - 1, 0))
+    blank_r = string.rep(" ", math.max(cols - half, 0))
     for i = 0, list_h - 1
       li = sess.local_scroll + i
       ri = sess.remote_scroll + i
@@ -203,14 +205,14 @@ open_transfer_tab = (entry) ->
         sz = if le.is_dir then "<DIR>" else fmt_size(le.size)
         pad_right(" #{pad_right(le.name .. tag, math.max(half - 10, 10))} #{sz}", half - 1)
       else
-        string.rep(" ", half - 1)
+        blank_l
 
       r_txt = if re
         tag = if re.is_dir then "/" else ""
         sz = if re.is_dir then "<DIR>" else fmt_size(re.size)
         pad_right(" #{pad_right(re.name .. tag, math.max(cols - half - 9, 10))} #{sz}", cols - half)
       else
-        string.rep(" ", cols - half)
+        blank_r
 
       l_col = if li == sess.local_sel
         if sess.active_pane == "local" then "\x1b[30;46m" else "\x1b[37;44m"
@@ -481,8 +483,7 @@ apply_filter = ->
   ui.filtered = {}
   q = ui.filter\lower!
   for idx, h in ipairs ui.hosts
-    hay = "#{h.name} #{h.protocol} #{h.user} #{h.host}:#{h.port}"\lower!
-    if q == "" or hay\find(q, 1, true)
+    if q == "" or "#{h.name} #{h.protocol} #{h.user} #{h.host}:#{h.port}"\lower!\find(q, 1, true)
       table.insert ui.filtered, { idx: idx, host: h }
   if #ui.filtered == 0
     ui.selected = 1

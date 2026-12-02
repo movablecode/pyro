@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.103
+## [2026-12-02] — v0.5.6 ~ v0.5.104
 
 ### Added & Fixed
+- **Bundled MoonScript Plugins Refinement (`v0.5.104`, `plugins/*.moon`):**
+  - Added `on_deactivate` cleanup to `term_file_selector.moon` so deactivating while open closes the TUI and clears cached entry/callback references (verified in `test_bundled_plugins_pad_right_zero_negative_and_deactivate`).
+  - Precomputed empty-row padding strings (`blank_l`, `blank_r`) outside the row loop in `ftp_sftp.moon`'s `render_session` instead of calling `string.rep` per empty row.
+  - Short-circuited empty filter queries before building lowercase search strings in `ssh_terminal.moon` and `ftp_sftp.moon`.
 - **Theme & Config Refinement (`v0.5.103`, `src/theme.rs`, `src/config.rs`):**
   - Borrowed `scope_str` as `Option<&str>` in `parse_tmtheme_str` instead of allocating a `String` per scope rule, and added `test_parse_tmtheme_edge_cases`.
   - Wrote directly to the output buffer with `std::fmt::Write` in `lua_quote` and `save_session_file` instead of allocating intermediate `format!` strings per line.

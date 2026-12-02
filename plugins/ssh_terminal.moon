@@ -104,8 +104,7 @@ apply_filter = ->
   state.filtered = {}
   q = state.filter\lower!
   for idx, h in ipairs state.hosts
-    hay = "#{h.name} #{h.user} #{h.host}:#{h.port}"\lower!
-    if q == "" or hay\find(q, 1, true)
+    if q == "" or "#{h.name} #{h.user} #{h.host}:#{h.port}"\lower!\find(q, 1, true)
       table.insert state.filtered, { idx: idx, host: h }
   if #state.filtered == 0
     state.selected = 1

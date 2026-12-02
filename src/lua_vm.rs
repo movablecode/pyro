@@ -4856,6 +4856,11 @@ pyro.bus.publish "live.ready", "PNT_UP"
         vm.deactivate_plugin("ftp_sftp");
         assert!(!tui.borrow().active);
 
+        assert!(vm.run_command("term_file_selector:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.deactivate_plugin("term_file_selector");
+        assert!(!tui.borrow().active);
+
         // Verify pad_right handles width <= 0 without negative-index overflow
         let res: String = vm
             .lua
