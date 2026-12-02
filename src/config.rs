@@ -22,6 +22,14 @@ impl Default for PntBudgetConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginIndexChannel {
+    pub name: String,
+    pub url: String,
+    pub pubkey: Option<String>,
+    pub allow_unsigned: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PyroConfig {
     pub font_family: String,
@@ -38,6 +46,9 @@ pub struct PyroConfig {
     pub bg_color: [f64; 3],
     pub cursor_color: [f32; 3],
     pub pnt: PntBudgetConfig,
+    pub plugin_index_ttl_hours: u64,
+    pub plugin_auto_update: bool,
+    pub plugin_indexes: Vec<PluginIndexChannel>,
 }
 
 impl Default for PyroConfig {
@@ -57,6 +68,9 @@ impl Default for PyroConfig {
             bg_color: [0.015, 0.017, 0.020],
             cursor_color: [0.95, 0.80, 0.35],
             pnt: PntBudgetConfig::default(),
+            plugin_index_ttl_hours: 24,
+            plugin_auto_update: false,
+            plugin_indexes: Vec::new(),
         }
     }
 }
@@ -450,6 +464,10 @@ pub fn session_file_path() -> PathBuf {
 
 pub fn plugins_dir_path() -> PathBuf {
     exe_dir_file("plugins")
+}
+
+pub fn cache_dir_path() -> PathBuf {
+    exe_dir_file("cache")
 }
 
 #[allow(dead_code)]

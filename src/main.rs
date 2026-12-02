@@ -5,6 +5,7 @@ mod config;
 mod editor;
 mod lua_vm;
 mod menu;
+mod package_mgr;
 mod plugin_manifest;
 mod pnt;
 mod sftp;
@@ -21,6 +22,10 @@ enum UserEvent {
     UpdateProgress { downloaded: u64, total: Option<u64>, status: String },
     UpdateReadyToRelaunch { staged_bin: PathBuf },
     UpdateFailed { error: String },
+    IndexRefreshed {
+        result: Result<crate::package_mgr::RefreshReport, String>,
+        manual: bool,
+    },
 }
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
@@ -1477,6 +1482,9 @@ impl GpuState {
                 PaletteMode::RenameTab(_) => format!("Rename Tab: {}|", pal.query),
                 PaletteMode::FindInFiles => format!("Find in Files: {}|", pal.query),
                 PaletteMode::BusGrants => format!("Revoke Bus Grant: {}|", pal.query),
+                PaletteMode::PackageInstall => format!("Install Plugin: {}|", pal.query),
+                PaletteMode::PackageUpdate => format!("Update Plugin: {}|", pal.query),
+                PaletteMode::PackageRemove => format!("Remove Plugin: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -3089,6 +3097,9 @@ enum PaletteMode {
     RenameTab(usize),
     FindInFiles,
     BusGrants,
+    PackageInstall,
+    PackageUpdate,
+    PackageRemove,
 }
 
 struct CommandPalette {
@@ -3287,6 +3298,7 @@ struct PyroApp {
     available_update: Option<String>,
     pnt_status_notice: Option<String>,
     update_check_started: bool,
+    package_index_refreshing: bool,
 }
 
 impl PyroApp {
@@ -3437,6 +3449,7 @@ impl PyroApp {
             available_update: None,
             pnt_status_notice: None,
             update_check_started: false,
+            package_index_refreshing: false,
         }
     }
 
@@ -3712,6 +3725,206 @@ impl PyroApp {
             self.save_session();
             if let Some(el) = event_loop {
                 el.exit();
+            }
+        }
+    }
+
+    fn spawn_index_refresh(&mut self, manual: bool) {
+        if self.package_index_refreshing {
+            return;
+        }
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        self.package_index_refreshing = true;
+        let channels = self.config.borrow().plugin_indexes.clone();
+        let cache_dir = crate::config::cache_dir_path();
+        std::thread::Builder::new()
+            .name("pyro-pkg-index".into())
+            .spawn(move || {
+                let client = crate::package_mgr::CurlHttpClient;
+                let now = crate::package_mgr::now_epoch_secs();
+                let result = crate::package_mgr::refresh_indexes(
+                    &cache_dir,
+                    &channels,
+                    crate::package_mgr::OFFICIAL_INDEX_URL,
+                    crate::package_mgr::OFFICIAL_INDEX_PUBKEY_HEX,
+                    &client,
+                    now,
+                );
+                let _ = proxy.send_event(UserEvent::IndexRefreshed { result, manual });
+            })
+            .ok();
+    }
+
+    fn open_package_install_palette(&mut self) {
+        let cache_dir = crate::config::cache_dir_path();
+        let ttl = self.config.borrow().plugin_index_ttl_hours;
+        let now = crate::package_mgr::now_epoch_secs();
+        let cached = crate::package_mgr::load_cached_index(&cache_dir);
+        let stale = cached
+            .as_ref()
+            .map_or(true, |(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
+        if stale && self.event_proxy.is_some() {
+            self.spawn_index_refresh(false);
+        }
+        let Some((idx, meta)) = cached else {
+            self.modal = Some(ModalDialog::new(
+                "Package: Install Plugin",
+                if self.event_proxy.is_some() {
+                    "No cached plugin index yet. Refreshing in background...\nPlease reopen Package: Install Plugin in a moment."
+                } else {
+                    "No cached plugin index found."
+                },
+            ));
+            return;
+        };
+        if meta.offline {
+            let ts = crate::package_mgr::format_epoch_utc(meta.last_checked_epoch);
+            self.pnt_status_notice = Some(format!("Offline — cached {ts}"));
+        }
+        let current_pyro = env!("CARGO_PKG_VERSION");
+        let items: Vec<PaletteItem> = idx
+            .packages
+            .into_iter()
+            .map(|p| {
+                let perms = if p.permissions.is_empty() {
+                    "none".to_string()
+                } else {
+                    p.permissions.join(",")
+                };
+                let ch_badge = if p.channel == "official" {
+                    String::new()
+                } else {
+                    format!("[{}] ", p.channel)
+                };
+                match crate::package_mgr::check_pyro_compat(
+                    p.min_pyro.as_deref(),
+                    p.max_pyro.as_deref(),
+                    current_pyro,
+                ) {
+                    Ok(()) => PaletteItem {
+                        id: p.name.clone(),
+                        label: format!(
+                            "{ch_badge}{} v{} [perms: {perms}] — {}",
+                            p.name, p.version, p.description
+                        ),
+                    },
+                    Err(reason) => PaletteItem {
+                        id: format!("compat_err::{reason}"),
+                        label: format!(
+                            "[incompatible] {ch_badge}{} v{} ({reason})",
+                            p.name, p.version
+                        ),
+                    },
+                }
+            })
+            .collect();
+        self.palette = Some(CommandPalette::new(items, PaletteMode::PackageInstall));
+    }
+
+    fn open_package_update_palette(&mut self) {
+        let cache_dir = crate::config::cache_dir_path();
+        let ttl = self.config.borrow().plugin_index_ttl_hours;
+        let now = crate::package_mgr::now_epoch_secs();
+        let cached = crate::package_mgr::load_cached_index(&cache_dir);
+        let stale = cached
+            .as_ref()
+            .map_or(true, |(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
+        if stale && self.event_proxy.is_some() {
+            self.spawn_index_refresh(false);
+        }
+        let Some((idx, meta)) = cached else {
+            self.modal = Some(ModalDialog::new(
+                "Package: Update Plugins",
+                "No cached plugin index found. Run 'Package: Refresh Index' first.".to_string(),
+            ));
+            return;
+        };
+        if meta.offline {
+            let ts = crate::package_mgr::format_epoch_utc(meta.last_checked_epoch);
+            self.pnt_status_notice = Some(format!("Offline — cached {ts}"));
+        }
+        let updatable = crate::package_mgr::find_updatable_packages(
+            &self.lua_vm.lua,
+            &plugins_dir_path(),
+            &idx,
+            env!("CARGO_PKG_VERSION"),
+        );
+        if updatable.is_empty() {
+            self.modal = Some(ModalDialog::new(
+                "Package: Update Plugins",
+                "All installed and bundled plugins are up to date.".to_string(),
+            ));
+            return;
+        }
+        let items: Vec<PaletteItem> = updatable
+            .into_iter()
+            .map(|u| {
+                let tag = if u.is_builtin_hotfix { " [builtin hotfix]" } else { "" };
+                PaletteItem {
+                    id: u.package.name.clone(),
+                    label: format!(
+                        "{}: {} -> {}{tag}",
+                        u.package.name, u.current_version, u.package.version
+                    ),
+                }
+            })
+            .collect();
+        self.palette = Some(CommandPalette::new(items, PaletteMode::PackageUpdate));
+    }
+
+    fn install_package_from_cache(&mut self, pkg_name: &str) {
+        let cache_dir = crate::config::cache_dir_path();
+        let Some((idx, _)) = crate::package_mgr::load_cached_index(&cache_dir) else {
+            self.modal = Some(ModalDialog::new(
+                "Install Failed",
+                "No cached plugin index found.".to_string(),
+            ));
+            return;
+        };
+        let Some(pkg) = idx.packages.into_iter().find(|p| p.name == pkg_name) else {
+            self.modal = Some(ModalDialog::new(
+                "Install Failed",
+                format!("Package '{pkg_name}' not found in cached index."),
+            ));
+            return;
+        };
+        let client = crate::package_mgr::CurlHttpClient;
+        let was_active = self.lua_vm.is_plugin_activated(pkg_name);
+        match crate::package_mgr::install_from_index_package(
+            &self.lua_vm.lua,
+            &plugins_dir_path(),
+            &pkg,
+            &client,
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            Ok(m) => {
+                let perms = if pkg.permissions.is_empty() {
+                    "none".to_string()
+                } else {
+                    pkg.permissions.join(", ")
+                };
+                let high_risk = if m.permissions.ffi || m.permissions.process {
+                    "\n\n⚠ High-risk permissions (ffi/process) declared; confirmation modal will appear on activation."
+                } else {
+                    ""
+                };
+                let reload_hint = if was_active {
+                    "Plugin was already loaded in memory.\nRun 'Package: Reload Plugins' or restart pyro to apply."
+                } else {
+                    "Run 'Package: Reload Plugins' or restart pyro to register the plugin."
+                };
+                self.modal = Some(ModalDialog::new(
+                    "Plugin Installed",
+                    format!(
+                        "Installed '{}' v{} (channel: {}).\nPermissions: {perms}{high_risk}\n\n{reload_hint}",
+                        m.name, m.version, pkg.channel
+                    ),
+                ));
+            }
+            Err(e) => {
+                self.modal = Some(ModalDialog::new("Package Install Failed", e));
             }
         }
     }
@@ -4192,6 +4405,13 @@ impl PyroApp {
             PaletteItem { id: "jump_forward".into(), label: "Navigate: Jump Forward (Alt+Right)".into() },
             PaletteItem { id: "pnt_show_stats".into(), label: "PNT: Show Plugin Stats".into() },
             PaletteItem { id: "pnt_resume_plugin".into(), label: "PNT: Resume Plugin".into() },
+            PaletteItem { id: "package_install_plugin".into(), label: "Package: Install Plugin...".into() },
+            PaletteItem { id: "package_install_local_archive".into(), label: "Package: Install from Local Archive...".into() },
+            PaletteItem { id: "package_refresh_index".into(), label: "Package: Refresh Index".into() },
+            PaletteItem { id: "package_update_plugins".into(), label: "Package: Update Plugins".into() },
+            PaletteItem { id: "package_remove_plugin".into(), label: "Package: Remove Plugin...".into() },
+            PaletteItem { id: "package_list_plugins".into(), label: "Package: List Installed Plugins".into() },
+            PaletteItem { id: "package_reload_plugins".into(), label: "Package: Reload Plugins".into() },
             PaletteItem { id: "package_review_bus_grants".into(), label: "Package: Review Bus Grants".into() },
             PaletteItem { id: "about".into(), label: "Help: About pyro".into() },
         ];
@@ -5089,6 +5309,138 @@ impl PyroApp {
                 }
                 self.request_redraw();
             }
+            "package_refresh_index" => {
+                if self.event_proxy.is_some() {
+                    self.spawn_index_refresh(true);
+                } else {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: Refresh Index",
+                        "Headless mode: background index refresh skipped.".to_string(),
+                    ));
+                }
+                self.request_redraw();
+            }
+            "package_install_plugin" => {
+                self.open_package_install_palette();
+                self.request_redraw();
+            }
+            "package_update_plugins" => {
+                self.open_package_update_palette();
+                self.request_redraw();
+            }
+            "package_remove_plugin" => {
+                let lock = crate::package_mgr::load_plugins_lock(&self.lua_vm.lua, &plugins_dir_path());
+                if lock.is_empty() {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: Remove Plugin",
+                        "No installed packages found in plugins/installed/.\n(Note: plugins/local/ is protected and plugins/builtin/ cannot be removed.)".to_string(),
+                    ));
+                } else {
+                    let items: Vec<PaletteItem> = lock
+                        .into_iter()
+                        .map(|e| PaletteItem {
+                            id: e.name.clone(),
+                            label: format!("{} v{} ({})", e.name, e.version, e.source),
+                        })
+                        .collect();
+                    self.palette = Some(CommandPalette::new(items, PaletteMode::PackageRemove));
+                }
+                self.request_redraw();
+            }
+            "package_list_plugins" => {
+                let summary = self.lua_vm.list_plugins_summary();
+                if summary.is_empty() {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: List Installed Plugins",
+                        "No manifested plugins discovered.".to_string(),
+                    ));
+                } else {
+                    let mut lines = vec![
+                        "Name                 | Version | Origin    | State  | Permissions".to_string(),
+                        "---------------------+---------+-----------+--------+------------------".to_string(),
+                    ];
+                    for (name, ver, origin, active, perms) in summary {
+                        let org = match origin {
+                            crate::plugin_manifest::PluginOrigin::Builtin => "builtin",
+                            crate::plugin_manifest::PluginOrigin::Installed => "installed",
+                            crate::plugin_manifest::PluginOrigin::Local => "local",
+                        };
+                        let st = if active { "loaded" } else { "idle" };
+                        let mut plist = Vec::new();
+                        if perms.ffi { plist.push("ffi"); }
+                        if perms.process { plist.push("process"); }
+                        if perms.net { plist.push("net"); }
+                        if perms.fs { plist.push("fs"); }
+                        let pstr = if plist.is_empty() { "none".to_string() } else { plist.join(",") };
+                        lines.push(format!("{name:<20} | {ver:<7} | {org:<9} | {st:<6} | {pstr}"));
+                    }
+                    self.modal = Some(ModalDialog::new(
+                        "Package: List Installed Plugins",
+                        lines.join("\n"),
+                    ));
+                }
+                self.request_redraw();
+            }
+            "package_reload_plugins" => {
+                let errs = self.lua_vm.reload_plugins_dir(&plugins_dir_path());
+                for (k, v) in self.lua_vm.collect_plugin_bindings() {
+                    self.key_bindings.insert(k, v);
+                }
+                if errs.is_empty() {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: Reload Plugins",
+                        "Plugins reloaded cleanly.".to_string(),
+                    ));
+                } else {
+                    let msg = errs
+                        .into_iter()
+                        .map(|(f, e)| format!("{f}:\n{e}"))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    self.modal = Some(ModalDialog::new("Plugin Reload Error", msg));
+                }
+                self.request_redraw();
+            }
+            "package_install_local_archive" => {
+                if self.window.is_none() {
+                    return false;
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Plugin Archive", &["tar.gz", "tgz", "zip", "gz"])
+                    .pick_file()
+                {
+                    match crate::package_mgr::install_from_archive(
+                        &self.lua_vm.lua,
+                        &plugins_dir_path(),
+                        &path,
+                        "local_archive",
+                        "",
+                        "",
+                        None,
+                        None,
+                        env!("CARGO_PKG_VERSION"),
+                    ) {
+                        Ok(m) => {
+                            let warn = if m.permissions.ffi || m.permissions.process {
+                                "\n\n⚠ High-risk permissions (ffi/process) declared; confirmation will be prompted on activation."
+                            } else {
+                                ""
+                            };
+                            self.modal = Some(ModalDialog::new(
+                                "Plugin Installed",
+                                format!(
+                                    "Installed '{}' v{} to plugins/installed/.{warn}\n\nRun 'Package: Reload Plugins' or restart pyro to apply.",
+                                    m.name, m.version
+                                ),
+                            ));
+                        }
+                        Err(e) => {
+                            self.modal = Some(ModalDialog::new("Local Archive Install Failed", e));
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
             "next_tab" => {
                 self.workspace.borrow_mut().next_tab();
                 self.preferred_visual_x = None;
@@ -5632,6 +5984,56 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     format!("{error}\n\nManual download:\nhttps://github.com/movablecode/pyro/releases/latest"),
                 ));
                 self.request_redraw();
+            }
+            UserEvent::IndexRefreshed { result, manual } => {
+                self.package_index_refreshing = false;
+                match result {
+                    Ok(report) => {
+                        let updatable = crate::package_mgr::find_updatable_packages(
+                            &self.lua_vm.lua,
+                            &plugins_dir_path(),
+                            &report.index,
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        if report.meta.offline {
+                            let ts = crate::package_mgr::format_epoch_utc(report.meta.last_checked_epoch);
+                            self.pnt_status_notice = Some(format!("Offline — cached {ts}"));
+                        } else if !updatable.is_empty() {
+                            self.pnt_status_notice = Some(format!("{} plugin update(s)", updatable.len()));
+                        }
+                        if manual {
+                            let mut msg = if report.meta.offline {
+                                format!(
+                                    "Offline — using cached index ({}).\nPackages: {}",
+                                    crate::package_mgr::format_epoch_utc(report.meta.last_checked_epoch),
+                                    report.index.packages.len()
+                                )
+                            } else if report.not_modified {
+                                format!(
+                                    "Index up to date (304 Not Modified).\nPackages: {}",
+                                    report.index.packages.len()
+                                )
+                            } else {
+                                format!(
+                                    "Index refreshed.\nPackages: {}\nUpdatable: {}",
+                                    report.index.packages.len(),
+                                    updatable.len()
+                                )
+                            };
+                            if !report.warnings.is_empty() {
+                                msg.push_str(&format!("\n\nWarnings:\n{}", report.warnings.join("\n")));
+                            }
+                            self.modal = Some(ModalDialog::new("Package: Refresh Index", msg));
+                        }
+                        self.request_redraw();
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.modal = Some(ModalDialog::new("Index Refresh Failed", e));
+                            self.request_redraw();
+                        }
+                    }
+                }
             }
         }
     }
@@ -7179,6 +7581,42 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                                 Err(e) => {
                                                     self.modal = Some(ModalDialog::new("Revoke Failed", e));
                                                 }
+                                            }
+                                        }
+                                    }
+                                    PaletteMode::PackageInstall => {
+                                        if let Some(reason) = cmd_id.strip_prefix("compat_err::") {
+                                            self.modal = Some(ModalDialog::new(
+                                                "Incompatible Plugin",
+                                                reason.to_string(),
+                                            ));
+                                        } else {
+                                            self.install_package_from_cache(&cmd_id);
+                                        }
+                                    }
+                                    PaletteMode::PackageUpdate => {
+                                        self.install_package_from_cache(&cmd_id);
+                                    }
+                                    PaletteMode::PackageRemove => {
+                                        let was_loaded = self.lua_vm.is_plugin_activated(&cmd_id);
+                                        if was_loaded {
+                                            self.lua_vm.deactivate_plugin(&cmd_id);
+                                        }
+                                        match crate::package_mgr::remove_installed_plugin(
+                                            &self.lua_vm.lua,
+                                            &plugins_dir_path(),
+                                            &cmd_id,
+                                        ) {
+                                            Ok(_) => {
+                                                self.modal = Some(ModalDialog::new(
+                                                    "Plugin Removed",
+                                                    format!(
+                                                        "Removed '{cmd_id}' from plugins/installed/ and plugins.lock.\n\nRun 'Package: Reload Plugins' or restart pyro to apply."
+                                                    ),
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.modal = Some(ModalDialog::new("Remove Failed", e));
                                             }
                                         }
                                     }

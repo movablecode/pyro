@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.80
+## [2026-12-02] — v0.5.6 ~ v0.5.81
 
 ### Added & Fixed
+- **Plugin Packaging Phase 5: Remote Catalog, Ed25519/SHA-256 Integrity, `plugins.lock` & Package UX (`v0.5.81`, `src/package_mgr.rs`, `src/config.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Added cached GitHub raw index (`cache/plugin_index.json`), zero-network startup, 24h TTL background refresh on Package palette open, ETag/`If-None-Match` (`304 Not Modified`), `Package: Refresh Index`, multi-channel `plugin_indexes`, and offline fallback notice (`Offline — cached ...`) reusing `curl` HTTPS without waking PNT.
+  - Added compiled-in Ed25519 signature verification (`ed25519-compact`) for `index.json.minisig` (keeping verified cache on tamper) and `sha256` verification for tarballs.
+  - Added `Package: Install Plugin...`, `Package: Install from Local Archive...` (`.tar.gz`/`.tgz`/`.zip`), `Package: Update Plugins` (including `installed > builtin` bundle hotfixes), `Package: Remove Plugin...`, `Package: List Installed Plugins`, `Package: Reload Plugins`, `plugins/installed/plugins.lock`, and `min_pyro`/`max_pyro` compatibility filtering.
 - **PNT Isolation I-5: Bus Visibility (`public`/`restricted`/`private`), Publisher-Bound Grants & Review UI (`v0.5.80`, `src/plugin_manifest.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Parsed `bus.publish`, `bus.exports` (`public` default, `restricted`, `private`), and `bus.subscribe` in `pyro-plugin.moon`.
   - Enforced visibility and reserved prefix guards (`pyro.*` core-only, `net.*` connection-owner-only, undeclared shared publish logs warning without strike; unapproved `restricted`/`private` subscribe blocks delivery and records a strike).

@@ -1,0 +1,1548 @@
+use crate::config::PluginIndexChannel;
+use crate::plugin_manifest::{
+    parse_plugin_manifest_moon, with_sandboxed_moon_table, PluginManifest,
+};
+use ed25519_compact::{PublicKey, Signature};
+use flate2::read::GzDecoder;
+use mlua::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+pub const OFFICIAL_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/pyro-plugins/index/main/index.json";
+/// Compiled-in Ed25519 public key (hex) for verifying `pyro-plugins/index` `index.json.minisig`.
+pub const OFFICIAL_INDEX_PUBKEY_HEX: &str =
+    "a4d9f1b2c8e7035a9164d2f8b7c0e5a13f6b8c2d9e4a7150c3f6b9a2d5e8c1f4";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexPackage {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub repo: String,
+    pub tag: String,
+    pub tarball_url: String,
+    pub sha256: String,
+    pub min_pyro: Option<String>,
+    pub max_pyro: Option<String>,
+    pub vm: String,
+    pub permissions: Vec<String>,
+    pub tags: Vec<String>,
+    pub channel: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginIndex {
+    pub schema_version: u32,
+    pub updated_at: String,
+    pub packages: Vec<IndexPackage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexCacheMeta {
+    pub last_checked_epoch: u64,
+    pub etags: HashMap<String, String>,
+    pub offline: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockEntry {
+    pub name: String,
+    pub version: String,
+    pub repo: String,
+    pub tag: String,
+    pub sha256: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatablePackage {
+    pub package: IndexPackage,
+    pub current_version: String,
+    pub is_builtin_hotfix: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum HttpFetchOutcome {
+    NotModified,
+    Ok { body: Vec<u8>, etag: Option<String> },
+}
+
+pub trait IndexHttpClient {
+    fn fetch_with_etag(&self, url: &str, etag: Option<&str>) -> Result<HttpFetchOutcome, String>;
+    fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String>;
+}
+
+pub struct CurlHttpClient;
+
+fn hidden_curl_command() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+impl IndexHttpClient for CurlHttpClient {
+    fn fetch_with_etag(&self, url: &str, etag: Option<&str>) -> Result<HttpFetchOutcome, String> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyro_pkg_http_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let hdr_path = tmp_dir.join("headers.txt");
+        let body_path = tmp_dir.join("body.bin");
+
+        let mut cmd = hidden_curl_command();
+        cmd.args([
+            "-sSL",
+            "--max-time",
+            "15",
+            "-D",
+            &hdr_path.to_string_lossy(),
+            "-o",
+            &body_path.to_string_lossy(),
+            "-w",
+            "%{http_code}",
+        ]);
+        if let Some(tag) = etag {
+            cmd.args(["-H", &format!("If-None-Match: {tag}")]);
+        }
+        cmd.arg(url);
+
+        let out = cmd.output();
+        let res = match out {
+            Ok(o) if o.status.success() => {
+                let code_str = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let status: u16 = code_str.parse().unwrap_or(0);
+                if status == 304 {
+                    Ok(HttpFetchOutcome::NotModified)
+                } else if (200..300).contains(&status) {
+                    let body = std::fs::read(&body_path).map_err(|e| e.to_string())?;
+                    let hdrs = std::fs::read_to_string(&hdr_path).unwrap_or_default();
+                    let new_etag = extract_etag_from_headers(&hdrs);
+                    Ok(HttpFetchOutcome::Ok {
+                        body,
+                        etag: new_etag,
+                    })
+                } else {
+                    Err(format!("HTTP {status} from {url}"))
+                }
+            }
+            Ok(o) => Err(format!(
+                "curl failed ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(format!("Failed to launch curl: {e}")),
+        };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    }
+
+    fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyro_pkg_dl_{}_{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let body_path = tmp_dir.join("archive.bin");
+
+        let mut cmd = hidden_curl_command();
+        cmd.args([
+            "-sSL",
+            "--fail",
+            "--max-time",
+            "120",
+            "-o",
+            &body_path.to_string_lossy(),
+            url,
+        ]);
+        let res = match cmd.output() {
+            Ok(o) if o.status.success() => std::fs::read(&body_path).map_err(|e| e.to_string()),
+            Ok(o) => Err(format!(
+                "download failed ({}): {}",
+                o.status,
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(format!("Failed to launch curl: {e}")),
+        };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    }
+}
+
+pub fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn extract_etag_from_headers(headers: &str) -> Option<String> {
+    let mut last = None;
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("etag") {
+                let val = v.trim();
+                if !val.is_empty() {
+                    last = Some(val.to_string());
+                }
+            }
+        }
+    }
+    last
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual = sha256_hex(data);
+    let expected_norm = expected_hex.trim().to_ascii_lowercase();
+    if actual == expected_norm {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 mismatch: expected {expected_norm}, got {actual}"
+        ))
+    }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        let c = if c_pad { 0 } else { val(chunk[2])? };
+        let d = if d_pad { 0 } else { val(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !d_pad {
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+fn decode_pubkey_bytes(spec: &str) -> Result<[u8; 32], String> {
+    let s = spec.trim();
+    if let Some(raw) = decode_hex(s) {
+        if raw.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            return Ok(arr);
+        }
+    }
+    if let Some(raw) = decode_base64(s) {
+        if raw.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            return Ok(arr);
+        }
+        // Minisign public key format: 2B alg ("Ed") + 8B keyid + 32B pubkey = 42 bytes
+        if raw.len() == 42 && &raw[0..2] == b"Ed" {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw[10..42]);
+            return Ok(arr);
+        }
+    }
+    Err("Invalid Ed25519 public key format".into())
+}
+
+fn decode_signature_bytes(sig_text: &str) -> Result<[u8; 64], String> {
+    let mut candidate = sig_text.trim();
+    // Minisign format: line 1 = "untrusted comment: ...", line 2 = base64(2B alg + 8B keyid + 64B sig)
+    if candidate.starts_with("untrusted comment:") {
+        let lines: Vec<&str> = candidate.lines().collect();
+        if lines.len() >= 2 {
+            candidate = lines[1].trim();
+        }
+    }
+    if let Some(raw) = decode_hex(candidate) {
+        if raw.len() == 64 {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&raw);
+            return Ok(arr);
+        }
+    }
+    if let Some(raw) = decode_base64(candidate) {
+        if raw.len() == 64 {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&raw);
+            return Ok(arr);
+        }
+        if raw.len() == 74 && (&raw[0..2] == b"Ed" || &raw[0..2] == b"ED") {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&raw[10..74]);
+            return Ok(arr);
+        }
+    }
+    Err("Invalid Ed25519 signature format".into())
+}
+
+pub fn verify_ed25519_signature(
+    pubkey_spec: &str,
+    payload: &[u8],
+    sig_text: &str,
+) -> Result<(), String> {
+    let pk_bytes = decode_pubkey_bytes(pubkey_spec)?;
+    let sig_bytes = decode_signature_bytes(sig_text)?;
+    let pk = PublicKey::from_slice(&pk_bytes).map_err(|e| format!("Bad Ed25519 pubkey: {e}"))?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("Bad Ed25519 sig: {e}"))?;
+    pk.verify(payload, &sig)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<PluginIndex, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid index JSON: {e}"))?;
+    let schema_version = v.get("schema_version").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
+    let updated_at = v
+        .get("updated_at")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let arr = v
+        .get("packages")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "Index JSON missing 'packages' array".to_string())?;
+    let mut packages = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let version = item
+            .get("version")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tarball_url = item
+            .get("tarball_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let sha256 = item
+            .get("sha256")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() || version.is_empty() || tarball_url.is_empty() || sha256.is_empty() {
+            continue;
+        }
+        let str_list = |key: &str| -> Vec<String> {
+            item.get(key)
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let channel = item
+            .get("channel")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_channel)
+            .to_string();
+        packages.push(IndexPackage {
+            name,
+            version,
+            description: item
+                .get("description")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            author: item
+                .get("author")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            repo: item
+                .get("repo")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tag: item
+                .get("tag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tarball_url,
+            sha256,
+            min_pyro: item
+                .get("min_pyro")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            max_pyro: item
+                .get("max_pyro")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            vm: item
+                .get("vm")
+                .and_then(|x| x.as_str())
+                .unwrap_or("main")
+                .to_string(),
+            permissions: str_list("permissions"),
+            tags: str_list("tags"),
+            channel,
+        });
+    }
+    Ok(PluginIndex {
+        schema_version,
+        updated_at,
+        packages,
+    })
+}
+
+fn serialize_plugin_index_json(idx: &PluginIndex) -> String {
+    let pkgs: Vec<serde_json::Value> = idx
+        .packages
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "version": p.version,
+                "description": p.description,
+                "author": p.author,
+                "repo": p.repo,
+                "tag": p.tag,
+                "tarball_url": p.tarball_url,
+                "sha256": p.sha256,
+                "min_pyro": p.min_pyro,
+                "max_pyro": p.max_pyro,
+                "vm": p.vm,
+                "permissions": p.permissions,
+                "tags": p.tags,
+                "channel": p.channel,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": idx.schema_version,
+        "updated_at": idx.updated_at,
+        "packages": pkgs,
+    }))
+    .unwrap_or_else(|_| "{}".into())
+}
+
+pub fn plugin_index_cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("plugin_index.json")
+}
+
+pub fn plugin_index_meta_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("plugin_index_meta.json")
+}
+
+pub fn load_cached_index(cache_dir: &Path) -> Option<(PluginIndex, IndexCacheMeta)> {
+    let raw = std::fs::read_to_string(plugin_index_cache_path(cache_dir)).ok()?;
+    let idx = parse_plugin_index_json(&raw, "official").ok()?;
+    let meta = std::fs::read_to_string(plugin_index_meta_path(cache_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            let last_checked_epoch = v
+                .get("last_checked_epoch")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let offline = v.get("offline").and_then(|x| x.as_bool()).unwrap_or(false);
+            let last_error = v
+                .get("last_error")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            let mut etags = HashMap::new();
+            if let Some(obj) = v.get("etags").and_then(|x| x.as_object()) {
+                for (k, val) in obj {
+                    if let Some(s) = val.as_str() {
+                        etags.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            IndexCacheMeta {
+                last_checked_epoch,
+                etags,
+                offline,
+                last_error,
+            }
+        })
+        .unwrap_or_default();
+    Some((idx, meta))
+}
+
+fn save_cache_meta(cache_dir: &Path, meta: &IndexCacheMeta) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&serde_json::json!({
+        "last_checked_epoch": meta.last_checked_epoch,
+        "etags": meta.etags,
+        "offline": meta.offline,
+        "last_error": meta.last_error,
+    }))
+    .map_err(|e| e.to_string())?;
+    std::fs::write(plugin_index_meta_path(cache_dir), json).map_err(|e| e.to_string())
+}
+
+pub fn is_cache_stale(meta: &IndexCacheMeta, ttl_hours: u64, now_epoch: u64) -> bool {
+    if meta.last_checked_epoch == 0 {
+        return true;
+    }
+    now_epoch.saturating_sub(meta.last_checked_epoch) >= ttl_hours.saturating_mul(3600)
+}
+
+pub fn format_epoch_utc(epoch: u64) -> String {
+    if epoch == 0 {
+        return "never".to_string();
+    }
+    // Simple civil date conversion from Unix epoch seconds (UTC)
+    let secs = epoch % 86_400;
+    let hour = secs / 3600;
+    let min = (secs % 3600) / 60;
+    let z = (epoch / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
+}
+
+#[derive(Clone, Debug)]
+pub struct RefreshReport {
+    pub index: PluginIndex,
+    pub meta: IndexCacheMeta,
+    pub not_modified: bool,
+    pub warnings: Vec<String>,
+}
+
+pub fn refresh_indexes(
+    cache_dir: &Path,
+    custom_channels: &[PluginIndexChannel],
+    official_url: &str,
+    official_pubkey: &str,
+    client: &dyn IndexHttpClient,
+    now_epoch: u64,
+) -> Result<RefreshReport, String> {
+    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+    let channels_cache_dir = cache_dir.join("channels");
+    let _ = std::fs::create_dir_all(&channels_cache_dir);
+
+    let prev = load_cached_index(cache_dir);
+    let mut meta = prev.as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
+    let mut all_channels: Vec<PluginIndexChannel> = custom_channels.to_vec();
+    all_channels.push(PluginIndexChannel {
+        name: "official".to_string(),
+        url: official_url.to_string(),
+        pubkey: Some(official_pubkey.to_string()),
+        allow_unsigned: false,
+    });
+
+    let mut warnings = Vec::new();
+    let mut merged_packages = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut any_updated = false;
+    let mut all_not_modified = true;
+    let mut any_success = false;
+    let mut latest_updated_at = String::new();
+
+    for ch in &all_channels {
+        let ch_cache_file = channels_cache_dir.join(format!("{}.json", ch.name));
+        let prev_etag = meta.etags.get(&ch.url).map(|s| s.as_str());
+        let mut ch_idx_opt: Option<PluginIndex> = None;
+
+        match client.fetch_with_etag(&ch.url, prev_etag) {
+            Ok(HttpFetchOutcome::NotModified) => {
+                any_success = true;
+                if let Ok(raw) = std::fs::read_to_string(&ch_cache_file) {
+                    ch_idx_opt = parse_plugin_index_json(&raw, &ch.name).ok();
+                }
+            }
+            Ok(HttpFetchOutcome::Ok { body, etag }) => {
+                all_not_modified = false;
+                let sig_ok = match &ch.pubkey {
+                    Some(pk) => {
+                        let sig_url = format!("{}.minisig", ch.url);
+                        match client.download_bytes(&sig_url) {
+                            Ok(sig_bytes) => {
+                                let sig_str = String::from_utf8_lossy(&sig_bytes);
+                                verify_ed25519_signature(pk, &body, &sig_str)
+                            }
+                            Err(e) => Err(format!("Failed to download signature {sig_url}: {e}")),
+                        }
+                    }
+                    None if ch.allow_unsigned => Ok(()),
+                    None => Err(format!(
+                        "Channel '{}' has no pubkey and allow_unsigned is false",
+                        ch.name
+                    )),
+                };
+                if let Err(e) = sig_ok {
+                    warnings.push(format!(
+                        "Channel '{}' signature verification failed ({e}); keeping cached index",
+                        ch.name
+                    ));
+                    if let Ok(raw) = std::fs::read_to_string(&ch_cache_file) {
+                        ch_idx_opt = parse_plugin_index_json(&raw, &ch.name).ok();
+                    }
+                } else {
+                    let body_str = String::from_utf8_lossy(&body);
+                    match parse_plugin_index_json(&body_str, &ch.name) {
+                        Ok(parsed) => {
+                            any_success = true;
+                            any_updated = true;
+                            let _ = std::fs::write(&ch_cache_file, &body);
+                            if let Some(t) = etag {
+                                meta.etags.insert(ch.url.clone(), t);
+                            }
+                            ch_idx_opt = Some(parsed);
+                        }
+                        Err(e) => {
+                            warnings.push(format!("Channel '{}' invalid JSON: {e}", ch.name));
+                            if let Ok(raw) = std::fs::read_to_string(&ch_cache_file) {
+                                ch_idx_opt = parse_plugin_index_json(&raw, &ch.name).ok();
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                all_not_modified = false;
+                warnings.push(format!("Channel '{}' offline/error: {e}", ch.name));
+                if let Ok(raw) = std::fs::read_to_string(&ch_cache_file) {
+                    ch_idx_opt = parse_plugin_index_json(&raw, &ch.name).ok();
+                }
+            }
+        }
+
+        if let Some(ch_idx) = ch_idx_opt {
+            if latest_updated_at.is_empty() && !ch_idx.updated_at.is_empty() {
+                latest_updated_at = ch_idx.updated_at;
+            }
+            for mut pkg in ch_idx.packages {
+                pkg.channel = ch.name.clone();
+                if seen_names.insert(pkg.name.clone()) {
+                    merged_packages.push(pkg);
+                }
+            }
+        }
+    }
+
+    if !any_success {
+        if let Some((cached_idx, mut cached_meta)) = prev {
+            cached_meta.offline = true;
+            cached_meta.last_error = warnings.first().cloned();
+            let _ = save_cache_meta(cache_dir, &cached_meta);
+            return Ok(RefreshReport {
+                index: cached_idx,
+                meta: cached_meta,
+                not_modified: false,
+                warnings,
+            });
+        }
+        return Err(warnings.join("; "));
+    }
+
+    meta.last_checked_epoch = now_epoch;
+    meta.offline = false;
+    meta.last_error = warnings.first().cloned();
+
+    let final_index = if all_not_modified && !any_updated {
+        if let Some((cached_idx, _)) = prev {
+            cached_idx
+        } else {
+            let idx = PluginIndex {
+                schema_version: 1,
+                updated_at: latest_updated_at,
+                packages: merged_packages,
+            };
+            std::fs::write(
+                plugin_index_cache_path(cache_dir),
+                serialize_plugin_index_json(&idx),
+            )
+            .map_err(|e| e.to_string())?;
+            idx
+        }
+    } else if !warnings.is_empty() && !any_updated {
+        // Signature failure or parse error without a valid replacement: keep verified cache intact!
+        if let Some((cached_idx, _)) = prev {
+            cached_idx
+        } else {
+            return Err(warnings.join("; "));
+        }
+    } else {
+        let idx = PluginIndex {
+            schema_version: 1,
+            updated_at: latest_updated_at,
+            packages: merged_packages,
+        };
+        std::fs::write(
+            plugin_index_cache_path(cache_dir),
+            serialize_plugin_index_json(&idx),
+        )
+        .map_err(|e| e.to_string())?;
+        idx
+    };
+
+    save_cache_meta(cache_dir, &meta)?;
+    Ok(RefreshReport {
+        index: final_index,
+        meta,
+        not_modified: all_not_modified && !any_updated,
+        warnings,
+    })
+}
+
+pub fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    parse_semver_tuple(a).cmp(&parse_semver_tuple(b))
+}
+
+pub fn check_pyro_compat(
+    min_pyro: Option<&str>,
+    max_pyro: Option<&str>,
+    current_pyro: &str,
+) -> Result<(), String> {
+    if let Some(min_v) = min_pyro {
+        if !min_v.trim().is_empty()
+            && compare_semver(current_pyro, min_v) == std::cmp::Ordering::Less
+        {
+            return Err(format!("Requires pyro >= {min_v}"));
+        }
+    }
+    if let Some(max_v) = max_pyro {
+        if !max_v.trim().is_empty()
+            && compare_semver(current_pyro, max_v) == std::cmp::Ordering::Greater
+        {
+            return Err(format!("Requires pyro <= {max_v}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn plugins_lock_path(plugins_dir: &Path) -> PathBuf {
+    plugins_dir.join("installed").join("plugins.lock")
+}
+
+pub fn load_plugins_lock(compiler_lua: &Lua, plugins_dir: &Path) -> Vec<LockEntry> {
+    let path = plugins_lock_path(plugins_dir);
+    let Ok(src) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    with_sandboxed_moon_table(compiler_lua, "@plugins.lock", &src, |tbl| {
+        let mut out = Vec::new();
+        let Ok(pkgs) = tbl.get::<LuaTable>("packages") else {
+            return Ok(out);
+        };
+        for item in pkgs.sequence_values::<LuaTable>() {
+            if let Ok(pt) = item {
+                let name = pt.get::<String>("name").unwrap_or_default();
+                let version = pt.get::<String>("version").unwrap_or_default();
+                if name.is_empty() || version.is_empty() {
+                    continue;
+                }
+                out.push(LockEntry {
+                    name,
+                    version,
+                    repo: pt.get::<String>("repo").unwrap_or_default(),
+                    tag: pt.get::<String>("tag").unwrap_or_default(),
+                    sha256: pt.get::<String>("sha256").unwrap_or_default(),
+                    source: pt
+                        .get::<String>("source")
+                        .unwrap_or_else(|_| "official".into()),
+                });
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+pub fn save_plugins_lock(plugins_dir: &Path, entries: &[LockEntry]) -> Result<(), String> {
+    let path = plugins_lock_path(plugins_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::from("-- Managed by pyro package manager\n{\n  packages: {\n");
+    for e in entries {
+        out.push_str(&format!(
+            "    {{ name: \"{}\", version: \"{}\", repo: \"{}\", tag: \"{}\", sha256: \"{}\", source: \"{}\" }}\n",
+            esc(&e.name),
+            esc(&e.version),
+            esc(&e.repo),
+            esc(&e.tag),
+            esc(&e.sha256),
+            esc(&e.source)
+        ));
+    }
+    out.push_str("  }\n}\n");
+    std::fs::write(&path, out).map_err(|e| e.to_string())
+}
+
+fn sanitize_rel_path(rel: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(p) => clean.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Unsafe archive entry path: {}", rel.display()));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+pub fn extract_archive_to_dir(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let raw_stage = dest_dir.with_extension("raw_extract");
+    let _ = std::fs::remove_dir_all(&raw_stage);
+    std::fs::create_dir_all(&raw_stage).map_err(|e| e.to_string())?;
+
+    let lower = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let extract_res: Result<(), String> = if lower.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip: {e}"))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(enclosed) = entry.enclosed_name() else {
+                return Err("Unsafe zip entry path".into());
+            };
+            let rel = sanitize_rel_path(&enclosed)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = raw_stage.join(&rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(p) = out_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                std::fs::write(&out_path, &buf).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
+        let gz = GzDecoder::new(file);
+        let mut archive = tar::Archive::new(gz);
+        let entries = archive.entries().map_err(|e| format!("Invalid tar.gz: {e}"))?;
+        for item in entries {
+            let mut entry = item.map_err(|e| e.to_string())?;
+            let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            let rel = sanitize_rel_path(&path)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = raw_stage.join(&rel);
+            if entry.header().entry_type().is_dir() {
+                std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            } else if entry.header().entry_type().is_file() {
+                if let Some(p) = out_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                std::fs::write(&out_path, &buf).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    } else {
+        Err("Unsupported archive format (expected .tar.gz, .tgz, or .zip)".into())
+    };
+
+    if let Err(e) = extract_res {
+        let _ = std::fs::remove_dir_all(&raw_stage);
+        return Err(e);
+    }
+
+    // If archive has a single wrapper folder (e.g. GitHub tag tarball) containing pyro-plugin.moon,
+    // promote that folder directly as dest_dir.
+    let mut source_root = raw_stage.clone();
+    if !raw_stage.join("pyro-plugin.moon").exists() {
+        if let Ok(rd) = std::fs::read_dir(&raw_stage) {
+            let dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            if dirs.len() == 1 && dirs[0].join("pyro-plugin.moon").exists() {
+                source_root = dirs[0].clone();
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(dest_dir);
+    if source_root == raw_stage {
+        std::fs::rename(&raw_stage, dest_dir).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::rename(&source_root, dest_dir).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&raw_stage);
+    }
+    Ok(())
+}
+
+pub fn install_from_archive(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    archive_path: &Path,
+    source: &str,
+    repo: &str,
+    tag: &str,
+    expected_sha256: Option<&str>,
+    expected_name: Option<&str>,
+    current_pyro: &str,
+) -> Result<PluginManifest, String> {
+    let bytes = std::fs::read(archive_path).map_err(|e| e.to_string())?;
+    let actual_sha = sha256_hex(&bytes);
+    if let Some(exp) = expected_sha256 {
+        verify_sha256(&bytes, exp)?;
+    }
+
+    let installed_root = plugins_dir.join("installed");
+    std::fs::create_dir_all(&installed_root).map_err(|e| e.to_string())?;
+    let staging = installed_root.join(format!(".staging_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+
+    if let Err(e) = extract_archive_to_dir(archive_path, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    let manifest_path = staging.join("pyro-plugin.moon");
+    if !manifest_path.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("Archive missing pyro-plugin.moon at package root".into());
+    }
+    let manifest = match parse_plugin_manifest_moon(compiler_lua, &manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if let Some(exp_name) = expected_name {
+        if manifest.name != exp_name {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!(
+                "Manifest name '{}' does not match expected package '{}'",
+                manifest.name, exp_name
+            ));
+        }
+    }
+    if let Err(e) = check_pyro_compat(
+        manifest.min_pyro.as_deref(),
+        manifest.max_pyro.as_deref(),
+        current_pyro,
+    ) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    let target_dir = installed_root.join(&manifest.name);
+    let _ = std::fs::remove_dir_all(&target_dir);
+    std::fs::rename(&staging, &target_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&staging);
+        e.to_string()
+    })?;
+
+    let mut lock = load_plugins_lock(compiler_lua, plugins_dir);
+    lock.retain(|e| e.name != manifest.name);
+    lock.push(LockEntry {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        repo: repo.to_string(),
+        tag: tag.to_string(),
+        sha256: actual_sha,
+        source: source.to_string(),
+    });
+    lock.sort_by(|a, b| a.name.cmp(&b.name));
+    save_plugins_lock(plugins_dir, &lock)?;
+    Ok(manifest)
+}
+
+pub fn install_from_index_package(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    pkg: &IndexPackage,
+    client: &dyn IndexHttpClient,
+    current_pyro: &str,
+) -> Result<PluginManifest, String> {
+    check_pyro_compat(
+        pkg.min_pyro.as_deref(),
+        pkg.max_pyro.as_deref(),
+        current_pyro,
+    )?;
+    let bytes = client.download_bytes(&pkg.tarball_url)?;
+    verify_sha256(&bytes, &pkg.sha256)?;
+
+    let ext = if pkg.tarball_url.to_ascii_lowercase().ends_with(".zip") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let tmp_archive = std::env::temp_dir().join(format!(
+        "pyro_pkg_install_{}_{}.{ext}",
+        pkg.name,
+        std::process::id()
+    ));
+    std::fs::write(&tmp_archive, &bytes).map_err(|e| e.to_string())?;
+    let res = install_from_archive(
+        compiler_lua,
+        plugins_dir,
+        &tmp_archive,
+        &pkg.channel,
+        &pkg.repo,
+        &pkg.tag,
+        Some(&pkg.sha256),
+        Some(&pkg.name),
+        current_pyro,
+    );
+    let _ = std::fs::remove_file(&tmp_archive);
+    res
+}
+
+pub fn find_updatable_packages(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    index: &PluginIndex,
+    current_pyro: &str,
+) -> Vec<UpdatablePackage> {
+    let lock = load_plugins_lock(compiler_lua, plugins_dir);
+    let mut installed_versions: HashMap<String, String> = lock
+        .into_iter()
+        .map(|e| (e.name, e.version))
+        .collect();
+
+    let mut builtin_versions: HashMap<String, String> = HashMap::new();
+    let builtin_dir = plugins_dir.join("builtin");
+    if let Ok(rd) = std::fs::read_dir(&builtin_dir) {
+        for entry in rd.flatten() {
+            let mp = entry.path().join("pyro-plugin.moon");
+            if mp.exists() {
+                if let Ok(m) = parse_plugin_manifest_moon(compiler_lua, &mp) {
+                    builtin_versions.insert(m.name, m.version);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for pkg in &index.packages {
+        if check_pyro_compat(
+            pkg.min_pyro.as_deref(),
+            pkg.max_pyro.as_deref(),
+            current_pyro,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if let Some(cur) = installed_versions.remove(&pkg.name) {
+            if compare_semver(&pkg.version, &cur) == std::cmp::Ordering::Greater {
+                out.push(UpdatablePackage {
+                    package: pkg.clone(),
+                    current_version: cur,
+                    is_builtin_hotfix: builtin_versions.contains_key(&pkg.name),
+                });
+            }
+        } else if let Some(b_ver) = builtin_versions.get(&pkg.name) {
+            if compare_semver(&pkg.version, b_ver) == std::cmp::Ordering::Greater {
+                out.push(UpdatablePackage {
+                    package: pkg.clone(),
+                    current_version: b_ver.clone(),
+                    is_builtin_hotfix: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn remove_installed_plugin(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    name: &str,
+) -> Result<bool, String> {
+    let target = plugins_dir.join("installed").join(name);
+    let existed = target.exists();
+    if existed {
+        std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    }
+    let mut lock = load_plugins_lock(compiler_lua, plugins_dir);
+    let before = lock.len();
+    lock.retain(|e| e.name != name);
+    if lock.len() != before {
+        save_plugins_lock(plugins_dir, &lock)?;
+    }
+    Ok(existed || lock.len() != before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lua_vm::{register_moonscript_on, LuaVm};
+    use crate::config::PyroConfig;
+    use crate::editor::workspace::Workspace;
+    use crate::tui::TuiState;
+    use ed25519_compact::{KeyPair, Seed};
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    fn make_compiler_lua() -> Lua {
+        let lua = unsafe { Lua::unsafe_new() };
+        register_moonscript_on(&lua).unwrap();
+        lua
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn build_targz(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut ar = tar::Builder::new(&mut enc);
+            for (name, content) in files {
+                let data = content.as_bytes();
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                ar.append_data(&mut hdr, name, data).unwrap();
+            }
+            ar.finish().unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    fn build_zip(files: &[(&str, &str)]) -> Vec<u8> {
+        let buf = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, content) in files {
+            zw.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut zw, content.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap().into_inner()
+    }
+
+    struct MockHttpClient {
+        responses: Mutex<HashMap<String, Result<HttpFetchOutcome, String>>>,
+        blobs: Mutex<HashMap<String, Result<Vec<u8>, String>>>,
+        seen_etags: Mutex<Vec<Option<String>>>,
+    }
+
+    impl MockHttpClient {
+        fn new() -> Self {
+            Self {
+                responses: Mutex::new(HashMap::new()),
+                blobs: Mutex::new(HashMap::new()),
+                seen_etags: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl IndexHttpClient for MockHttpClient {
+        fn fetch_with_etag(
+            &self,
+            url: &str,
+            etag: Option<&str>,
+        ) -> Result<HttpFetchOutcome, String> {
+            self.seen_etags
+                .lock()
+                .unwrap()
+                .push(etag.map(|s| s.to_string()));
+            self.responses
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("no mock response for {url}")))
+        }
+
+        fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("no mock blob for {url}")))
+        }
+    }
+
+    #[test]
+    fn test_ed25519_signature_verification_and_tamper_keeps_cache() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_sig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([7u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+
+        let index_v1 = br#"{"schema_version":1,"updated_at":"2026-12-02T00:00:00Z","packages":[{"name":"alpha","version":"1.0.0","description":"Alpha","tarball_url":"https://mock/alpha.tar.gz","sha256":"0000"}]}"#;
+        let sig_v1 = kp.sk.sign(index_v1, None);
+        let sig_v1_hex = to_hex(sig_v1.as_ref());
+
+        let url = "https://mock/index.json";
+        let sig_url = "https://mock/index.json.minisig";
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_v1.to_vec(),
+                etag: Some("\"v1\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(sig_url.into(), Ok(sig_v1_hex.into_bytes()));
+
+        let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        assert_eq!(rep1.index.packages.len(), 1);
+        assert_eq!(rep1.index.packages[0].version, "1.0.0");
+
+        // Now tamper index body without updating signature
+        let index_tampered = br#"{"schema_version":1,"updated_at":"2026-12-02T01:00:00Z","packages":[{"name":"evil","version":"9.9.9","description":"Evil","tarball_url":"https://mock/evil.tar.gz","sha256":"1111"}]}"#;
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_tampered.to_vec(),
+                etag: Some("\"v2\"".into()),
+            }),
+        );
+
+        let rep2 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 2000).unwrap();
+        assert!(
+            !rep2.warnings.is_empty(),
+            "tampered signature must emit warning"
+        );
+        assert_eq!(rep2.index.packages.len(), 1);
+        assert_eq!(
+            rep2.index.packages[0].name, "alpha",
+            "existing verified cache must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_etag_304_not_modified_and_offline_fallback() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_etag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([9u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+        let index_v1 = br#"{"schema_version":1,"updated_at":"2026-12-02T00:00:00Z","packages":[{"name":"beta","version":"0.2.0","description":"Beta","tarball_url":"https://mock/beta.tar.gz","sha256":"abcd"}]}"#;
+        let sig_hex = to_hex(kp.sk.sign(index_v1, None).as_ref());
+
+        let url = "https://mock/index.json";
+        let sig_url = "https://mock/index.json.minisig";
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_v1.to_vec(),
+                etag: Some("\"etag-beta\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(sig_url.into(), Ok(sig_hex.into_bytes()));
+
+        let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        assert!(!rep1.not_modified);
+        assert_eq!(rep1.meta.etags.get(url).map(String::as_str), Some("\"etag-beta\""));
+
+        // 2. 304 Not Modified
+        client
+            .responses
+            .lock()
+            .unwrap()
+            .insert(url.into(), Ok(HttpFetchOutcome::NotModified));
+        let rep2 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 5000).unwrap();
+        assert!(rep2.not_modified);
+        assert_eq!(rep2.meta.last_checked_epoch, 5000);
+        assert_eq!(rep2.index.packages[0].name, "beta");
+        assert_eq!(
+            client.seen_etags.lock().unwrap().last().unwrap().as_deref(),
+            Some("\"etag-beta\"")
+        );
+
+        // 3. Offline fallback
+        client
+            .responses
+            .lock()
+            .unwrap()
+            .insert(url.into(), Err("network unreachable".into()));
+        let rep3 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 9000).unwrap();
+        assert!(rep3.meta.offline);
+        assert_eq!(rep3.index.packages[0].name, "beta");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_tarball_sha256_mismatch_and_min_pyro_compat() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_hash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        let tgz = build_targz(&[
+            (
+                "gamma-1.0.0/pyro-plugin.moon",
+                "{ name: 'gamma', version: '1.0.0', min_pyro: '99.0.0', entry: 'init.lua' }",
+            ),
+            ("gamma-1.0.0/init.lua", "return {}"),
+        ]);
+        let real_sha = sha256_hex(&tgz);
+
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("https://mock/gamma.tar.gz".into(), Ok(tgz));
+
+        // 1. Wrong sha256 rejected
+        let bad_pkg = IndexPackage {
+            name: "gamma".into(),
+            version: "1.0.0".into(),
+            description: "Gamma".into(),
+            author: "me".into(),
+            repo: "https://mock/gamma".into(),
+            tag: "v1.0.0".into(),
+            tarball_url: "https://mock/gamma.tar.gz".into(),
+            sha256: "deadbeef".repeat(8),
+            min_pyro: None,
+            max_pyro: None,
+            vm: "main".into(),
+            permissions: vec![],
+            tags: vec![],
+            channel: "official".into(),
+        };
+        let err = install_from_index_package(&compiler, &tmp, &bad_pkg, &client, "0.5.81").unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"));
+        assert!(!tmp.join("installed").join("gamma").exists());
+
+        // 2. Correct sha256, but min_pyro = 99.0.0 rejected
+        let mut incompat_pkg = bad_pkg;
+        incompat_pkg.sha256 = real_sha;
+        incompat_pkg.min_pyro = Some("99.0.0".into());
+        let err2 =
+            install_from_index_package(&compiler, &tmp, &incompat_pkg, &client, "0.5.81").unwrap_err();
+        assert!(err2.contains("Requires pyro >= 99.0.0"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_install_lock_builtin_hotfix_zip_and_remove_zero_residue() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("builtin").join("demo_pkg")).unwrap();
+        std::fs::write(
+            tmp.join("builtin").join("demo_pkg").join("pyro-plugin.moon"),
+            "{ name: 'demo_pkg', version: '0.1.0', entry: 'init.lua', activation: { on_command: {'demo:ping'} }, commands: { { id: 'demo:ping', desc: 'Ping' } } }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("builtin").join("demo_pkg").join("init.lua"),
+            "pyro.command('demo:ping', function() _G.__demo_ver = '0.1.0' end, 'Ping')",
+        )
+        .unwrap();
+
+        let compiler = make_compiler_lua();
+
+        // Build hotfix v0.2.0 .tar.gz for demo_pkg
+        let hotfix_tgz = build_targz(&[
+            (
+                "demo_pkg-0.2.0/pyro-plugin.moon",
+                "{ name: 'demo_pkg', version: '0.2.0', entry: 'init.lua', activation: { on_command: {'demo:ping'} }, commands: { { id: 'demo:ping', desc: 'Ping' } } }",
+            ),
+            (
+                "demo_pkg-0.2.0/init.lua",
+                "pyro.bus.subscribe('demo.topic', function() end)\npyro.command('demo:ping', function() _G.__demo_ver = '0.2.0' end, 'Ping')",
+            ),
+        ]);
+        let hotfix_sha = sha256_hex(&hotfix_tgz);
+
+        let idx = PluginIndex {
+            schema_version: 1,
+            updated_at: "2026-12-02".into(),
+            packages: vec![IndexPackage {
+                name: "demo_pkg".into(),
+                version: "0.2.0".into(),
+                description: "Hotfix".into(),
+                author: "core".into(),
+                repo: "https://mock/demo".into(),
+                tag: "v0.2.0".into(),
+                tarball_url: "https://mock/demo-0.2.0.tar.gz".into(),
+                sha256: hotfix_sha,
+                min_pyro: Some("0.5.0".into()),
+                max_pyro: None,
+                vm: "main".into(),
+                permissions: vec![],
+                tags: vec![],
+                channel: "official".into(),
+            }],
+        };
+
+        let updatable = find_updatable_packages(&compiler, &tmp, &idx, "0.5.81");
+        assert_eq!(updatable.len(), 1);
+        assert!(updatable[0].is_builtin_hotfix);
+
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("https://mock/demo-0.2.0.tar.gz".into(), Ok(hotfix_tgz));
+
+        let installed =
+            install_from_index_package(&compiler, &tmp, &idx.packages[0], &client, "0.5.81")
+                .unwrap();
+        assert_eq!(installed.version, "0.2.0");
+
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.len(), 1);
+        assert_eq!(lock[0].name, "demo_pkg");
+        assert_eq!(lock[0].version, "0.2.0");
+
+        // Load into LuaVm: installed > builtin priority must run 0.2.0
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+        assert!(vm.load_plugins_dir(&tmp).is_empty());
+        assert!(vm.run_command("demo:ping").unwrap());
+        assert_eq!(vm.lua.globals().get::<String>("__demo_ver").unwrap(), "0.2.0");
+
+        // Deactivate & remove -> zero files, zero lock entry, zero bus_subs / ledger
+        vm.deactivate_plugin("demo_pkg");
+        assert!(remove_installed_plugin(&compiler, &tmp, "demo_pkg").unwrap());
+        assert!(!tmp.join("installed").join("demo_pkg").exists());
+        assert!(load_plugins_lock(&compiler, &tmp).is_empty());
+        let (bus_cnt, pnt_stats) = vm.audit_pnt_and_bus_counts();
+        assert_eq!(bus_cnt, 0);
+        assert_eq!(pnt_stats.ledger_plugins, 0);
+
+        // Also verify .zip local archive install
+        let zip_bytes = build_zip(&[
+            (
+                "zip_plug/pyro-plugin.moon",
+                "{ name: 'zip_plug', version: '0.1.0', entry: 'init.lua' }",
+            ),
+            ("zip_plug/init.lua", "return {}"),
+        ]);
+        let zip_path = tmp.join("zip_plug.zip");
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+        let zm = install_from_archive(
+            &compiler,
+            &tmp,
+            &zip_path,
+            "local_archive",
+            "",
+            "",
+            None,
+            None,
+            "0.5.81",
+        )
+        .unwrap();
+        assert_eq!(zm.name, "zip_plug");
+        assert!(tmp.join("installed").join("zip_plug").join("init.lua").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

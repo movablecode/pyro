@@ -297,7 +297,6 @@ impl LuaVm {
         }
     }
 
-    #[cfg(test)]
     pub fn is_pnt_active(&self) -> bool {
         self.pnt.borrow().is_active()
     }
@@ -2573,6 +2572,54 @@ impl LuaVm {
         }
     }
 
+    pub fn is_plugin_activated(&self, plugin_id: &str) -> bool {
+        self.lazy_plugins
+            .borrow()
+            .iter()
+            .any(|e| e.manifest.name == plugin_id && e.activated)
+    }
+
+    pub fn list_plugins_summary(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        crate::plugin_manifest::PluginOrigin,
+        bool,
+        crate::plugin_manifest::ManifestPermissions,
+    )> {
+        self.lazy_plugins
+            .borrow()
+            .iter()
+            .map(|e| {
+                (
+                    e.manifest.name.clone(),
+                    e.manifest.version.clone(),
+                    e.origin,
+                    e.activated,
+                    e.manifest.permissions.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn reload_plugins_dir(&self, plugins_dir: &Path) -> Vec<(String, String)> {
+        let active_names: Vec<String> = self
+            .lazy_plugins
+            .borrow()
+            .iter()
+            .filter(|e| e.activated)
+            .map(|e| e.manifest.name.clone())
+            .collect();
+        for name in active_names {
+            self.deactivate_plugin(&name);
+        }
+        self.lazy_plugins.borrow_mut().clear();
+        self.plugin_bus_specs.borrow_mut().clear();
+        self.plugin_permissions.borrow_mut().clear();
+        self.load_plugins_dir(plugins_dir)
+    }
+
     fn needs_high_risk_approval(
         &self,
         plugin_id: &str,
@@ -3276,6 +3323,32 @@ impl LuaVm {
         }
         if let Ok(v) = tbl.get::<bool>("check_update_on_startup") {
             cfg.check_update_on_startup = v;
+        }
+        if let Ok(v) = tbl.get::<u64>("plugin_index_ttl_hours") {
+            cfg.plugin_index_ttl_hours = v.max(1);
+        }
+        if let Ok(v) = tbl.get::<bool>("plugin_auto_update") {
+            cfg.plugin_auto_update = v;
+        }
+        if let Ok(channels_tbl) = tbl.get::<Table>("plugin_indexes") {
+            let mut channels = Vec::new();
+            for item in channels_tbl.sequence_values::<Table>() {
+                if let Ok(ch) = item {
+                    let name = ch.get::<String>("name").unwrap_or_default();
+                    let url = ch.get::<String>("url").unwrap_or_default();
+                    let pubkey = ch.get::<Option<String>>("pubkey").ok().flatten().filter(|s| !s.trim().is_empty());
+                    let allow_unsigned = ch.get::<bool>("allow_unsigned").unwrap_or(false);
+                    if !name.trim().is_empty() && !url.trim().is_empty() {
+                        channels.push(crate::config::PluginIndexChannel {
+                            name,
+                            url,
+                            pubkey,
+                            allow_unsigned,
+                        });
+                    }
+                }
+            }
+            cfg.plugin_indexes = channels;
         }
         if let Ok(v) = tbl.get::<String>("color_scheme") {
             if !v.trim().is_empty() {
