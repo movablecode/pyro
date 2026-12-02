@@ -430,8 +430,11 @@ pub fn plugins_dir_path() -> PathBuf {
 }
 
 pub fn ensure_default_plugins() -> std::io::Result<()> {
-    let dir = plugins_dir_path();
-    std::fs::create_dir_all(&dir)?;
+    ensure_plugins_in_dir(&plugins_dir_path())
+}
+
+fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let tfs = dir.join("term_file_selector.moon");
     if !tfs.exists() {
         std::fs::write(&tfs, include_str!("../plugins/term_file_selector.moon"))?;
@@ -543,5 +546,23 @@ mod tests {
         assert_eq!(cfg.font_size, 9.0);
         cfg.zoom_font(None);
         assert_eq!((cfg.font_size, cfg.line_height), (16.0, 24.0));
+    }
+
+    #[test]
+    fn test_ensure_default_plugins_installs_all_three() {
+        let dir = std::env::temp_dir().join("pyro_test_1st_plugins");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Seed stale ssh_terminal.moon and ftp_sftp.moon to verify auto-upgrade
+        std::fs::write(dir.join("ssh_terminal.moon"), "pyro.tui.write 0,0,'old'").unwrap();
+        std::fs::write(dir.join("ftp_sftp.moon"), "-- old").unwrap();
+
+        ensure_plugins_in_dir(&dir).unwrap();
+        assert!(dir.join("term_file_selector.moon").exists());
+        let ssh_src = std::fs::read_to_string(dir.join("ssh_terminal.moon")).unwrap();
+        let ftp_src = std::fs::read_to_string(dir.join("ftp_sftp.moon")).unwrap();
+        assert!(ssh_src.contains("Press [r] or [Enter] to reconnect"));
+        assert!(ftp_src.contains("prompt_mode") && ftp_src.contains("15~"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

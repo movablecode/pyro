@@ -1942,11 +1942,17 @@ impl Buffer {
         }
         let mut matches: Vec<(usize, usize)> = Vec::new();
         let mut search_byte = 0_usize;
+        let mut prev_byte = 0_usize;
+        let mut prev_chars = 0_usize;
+        let needle_chars = needle.chars().count();
+        let total_chars = self.rope.len_chars();
         while let Some(pos) = hay[search_byte..].find(needle) {
             let abs_start = search_byte + pos;
             let abs_end = abs_start + needle.len();
-            let c_start = hay[..abs_start].chars().count().min(self.rope.len_chars());
-            let c_end = (c_start + needle.chars().count()).min(self.rope.len_chars());
+            prev_chars += hay[prev_byte..abs_start].chars().count();
+            prev_byte = abs_start;
+            let c_start = prev_chars.min(total_chars);
+            let c_end = (c_start + needle_chars).min(total_chars);
             matches.push((c_start, c_end));
             search_byte = abs_end;
         }
@@ -2021,11 +2027,17 @@ impl Buffer {
         }
         let mut matches: Vec<(usize, usize)> = Vec::new();
         let mut search_byte = 0_usize;
+        let mut prev_byte = 0_usize;
+        let mut prev_chars = 0_usize;
+        let needle_chars = needle.chars().count();
+        let total_chars = self.rope.len_chars();
         while let Some(pos) = hay[search_byte..].find(needle) {
             let abs_start = search_byte + pos;
             let abs_end = abs_start + needle.len();
-            let c_start = hay[..abs_start].chars().count().min(self.rope.len_chars());
-            let c_end = (c_start + needle.chars().count()).min(self.rope.len_chars());
+            prev_chars += hay[prev_byte..abs_start].chars().count();
+            prev_byte = abs_start;
+            let c_start = prev_chars.min(total_chars);
+            let c_end = (c_start + needle_chars).min(total_chars);
             matches.push((c_start, c_end));
             search_byte = abs_end;
         }

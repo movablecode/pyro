@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.25
+## [2026-12-02] — v0.5.6 ~ v0.5.26
 
 ### Added & Fixed
+- **1st-Party Plugin Auto-Upgrade Test, $O(N)$ `replace_all` & Release LTO Verification (`v0.5.26`, `src/config.rs`, `src/editor/buffer.rs`):**
+  - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::replace_all_with_case` using incremental char-offset tracking.
+  - Added `test_ensure_default_plugins_installs_all_three` verifying installation and automatic upgrade of `term_file_selector.moon`, `ssh_terminal.moon`, and `ftp_sftp.moon`.
 - **Terminal Scrollback Indicator & SFTP/FTP API Docs (`v0.5.25`, `src/main.rs`, `docs/plugins/api/term-ssh-sftp.md`):**
   - Added a right-edge scrollback thumb indicator in `render_terminal_to_frame` when terminal scrollback history is present, and documented `protocol = "sftp" | "ftp"` and `remove(id, path, is_dir?)` in VitePress API docs.
 - **10k-Line Editor Perf Benchmark & 1st-Plugin Sub-GUI E2E Navigation (`v0.5.24`, `src/editor/buffer.rs`, `src/lua_vm.rs`):**
