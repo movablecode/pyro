@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.74
+## [2026-12-02] — v0.5.6 ~ v0.5.75
 
 ### Added & Fixed
+- **PNT Isolation I-2: Per-Plugin `_ENV` & Read-Only `shared_globals` Proxy (`v0.5.75`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
+  - Executed plugin chunks in both Main and PNT LuaJIT VMs inside per-plugin `_ENV` tables (`setmetatable({}, { __index = shared_ro })`) so plugins cannot collide on global variable names.
+  - Wrapped `pyro`, `string`, `table`, `math`, `bit`, `jit`, `coroutine`, `os`, `io`, `debug` in read-only proxies blocking overwrites.
+  - Released `_ENV` registry entries in `release_plugin` / `release_all_for_plugin` and extended the 1,000-cycle zero-leak regression test to verify `main_plugin_envs_count == 0` and `pnt.plugin_envs_count == 0`.
 - **Plugin Packaging Phase 2: Sandboxed `pyro-plugin.moon` Manifests & Lazy Activation (`v0.5.74`, `src/plugin_manifest.rs`, `src/lua_vm.rs`, `src/config.rs`, `plugins/*.pyro-plugin.moon`):**
   - Added unprivileged sandboxed `pyro-plugin.moon` manifest loader (`StdLib::NONE`, empty `_ENV`, instruction-count limit, 1 MiB memory limit) rejecting infinite loops, memory bombs, and forbidden APIs.
   - Registered manifest command stubs and default keybindings at startup while deferring `.moon` entry compilation until the first matching `on_command` / `on_key` / `on_filetype` / `on_event` trigger; single-file shorthand plugins remain unchanged.

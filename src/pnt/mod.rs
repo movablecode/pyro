@@ -45,7 +45,58 @@ pub struct PntAuditStats {
     pub handlers_count: usize,
     pub writers_count: usize,
     pub registry_int_keys: usize,
+    pub plugin_envs_count: usize,
 }
+
+pub(crate) const SHARED_GLOBALS_RO_LUA: &str = r#"
+do
+    local function make_ro(tbl, name)
+        if type(tbl) ~= "table" then return tbl end
+        local proxies = {}
+        return setmetatable({}, {
+            __index = function(_, k)
+                local v = tbl[k]
+                if type(v) == "table" and name == "pyro" then
+                    if not proxies[k] then
+                        proxies[k] = make_ro(v, name .. "." .. tostring(k))
+                    end
+                    return proxies[k]
+                end
+                return v
+            end,
+            __newindex = function(_, k)
+                error("attempt to modify read-only shared global '" .. name .. "." .. tostring(k) .. "'", 2)
+            end,
+            __metatable = false,
+        })
+    end
+
+    local ro_subtables = {}
+    for _, k in ipairs({"pyro", "string", "table", "math", "bit", "jit", "coroutine", "os", "io", "debug"}) do
+        if type(_G[k]) == "table" then
+            ro_subtables[k] = make_ro(_G[k], k)
+        end
+    end
+
+    local shared_ro = setmetatable({}, {
+        __index = function(_, k)
+            if ro_subtables[k] ~= nil then
+                return ro_subtables[k]
+            end
+            return _G[k]
+        end,
+        __newindex = function(_, k)
+            error("attempt to modify read-only shared global '" .. tostring(k) .. "'", 2)
+        end,
+        __metatable = false,
+    })
+
+    __pyro_shared_ro = shared_ro
+    function __pyro_new_plugin_env()
+        return setmetatable({}, { __index = shared_ro })
+    end
+end
+"#;
 
 pub(crate) fn count_lua_registry_int_keys(lua: &Lua) -> usize {
     lua.load(
@@ -282,11 +333,29 @@ fn ledger_remove_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id:
     }
 }
 
+fn get_or_create_pnt_env(
+    lua: &Lua,
+    plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
+    plugin_id: &str,
+) -> LuaResult<LuaTable> {
+    if let Some(key) = plugin_envs.borrow().get(plugin_id) {
+        if let Ok(tbl) = lua.registry_value::<LuaTable>(key) {
+            return Ok(tbl);
+        }
+    }
+    let make_fn: LuaFunction = lua.globals().get("__pyro_new_plugin_env")?;
+    let env: LuaTable = make_fn.call(())?;
+    let key = lua.create_registry_value(&env)?;
+    plugin_envs.borrow_mut().insert(plugin_id.to_string(), key);
+    Ok(env)
+}
+
 fn release_all_for_plugin(
     plugin_id: &str,
     ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
     writers: &Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
     handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
+    plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     lua: &Lua,
 ) {
     let conns: Vec<u64> = {
@@ -312,6 +381,9 @@ fn release_all_for_plugin(
             }
             let _ = lua.remove_registry_value(cb.config);
         }
+    }
+    if let Some(env_key) = plugin_envs.borrow_mut().remove(plugin_id) {
+        let _ = lua.remove_registry_value(env_key);
     }
     lua.expire_registry_values();
 }
@@ -383,11 +455,15 @@ fn run_pnt_thread(
         }
     }
 
+    let _ = lua.load(SHARED_GLOBALS_RO_LUA).exec();
+
     let lua_rc = Rc::new(lua);
     let ledgers: Rc<RefCell<HashMap<String, Ledger>>> = Rc::new(RefCell::new(HashMap::new()));
     let writers: Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
         Rc::new(RefCell::new(HashMap::new()));
 
     let local = LocalSet::new();
@@ -420,11 +496,19 @@ fn run_pnt_thread(
                         handlers_count: handlers.borrow().len(),
                         writers_count: writers.borrow().len(),
                         registry_int_keys: count_lua_registry_int_keys(&lua_rc),
+                        plugin_envs_count: plugin_envs.borrow().len(),
                     };
                     let _ = reply.send(stats);
                 }
                 PntCommand::ReleaseAll { plugin_id, ack } => {
-                    release_all_for_plugin(&plugin_id, &ledgers, &writers, &handlers, &lua_rc);
+                    release_all_for_plugin(
+                        &plugin_id,
+                        &ledgers,
+                        &writers,
+                        &handlers,
+                        &plugin_envs,
+                        &lua_rc,
+                    );
                     if let Some(tx) = ack {
                         let _ = tx.send(());
                     }
@@ -449,7 +533,10 @@ fn run_pnt_thread(
                 } => {
                     ledger_insert_conn(&ledgers, &plugin_id, conn_id);
                     if let Some(src) = script {
-                        match compile_conn_handler(&lua_rc, &plugin_id, &src, is_moon, &config) {
+                        let env_res = get_or_create_pnt_env(&lua_rc, &plugin_envs, &plugin_id);
+                        match env_res.and_then(|env| {
+                            compile_conn_handler(&lua_rc, &plugin_id, &src, is_moon, &config, env)
+                        }) {
                             Ok(cb) => {
                                 handlers.borrow_mut().insert(conn_id, cb);
                             }
@@ -585,24 +672,27 @@ fn compile_conn_handler(
     src: &str,
     is_moon: bool,
     config: &NetValue,
+    env: LuaTable,
 ) -> LuaResult<ConnCallbacks> {
     let chunk_val: LuaValue = if is_moon {
         let fn_compile: LuaFunction = lua
             .load(
                 r#"
                 local ms = require("moonscript.base")
-                return function(src, name)
+                return function(src, name, env)
                     local fn, err = ms.loadstring(src, name)
                     if not fn then error(err) end
+                    setfenv(fn, env)
                     return fn()
                 end
                 "#,
             )
             .eval()?;
-        fn_compile.call((src, format!("@{plugin_id}/pnt_handler.moon")))?
+        fn_compile.call((src, format!("@{plugin_id}/pnt_handler.moon"), env))?
     } else {
         lua.load(src)
             .set_name(format!("@{plugin_id}/pnt_handler.lua"))
+            .set_environment(env)
             .eval()?
     };
 
