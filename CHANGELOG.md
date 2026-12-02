@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.62
+## [2026-12-02] — v0.5.6 ~ v0.5.63
 
 ### Added & Fixed
+- **Terminal Shortcuts Docs Sync & Release LTO Verification (`v0.5.63`, `docs/manual/shortcuts.md`):**
+  - Documented terminal word-navigation (`Ctrl+Left`/`Right`/`Backspace`/`Delete`) in `docs/manual/shortcuts.md` and verified Release LTO build (`target/release/pyro`) + 103-test suite with 0 warnings.
 - **Zero-Alloc UTF-8 Decoding in Terminal `write_bytes` (`v0.5.62`, `src/terminal.rs`):**
   - Replaced per-character `Vec<char>` heap allocation in `TerminalSession::write_bytes` with a 4-byte stack buffer for Korean/UTF-8 terminal streams.
 - **Xterm Terminal Word-Jump & Modifier Key Encoding (`v0.5.61`, `src/main.rs`):**

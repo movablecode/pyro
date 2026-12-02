@@ -26,4 +26,5 @@
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+Alt+M` | Toggle top menu bar |
 | `Shift+PageUp` / `PageDown` / `Home` / `End` | Scroll terminal scrollback history (in terminal tabs) |
+| `Ctrl+Left` / `Right` / `Backspace` / `Delete` | Word navigation & deletion in terminal tabs (xterm sequences) |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection / Paste into terminal tab |
