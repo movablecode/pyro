@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.72
+## [2026-12-02] — v0.5.6 ~ v0.5.73
 
 ### Added & Fixed
+- **PNT 1000-Cycle Zero-Leak Regression Test (`v0.5.73`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
+  - Added `registry_int_keys` auditing to `PntAuditStats` and `count_lua_registry_int_keys` for both Main and PNT LuaJIT VMs.
+  - Added `test_pnt_1000_cycle_activate_deactivate_zero_leak` repeating activate → connect + subscribe → `release_plugin` 1,000 times and asserting exact zero-leak counts across ledgers, `handlers`, `writers`, `bus_subs`, and Lua registry keys.
 - **PNT Plugin Isolation I-1: Per-Plugin Ledger, `release_all`, and `invoke` Error Gateway (`v0.5.72`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
   - Tagged all PNT connections (`PntCommand::Connect`) and `pyro.bus` subscriptions with `plugin_id`, propagating `pyro._current_plugin` across `pyro.command` invocations.
   - Added per-plugin `Ledger` and `release_all_for_plugin` / `LuaVm::release_plugin` to abort tasks, close writers, drop handlers/subscriptions, and expire Lua registry keys on deactivation.

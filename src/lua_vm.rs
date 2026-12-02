@@ -3189,4 +3189,82 @@ mod tests {
         assert_eq!(pnt_end.handlers_count, 0);
         assert_eq!(pnt_end.writers_count, 0);
     }
+
+    #[test]
+    fn test_pnt_1000_cycle_activate_deactivate_zero_leak() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, _)) => drop(s),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let cycle_script = format!(
+            r#"
+            pyro._current_plugin = "leak_probe"
+            pyro.bus.subscribe("leak.*", function() end)
+            pyro.net.connect({{
+                host = "127.0.0.1",
+                port = {port},
+                framing = "line",
+                lang = "lua",
+                script = "return {{ on_connect = function() end, on_receive = function() end, on_close = function() end }}",
+            }})
+            pyro._current_plugin = nil
+            "#
+        );
+
+        // Warm up 1 cycle so lazy PNT VM + baseline registry slots are initialized
+        vm.lua.load(&cycle_script).exec().unwrap();
+        vm.release_plugin("leak_probe");
+        let _ = vm.lua.gc_collect();
+        vm.lua.expire_registry_values();
+
+        let (bus_base, pnt_base) = vm.audit_pnt_and_bus_counts();
+        let main_reg_base = crate::pnt::count_lua_registry_int_keys(&vm.lua);
+        assert_eq!(bus_base, 0);
+        assert_eq!(pnt_base.ledger_plugins, 0);
+        assert_eq!(pnt_base.ledger_conns, 0);
+        assert_eq!(pnt_base.handlers_count, 0);
+        assert_eq!(pnt_base.writers_count, 0);
+
+        for _ in 0..1000 {
+            vm.lua.load(&cycle_script).exec().unwrap();
+            vm.release_plugin("leak_probe");
+        }
+        let _ = vm.lua.gc_collect();
+        vm.lua.expire_registry_values();
+
+        let (bus_end, pnt_end) = vm.audit_pnt_and_bus_counts();
+        let main_reg_end = crate::pnt::count_lua_registry_int_keys(&vm.lua);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+
+        assert_eq!(bus_end, bus_base);
+        assert_eq!(pnt_end.ledger_plugins, 0);
+        assert_eq!(pnt_end.ledger_conns, 0);
+        assert_eq!(pnt_end.handlers_count, 0);
+        assert_eq!(pnt_end.writers_count, 0);
+        assert_eq!(pnt_end.registry_int_keys, pnt_base.registry_int_keys);
+        assert_eq!(main_reg_end, main_reg_base);
+    }
 }

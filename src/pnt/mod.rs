@@ -44,6 +44,22 @@ pub struct PntAuditStats {
     pub ledger_conns: usize,
     pub handlers_count: usize,
     pub writers_count: usize,
+    pub registry_int_keys: usize,
+}
+
+pub(crate) fn count_lua_registry_int_keys(lua: &Lua) -> usize {
+    lua.load(
+        r#"
+        local r = debug.getregistry()
+        local n = 0
+        for k, _ in pairs(r) do
+            if type(k) == "number" then n = n + 1 end
+        end
+        return n
+        "#,
+    )
+    .eval::<usize>()
+    .unwrap_or(0)
 }
 
 pub enum PntCommand {
@@ -394,6 +410,7 @@ fn run_pnt_thread(
                     break;
                 }
                 PntCommand::InspectStats { reply } => {
+                    lua_rc.expire_registry_values();
                     let l_map = ledgers.borrow();
                     let ledger_plugins = l_map.len();
                     let ledger_conns = l_map.values().map(|l| l.conns.len()).sum();
@@ -402,6 +419,7 @@ fn run_pnt_thread(
                         ledger_conns,
                         handlers_count: handlers.borrow().len(),
                         writers_count: writers.borrow().len(),
+                        registry_int_keys: count_lua_registry_int_keys(&lua_rc),
                     };
                     let _ = reply.send(stats);
                 }
