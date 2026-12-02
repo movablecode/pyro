@@ -1,8 +1,8 @@
--- 05_ssh_terminal.moon: Real localhost sshd key-auth session on /tmp/pyro-demo
+-- 05_ssh_terminal.moon: Real localhost sshd key-auth session without /tmp parent row (1200x750)
 shot.init {
-  width: 1600
-  height: 1000
-  scale: 2.0
+  width: 1200
+  height: 750
+  scale: 1.5
   project: "/tmp/pyro-demo"
   file: "/tmp/pyro-demo/README.md"
 }
@@ -25,7 +25,7 @@ shot.lua_eval [[
 
 shot.wait_ms 800
 shot.lua_eval [[
-  pyro.ssh.send(_G.__shot_ssh_id, "unset PROMPT_COMMAND; export LC_ALL=C PS1='demo@prod-01:~/pyro$ '; cd /tmp/pyro-demo && printf '\\033]0;ssh: demo@prod-01\\007'; clear; ls -la --color=always\r")
+  pyro.ssh.send(_G.__shot_ssh_id, "unset PROMPT_COMMAND; export LC_ALL=C PS1='demo@prod-01:~/projects/pyro$ '; cd /tmp/pyro-demo && printf '\\033]0;ssh: demo@prod-01\\007'; clear; ls -lA --color=always\r")
 ]]
 
 shot.wait_until (->
@@ -34,5 +34,6 @@ shot.wait_until (->
 ), 5000
 
 shot.mask_term user, "demo"
+shot.mask_term "/tmp/pyro-demo", "~/projects/pyro"
 shot.capture_png "assets/screenshots/ssh-terminal.png"
 shot.lua_eval "if _G.__shot_ssh_id then pyro.ssh.close(_G.__shot_ssh_id) end"

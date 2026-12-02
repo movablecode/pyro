@@ -1165,7 +1165,7 @@ impl GpuState {
                             y: clipped_y,
                             w: hl_w,
                             h: clipped_h,
-                            color: [0.020, 0.025, 0.034, 1.0],
+                            color: self.ui_theme.current_line_bg,
                         });
                     }
                 }

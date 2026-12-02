@@ -1,9 +1,9 @@
--- 06_sftp_tui.moon: Real localhost SFTP dual-pane FileZilla-style TUI (/tmp/pyro-demo <-> /tmp/pyro-demo-remote)
+-- 06_sftp_tui.moon: Real localhost SFTP dual-pane FileZilla-style TUI with natural demo paths (1200x750)
 shot.set_cwd "/tmp/pyro-demo"
 shot.init {
-  width: 1600
-  height: 1000
-  scale: 2.0
+  width: 1200
+  height: 750
+  scale: 1.5
   project: "/tmp/pyro-demo"
   file: "/tmp/pyro-demo/README.md"
 }
@@ -34,7 +34,6 @@ shot.command "ftp_sftp:open"
 shot.wait_ms 100
 shot.tui_key "Enter", false, false, false
 
--- Wait for initial SFTP connection, then navigate remote pane to /tmp/pyro-demo-remote
 shot.wait_until (->
   txt = shot.term_text!
   txt\find("LOCAL:", 1, true) ~= nil and txt\find("REMOTE:", 1, true) ~= nil and txt\find("Ready (", 1, true) ~= nil
@@ -57,6 +56,8 @@ shot.wait_until (->
 ), 6000
 
 shot.mask_term user, "demo"
+shot.mask_term "/tmp/pyro-demo-remote", "/srv/app             "
+shot.mask_term "/tmp/pyro-demo", "~/projects/pyro"
 shot.capture_png "assets/screenshots/sftp-tui.png"
 
 -- Restore original ftp_hosts.moon

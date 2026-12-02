@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.96
+## [2026-12-02] — v0.5.6 ~ v0.5.97
 
 ### Added & Fixed
+- **Screenshot Polish & Light-Theme Rect Fix (`v0.5.97`, `src/main.rs`, `src/shot.rs`, `tools/shots/*.moon`):**
+  - Wired `GpuState::render` current-line highlight rect to `self.ui_theme.current_line_bg` (fixing hardcoded dark `[0.020, 0.025, 0.034, 1.0]` over light themes like `InspiredGitHub`).
+  - Unified all 7 PNG/GIF assets to `1200x750`, started `multi-cursor.gif` and `auto-update.gif` on active feature frames with 1s end holds, added `shot.snap_scroll()`, and replaced `/tmp/pyro-demo*` display paths with `~/projects/pyro` and `/srv/app` (plus `ls -lA` in SSH).
 - **Clean Demo Screenshots, Light-Theme Highlight Fix & Sanitizer (`v0.5.96`, `src/theme.rs`, `src/shot.rs`, `tools/shots/*.moon`, `README.md`, `docs/`):**
   - Fixed `UiTheme::apply_color_scheme_canvas` in `src/theme.rs` to alpha-blend `line_highlight` over `editor_bg` (fixing opaque dark bar over light themes like `InspiredGitHub`) and added a subtle light-bg tint fallback.
   - Updated `pyro-shot` (`src/shot.rs`) to build a clean `/tmp/pyro-demo` workspace via `git archive` + `/tmp/pyro-demo-remote` dummy remote dir and enforce `assert_no_sensitive_text` on every captured frame.

@@ -218,6 +218,32 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
         )?;
     }
 
+    // shot.snap_scroll() - align active buffer scroll_y to exact line_height multiple
+    {
+        let st = Rc::clone(state);
+        shot_tbl.set(
+            "snap_scroll",
+            lua.create_function(move |_, ()| {
+                let mut guard = st.borrow_mut();
+                let app = guard
+                    .app
+                    .as_mut()
+                    .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
+                let lh = app.config.borrow().line_height.max(1.0);
+                if let Some(buf) = app.workspace.borrow_mut().active_buffer_mut() {
+                    if buf.scroll_y > 8.0 {
+                        buf.scroll_y = ((buf.scroll_y - 8.0) / lh).ceil() * lh + 8.0;
+                    } else {
+                        buf.scroll_y = 0.0;
+                    }
+                }
+                app.ensure_cursor_visible = false;
+                app.render_current_frame();
+                Ok(())
+            })?,
+        )?;
+    }
+
     // shot.set_theme(ui_theme, color_scheme)
     {
         let st = Rc::clone(state);
@@ -821,6 +847,47 @@ fn encode_gif(
         let mut frame = gif::Frame::from_rgba_speed(w, h, &mut rgba, 10);
         frame.delay = delay_cs;
         encoder.write_frame(&frame).map_err(|e| e.to_string())?;
+    }
+    drop(encoder);
+    dump_gif_key_frames(path)?;
+    Ok(())
+}
+
+fn dump_gif_key_frames(gif_path: &Path) -> Result<(), String> {
+    let out_dir = Path::new("/tmp/pyro_gif_check");
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let file = File::open(gif_path).map_err(|e| e.to_string())?;
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = opts.read_info(file).map_err(|e| e.to_string())?;
+    let w = decoder.width() as u32;
+    let h = decoder.height() as u32;
+    let mut all_frames: Vec<Vec<u8>> = Vec::new();
+    while let Some(frame) = decoder.read_next_frame().map_err(|e| e.to_string())? {
+        all_frames.push(frame.buffer.to_vec());
+    }
+    if all_frames.is_empty() {
+        return Ok(());
+    }
+    let stem = gif_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gif");
+    let picks = [
+        ("first", 0usize),
+        ("mid", all_frames.len() / 2),
+        ("last", all_frames.len() - 1),
+    ];
+    for (tag, idx) in picks {
+        let out = out_dir.join(format!("{stem}_{tag}.png"));
+        let _ = image::save_buffer_with_format(
+            &out,
+            &all_frames[idx],
+            w,
+            h,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        );
     }
     Ok(())
 }

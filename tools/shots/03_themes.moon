@@ -1,13 +1,14 @@
--- 03_themes.moon: Full-screen cycling GIF across dark & light color schemes
+-- 03_themes.moon: Full-screen 1200x750 cycling GIF across dark & light color schemes
 shot.init {
-  width: 1600
-  height: 1000
-  scale: 2.0
+  width: 1200
+  height: 750
+  scale: 1.5
   project: "/tmp/pyro-demo"
   file: "/tmp/pyro-demo/plugins/ssh_terminal.moon"
 }
 shot.set_cursor 140, 12
-shot.gif_begin 800, 500
+shot.snap_scroll!
+shot.gif_begin 1200, 750
 
 shot.set_theme "Pyro Dark", "base16-ocean.dark"
 shot.gif_frame 1200
