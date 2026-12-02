@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.83
+## [2026-12-02] — v0.5.6 ~ v0.5.84
 
 ### Added & Fixed
+- **Render & Input Event Refinement Round 3 (`v0.5.84`, `src/main.rs`):**
+  - Replaced two-pass un-preallocated `cached_line_starts`/`cached_line_indents` scans with single-pass preallocated `compute_line_starts_and_indents`.
+  - Precomputed `chord_prefixes: HashSet<String>` for O(1) zero-allocation chord prefix checks on `KeyboardInput` and added early return on modifier-only keys (`Control`/`Shift`/`Alt`/`Super`) to avoid redundant work and unintended viewport snaps.
+  - Eliminated per-frame `bookmarks.clone()`, `path.clone()`, and empty `ime_preedit` hashing in `RedrawRequested`.
 - **Lua VM & Manifest Refinement Round 2 (`v0.5.83`, `src/lua_vm.rs`, `src/plugin_manifest.rs`):**
   - Replaced O(S^2) `bus_subs` double scan and per-subscriber `NetValue::to_lua` conversion in `dispatch_pnt_events` with a single-pass snapshot and once-per-event Lua value conversion.
   - Added `moonscript_table`, `prepare_plugin_env`, and `__pyro_moon_to_lua` caching to eliminate repeated MoonScript compiler chunk recompilations and propagate permission-gate errors instead of ignoring them.

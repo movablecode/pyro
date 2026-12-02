@@ -73,6 +73,47 @@ const SIDEBAR_ROW_H: f32 = 22.0;
 const SCROLLBAR_W: f32 = 10.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 
+fn compute_line_starts_and_indents(
+    body_text: &str,
+    line_count_hint: usize,
+    tab_size: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let cap = line_count_hint.max(1);
+    let mut starts = Vec::with_capacity(cap);
+    let mut indents = Vec::with_capacity(cap);
+    starts.push(0);
+    let mut in_indent = true;
+    let mut indent_cols = 0_usize;
+    for (idx, b) in body_text.bytes().enumerate() {
+        if b == b'\n' {
+            indents.push(indent_cols);
+            starts.push(idx + 1);
+            in_indent = true;
+            indent_cols = 0;
+        } else if in_indent {
+            if b == b' ' {
+                indent_cols += 1;
+            } else if b == b'\t' {
+                indent_cols += tab_size;
+            } else {
+                in_indent = false;
+            }
+        }
+    }
+    indents.push(indent_cols);
+    (starts, indents)
+}
+
+fn build_chord_prefixes(bindings: &HashMap<String, String>) -> std::collections::HashSet<String> {
+    let mut prefixes = std::collections::HashSet::new();
+    for key in bindings.keys() {
+        if let Some((first, _)) = key.split_once(' ') {
+            prefixes.insert(first.to_string());
+        }
+    }
+    prefixes
+}
+
 struct GpuState {
     _context: SoftContext<Arc<Window>>,
     surface: SoftSurface<Arc<Window>, Arc<Window>>,
@@ -841,22 +882,10 @@ impl GpuState {
                 .shape_until_scroll(&mut self.font_system, false);
 
             self.cached_visual_runs = self.collect_visual_runs(line_count, ends_with_newline, line_height);
-            let mut l_starts = vec![0_usize];
-            for (idx, b) in body_text.bytes().enumerate() {
-                if b == b'\n' {
-                    l_starts.push(idx + 1);
-                }
-            }
+            let (l_starts, l_indents) =
+                compute_line_starts_and_indents(body_text, line_count, cfg.tab_size);
             self.cached_line_starts = l_starts;
-            self.cached_line_indents = body_text
-                .split('\n')
-                .map(|l| {
-                    l.bytes()
-                        .take_while(|&b| b == b' ' || b == b'\t')
-                        .map(|b| if b == b'\t' { cfg.tab_size } else { 1 })
-                        .sum()
-                })
-                .collect();
+            self.cached_line_indents = l_indents;
             let mut ch = line_height;
             let mut max_w = 0.0_f32;
             for r in &self.cached_visual_runs {
@@ -3259,6 +3288,7 @@ struct PyroApp {
     config: Rc<RefCell<PyroConfig>>,
     reload_syntax_flag: Rc<Cell<bool>>,
     key_bindings: HashMap<String, String>,
+    chord_prefixes: std::collections::HashSet<String>,
     pending_chord: Option<String>,
     modifiers: ModifiersState,
     ime_preedit: String,
@@ -3402,6 +3432,8 @@ impl PyroApp {
             initial_modal = Some(ModalDialog::confirm_plugin_permission(req));
         }
 
+        let chord_prefixes = build_chord_prefixes(&key_bindings);
+
         Self {
             window: None,
             gpu: None,
@@ -3410,6 +3442,7 @@ impl PyroApp {
             config,
             reload_syntax_flag,
             key_bindings,
+            chord_prefixes,
             pending_chord: None,
             modifiers: ModifiersState::empty(),
             ime_preedit: String::new(),
@@ -5386,6 +5419,7 @@ impl PyroApp {
                 for (k, v) in self.lua_vm.collect_plugin_bindings() {
                     self.key_bindings.insert(k, v);
                 }
+                self.chord_prefixes = build_chord_prefixes(&self.key_bindings);
                 if errs.is_empty() {
                     self.modal = Some(ModalDialog::new(
                         "Package: Reload Plugins",
@@ -7160,6 +7194,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 Ime::Enabled => {}
             },
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                if matches!(
+                    &event.logical_key,
+                    Key::Named(NamedKey::Control | NamedKey::Shift | NamedKey::Alt | NamedKey::Super)
+                ) {
+                    return;
+                }
                 self.ensure_cursor_visible = true;
                 if self.search_bar.is_some() {
                     let ctrl = self.modifiers.control_key();
@@ -7945,8 +7985,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 if let Some(chord) = format_key_chord(ctrl, shift, alt, &event.logical_key) {
-                    let prefix_space = format!("{chord} ");
-                    if self.key_bindings.keys().any(|k| k.starts_with(&prefix_space)) {
+                    if self.chord_prefixes.contains(&chord) {
                         self.pending_chord = Some(chord);
                         self.request_redraw();
                         return;
@@ -8227,16 +8266,23 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((tid, cols, rows)) = term_resize_event {
                     self.lua_vm.emit_term_resize(tid, cols, rows);
                 }
-                let preedit_hash = {
+                let preedit_hash = if self.ime_preedit.is_empty() {
+                    0
+                } else {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     self.ime_preedit.hash(&mut h);
                     h.finish()
                 };
+                static EMPTY_BOOKMARKS: std::sync::OnceLock<std::collections::BTreeSet<usize>> =
+                    std::sync::OnceLock::new();
+                let empty_bm = EMPTY_BOOKMARKS.get_or_init(std::collections::BTreeSet::new);
                 let ws = self.workspace.borrow();
                 let tabs = ws.tab_titles();
-                let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, file_path, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, bookmarks, mut cur_scroll_y, mut cur_scroll_x) = ws
-                    .active_buffer()
+                let active_buf = ws.active_buffer();
+                let file_path = active_buf.and_then(|b| b.path.as_deref());
+                let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
+                let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
                     .map(|b| {
                         let lc = b.rope.len_lines();
                         let len_chars = b.rope.len_chars();
@@ -8258,17 +8304,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             b.rope.line_to_char(b.cursor_line.min(lc.saturating_sub(1))),
                         );
                         let cbyte_in_line = render_cbyte.saturating_sub(line_start_b) + self.ime_preedit.len();
-                        (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.path.clone(), b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.bookmarks.clone(), b.scroll_y, b.scroll_x)
+                        (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.scroll_y, b.scroll_x)
                     })
-                    .unwrap_or_else(|| (0, 0, 1, true, false, None, 0, 0, 0, None, 0, false, None, Vec::new(), std::collections::BTreeSet::new(), 0.0, 0.0));
+                    .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, None, Vec::new(), 0.0, 0.0));
                 let body_text = {
                     let cfg = self.config.borrow();
                     let need_text = self.gpu.as_ref().map_or(false, |g| {
-                        g.compute_cache_key(buf_id, edit_version, preedit_hash, file_path.as_deref(), line_count, &cfg)
+                        g.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, &cfg)
                             != g.editor_cache_key
                     });
                     if need_text {
-                        ws.active_buffer()
+                        active_buf
                             .map(|b| b.display_text(&self.ime_preedit).0)
                             .unwrap_or_default()
                     } else {
@@ -8312,7 +8358,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         line_count,
                         body_is_empty,
                         ends_with_newline,
-                        file_path.as_deref(),
+                        file_path,
                         cursor_line,
                         cursor_col,
                         raw_cbyte_in_line,
@@ -8321,7 +8367,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         is_crlf,
                         bracket_bytes,
                         &extra_cursors,
-                        &bookmarks,
+                        bookmarks,
                         &find_highlights,
                         &mut cur_scroll_y,
                         &mut cur_scroll_x,
@@ -9226,5 +9272,24 @@ mod tests {
         assert!(!app.lua_vm.is_pnt_active());
         let modal = app.modal.as_ref().expect("PNT stats modal should open");
         assert!(modal.body.contains("PNT inactive (0 bytes)"));
+    }
+
+    #[test]
+    fn test_line_starts_indents_and_chord_prefixes() {
+        let text = "  alpha\n\t  beta\r\ngamma\n";
+        let (starts, indents) = compute_line_starts_and_indents(text, 4, 4);
+        assert_eq!(starts, vec![0, 8, 17, 23]);
+        assert_eq!(indents, vec![2, 6, 0, 0]);
+
+        let (e_starts, e_indents) = compute_line_starts_and_indents("", 1, 4);
+        assert_eq!(e_starts, vec![0]);
+        assert_eq!(e_indents, vec![0]);
+
+        let mut kb = HashMap::new();
+        kb.insert("ctrl+k ctrl+b".into(), "toggle_sidebar".into());
+        kb.insert("ctrl+c".into(), "copy".into());
+        let prefixes = build_chord_prefixes(&kb);
+        assert!(prefixes.contains("ctrl+k"));
+        assert!(!prefixes.contains("ctrl+c"));
     }
 }
