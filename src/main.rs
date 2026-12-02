@@ -1605,13 +1605,14 @@ impl GpuState {
             ];
             let is_close_confirm = m_dlg.close_action.is_some();
             let is_update_prompt = m_dlg.update_prompt_tag.is_some();
+            let is_perm_prompt = m_dlg.permission_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt {
+            } else if is_update_prompt || is_perm_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1633,7 +1634,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1744,12 +1745,13 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt {
+            } else if is_update_prompt || is_perm_prompt {
+                let (lbl_ok, lbl_cancel) = if is_perm_prompt { ("Allow", "Deny") } else { ("Update Now", "Later") };
                 self.dropdown_buffers[2].set_size(&mut self.font_system, Some(106.0), Some(28.0));
-                self.dropdown_buffers[2].set_text(&mut self.font_system, "Update Now", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[2].set_text(&mut self.font_system, lbl_ok, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
                 self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
                 self.dropdown_buffers[3].set_size(&mut self.font_system, Some(72.0), Some(28.0));
-                self.dropdown_buffers[3].set_text(&mut self.font_system, "Later", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[3].set_text(&mut self.font_system, lbl_cancel, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
                 self.dropdown_buffers[3].shape_until_scroll(&mut self.font_system, false);
 
                 let btn_y = by + box_h - 36.0;
@@ -2607,6 +2609,7 @@ struct ModalDialog {
     copied_feedback: bool,
     close_action: Option<PendingCloseAction>,
     update_prompt_tag: Option<String>,
+    permission_prompt: Option<crate::lua_vm::PendingPermissionRequest>,
     progress: Option<f32>,
 }
 
@@ -2621,6 +2624,7 @@ impl ModalDialog {
             copied_feedback: false,
             close_action: None,
             update_prompt_tag: None,
+            permission_prompt: None,
             progress: None,
         }
     }
@@ -2639,6 +2643,41 @@ impl ModalDialog {
             copied_feedback: false,
             close_action: Some(action),
             update_prompt_tag: None,
+            permission_prompt: None,
+            progress: None,
+        }
+    }
+
+    fn confirm_plugin_permission(req: crate::lua_vm::PendingPermissionRequest) -> Self {
+        let mut perms = Vec::new();
+        if req.permissions.ffi {
+            perms.push("ffi (native C memory/library access)");
+        }
+        if req.permissions.process {
+            perms.push("process (os.execute / io.popen shell execution)");
+        }
+        if req.permissions.net {
+            perms.push("net (network connections)");
+        }
+        if req.permissions.fs {
+            perms.push("fs (filesystem access)");
+        }
+        let body = format!(
+            "Installed plugin '{}' (v{}) requests high-risk permissions:\n\n  - {}\n\nAllow this plugin to activate? Your choice will be remembered in plugins/local/permission_approvals.moon.",
+            req.plugin_id,
+            req.version,
+            perms.join("\n  - ")
+        );
+        Self {
+            title: format!("Plugin Permission Request: {}", req.plugin_id),
+            body,
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            permission_prompt: Some(req),
             progress: None,
         }
     }
@@ -2655,6 +2694,7 @@ impl ModalDialog {
             copied_feedback: false,
             close_action: None,
             update_prompt_tag: Some(tag.to_string()),
+            permission_prompt: None,
             progress: None,
         }
     }
@@ -2669,6 +2709,7 @@ impl ModalDialog {
             copied_feedback: false,
             close_action: None,
             update_prompt_tag: None,
+            permission_prompt: None,
             progress: Some(0.0),
         }
     }
@@ -3343,6 +3384,8 @@ impl PyroApp {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             initial_modal = Some(ModalDialog::new("Plugin Load Error", msg));
+        } else if let Some(req) = lua_vm.take_pending_permission_request() {
+            initial_modal = Some(ModalDialog::confirm_plugin_permission(req));
         }
 
         Self {
@@ -3877,6 +3920,59 @@ impl PyroApp {
             event_loop.exit();
             Ok(())
         }
+    }
+
+    fn maybe_show_pending_permission_modal(&mut self) {
+        if self.modal.is_none() {
+            if let Some(req) = self.lua_vm.take_pending_permission_request() {
+                self.modal = Some(ModalDialog::confirm_plugin_permission(req));
+                self.modal_dragging = false;
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn resolve_permission_modal(&mut self, allow: bool, event_loop: Option<&ActiveEventLoop>) {
+        let Some(req) = self.modal.as_mut().and_then(|m| m.permission_prompt.take()) else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if !allow {
+            eprintln!(
+                "[pyro-plugin:{}] activation cancelled (permissions denied)",
+                req.plugin_id
+            );
+            self.maybe_show_pending_permission_modal();
+            self.request_redraw();
+            return;
+        }
+        if let Err(e) = self
+            .lua_vm
+            .approve_plugin_permissions(&req.plugin_id, req.permissions)
+        {
+            self.modal = Some(ModalDialog::new("Permission Save Failed", e));
+            self.request_redraw();
+            return;
+        }
+        match self.lua_vm.activate_plugin_by_name(&req.plugin_id) {
+            Ok(true) => {
+                self.flush_lua_effects();
+                self.sync_tui_window(event_loop);
+                if let Some(cmd) = req.deferred_command {
+                    self.execute_command(&cmd, event_loop);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.modal = Some(ModalDialog::new(
+                    format!("Plugin Error: {}", req.plugin_id),
+                    e,
+                ));
+            }
+        }
+        self.maybe_show_pending_permission_modal();
+        self.request_redraw();
     }
 
     fn resolve_close_modal(&mut self, choice: CloseChoice, event_loop: &ActiveEventLoop) {
@@ -5038,7 +5134,10 @@ impl PyroApp {
                         self.sync_tui_window(event_loop);
                         self.request_redraw();
                     }
-                    Ok(false) => return false,
+                    Ok(false) => {
+                        self.maybe_show_pending_permission_modal();
+                        return false;
+                    }
                     Err(e) => {
                         self.modal = Some(ModalDialog::new(format!("Plugin Error: {other}"), e));
                         self.request_redraw();
@@ -6231,6 +6330,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             return;
                         }
+                        if self
+                            .modal
+                            .as_ref()
+                            .is_some_and(|m| m.permission_prompt.is_some())
+                        {
+                            let allow_x = bx + box_w - 202.0;
+                            let deny_x = bx + box_w - 88.0;
+                            if lx >= allow_x && lx <= allow_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_permission_modal(true, Some(event_loop));
+                            } else if lx >= deny_x && lx <= deny_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_permission_modal(false, Some(event_loop));
+                            }
+                            return;
+                        }
                         if is_downloading {
                             return;
                         }
@@ -7114,6 +7227,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     self.modal_dragging = false;
                                     self.request_redraw();
                                 }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.permission_prompt.is_some()) {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_permission_modal(true, Some(event_loop)),
+                            Key::Named(NamedKey::Escape) => self.resolve_permission_modal(false, Some(event_loop)),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" | "a" => self.resolve_permission_modal(true, Some(event_loop)),
+                                "n" | "d" => self.resolve_permission_modal(false, Some(event_loop)),
                                 _ => {}
                             },
                             _ => {}

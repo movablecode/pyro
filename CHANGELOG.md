@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.78
+## [2026-12-02] — v0.5.6 ~ v0.5.79
 
 ### Added & Fixed
+- **Plugin Packaging Phase 4: Runtime Permission Gate & High-Risk Approval Modal (`v0.5.79`, `src/plugin_manifest.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Tracked plugin origin (`Builtin` / `Installed` / `Local`) and enforced runtime permission gates for `installed/` plugins in both Main and PNT VMs (blocking undeclared `require("ffi")` and `os.execute`/`io.popen`, while keeping `builtin/` and `local/` trusted).
+  - Added first-activation confirmation modal (`Allow` / `Deny`) when an `installed/` plugin declares `ffi` or `process` permissions, persisting approvals in `plugins/local/permission_approvals.moon` so approved plugins do not re-prompt.
 - **PNT Isolation I-4: Bus Topic Coalescing & Bounded Send Backpressure (`v0.5.78`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
   - Added `{ coalesce = true }` option to `pyro.bus.publish(topic, val, opts)` in both Main and PNT VMs so pending events for the same topic overwrite in-place instead of queuing duplicates.
   - Replaced `unbounded_channel` in per-connection `writers` with a bounded channel (`4,096` messages / `4 MiB` cap), returning `false` from `pyro.net.send` and recording a `Backpressure` strike when exceeded.

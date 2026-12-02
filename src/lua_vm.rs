@@ -60,11 +60,20 @@ struct SshCallbacks {
     on_close: Option<RegistryKey>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingPermissionRequest {
+    pub plugin_id: String,
+    pub version: String,
+    pub permissions: crate::plugin_manifest::ManifestPermissions,
+    pub deferred_command: Option<String>,
+}
+
 struct LazyPluginEntry {
     manifest: crate::plugin_manifest::PluginManifest,
     dir: PathBuf,
     entry_path: PathBuf,
     is_moon: bool,
+    origin: crate::plugin_manifest::PluginOrigin,
     activated: bool,
 }
 
@@ -83,6 +92,10 @@ pub struct LuaVm {
     compiled_plugin_count: Rc<Cell<usize>>,
     plugin_envs: Rc<RefCell<std::collections::HashMap<String, RegistryKey>>>,
     main_deactivate_hooks: Rc<RefCell<std::collections::HashMap<String, RegistryKey>>>,
+    plugins_root: Rc<RefCell<Option<PathBuf>>>,
+    permission_approvals: Rc<RefCell<std::collections::HashMap<String, crate::plugin_manifest::ManifestPermissions>>>,
+    pending_permission_requests: Rc<RefCell<std::collections::VecDeque<PendingPermissionRequest>>>,
+    plugin_permissions: Rc<RefCell<std::collections::HashMap<String, (crate::plugin_manifest::PluginOrigin, crate::plugin_manifest::ManifestPermissions)>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -202,6 +215,10 @@ impl LuaVm {
         let compiled_plugin_count = Rc::new(Cell::new(0));
         let plugin_envs = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let main_deactivate_hooks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let plugins_root = Rc::new(RefCell::new(None));
+        let permission_approvals = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let pending_permission_requests = Rc::new(RefCell::new(std::collections::VecDeque::new()));
+        let plugin_permissions = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
@@ -216,6 +233,10 @@ impl LuaVm {
             compiled_plugin_count,
             plugin_envs,
             main_deactivate_hooks,
+            plugins_root,
+            permission_approvals,
+            pending_permission_requests,
+            plugin_permissions,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -2352,32 +2373,99 @@ impl LuaVm {
         Ok(())
     }
 
+    pub fn take_pending_permission_request(&self) -> Option<PendingPermissionRequest> {
+        self.pending_permission_requests.borrow_mut().pop_front()
+    }
+
+    pub fn approve_plugin_permissions(
+        &self,
+        plugin_id: &str,
+        perms: crate::plugin_manifest::ManifestPermissions,
+    ) -> Result<(), String> {
+        {
+            let mut approvals = self.permission_approvals.borrow_mut();
+            let entry = approvals.entry(plugin_id.to_string()).or_default();
+            entry.ffi |= perms.ffi;
+            entry.process |= perms.process;
+            entry.net |= perms.net;
+            entry.fs |= perms.fs;
+            if let Some(root) = self.plugins_root.borrow().as_ref() {
+                crate::plugin_manifest::save_permission_approvals(root, &approvals)?;
+            }
+        }
+        self.pending_permission_requests
+            .borrow_mut()
+            .retain(|r| r.plugin_id != plugin_id);
+        Ok(())
+    }
+
+    pub fn activate_plugin_by_name(&self, plugin_id: &str) -> Result<bool, String> {
+        let idx = {
+            let lp = self.lazy_plugins.borrow();
+            lp.iter().position(|e| e.manifest.name == plugin_id)
+        };
+        if let Some(idx) = idx {
+            self.activate_lazy_plugin_at(idx, None)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn needs_high_risk_approval(
+        &self,
+        plugin_id: &str,
+        origin: crate::plugin_manifest::PluginOrigin,
+        perms: &crate::plugin_manifest::ManifestPermissions,
+    ) -> bool {
+        if origin != crate::plugin_manifest::PluginOrigin::Installed {
+            return false;
+        }
+        if !perms.ffi && !perms.process {
+            return false;
+        }
+        let approvals = self.permission_approvals.borrow();
+        match approvals.get(plugin_id) {
+            Some(approved) => (perms.ffi && !approved.ffi) || (perms.process && !approved.process),
+            None => true,
+        }
+    }
+
     pub fn load_plugins_dir(&self, plugins_dir: &Path) -> Vec<(String, String)> {
         let mut errors = Vec::new();
+        *self.plugins_root.borrow_mut() = Some(plugins_dir.to_path_buf());
         if !plugins_dir.exists() {
             let _ = std::fs::create_dir_all(plugins_dir);
             return errors;
         }
+        *self.permission_approvals.borrow_mut() =
+            crate::plugin_manifest::load_permission_approvals(&self.lua, plugins_dir);
 
         let mut seen_names = std::collections::HashSet::<String>::new();
         let tiers = [
-            plugins_dir.join("local"),
-            plugins_dir.join("installed"),
-            plugins_dir.join("builtin"),
+            (plugins_dir.join("local"), crate::plugin_manifest::PluginOrigin::Local),
+            (plugins_dir.join("installed"), crate::plugin_manifest::PluginOrigin::Installed),
+            (plugins_dir.join("builtin"), crate::plugin_manifest::PluginOrigin::Builtin),
         ];
-        for tier_dir in &tiers {
+        for (tier_dir, origin) in &tiers {
             if tier_dir.is_dir() {
-                self.load_plugins_from_single_dir(tier_dir, &mut seen_names, &mut errors, false);
+                self.load_plugins_from_single_dir(tier_dir, *origin, &mut seen_names, &mut errors, false);
             }
         }
         // Backward compatibility for flat test directories or unmigrated root entries
-        self.load_plugins_from_single_dir(plugins_dir, &mut seen_names, &mut errors, true);
+        self.load_plugins_from_single_dir(
+            plugins_dir,
+            crate::plugin_manifest::PluginOrigin::Local,
+            &mut seen_names,
+            &mut errors,
+            true,
+        );
         errors
     }
 
     fn load_plugins_from_single_dir(
         &self,
         dir: &Path,
+        origin: crate::plugin_manifest::PluginOrigin,
         seen_names: &mut std::collections::HashSet<String>,
         errors: &mut Vec<(String, String)>,
         skip_tier_dirs: bool,
@@ -2443,12 +2531,13 @@ impl LuaVm {
                             dir: path.clone(),
                             entry_path,
                             is_moon,
+                            origin,
                             activated: false,
                         });
                         lp.len() - 1
                     };
                     if eager {
-                        if let Err(e) = self.activate_lazy_plugin_at(idx) {
+                        if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
                             errors.push((path.display().to_string(), e));
                         }
                     }
@@ -2541,9 +2630,20 @@ impl LuaVm {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
         let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
+        let (origin, perms) = self
+            .plugin_permissions
+            .borrow()
+            .get(plugin_id)
+            .cloned()
+            .unwrap_or((
+                crate::plugin_manifest::PluginOrigin::Local,
+                crate::plugin_manifest::ManifestPermissions::default(),
+            ));
+        let allow_ffi = origin != crate::plugin_manifest::PluginOrigin::Installed || perms.ffi;
         if let Some(parent) = path.parent() {
-            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env);
+            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi);
         }
+        let _ = crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms);
         let ms: Table = self
             .lua
             .load("return require('moonscript.base')")
@@ -2568,9 +2668,20 @@ impl LuaVm {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
         let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
+        let (origin, perms) = self
+            .plugin_permissions
+            .borrow()
+            .get(plugin_id)
+            .cloned()
+            .unwrap_or((
+                crate::plugin_manifest::PluginOrigin::Local,
+                crate::plugin_manifest::ManifestPermissions::default(),
+            ));
+        let allow_ffi = origin != crate::plugin_manifest::PluginOrigin::Installed || perms.ffi;
         if let Some(parent) = path.parent() {
-            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env);
+            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi);
         }
+        let _ = crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms);
         let ret: LuaValue = self
             .lua
             .load(&src)
@@ -2685,25 +2796,48 @@ impl LuaVm {
         }
     }
 
-    fn activate_lazy_plugin_at(&self, idx: usize) -> Result<(), String> {
-        let (plugin_name, vm_target, dir, entry_path, is_moon, pnt_entry) = {
+    fn activate_lazy_plugin_at(
+        &self,
+        idx: usize,
+        deferred_command: Option<&str>,
+    ) -> Result<bool, String> {
+        let (plugin_name, version, vm_target, dir, entry_path, is_moon, pnt_entry, origin, perms) = {
             let mut lp = self.lazy_plugins.borrow_mut();
             let Some(entry) = lp.get_mut(idx) else {
-                return Ok(());
+                return Ok(true);
             };
             if entry.activated {
-                return Ok(());
+                return Ok(true);
+            }
+            if self.needs_high_risk_approval(&entry.manifest.name, entry.origin, &entry.manifest.permissions) {
+                let mut q = self.pending_permission_requests.borrow_mut();
+                if !q.iter().any(|r| r.plugin_id == entry.manifest.name) {
+                    q.push_back(PendingPermissionRequest {
+                        plugin_id: entry.manifest.name.clone(),
+                        version: entry.manifest.version.clone(),
+                        permissions: entry.manifest.permissions.clone(),
+                        deferred_command: deferred_command.map(|s| s.to_string()),
+                    });
+                }
+                return Ok(false);
             }
             entry.activated = true;
             (
                 entry.manifest.name.clone(),
+                entry.manifest.version.clone(),
                 entry.manifest.vm.clone(),
                 entry.dir.clone(),
                 entry.entry_path.clone(),
                 entry.is_moon,
                 entry.manifest.pnt_entry.clone(),
+                entry.origin,
+                entry.manifest.permissions.clone(),
             )
         };
+        let _ = version;
+        self.plugin_permissions
+            .borrow_mut()
+            .insert(plugin_name.clone(), (origin, perms.clone()));
 
         let _ = self.set_current_plugin(Some(&plugin_name));
         self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
@@ -2732,6 +2866,8 @@ impl LuaVm {
                 dir: dir.clone(),
                 entry_path: pnt_path,
                 is_moon: pnt_is_moon,
+                origin,
+                permissions: perms,
                 ack: Some(tx),
             });
             if let Ok(pnt_res) = rx.recv() {
@@ -2739,10 +2875,10 @@ impl LuaVm {
             }
         }
         let _ = self.set_current_plugin(None);
-        res
+        res.map(|()| true)
     }
 
-    fn activate_for_command(&self, cmd_id: &str) -> Result<(), String> {
+    fn activate_for_command(&self, cmd_id: &str) -> Result<bool, String> {
         let indices: Vec<usize> = {
             let lp = self.lazy_plugins.borrow();
             lp.iter()
@@ -2755,10 +2891,13 @@ impl LuaVm {
                 .map(|(i, _)| i)
                 .collect()
         };
+        let mut all_active = true;
         for idx in indices {
-            self.activate_lazy_plugin_at(idx)?;
+            if !self.activate_lazy_plugin_at(idx, Some(cmd_id))? {
+                all_active = false;
+            }
         }
-        Ok(())
+        Ok(all_active)
     }
 
     fn activate_for_event(&self, event: &str, arg: Option<&str>) {
@@ -2799,14 +2938,16 @@ impl LuaVm {
                 .collect()
         };
         for idx in indices {
-            if let Err(e) = self.activate_lazy_plugin_at(idx) {
+            if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
                 eprintln!("[pyro-plugin] lazy activation error on '{event}': {e}");
             }
         }
     }
 
     pub fn run_command(&self, name: &str) -> Result<bool, String> {
-        self.activate_for_command(name)?;
+        if !self.activate_for_command(name)? {
+            return Ok(false);
+        }
         let pyro_tbl: Table = self
             .lua
             .globals()
@@ -4018,5 +4159,201 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(vm.lua.globals().get::<usize>("_seen_msft").unwrap(), 1);
         assert_eq!(vm.lua.globals().get::<i64>("_last_aapl").unwrap(), 10000);
         assert_eq!(vm.lua.globals().get::<i64>("_last_msft").unwrap(), 20000);
+    }
+
+    #[test]
+    fn test_installed_plugin_runtime_permission_gate_ffi_and_process() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyro_perm_gate_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inst_dir = tmp_dir.join("installed").join("sandboxed_p");
+        let local_dir = tmp_dir.join("local").join("trusted_p");
+        let builtin_dir = tmp_dir.join("builtin").join("core_p");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&builtin_dir).unwrap();
+
+        std::fs::write(
+            inst_dir.join("pyro-plugin.moon"),
+            r#"{
+              name: "sandboxed_p"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"sandboxed_p:check"} }
+              commands: { { id: "sandboxed_p:check", desc: "Check" } }
+              permissions: { ffi: false, process: false }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            inst_dir.join("init.lua"),
+            r#"
+            local ok_ffi, err_ffi = pcall(require, "ffi")
+            local ok_exec, err_exec = pcall(os.execute, "echo hi")
+            local ok_popen, err_popen = pcall(io.popen, "echo hi")
+            local clock_ok = type(os.clock()) == "number"
+            _G.__perm_gate_res = {
+                ok_ffi = ok_ffi,
+                err_ffi = tostring(err_ffi),
+                ok_exec = ok_exec,
+                err_exec = tostring(err_exec),
+                ok_popen = ok_popen,
+                err_popen = tostring(err_popen),
+                clock_ok = clock_ok,
+            }
+            pyro.command("sandboxed_p:check", function() end, "Check")
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            local_dir.join("pyro-plugin.moon"),
+            r#"{
+              name: "trusted_p"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"trusted_p:check"} }
+              commands: { { id: "trusted_p:check", desc: "Check" } }
+              permissions: { ffi: false, process: false }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            local_dir.join("init.lua"),
+            r#"
+            local ok_ffi = pcall(require, "ffi")
+            _G.__local_ffi_ok = ok_ffi
+            pyro.command("trusted_p:check", function() end, "Check")
+            "#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            builtin_dir.join("pyro-plugin.moon"),
+            r#"{
+              name: "core_p"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"core_p:check"} }
+              commands: { { id: "core_p:check", desc: "Check" } }
+              permissions: { ffi: false, process: false }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            builtin_dir.join("init.lua"),
+            r#"
+            local ok_ffi = pcall(require, "ffi")
+            _G.__builtin_ffi_ok = ok_ffi
+            pyro.command("core_p:check", function() end, "Check")
+            "#,
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        assert!(errs.is_empty(), "load errors: {errs:?}");
+
+        assert!(vm.run_command("sandboxed_p:check").unwrap());
+        let res: Table = vm.lua.globals().get("__perm_gate_res").unwrap();
+        assert!(!res.get::<bool>("ok_ffi").unwrap());
+        assert!(res.get::<String>("err_ffi").unwrap().contains("permission denied"));
+        assert!(!res.get::<bool>("ok_exec").unwrap());
+        assert!(res.get::<String>("err_exec").unwrap().contains("permission denied"));
+        assert!(!res.get::<bool>("ok_popen").unwrap());
+        assert!(res.get::<String>("err_popen").unwrap().contains("permission denied"));
+        assert!(res.get::<bool>("clock_ok").unwrap());
+
+        assert!(vm.run_command("trusted_p:check").unwrap());
+        assert!(vm.lua.globals().get::<bool>("__local_ffi_ok").unwrap());
+
+        assert!(vm.run_command("core_p:check").unwrap());
+        assert!(vm.lua.globals().get::<bool>("__builtin_ffi_ok").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_installed_high_risk_permission_approval_prompt_and_persistence() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyro_perm_prompt_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inst_dir = tmp_dir.join("installed").join("risky_p");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::write(
+            inst_dir.join("pyro-plugin.moon"),
+            r#"{
+              name: "risky_p"
+              version: "1.2.3"
+              entry: "init.lua"
+              activation: { on_command: {"risky_p:run"} }
+              commands: { { id: "risky_p:run", desc: "Run" } }
+              permissions: { ffi: true, process: true }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            inst_dir.join("init.lua"),
+            r#"
+            local ok_ffi = pcall(require, "ffi")
+            _G.__risky_ffi_ok = ok_ffi
+            pyro.command("risky_p:run", function()
+                _G.__risky_ran = true
+            end, "Run")
+            "#,
+        )
+        .unwrap();
+
+        let make_vm = || {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let reload_flag = Rc::new(Cell::new(false));
+            let tui = Rc::new(RefCell::new(TuiState::new()));
+            LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed")
+        };
+
+        // 1. First run: unapproved -> deferred, prompt queued
+        let vm1 = make_vm();
+        assert!(vm1.load_plugins_dir(&tmp_dir).is_empty());
+        assert!(!vm1.run_command("risky_p:run").unwrap());
+        let req = vm1
+            .take_pending_permission_request()
+            .expect("expected high-risk permission request");
+        assert_eq!(req.plugin_id, "risky_p");
+        assert!(req.permissions.ffi);
+        assert!(req.permissions.process);
+        assert_eq!(req.deferred_command.as_deref(), Some("risky_p:run"));
+
+        // Approve & activate
+        vm1.approve_plugin_permissions(&req.plugin_id, req.permissions)
+            .unwrap();
+        assert!(vm1.activate_plugin_by_name("risky_p").unwrap());
+        assert!(vm1.run_command("risky_p:run").unwrap());
+        assert!(vm1.lua.globals().get::<bool>("__risky_ffi_ok").unwrap());
+        assert!(vm1.lua.globals().get::<bool>("__risky_ran").unwrap());
+        assert!(crate::plugin_manifest::permission_approvals_path(&tmp_dir).exists());
+
+        // 2. Second VM load from same dir: persisted approval -> no prompt, runs immediately
+        let vm2 = make_vm();
+        assert!(vm2.load_plugins_dir(&tmp_dir).is_empty());
+        assert!(vm2.run_command("risky_p:run").unwrap());
+        assert!(vm2.take_pending_permission_request().is_none());
+        assert!(vm2.lua.globals().get::<bool>("__risky_ran").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

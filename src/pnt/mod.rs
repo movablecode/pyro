@@ -234,6 +234,8 @@ pub enum PntCommand {
         dir: std::path::PathBuf,
         entry_path: std::path::PathBuf,
         is_moon: bool,
+        origin: crate::plugin_manifest::PluginOrigin,
+        permissions: crate::plugin_manifest::ManifestPermissions,
         ack: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
     },
     Send {
@@ -743,11 +745,20 @@ pub(crate) fn install_scoped_require(
     plugin_id: &str,
     plugin_dir: &std::path::Path,
     env: &LuaTable,
+    allow_ffi: bool,
 ) -> LuaResult<()> {
     let pid = plugin_id.to_string();
     let dir = plugin_dir.to_path_buf();
     let env_c = env.clone();
     let req_fn = lua.create_function(move |lua, mod_name: String| {
+        if !allow_ffi && (mod_name == "ffi" || mod_name.starts_with("ffi.")) {
+            eprintln!(
+                "[pyro-plugin:{pid}] permission denied: require('{mod_name}') requires permissions.ffi = true"
+            );
+            return Err(mlua::Error::RuntimeError(format!(
+                "permission denied: plugin '{pid}' does not declare permissions.ffi"
+            )));
+        }
         if let Some(v) = load_scoped_module_in_env(lua, &pid, &dir, &mod_name, &env_c)? {
             return Ok(v);
         }
@@ -755,6 +766,46 @@ pub(crate) fn install_scoped_require(
         global_req.call::<LuaValue>(mod_name)
     })?;
     env.set("require", req_fn)
+}
+
+pub(crate) fn apply_plugin_permissions(
+    lua: &Lua,
+    plugin_id: &str,
+    env: &LuaTable,
+    origin: crate::plugin_manifest::PluginOrigin,
+    perms: &crate::plugin_manifest::ManifestPermissions,
+) -> LuaResult<()> {
+    if origin != crate::plugin_manifest::PluginOrigin::Installed {
+        return Ok(());
+    }
+    if !perms.process {
+        let gate_lua = r#"
+        return function(env, pid)
+            local function make_gated(orig, tbl_name, blocked_key)
+                if type(orig) ~= "table" then return nil end
+                return setmetatable({}, {
+                    __index = function(_, k)
+                        if k == blocked_key then
+                            return function(...)
+                                error("permission denied: plugin '" .. pid .. "' does not declare permissions.process (" .. tbl_name .. "." .. blocked_key .. ")", 2)
+                            end
+                        end
+                        return orig[k]
+                    end,
+                    __newindex = function(_, k)
+                        error("attempt to modify read-only shared global '" .. tbl_name .. "." .. tostring(k) .. "'", 2)
+                    end,
+                    __metatable = false,
+                })
+            end
+            env.os = make_gated(_G.os, "os", "execute")
+            env.io = make_gated(_G.io, "io", "popen")
+        end
+        "#;
+        let setup: LuaFunction = lua.load(gate_lua).eval()?;
+        setup.call::<()>((env.clone(), plugin_id.to_string()))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn clear_scoped_package_loaded(lua: &Lua, plugin_id: &str) {
@@ -1060,12 +1111,18 @@ fn run_pnt_thread(
                     dir,
                     entry_path,
                     is_moon,
+                    origin,
+                    permissions,
                     ack,
                 } => {
                     let res = (|| -> Result<(), String> {
                         let env = get_or_create_pnt_env(&lua_rc, &plugin_envs, &plugin_id)
                             .map_err(|e| e.to_string())?;
-                        install_scoped_require(&lua_rc, &plugin_id, &dir, &env)
+                        let allow_ffi = origin != crate::plugin_manifest::PluginOrigin::Installed
+                            || permissions.ffi;
+                        install_scoped_require(&lua_rc, &plugin_id, &dir, &env, allow_ffi)
+                            .map_err(|e| e.to_string())?;
+                        apply_plugin_permissions(&lua_rc, &plugin_id, &env, origin, &permissions)
                             .map_err(|e| e.to_string())?;
                         let src = std::fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
                         let chunk_name = format!("@{}", entry_path.display());

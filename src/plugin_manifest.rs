@@ -22,6 +22,13 @@ pub struct ManifestCommand {
     pub default_key: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginOrigin {
+    Builtin,
+    Installed,
+    Local,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestPermissions {
     pub net: bool,
@@ -96,11 +103,15 @@ fn compile_moon_to_lua(compiler_lua: &Lua, moon_src: &str) -> Result<String, Str
     }
 }
 
-/// Evaluates `pyro-plugin.moon` inside an unprivileged sandbox:
-/// - `StdLib::NONE` + empty `_ENV` (blocks `require`, `io`, `os`, `ffi`, `load`, `dofile`, `loadfile`, `debug`, `pyro`)
-/// - Instruction count limit (`MAX_MANIFEST_INSTRUCTIONS`) to reject infinite loops
-/// - Memory limit (`MAX_MANIFEST_MEMORY_BYTES`) to reject huge table allocations
-pub fn parse_plugin_manifest_str(compiler_lua: &Lua, moon_src: &str) -> Result<PluginManifest, String> {
+pub fn with_sandboxed_moon_table<T, F>(
+    compiler_lua: &Lua,
+    chunk_name: &str,
+    moon_src: &str,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&LuaTable) -> Result<T, String>,
+{
     let lua_code = compile_moon_to_lua(compiler_lua, moon_src)?;
 
     let sandbox = Lua::new_with(mlua::StdLib::NONE, mlua::LuaOptions::default())
@@ -133,17 +144,78 @@ pub fn parse_plugin_manifest_str(compiler_lua: &Lua, moon_src: &str) -> Result<P
         .map_err(|e| format!("Sandbox env creation failed: {e}"))?;
     let val: LuaValue = sandbox
         .load(&lua_code)
-        .set_name("@pyro-plugin.moon")
+        .set_name(chunk_name)
         .set_environment(empty_env)
         .eval()
         .map_err(|e| format!("Manifest sandbox evaluation failed: {e}"))?;
 
     let tbl = match val {
         LuaValue::Table(t) => t,
-        _ => return Err("pyro-plugin.moon must return a table".into()),
+        _ => return Err(format!("{chunk_name} must return a table")),
     };
 
-    extract_manifest_from_table(&tbl)
+    f(&tbl)
+}
+
+/// Evaluates `pyro-plugin.moon` inside an unprivileged sandbox:
+/// - `StdLib::NONE` + empty `_ENV` (blocks `require`, `io`, `os`, `ffi`, `load`, `dofile`, `loadfile`, `debug`, `pyro`)
+/// - Instruction count limit (`MAX_MANIFEST_INSTRUCTIONS`) to reject infinite loops
+/// - Memory limit (`MAX_MANIFEST_MEMORY_BYTES`) to reject huge table allocations
+pub fn parse_plugin_manifest_str(compiler_lua: &Lua, moon_src: &str) -> Result<PluginManifest, String> {
+    with_sandboxed_moon_table(compiler_lua, "@pyro-plugin.moon", moon_src, extract_manifest_from_table)
+}
+
+pub fn permission_approvals_path(plugins_root: &Path) -> std::path::PathBuf {
+    plugins_root.join("local").join("permission_approvals.moon")
+}
+
+pub fn load_permission_approvals(
+    compiler_lua: &Lua,
+    plugins_root: &Path,
+) -> HashMap<String, ManifestPermissions> {
+    let path = permission_approvals_path(plugins_root);
+    let Ok(src) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    with_sandboxed_moon_table(compiler_lua, "@permission_approvals.moon", &src, |tbl| {
+        let mut out = HashMap::new();
+        for pair in tbl.pairs::<String, LuaTable>() {
+            if let Ok((plugin_id, perms_tbl)) = pair {
+                let perms = ManifestPermissions {
+                    net: perms_tbl.get::<bool>("net").unwrap_or(false),
+                    ffi: perms_tbl.get::<bool>("ffi").unwrap_or(false),
+                    fs: perms_tbl.get::<bool>("fs").unwrap_or(false),
+                    process: perms_tbl.get::<bool>("process").unwrap_or(false),
+                };
+                out.insert(plugin_id, perms);
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+pub fn save_permission_approvals(
+    plugins_root: &Path,
+    approvals: &HashMap<String, ManifestPermissions>,
+) -> Result<(), String> {
+    let path = permission_approvals_path(plugins_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut keys: Vec<&String> = approvals.keys().collect();
+    keys.sort();
+    let mut out = String::from("-- Managed by pyro (high-risk plugin permission approvals)\n{\n");
+    for k in keys {
+        let p = &approvals[k];
+        let esc = k.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "  [\"{esc}\"]: {{ ffi: {}, process: {}, net: {}, fs: {} }}\n",
+            p.ffi, p.process, p.net, p.fs
+        ));
+    }
+    out.push_str("}\n");
+    std::fs::write(&path, out).map_err(|e| e.to_string())
 }
 
 pub fn parse_plugin_manifest_moon(compiler_lua: &Lua, path: &Path) -> Result<PluginManifest, String> {
