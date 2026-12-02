@@ -1540,6 +1540,16 @@ impl LuaVm {
                 Ok(tbl)
             })?,
         )?;
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "clear",
+            self.lua.create_function(move |_, term_id: usize| {
+                if let Some(t) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
+                    t.write_bytes(b"\x1b[2J\x1b[H");
+                }
+                Ok(())
+            })?,
+        )?;
         let cfg_c = config.clone();
         view_tbl.set(
             "toggle_sidebar",
@@ -2835,6 +2845,19 @@ mod tests {
             assert_eq!(term.title, "ssh:staging");
             let row0: String = term.visible_row(0).unwrap().iter().take(5).map(|c| c.ch).collect();
             assert_eq!(row0, "hello");
+        }
+
+        vm.lua
+            .load("pyro.term.clear(_tid)")
+            .exec()
+            .expect("pyro.term.clear must succeed");
+        {
+            let ws_ref = ws.borrow();
+            let term = ws_ref.active_terminal().expect("active terminal should exist");
+            let row0: String = term.visible_row(0).unwrap().iter().take(5).map(|c| c.ch).collect();
+            assert_eq!(row0, "     ");
+            assert_eq!(term.cursor_row, 0);
+            assert_eq!(term.cursor_col, 0);
         }
 
         vm.emit_term_input(tid, b"ls\r");

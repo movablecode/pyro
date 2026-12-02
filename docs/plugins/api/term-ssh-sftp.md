@@ -8,6 +8,7 @@
 - `pyro.term.write(id, data)` — Writes data/bytes to the terminal.
 - `pyro.term.set_title(id, title)` — Updates the terminal tab title.
 - `pyro.term.list()` — Lists active terminal sessions (`{ id, title, cols, rows }`).
+- `pyro.term.clear(id)` — Clears the terminal screen and resets the cursor to home (`ESC[2J ESC[H`).
 - `pyro.term.close(id)` — Closes a terminal session.
 
 ---

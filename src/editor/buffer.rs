@@ -436,9 +436,13 @@ impl Buffer {
             let hay_owned = if case_sensitive { String::new() } else { raw_s.to_lowercase() };
             let hay: &str = if case_sensitive { &raw_s } else { &hay_owned };
             let mut pos_b = 0_usize;
+            let mut prev_b = 0_usize;
+            let mut prev_c = 0_usize;
             while let Some(off) = hay[pos_b..].find(needle) {
                 let abs_b = pos_b + off;
-                let cs = line_char_start + hay[..abs_b].chars().count();
+                prev_c += hay[prev_b..abs_b].chars().count();
+                prev_b = abs_b;
+                let cs = line_char_start + prev_c;
                 let ce = cs + q_chars;
                 out.push((self.char_idx_to_render_byte(cs), self.char_idx_to_render_byte(ce)));
                 if out.len() >= limit {

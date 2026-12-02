@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.27
+## [2026-12-02] — v0.5.6 ~ v0.5.28
 
 ### Added & Fixed
+- **$O(N)$ `find_ranges_in_lines` Optimization & `pyro.term.clear` API (`v0.5.28`, `src/editor/buffer.rs`, `src/lua_vm.rs`, `aidoc/PLUGIN_API.md`, `docs/plugins/api/term-ssh-sftp.md`):**
+  - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::find_ranges_in_lines` for viewport match highlighting.
+  - Added `pyro.term.clear(term_id)` to clear a terminal screen and reset its cursor (`ESC[2J ESC[H`), documented and verified in `test_pyro_term_lua_api`.
 - **$O(N)$ `select_all_matching_query` (`Alt+F3`) Optimization (`v0.5.27`, `src/editor/buffer.rs`):**
   - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::select_all_matching_query` and verified 10,000-cursor selection in `test_large_buffer_edit_search_undo_perf`.
 - **1st-Party Plugin Auto-Upgrade Test, $O(N)$ `replace_all` & Release LTO Verification (`v0.5.26`, `src/config.rs`, `src/editor/buffer.rs`):**
