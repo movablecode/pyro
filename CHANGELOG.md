@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.29
+## [2026-12-02] — v0.5.6 ~ v0.5.30
 
 ### Added & Fixed
+- **Syntax Cache Theme-Revision Invalidation & 2k-Line Perf Benchmark (`v0.5.30`, `src/syntax.rs`):**
+  - Added `theme_rev` tracking to `SyntaxEngine` and `IncrementalHighlightCache` so switching color schemes (`set_color_scheme`) immediately invalidates cached span colors.
+  - Added `test_syntax_incremental_highlight_perf_and_theme_invalidation` benchmarking 2,000-line Rust incremental highlighting and verifying automatic theme invalidation.
 - **SFTP Error Propagation & `parse_unix_ls_line` Pointer-Offset Fix (`v0.5.29`, `src/sftp.rs`):**
   - Added `check_sftp_output_err` / `SftpPtyClient::run_cmd_checked` so SFTP `cd`, `get`, `put`, `mkdir`, `remove`, and `rename` failures (`Permission denied`, `No such file or directory`, `Couldn't ...`) propagate as `TransferEvent::Error` instead of silent success.
   - Fixed `parse_unix_ls_line` to compute the filename start index from the 8th token's exact pointer offset rather than `line.find(time_or_year)`, preventing false matches when owner or file size equals the year/time token.

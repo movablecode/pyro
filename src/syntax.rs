@@ -18,12 +18,14 @@ struct CachedLine {
 #[derive(Default)]
 pub struct IncrementalHighlightCache {
     syntax_name: String,
+    theme_rev: u64,
     lines: Vec<CachedLine>,
 }
 
 pub struct SyntaxEngine {
     syntax_set: SyntaxSet,
     theme: Theme,
+    theme_rev: u64,
 }
 
 impl SyntaxEngine {
@@ -43,7 +45,11 @@ impl SyntaxEngine {
             .or_else(|| ts.themes.into_values().next())
             .expect("Default syntect theme missing");
 
-        Self { syntax_set, theme }
+        Self {
+            syntax_set,
+            theme,
+            theme_rev: 1,
+        }
     }
 
     pub fn active_theme(&self) -> &Theme {
@@ -58,6 +64,7 @@ impl SyntaxEngine {
                 if let Ok(xml) = std::fs::read_to_string(&path) {
                     if let Some(loaded) = crate::theme::parse_tmtheme_str(&xml) {
                         self.theme = loaded;
+                        self.theme_rev = self.theme_rev.wrapping_add(1);
                         return true;
                     }
                 }
@@ -65,6 +72,7 @@ impl SyntaxEngine {
                 let mut ts = ThemeSet::load_defaults();
                 if let Some(loaded) = ts.themes.remove(&entry.name) {
                     self.theme = loaded;
+                    self.theme_rev = self.theme_rev.wrapping_add(1);
                     return true;
                 }
             }
@@ -117,8 +125,9 @@ impl SyntaxEngine {
             })
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
 
-        if cache.syntax_name != syntax.name {
+        if cache.syntax_name != syntax.name || cache.theme_rev != self.theme_rev {
             cache.syntax_name = syntax.name.clone();
+            cache.theme_rev = self.theme_rev;
             cache.lines.clear();
         }
         if syntax.name == "Plain Text" {
@@ -209,5 +218,41 @@ mod tests {
         let colors_inc: Vec<(String, TextColor)> = spans2.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         let colors_fresh: Vec<(String, TextColor)> = fresh_spans.into_iter().map(|(s, c)| (s.to_string(), c)).collect();
         assert_eq!(colors_inc, colors_fresh);
+    }
+
+    #[test]
+    fn test_syntax_incremental_highlight_perf_and_theme_invalidation() {
+        let mut engine = SyntaxEngine::new(&PathBuf::from("."));
+        let mut cache = IncrementalHighlightCache::default();
+        let path = Some(PathBuf::from("bench.rs"));
+
+        let mut lines = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            lines.push(format!("fn func_{i}(arg: usize) -> usize {{ arg + {i} }}"));
+        }
+        let text1 = lines.join("\n");
+        let t0 = std::time::Instant::now();
+        let s1 = engine.highlight(&text1, path.as_deref(), &mut cache);
+        let full_elapsed = t0.elapsed();
+        assert!(!s1.is_empty());
+
+        // Single-line edit near the bottom
+        lines[1990] = "fn func_1990(arg: usize) -> usize { arg * 2 }".to_string();
+        let text2 = lines.join("\n");
+        let t1 = std::time::Instant::now();
+        let s2 = engine.highlight(&text2, path.as_deref(), &mut cache);
+        let inc_elapsed = t1.elapsed();
+        assert!(!s2.is_empty());
+        assert!(
+            inc_elapsed <= full_elapsed + std::time::Duration::from_millis(50),
+            "Incremental highlight should stay fast: inc={inc_elapsed:?}, full={full_elapsed:?}"
+        );
+
+        // Switching color scheme must automatically invalidate cached span colors
+        let before_colors: Vec<TextColor> = s2.iter().take(12).map(|(_, c)| *c).collect();
+        assert!(engine.set_color_scheme("InspiredGitHub", Path::new("."), Path::new(".")));
+        let s3 = engine.highlight(&text2, path.as_deref(), &mut cache);
+        let after_colors: Vec<TextColor> = s3.iter().take(12).map(|(_, c)| *c).collect();
+        assert_ne!(before_colors, after_colors, "Theme switch must invalidate highlight cache colors");
     }
 }
