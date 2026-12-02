@@ -391,14 +391,19 @@ impl TerminalSession {
     }
 
     fn handle_csi(&mut self, cmd: char) {
-        let raw = self.csi_params.clone();
-        let private = raw.starts_with('?');
-        let cleaned = raw.trim_start_matches('?');
-        let params: Vec<usize> = if cleaned.is_empty() {
-            Vec::new()
-        } else {
-            cleaned.split(';').map(|s| s.parse::<usize>().unwrap_or(0)).collect()
-        };
+        let private = self.csi_params.starts_with('?');
+        let cleaned = self.csi_params.trim_start_matches('?');
+        let mut params_buf = [0_usize; 16];
+        let mut params_len = 0_usize;
+        if !cleaned.is_empty() {
+            for s in cleaned.split(';') {
+                if params_len < params_buf.len() {
+                    params_buf[params_len] = s.parse::<usize>().unwrap_or(0);
+                    params_len += 1;
+                }
+            }
+        }
+        let params = &params_buf[..params_len];
         let p = |idx: usize, default: usize| -> usize {
             params.get(idx).copied().filter(|&v| v > 0).unwrap_or(default)
         };
@@ -408,6 +413,14 @@ impl TerminalSession {
             'B' => self.cursor_row = (self.cursor_row + p(0, 1)).min(self.rows - 1),
             'C' => self.cursor_col = (self.cursor_col + p(0, 1)).min(self.cols - 1),
             'D' => self.cursor_col = self.cursor_col.saturating_sub(p(0, 1)),
+            'E' => {
+                self.cursor_row = (self.cursor_row + p(0, 1)).min(self.rows - 1);
+                self.cursor_col = 0;
+            }
+            'F' => {
+                self.cursor_row = self.cursor_row.saturating_sub(p(0, 1));
+                self.cursor_col = 0;
+            }
             'G' => self.cursor_col = p(0, 1).saturating_sub(1).min(self.cols - 1),
             'd' => self.cursor_row = p(0, 1).saturating_sub(1).min(self.rows - 1),
             'H' | 'f' => {
@@ -543,7 +556,7 @@ impl TerminalSession {
                 self.cursor_col = 0;
             }
             'h' if private => {
-                for &mode in &params {
+                for &mode in params {
                     match mode {
                         25 => self.cursor_visible = true,
                         1049 | 47 | 1047 => {
@@ -563,7 +576,7 @@ impl TerminalSession {
                 }
             }
             'l' if private => {
-                for &mode in &params {
+                for &mode in params {
                     match mode {
                         25 => self.cursor_visible = false,
                         1049 | 47 | 1047 => {
@@ -577,7 +590,7 @@ impl TerminalSession {
                     }
                 }
             }
-            'm' => self.handle_sgr(&params),
+            'm' => self.handle_sgr(params),
             's' if !private => {
                 self.saved_cursor = (self.cursor_col, self.cursor_row);
             }
@@ -867,6 +880,10 @@ mod tests {
         term.write_bytes(b"\x1b[1;2H\x1b[3X");
         let r0c: String = term.grid[0].iter().take(6).map(|c| c.ch).collect();
         assert_eq!(r0c, "a   ef");
+        term.write_bytes(b"\x1b[1;5H\x1b[1E#");
+        assert_eq!(term.grid[1][0].ch, '#');
+        term.write_bytes(b"\x1b[1F$");
+        assert_eq!(term.grid[0][0].ch, '$');
     }
 
     #[test]

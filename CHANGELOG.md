@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.47
+## [2026-12-02] — v0.5.6 ~ v0.5.48
 
 ### Added & Fixed
+- **Zero-Alloc `handle_csi` & CSI `E`/`F` (CNL/CPL) (`v0.5.48`, `src/terminal.rs`):**
+  - Replaced per-CSI-sequence `String::clone()` + `Vec<usize>` heap allocations in `TerminalSession::handle_csi` with a fixed stack buffer `[usize; 16]`, and added CSI `E` (Cursor Next Line) and `F` (Cursor Previous Line).
 - **Gutter `Shaping::Basic` & FTP `OPTS UTF8 ON` (`v0.5.47`, `src/main.rs`, `src/sftp.rs`):**
   - Switched line-number `gutter_buffer` shaping to `Shaping::Basic` (pure ASCII digits) to reduce frame shaping work.
   - Added `OPTS UTF8 ON` negotiation after FTP login in `FtpClient::connect` (matching FileZilla) for proper UTF-8/Korean remote filename listings.
