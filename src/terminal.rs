@@ -686,6 +686,44 @@ impl TerminalSession {
         }
         lines.join("\n")
     }
+
+    pub fn select_word_at(&mut self, row: usize, col: usize) -> bool {
+        let Some(cells) = self.visible_row(row) else {
+            return false;
+        };
+        if cells.is_empty() {
+            return false;
+        }
+        let c = col.min(cells.len() - 1);
+        let is_word_ch = |ch: char| !ch.is_whitespace() && ch != '\0';
+        if !is_word_ch(cells[c].ch) {
+            return false;
+        }
+        let mut left = c;
+        while left > 0 && is_word_ch(cells[left - 1].ch) {
+            left -= 1;
+        }
+        let mut right = c;
+        while right + 1 < cells.len() && is_word_ch(cells[right + 1].ch) {
+            right += 1;
+        }
+        self.sel_anchor = Some((row, left));
+        self.sel_cursor = Some((row, right));
+        true
+    }
+
+    pub fn select_line_at(&mut self, row: usize) -> bool {
+        let Some(cells) = self.visible_row(row) else {
+            return false;
+        };
+        if cells.is_empty() {
+            return false;
+        }
+        let last_col = cells.len() - 1;
+        self.sel_anchor = Some((row, 0));
+        self.sel_cursor = Some((row, last_col));
+        true
+    }
 }
 
 fn is_wide_term_char(ch: char) -> bool {
@@ -786,5 +824,15 @@ mod tests {
         term.write_bytes(b"\x1b[1;2H\x1b[3X");
         let r0c: String = term.grid[0].iter().take(6).map(|c| c.ch).collect();
         assert_eq!(r0c, "a   ef");
+    }
+
+    #[test]
+    fn test_terminal_select_word_and_line() {
+        let mut term = TerminalSession::new(1, "t", 40, 5);
+        term.write_bytes(b"ssh smlee@192.168.45.62 ok\r\n");
+        assert!(term.select_word_at(0, 8));
+        assert_eq!(term.selected_text(), "smlee@192.168.45.62");
+        assert!(term.select_line_at(0));
+        assert_eq!(term.selected_text(), "ssh smlee@192.168.45.62 ok");
     }
 }

@@ -6234,17 +6234,51 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     .map(|g| (g.height as f32 / s) - STATUS_BAR_HEIGHT)
                     .unwrap_or(800.0);
                 if lx >= sb_w && ly >= tbar_top + TAB_BAR_HEIGHT && ly < term_bottom {
+                    let now = std::time::Instant::now();
                     let mut ws = self.workspace.borrow_mut();
                     if let Some(term) = ws.active_terminal_mut() {
                         let term_x = sb_w + 8.0;
                         let term_y = tbar_top + TAB_BAR_HEIGHT + 4.0;
                         let col = ((lx - term_x).max(0.0) / 8.4) as usize;
                         let row = ((ly - term_y).max(0.0) / 20.0) as usize;
-                        let pos = (row.min(term.rows.saturating_sub(1)), col.min(term.cols.saturating_sub(1)));
-                        term.sel_anchor = Some(pos);
-                        term.sel_cursor = Some(pos);
-                        drop(ws);
-                        self.mouse_dragging = true;
+                        let r = row.min(term.rows.saturating_sub(1));
+                        let c = col.min(term.cols.saturating_sub(1));
+                        let click_count = match self.last_editor_click {
+                            Some((prev_t, pr, pc, cnt))
+                                if now.duration_since(prev_t).as_millis() <= 450
+                                    && pr == r
+                                    && pc.abs_diff(c) <= 1 =>
+                            {
+                                (cnt % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.last_editor_click = Some((now, r, c, click_count));
+                        if click_count == 2 && term.select_word_at(r, c) {
+                            let txt = term.selected_text();
+                            drop(ws);
+                            if !txt.is_empty() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(txt);
+                                }
+                            }
+                            self.mouse_dragging = false;
+                        } else if click_count == 3 && term.select_line_at(r) {
+                            let txt = term.selected_text();
+                            drop(ws);
+                            if !txt.is_empty() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(txt);
+                                }
+                            }
+                            self.mouse_dragging = false;
+                        } else {
+                            let pos = (r, c);
+                            term.sel_anchor = Some(pos);
+                            term.sel_cursor = Some(pos);
+                            drop(ws);
+                            self.mouse_dragging = true;
+                        }
                         self.request_redraw();
                         return;
                     }
