@@ -791,21 +791,21 @@ impl GpuState {
         let mut tab_positions = Vec::with_capacity(tabs.len());
         let mut tx = sb_w + tab_start_x(cfg.show_menu_bar);
         for (idx, (title, active, preview)) in tabs.iter().enumerate() {
-            let display_title = if *preview {
-                format!("~ {title}")
+            let display_title: std::borrow::Cow<'_, str> = if *preview {
+                std::borrow::Cow::Owned(format!("~ {title}"))
             } else {
-                title.clone()
+                std::borrow::Cow::Borrowed(title.as_str())
             };
-            if self.cached_tab_titles[idx] != display_title {
+            if self.cached_tab_titles[idx] != display_title.as_ref() {
                 let buf = &mut self.tab_buffers[idx];
                 buf.set_text(
                     &mut self.font_system,
-                    &display_title,
+                    display_title.as_ref(),
                     Attrs::new().family(Family::Name("Fira Code")),
                     Shaping::Advanced,
                 );
                 buf.shape_until_scroll(&mut self.font_system, false);
-                self.cached_tab_titles[idx] = display_title;
+                self.cached_tab_titles[idx] = display_title.into_owned();
             }
 
             if *active {
@@ -7164,8 +7164,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             }
             WindowEvent::Ime(ime) => match ime {
                 Ime::Preedit(text, _) => {
-                    self.ime_preedit = text;
-                    self.request_redraw();
+                    if self.ime_preedit != text {
+                        self.ime_preedit = text;
+                        self.request_redraw();
+                    }
                 }
                 Ime::Commit(text) => {
                     self.ime_preedit.clear();
@@ -7188,8 +7190,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     self.request_redraw();
                 }
                 Ime::Disabled => {
-                    self.ime_preedit.clear();
-                    self.request_redraw();
+                    if !self.ime_preedit.is_empty() {
+                        self.ime_preedit.clear();
+                        self.request_redraw();
+                    }
                 }
                 Ime::Enabled => {}
             },
@@ -8000,30 +8004,44 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let line_h = self.config.borrow().line_height;
                 let tab_size = self.config.borrow().tab_size;
                 let mut edited = false;
-                let (cur_line, cur_byte, line_count, ends_with_newline, cur_line_text) = self
-                    .workspace
-                    .borrow()
-                    .active_buffer()
-                    .map(|b| {
+                let mut keep_pref_x = false;
+                let mut handled_visual = false;
+                let is_visual_nav = !ctrl
+                    && !alt
+                    && matches!(
+                        &event.logical_key,
+                        Key::Named(
+                            NamedKey::ArrowUp
+                                | NamedKey::ArrowDown
+                                | NamedKey::PageUp
+                                | NamedKey::PageDown
+                                | NamedKey::Home
+                                | NamedKey::End
+                        )
+                    );
+                if is_visual_nav {
+                    let nav_info = self.workspace.borrow().active_buffer().and_then(|b| {
+                        if b.cursor_count() > 1 {
+                            return None;
+                        }
                         let lc = b.rope.len_lines();
                         let line = b.cursor_line.min(lc.saturating_sub(1));
                         let line_slice = b.rope.line(line);
                         let cbyte = line_slice.char_to_byte(b.cursor_col.min(line_slice.len_chars()));
                         let len_chars = b.rope.len_chars();
                         let e_nl = len_chars > 0 && b.rope.char(len_chars - 1) == '\n';
-                        let ltxt = line_slice.to_string().trim_end_matches(['\r', '\n']).to_string();
-                        (b.cursor_line, cbyte, lc, e_nl, ltxt)
-                    })
-                    .unwrap_or((0, 0, 1, false, String::new()));
-                let mut keep_pref_x = false;
-                let mut handled_visual = false;
-                if !ctrl && !alt {
-                    let multi = self
-                        .workspace
-                        .borrow()
-                        .active_buffer()
-                        .map_or(false, |b| b.cursor_count() > 1);
-                    if !multi {
+                        let ltxt = if matches!(&event.logical_key, Key::Named(NamedKey::Home)) {
+                            let mut s = line_slice.to_string();
+                            while s.ends_with(['\r', '\n']) {
+                                s.pop();
+                            }
+                            s
+                        } else {
+                            String::new()
+                        };
+                        Some((b.cursor_line, cbyte, lc, e_nl, ltxt))
+                    });
+                    if let Some((cur_line, cur_byte, line_count, ends_with_newline, cur_line_text)) = nav_info {
                         match &event.logical_key {
                         Key::Named(NamedKey::ArrowUp) => {
                             keep_pref_x = true;
@@ -8108,54 +8126,40 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                         Key::Named(NamedKey::Home) => {
-                            let multi = self
-                                .workspace
-                                .borrow()
-                                .active_buffer()
-                                .map_or(false, |b| b.cursor_count() > 1);
-                            if !multi {
-                                if let Some((line, byte)) = self.gpu.as_ref().and_then(|g| {
-                                    g.visual_home(
-                                        line_count,
-                                        ends_with_newline,
-                                        line_h,
-                                        cur_line,
-                                        cur_byte,
-                                        &cur_line_text,
-                                    )
-                                }) {
-                                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                                        buf.move_to_line_byte(line, byte, shift);
-                                    }
-                                    handled_visual = true;
+                            if let Some((line, byte)) = self.gpu.as_ref().and_then(|g| {
+                                g.visual_home(
+                                    line_count,
+                                    ends_with_newline,
+                                    line_h,
+                                    cur_line,
+                                    cur_byte,
+                                    &cur_line_text,
+                                )
+                            }) {
+                                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                    buf.move_to_line_byte(line, byte, shift);
                                 }
+                                handled_visual = true;
                             }
                         }
                         Key::Named(NamedKey::End) => {
-                            let multi = self
-                                .workspace
-                                .borrow()
-                                .active_buffer()
-                                .map_or(false, |b| b.cursor_count() > 1);
-                            if !multi {
-                                if let Some((line, byte, is_logical)) = self.gpu.as_ref().and_then(|g| {
-                                    g.visual_end(
-                                        line_count,
-                                        ends_with_newline,
-                                        line_h,
-                                        cur_line,
-                                        cur_byte,
-                                    )
-                                }) {
-                                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                                        if is_logical {
-                                            buf.move_end(shift);
-                                        } else {
-                                            buf.move_to_line_byte(line, byte, shift);
-                                        }
+                            if let Some((line, byte, is_logical)) = self.gpu.as_ref().and_then(|g| {
+                                g.visual_end(
+                                    line_count,
+                                    ends_with_newline,
+                                    line_h,
+                                    cur_line,
+                                    cur_byte,
+                                )
+                            }) {
+                                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                    if is_logical {
+                                        buf.move_end(shift);
+                                    } else {
+                                        buf.move_to_line_byte(line, byte, shift);
                                     }
-                                    handled_visual = true;
                                 }
+                                handled_visual = true;
                             }
                         }
                         _ => {}

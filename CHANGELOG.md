@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.91
+## [2026-12-02] — v0.5.6 ~ v0.5.92
 
 ### Added & Fixed
+- **Main Render & Input Refinement Round 11 (`v0.5.92`, `src/main.rs`):**
+  - Deferred `workspace` borrow and `cur_line_text` allocation in `KeyboardInput` exclusively to visual navigation keys (`ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End`), eliminating 2 `String` allocations and redundant `cursor_count()` borrows on every keystroke.
+  - Used `Cow<str>` for tab titles in `GpuState::render` to avoid cloning `title` on cache hits.
+  - Skipped redundant `request_redraw()` on no-op `Ime::Preedit` and `Ime::Disabled` events.
 - **Lua VM Refinement Round 10 (`v0.5.91`, `src/lua_vm.rs`):**
   - Short-circuited `activate_for_command` and `activate_for_event` with `any(...)` before collecting `Vec<usize>` to eliminate per-event/command heap allocations when no inactive plugin matches.
   - Returned early in `drain_pending_alerts` when `_pending_alerts` is empty (`raw_len() == 0`) to avoid allocating a new Lua table every poll tick.
