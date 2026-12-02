@@ -52,16 +52,7 @@ features:
 <div class="pyro-showcase">
   <img class="pyro-screenshot" src="/screenshot.png" alt="pyro editor screenshot" />
 
-  <h2>Screenshots</h2>
-  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin: 16px 0 32px;">
-    <figure style="margin: 0;"><img src="/screenshots/edit-complex-code.png" alt="Code Editing & Sidebar" /><figcaption>Code Editing &amp; Sidebar</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/multi-cursor.gif" alt="Multi-Cursor Editing" /><figcaption>Multi-Cursor Editing</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/ssh-terminal.png" alt="SSH Terminal Tabs" /><figcaption>SSH Terminal Tabs</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/sftp-tui.png" alt="FileZilla-Style FTP/SFTP TUI" /><figcaption>FileZilla-Style FTP/SFTP TUI</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/themes.png" alt="UI Themes & Color Schemes" /><figcaption>UI Themes &amp; Color Schemes</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/plugins-palette.png" alt="Command Palette & Plugins" /><figcaption>Command Palette &amp; Plugins</figcaption></figure>
-    <figure style="margin: 0;"><img src="/screenshots/auto-update.gif" alt="In-App Auto-Updater" /><figcaption>In-App Auto-Updater</figcaption></figure>
-  </div>
+  <!-- Screenshots pending clean regeneration -->
 
   <div class="pyro-built">
     <h2>How pyro is built</h2>

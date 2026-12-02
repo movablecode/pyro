@@ -55,12 +55,14 @@
 
 See [assets/screenshots/SHOTLIST.md](assets/screenshots/SHOTLIST.md) for the capture scenarios.
 
+<!--
 | | |
 | :---: | :---: |
 | <img src="assets/screenshots/edit-complex-code.png" alt="Editing code with syntax highlighting and sidebar" width="400" /><br/><sub>Code Editing &amp; Sidebar</sub> | <img src="assets/screenshots/multi-cursor.gif" alt="Multi-cursor editing in action" width="400" /><br/><sub>Multi-Cursor Editing</sub> |
 | <img src="assets/screenshots/ssh-terminal.png" alt="SSH terminal tab and destination manager" width="400" /><br/><sub>SSH Terminal Tabs</sub> | <img src="assets/screenshots/sftp-tui.png" alt="Dual-pane FTP/SFTP client TUI" width="400" /><br/><sub>FileZilla-Style FTP/SFTP TUI</sub> |
 | <img src="assets/screenshots/themes.png" alt="UI themes and tmTheme color schemes" width="400" /><br/><sub>UI Themes &amp; Color Schemes</sub> | <img src="assets/screenshots/plugins-palette.png" alt="Command Palette and plugin management" width="400" /><br/><sub>Command Palette &amp; Plugins</sub> |
 | <img src="assets/screenshots/auto-update.gif" alt="In-app auto-updater flow" width="400" /><br/><sub>In-App Auto-Updater</sub> | |
+-->
 
 ---
 

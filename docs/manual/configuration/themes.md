@@ -2,8 +2,6 @@
 
 `pyro` separates **UI Themes** (`.pyro-theme.moon` for window chrome, sidebar, tabs, overlays) from **Syntax Color Schemes** (`.tmTheme` for `syntect` highlighting palettes).
 
-![Theme and color scheme comparison](/screenshots/themes.png)
-
 ## Configuring in `pyro_settings.moon`
 
 ```moonscript

@@ -2,8 +2,6 @@
 
 `pyro` features Sublime Text-inspired multi-cursor and multi-selection editing with atomic Undo/Redo across all cursors.
 
-![Multi-cursor editing in action](/screenshots/multi-cursor.gif)
-
 ## Adding & Managing Cursors
 
 | Shortcut | Action |

@@ -2,8 +2,6 @@
 
 When you launch `pyro`, you get an instant-startup workspace designed for keyboard-first editing.
 
-![Code editing with syntax highlighting and sidebar](/screenshots/edit-complex-code.png)
-
 ## Workspace Layout
 
 - **Top Menu Bar:** Toggleable at any time with `Ctrl+Alt+M` for distraction-free editing.
