@@ -732,6 +732,19 @@ fn get_or_create_pnt_env(
     Ok(env)
 }
 
+fn moonscript_loadstring(lua: &Lua) -> LuaResult<LuaFunction> {
+    if let Ok(pkg) = lua.globals().get::<LuaTable>("package") {
+        if let Ok(loaded) = pkg.get::<LuaTable>("loaded") {
+            if let Ok(ms) = loaded.get::<LuaTable>("moonscript.base") {
+                return ms.get("loadstring");
+            }
+        }
+    }
+    let req: LuaFunction = lua.globals().get("require")?;
+    let ms: LuaTable = req.call("moonscript.base")?;
+    ms.get("loadstring")
+}
+
 pub(crate) fn load_scoped_module_in_env(
     lua: &Lua,
     plugin_id: &str,
@@ -766,8 +779,7 @@ pub(crate) fn load_scoped_module_in_env(
             .map_err(|e| LuaError::RuntimeError(format!("Failed to read {}: {e}", cand.display())))?;
         let chunk_name = format!("@{}", cand.display());
         let val: LuaValue = if is_moon {
-            let ms: LuaTable = lua.load("return require('moonscript.base')").eval()?;
-            let loadstring: LuaFunction = ms.get("loadstring")?;
+            let loadstring = moonscript_loadstring(lua)?;
             let (fn_opt, err_opt): (Option<LuaFunction>, Option<String>) =
                 loadstring.call((src, chunk_name))?;
             let func = fn_opt.ok_or_else(|| {
@@ -832,30 +844,36 @@ pub(crate) fn apply_plugin_permissions(
         return Ok(());
     }
     if !perms.process {
-        let gate_lua = r#"
-        return function(env, pid)
-            local function make_gated(orig, tbl_name, blocked_key)
-                if type(orig) ~= "table" then return nil end
-                return setmetatable({}, {
-                    __index = function(_, k)
-                        if k == blocked_key then
-                            return function(...)
-                                error("permission denied: plugin '" .. pid .. "' does not declare permissions.process (" .. tbl_name .. "." .. blocked_key .. ")", 2)
+        let setup: LuaFunction = if let Ok(f) = lua.globals().get::<LuaFunction>("__pyro_apply_process_gate") {
+            f
+        } else {
+            let gate_lua = r#"
+            return function(env, pid)
+                local function make_gated(orig, tbl_name, blocked_key)
+                    if type(orig) ~= "table" then return nil end
+                    return setmetatable({}, {
+                        __index = function(_, k)
+                            if k == blocked_key then
+                                return function(...)
+                                    error("permission denied: plugin '" .. pid .. "' does not declare permissions.process (" .. tbl_name .. "." .. blocked_key .. ")", 2)
+                                end
                             end
-                        end
-                        return orig[k]
-                    end,
-                    __newindex = function(_, k)
-                        error("attempt to modify read-only shared global '" .. tbl_name .. "." .. tostring(k) .. "'", 2)
-                    end,
-                    __metatable = false,
-                })
+                            return orig[k]
+                        end,
+                        __newindex = function(_, k)
+                            error("attempt to modify read-only shared global '" .. tbl_name .. "." .. tostring(k) .. "'", 2)
+                        end,
+                        __metatable = false,
+                    })
+                end
+                env.os = make_gated(_G.os, "os", "execute")
+                env.io = make_gated(_G.io, "io", "popen")
             end
-            env.os = make_gated(_G.os, "os", "execute")
-            env.io = make_gated(_G.io, "io", "popen")
-        end
-        "#;
-        let setup: LuaFunction = lua.load(gate_lua).eval()?;
+            "#;
+            let f: LuaFunction = lua.load(gate_lua).eval()?;
+            let _ = lua.globals().set("__pyro_apply_process_gate", f.clone());
+            f
+        };
         setup.call::<()>((env.clone(), plugin_id.to_string()))?;
     }
     Ok(())
@@ -879,6 +897,31 @@ pub(crate) fn clear_scoped_package_loaded(lua: &Lua, plugin_id: &str) {
                 let _ = loaded.set(k, LuaValue::Nil);
             }
         }
+    }
+}
+
+fn remove_conn_handler(
+    lua: &Lua,
+    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
+    conn_id: u64,
+    abort_task: bool,
+) {
+    if let Some(cb) = handlers.borrow_mut().remove(&conn_id) {
+        if abort_task {
+            if let Some(abort) = cb.abort {
+                abort.abort();
+            }
+        }
+        if let Some(k) = cb.on_connect {
+            let _ = lua.remove_registry_value(k);
+        }
+        if let Some(k) = cb.on_receive {
+            let _ = lua.remove_registry_value(k);
+        }
+        if let Some(k) = cb.on_close {
+            let _ = lua.remove_registry_value(k);
+        }
+        let _ = lua.remove_registry_value(cb.config);
     }
 }
 
@@ -914,21 +957,7 @@ fn release_all_for_plugin(
     };
     for conn_id in conns {
         writers.borrow_mut().remove(&conn_id);
-        if let Some(cb) = handlers.borrow_mut().remove(&conn_id) {
-            if let Some(abort) = cb.abort {
-                abort.abort();
-            }
-            if let Some(k) = cb.on_connect {
-                let _ = lua.remove_registry_value(k);
-            }
-            if let Some(k) = cb.on_receive {
-                let _ = lua.remove_registry_value(k);
-            }
-            if let Some(k) = cb.on_close {
-                let _ = lua.remove_registry_value(k);
-            }
-            let _ = lua.remove_registry_value(cb.config);
-        }
+        remove_conn_handler(lua, handlers, conn_id, true);
     }
     if let Some(env_key) = plugin_envs.borrow_mut().remove(plugin_id) {
         let _ = lua.remove_registry_value(env_key);
@@ -1210,12 +1239,8 @@ fn run_pnt_thread(
                         let src = std::fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
                         let chunk_name = format!("@{}", entry_path.display());
                         let eval_res: Result<LuaValue, String> = if is_moon {
-                            let ms: LuaTable = lua_rc
-                                .load("return require('moonscript.base')")
-                                .eval()
-                                .map_err(|e| e.to_string())?;
-                            let loadstring: LuaFunction =
-                                ms.get("loadstring").map_err(|e| e.to_string())?;
+                            let loadstring =
+                                moonscript_loadstring(&lua_rc).map_err(|e| e.to_string())?;
                             let (fn_opt, err_opt): (Option<LuaFunction>, Option<String>) =
                                 loadstring.call((src, chunk_name)).map_err(|e| e.to_string())?;
                             let func = fn_opt.ok_or_else(|| {
@@ -1349,12 +1374,14 @@ fn run_pnt_thread(
 
                                 ctx_c.writers.borrow_mut().remove(&conn_id);
                                 call_on_close(&ctx_c, conn_id, &close_reason);
-                                ctx_c.handlers.borrow_mut().remove(&conn_id);
+                                remove_conn_handler(&ctx_c.lua, &ctx_c.handlers, conn_id, false);
+                                ctx_c.lua.expire_registry_values();
                                 ledger_remove_conn(&ctx_c.ledgers, &pid_c, conn_id);
                             }
                             Err(e) => {
                                 call_on_close(&ctx_c, conn_id, &e.to_string());
-                                ctx_c.handlers.borrow_mut().remove(&conn_id);
+                                remove_conn_handler(&ctx_c.lua, &ctx_c.handlers, conn_id, false);
+                                ctx_c.lua.expire_registry_values();
                                 ledger_remove_conn(&ctx_c.ledgers, &pid_c, conn_id);
                             }
                         }
@@ -1848,5 +1875,121 @@ mod tests {
         assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
         assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
         assert_eq!(ctx.ledgers.borrow()["bp_plug"].state, PluginState::Suspended);
+    }
+
+    #[test]
+    fn test_natural_tcp_close_and_connect_error_zero_registry_leak() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"hi\n");
+            }
+        });
+
+        let mut mgr = PntManager::new(Arc::new(|| {}));
+        let h = mgr.ensure_pnt();
+
+        let script = r#"
+        return {
+            on_connect = function() end,
+            on_receive = function() end,
+            on_close = function()
+                pyro.bus.publish("test.tcp_closed", true)
+            end,
+        }
+        "#;
+
+        let unbound_port = {
+            let tmp_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp_l.local_addr().unwrap().port()
+        };
+
+        // Warmup 1 cycle so one-time mlua internal registry entries are initialized
+        h.send_cmd(PntCommand::Connect {
+            conn_id: 999,
+            plugin_id: "tcp_warmup".into(),
+            host: "127.0.0.1".into(),
+            port: unbound_port,
+            framing: FramingMode::Line,
+            script: Some(script.into()),
+            is_moon: false,
+            config: NetValue::Nil,
+        });
+        while h
+            .drain_ui_events()
+            .iter()
+            .filter(|e| e.topic == "test.tcp_closed")
+            .count()
+            == 0
+        {
+            std::thread::yield_now();
+        }
+        let (tx_w, rx_w) = std::sync::mpsc::sync_channel(1);
+        h.send_cmd(PntCommand::ReleaseAll {
+            plugin_id: "tcp_warmup".into(),
+            ack: Some(tx_w),
+        });
+        rx_w.recv().unwrap();
+
+        // Baseline after warmup
+        let (tx0, rx0) = std::sync::mpsc::sync_channel(1);
+        h.send_cmd(PntCommand::InspectStats { reply: tx0 });
+        let base = rx0.recv().unwrap();
+
+        // 1. Connect to local server (receives EOF -> natural close)
+        h.send_cmd(PntCommand::Connect {
+            conn_id: 1,
+            plugin_id: "tcp_leak_test".into(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            framing: FramingMode::Line,
+            script: Some(script.into()),
+            is_moon: false,
+            config: NetValue::Nil,
+        });
+        let _ = server.join();
+
+        // 2. Connect to unbound port (connect error -> on_close + cleanup)
+        h.send_cmd(PntCommand::Connect {
+            conn_id: 2,
+            plugin_id: "tcp_leak_test".into(),
+            host: "127.0.0.1".into(),
+            port: unbound_port,
+            framing: FramingMode::Line,
+            script: Some(script.into()),
+            is_moon: false,
+            config: NetValue::Nil,
+        });
+
+        // Deterministically wait until both close events arrive on ui_queue
+        let mut closed_seen = 0usize;
+        while closed_seen < 2 {
+            let evs = h.drain_ui_events();
+            closed_seen += evs
+                .iter()
+                .filter(|e| e.topic == "test.tcp_closed")
+                .count();
+            if closed_seen < 2 {
+                std::thread::yield_now();
+            }
+        }
+
+        // Release plugin env & inspect counts -> must match baseline with 0 leaked handlers/writers/registry keys
+        let (tx_rel, rx_rel) = std::sync::mpsc::sync_channel(1);
+        h.send_cmd(PntCommand::ReleaseAll {
+            plugin_id: "tcp_leak_test".into(),
+            ack: Some(tx_rel),
+        });
+        rx_rel.recv().unwrap();
+
+        let (tx1, rx1) = std::sync::mpsc::sync_channel(1);
+        h.send_cmd(PntCommand::InspectStats { reply: tx1 });
+        let after = rx1.recv().unwrap();
+        assert_eq!(after.handlers_count, 0);
+        assert_eq!(after.writers_count, 0);
+        assert_eq!(after.ledger_plugins, 0);
+        assert_eq!(after.registry_int_keys, base.registry_int_keys);
     }
 }

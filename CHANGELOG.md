@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.81
+## [2026-12-02] — v0.5.6 ~ v0.5.82
 
 ### Added & Fixed
+- **PNT Refinement Round 1 (`v0.5.82`, `src/pnt/mod.rs`, `src/pnt/value.rs`):**
+  - Fixed Lua registry key leak on natural TCP close / connect error by sharing `remove_conn_handler` across `release_all_for_plugin` and async task exit paths.
+  - Cached `__pyro_apply_process_gate` and `moonscript_loadstring` lookups to avoid recompiling Lua helper chunks on every plugin/module load, and removed an unnecessary `Table::clone()` in `NetValue::from_lua`.
 - **Plugin Packaging Phase 5: Remote Catalog, Ed25519/SHA-256 Integrity, `plugins.lock` & Package UX (`v0.5.81`, `src/package_mgr.rs`, `src/config.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Added cached GitHub raw index (`cache/plugin_index.json`), zero-network startup, 24h TTL background refresh on Package palette open, ETag/`If-None-Match` (`304 Not Modified`), `Package: Refresh Index`, multi-channel `plugin_indexes`, and offline fallback notice (`Offline — cached ...`) reusing `curl` HTTPS without waking PNT.
   - Added compiled-in Ed25519 signature verification (`ed25519-compact`) for `index.json.minisig` (keeping verified cache on tamper) and `sha256` verification for tarballs.

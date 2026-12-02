@@ -33,7 +33,7 @@ impl NetValue {
                 let len = tbl.raw_len();
                 let mut is_array = len > 0;
                 let mut count = 0_usize;
-                for pair in tbl.clone().pairs::<LuaValue, LuaValue>() {
+                for pair in tbl.pairs::<LuaValue, LuaValue>() {
                     let (k, _) = pair?;
                     count += 1;
                     if let LuaValue::Integer(idx) = k {
