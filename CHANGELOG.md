@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.67
+## [2026-12-02] — v0.5.6 ~ v0.5.68
 
 ### Added & Fixed
+- **Windows ConPTY `ClosePseudoConsole`-Before-Drain Fix & macOS ARM64 Test Stability (`v0.5.68`, `src/ssh.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Fixed Windows ConPTY `pty_read_loop` to call `ClosePseudoConsole(hpc)` when the child process exits and then drain `out_read` via `ReadFile` until EOF, ensuring `conhost.exe` flushes all buffered stdout before pipe closure.
+  - Pointer-aligned `InitializeProcThreadAttributeList` buffer (`Vec<usize>`) and sized the `Shaping::Basic` smoke benchmark in `test_mouse_wheel_scroll_perf_and_tab_rename` cleanly for debug CI runners.
 - **Windows ConPTY Drain & macOS/CI Debug Test Stability (`v0.5.67`, `src/ssh.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Extended Windows `pty_read_loop` exit drain to poll `PeekNamedPipe` up to 150ms idle so short-lived ConPTY commands never drop trailing stdout.
   - Stabilized Windows ConPTY echo tests and relaxed debug-mode CI shaping timing thresholds for `macos-arm64` / `windows-x86_64` runners.

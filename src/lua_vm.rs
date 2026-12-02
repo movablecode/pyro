@@ -2932,7 +2932,7 @@ mod tests {
         #[cfg(unix)]
         let prog_snippet = r#"program = "sh", extra_args = { "-c", "echo LUA_SSH_OK" }"#;
         #[cfg(windows)]
-        let prog_snippet = r#"program = "cmd.exe", extra_args = { "/C", "echo LUA_SSH_OK & ping -n 2 127.0.0.1 >nul" }"#;
+        let prog_snippet = r#"program = "cmd.exe", extra_args = { "/C", "echo LUA_SSH_OK" }"#;
 
         let script = format!(
             r#"

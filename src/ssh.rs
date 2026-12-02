@@ -614,7 +614,8 @@ mod win_pty {
 
                 let mut attr_size: usize = 0;
                 InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
-                let mut attr_buf = vec![0u8; attr_size];
+                let word_len = (attr_size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
+                let mut attr_buf = vec![0_usize; word_len.max(1)];
                 if InitializeProcThreadAttributeList(
                     attr_buf.as_mut_ptr() as *mut c_void,
                     1,
@@ -740,6 +741,15 @@ mod win_pty {
             }
         }
 
+        pub fn close_pty_console(&mut self) {
+            unsafe {
+                if !self.hpc.is_null() {
+                    ClosePseudoConsole(self.hpc);
+                    self.hpc = null_mut();
+                }
+            }
+        }
+
         pub fn kill(&mut self) {
             unsafe {
                 if !self.h_process.is_null() {
@@ -830,39 +840,18 @@ mod win_pty {
             }
             let wait_res = unsafe { WaitForSingleObject(h_process, 20) };
             if wait_res == 0 {
-                // Child exited; drain any trailing ConPTY output flushed by conhost.
-                let mut idle_polls = 0_u8;
+                // Child exited: close the pseudoconsole first so conhost.exe flushes
+                // all remaining VT output and closes out_write (EOF on out_read).
+                if let Ok(mut g) = backend.lock() {
+                    g.close_pty_console();
+                }
                 loop {
-                    let mut tail_avail: DWORD = 0;
-                    let ok = unsafe {
-                        PeekNamedPipe(
-                            out_read,
-                            null_mut(),
-                            0,
-                            null_mut(),
-                            &mut tail_avail,
-                            null_mut(),
-                        )
-                    };
-                    if ok == 0 {
-                        break;
-                    }
-                    if tail_avail == 0 {
-                        idle_polls += 1;
-                        if idle_polls >= 15 {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    idle_polls = 0;
                     let mut read_bytes: DWORD = 0;
-                    let to_read = (tail_avail as usize).min(buf.len()) as DWORD;
                     let rok = unsafe {
                         ReadFile(
                             out_read,
                             buf.as_mut_ptr(),
-                            to_read,
+                            buf.len() as DWORD,
                             &mut read_bytes,
                             null_mut(),
                         )
@@ -915,7 +904,7 @@ mod tests {
         #[cfg(windows)]
         let opts = SshConnectOpts {
             program: Some("cmd.exe".into()),
-            extra_args: vec!["/C".into(), "echo PTY_OK & ping -n 2 127.0.0.1 >nul".into()],
+            extra_args: vec!["/C".into(), "echo PTY_OK".into()],
             cols: 90,
             rows: 28,
             ..Default::default()

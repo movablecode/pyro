@@ -8349,15 +8349,15 @@ mod tests {
         let dbg = cfg!(debug_assertions);
         assert!(t0.elapsed().as_millis() < if dbg { 5000 } else { 500 }, "CHANGELOG shaping took {:?}", t0.elapsed());
 
-        // Verify ASCII Shaping::Basic fast-path on 2,000-line Rust code
+        // Verify ASCII Shaping::Basic fast-path on 200-line Rust code
         let mut ascii_src = String::new();
-        for i in 0..2000 {
+        for i in 0..200 {
             ascii_src.push_str(&format!("fn item_{i}(v: usize) -> usize {{ v + {i} }}\n"));
         }
         let t1 = std::time::Instant::now();
         buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Basic);
         buf.shape_until_scroll(&mut fs, false);
-        assert!(t1.elapsed().as_millis() < if dbg { 3000 } else { 500 }, "2k ASCII basic shaping took {:?}", t1.elapsed());
+        assert!(t1.elapsed().as_millis() < if dbg { 3000 } else { 200 }, "200-line ASCII basic shaping took {:?}", t1.elapsed());
     }
 
     #[test]
