@@ -64,13 +64,37 @@ struct SshCallbacks {
 pub struct LuaVm {
     pub lua: Lua,
     pnt: Rc<RefCell<PntManager>>,
-    bus_subs: Rc<RefCell<Vec<(u64, String, RegistryKey)>>>,
+    bus_subs: Rc<RefCell<Vec<(u64, String, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
     term_callbacks: Rc<RefCell<std::collections::HashMap<usize, TermCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
     xfer_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
+}
+
+fn current_plugin_id(lua: &Lua) -> String {
+    lua.globals()
+        .get::<Table>("pyro")
+        .ok()
+        .and_then(|p| p.get::<Option<String>>("_current_plugin").ok().flatten())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "user".to_string())
+}
+
+fn invoke_lua_callback<A: mlua::IntoLuaMulti>(
+    plugin_id: &str,
+    context: &str,
+    f: &Function,
+    args: A,
+) -> bool {
+    match f.call::<()>(args) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("[pyro-plugin:{plugin_id}] {context} error:\n{err}");
+            false
+        }
+    }
 }
 
 pub(crate) fn register_moonscript_on(lua: &Lua) -> LuaResult<()> {
@@ -339,31 +363,58 @@ impl LuaVm {
             return dispatched;
         }
         for (topic, val) in events {
-            let matching_keys: Vec<usize> = {
+            let matching_ids: Vec<(u64, String)> = {
                 let subs = self.bus_subs.borrow();
                 subs.iter()
-                    .enumerate()
-                    .filter(|(_, (_, pat, _))| topic_matches(pat, &topic))
-                    .map(|(idx, _)| idx)
+                    .filter(|(_, _, pat, _)| topic_matches(pat, &topic))
+                    .map(|(id, pid, _, _)| (*id, pid.clone()))
                     .collect()
             };
-            for idx in matching_keys {
+            for (sub_id, plugin_id) in matching_ids {
                 let func_opt: Option<Function> = {
                     let subs = self.bus_subs.borrow();
-                    subs.get(idx)
-                        .and_then(|(_, _, key)| self.lua.registry_value::<Function>(key).ok())
+                    subs.iter()
+                        .find(|(id, _, _, _)| *id == sub_id)
+                        .and_then(|(_, _, _, key)| self.lua.registry_value::<Function>(key).ok())
                 };
                 if let Some(f) = func_opt {
                     if let Ok(lua_val) = val.to_lua(&self.lua) {
-                        if let Err(e) = f.call::<()>((topic.as_str(), lua_val)) {
-                            eprintln!("[pyro.bus] subscriber error on '{topic}': {e}");
-                        }
+                        invoke_lua_callback(
+                            &plugin_id,
+                            &format!("pyro.bus('{topic}')"),
+                            &f,
+                            (topic.as_str(), lua_val),
+                        );
                         dispatched += 1;
                     }
                 }
             }
         }
         dispatched
+    }
+
+    /// Releases all PNT connections and bus subscriptions owned by `plugin_id`.
+    #[allow(dead_code)]
+    pub fn release_plugin(&self, plugin_id: &str) {
+        {
+            let mut subs = self.bus_subs.borrow_mut();
+            let mut idx = 0;
+            while idx < subs.len() {
+                if subs[idx].1 == plugin_id {
+                    let (_, _, _, key) = subs.swap_remove(idx);
+                    let _ = self.lua.remove_registry_value(key);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        self.lua.expire_registry_values();
+        self.pnt.borrow().release_plugin_sync(plugin_id);
+    }
+
+    #[allow(dead_code)]
+    pub fn audit_pnt_and_bus_counts(&self) -> (usize, crate::pnt::PntAuditStats) {
+        (self.bus_subs.borrow().len(), self.pnt.borrow().inspect_stats())
     }
 
     fn register_pyro_api(
@@ -405,7 +456,7 @@ impl LuaVm {
             function pyro.command(name, fn, desc)
                 local full = qualify_cmd(name)
                 pyro._commands[full] = fn
-                pyro._command_meta[full] = {{ id = full, desc = desc or "" }}
+                pyro._command_meta[full] = {{ id = full, desc = desc or "", plugin_id = pyro._current_plugin }}
             end
             function pyro.bind(chord, target)
                 if type(target) == "string" then
@@ -2095,7 +2146,8 @@ impl LuaVm {
         let pnt_c = self.pnt.clone();
         net_tbl.set(
             "connect",
-            self.lua.create_function(move |_, opts: Table| {
+            self.lua.create_function(move |lua, opts: Table| {
+                let plugin_id = current_plugin_id(lua);
                 let host: String = opts.get("host")?;
                 let port: u16 = opts.get("port")?;
                 let framing_s: String = opts.get("framing").unwrap_or_else(|_| "raw".into());
@@ -2114,6 +2166,7 @@ impl LuaVm {
                 let conn_id = mgr.alloc_conn_id();
                 mgr.ensure_pnt().send_cmd(PntCommand::Connect {
                     conn_id,
+                    plugin_id,
                     host,
                     port,
                     framing,
@@ -2165,22 +2218,27 @@ impl LuaVm {
         bus_tbl.set(
             "subscribe",
             self.lua.create_function(move |lua, (pattern, func): (String, Function)| {
+                let plugin_id = current_plugin_id(lua);
                 pnt_c.borrow_mut().ensure_pnt();
                 let id = next_sub_c.get();
                 next_sub_c.set(id + 1);
                 let key = lua.create_registry_value(func)?;
-                subs_c.borrow_mut().push((id, pattern, key));
+                subs_c.borrow_mut().push((id, plugin_id, pattern, key));
                 Ok(id)
             })?,
         )?;
         let subs_c = self.bus_subs.clone();
         bus_tbl.set(
             "unsubscribe",
-            self.lua.create_function(move |_, sub_id: u64| {
+            self.lua.create_function(move |lua, sub_id: u64| {
                 let mut subs = subs_c.borrow_mut();
-                let before = subs.len();
-                subs.retain(|(id, _, _)| *id != sub_id);
-                Ok(subs.len() < before)
+                if let Some(pos) = subs.iter().position(|(id, _, _, _)| *id == sub_id) {
+                    let (_, _, _, key) = subs.swap_remove(pos);
+                    let _ = lua.remove_registry_value(key);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             })?,
         )?;
 
@@ -2391,7 +2449,20 @@ impl LuaVm {
             .map_err(|e| e.to_string())?;
         let cmds: Table = pyro_tbl.get("_commands").map_err(|e| e.to_string())?;
         if let Ok(func) = cmds.get::<Function>(name) {
-            func.call::<()>(()).map_err(|e| e.to_string())?;
+            let prev_plugin = pyro_tbl.get::<LuaValue>("_current_plugin").ok();
+            let cmd_plugin = pyro_tbl
+                .get::<Table>("_command_meta")
+                .ok()
+                .and_then(|m| m.get::<Table>(name).ok())
+                .and_then(|info| info.get::<Option<String>>("plugin_id").ok().flatten());
+            if let Some(pid) = cmd_plugin {
+                let _ = pyro_tbl.set("_current_plugin", pid);
+            }
+            let res = func.call::<()>(()).map_err(|e| e.to_string());
+            if let Some(prev) = prev_plugin {
+                let _ = pyro_tbl.set("_current_plugin", prev);
+            }
+            res?;
             return Ok(true);
         }
         Ok(false)
@@ -3062,5 +3133,60 @@ mod tests {
         assert!(errs.is_empty(), "unexpected plugin errors: {errs:?}");
         assert_eq!(vm.lua.globals().get::<String>("_tier_demo").unwrap(), "local");
         assert_eq!(vm.lua.globals().get::<String>("_tier_core").unwrap(), "installed");
+    }
+
+    #[test]
+    fn test_pnt_plugin_isolation_release_all_scoped_to_plugin_id() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                if let Ok((s, _)) = listener.accept() {
+                    held.push(s);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let connect_script = format!(
+            r#"
+            pyro._current_plugin = "alpha"
+            pyro.bus.subscribe("alpha.*", function() end)
+            pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{ on_receive = function() error('boom') end }}" }})
+            pyro._current_plugin = "beta"
+            pyro.bus.subscribe("beta.*", function() end)
+            pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{}}" }})
+            pyro._current_plugin = nil
+            "#
+        );
+        vm.lua.load(&connect_script).exec().unwrap();
+
+        let (bus_before, pnt_before) = vm.audit_pnt_and_bus_counts();
+        assert_eq!(bus_before, 2);
+        assert_eq!(pnt_before.ledger_plugins, 2);
+        assert_eq!(pnt_before.ledger_conns, 2);
+
+        vm.release_plugin("alpha");
+        let (bus_mid, pnt_mid) = vm.audit_pnt_and_bus_counts();
+        assert_eq!(bus_mid, 1);
+        assert_eq!(pnt_mid.ledger_plugins, 1);
+        assert_eq!(pnt_mid.ledger_conns, 1);
+
+        vm.release_plugin("beta");
+        let (bus_end, pnt_end) = vm.audit_pnt_and_bus_counts();
+        assert_eq!(bus_end, 0);
+        assert_eq!(pnt_end.ledger_plugins, 0);
+        assert_eq!(pnt_end.ledger_conns, 0);
+        assert_eq!(pnt_end.handlers_count, 0);
+        assert_eq!(pnt_end.writers_count, 0);
     }
 }

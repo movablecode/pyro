@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.71
+## [2026-12-02] — v0.5.6 ~ v0.5.72
 
 ### Added & Fixed
+- **PNT Plugin Isolation I-1: Per-Plugin Ledger, `release_all`, and `invoke` Error Gateway (`v0.5.72`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
+  - Tagged all PNT connections (`PntCommand::Connect`) and `pyro.bus` subscriptions with `plugin_id`, propagating `pyro._current_plugin` across `pyro.command` invocations.
+  - Added per-plugin `Ledger` and `release_all_for_plugin` / `LuaVm::release_plugin` to abort tasks, close writers, drop handlers/subscriptions, and expire Lua registry keys on deactivation.
+  - Unified PNT and Bus Lua callbacks through `invoke_pnt_callback` / `invoke_lua_callback` and removed error-swallowing `let _ = f.call` sites so errors log `plugin_id` and stacktrace.
 - **Plugin Packaging Phase 1: 3-Tier Directories & Safe Migration (`v0.5.71`, `src/config.rs`, `src/lua_vm.rs`):**
   - Introduced `plugins/builtin`, `plugins/installed`, and `plugins/local` directories with `local > installed > builtin` load priority.
   - Migrated bundled `term_file_selector`, `ssh_terminal`, and `ftp_sftp` into `plugins/builtin/<name>/init.moon` while preserving user-modified or custom root `plugins/*.moon` files into `plugins/local/` without overwriting.

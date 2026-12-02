@@ -4,7 +4,7 @@ pub mod value;
 use crate::lua_vm::register_moonscript_on;
 use mlua::prelude::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,9 +38,18 @@ impl FramingMode {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PntAuditStats {
+    pub ledger_plugins: usize,
+    pub ledger_conns: usize,
+    pub handlers_count: usize,
+    pub writers_count: usize,
+}
+
 pub enum PntCommand {
     Connect {
         conn_id: u64,
+        plugin_id: String,
         host: String,
         port: u16,
         framing: FramingMode,
@@ -54,6 +63,15 @@ pub enum PntCommand {
     },
     Close {
         conn_id: u64,
+    },
+    #[allow(dead_code)]
+    ReleaseAll {
+        plugin_id: String,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
+    #[allow(dead_code)]
+    InspectStats {
+        reply: std::sync::mpsc::SyncSender<PntAuditStats>,
     },
     Shutdown,
 }
@@ -162,6 +180,29 @@ impl PntManager {
         id
     }
 
+    #[allow(dead_code)]
+    pub fn release_plugin_sync(&self, plugin_id: &str) {
+        if let Some(h) = &self.handle {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            h.send_cmd(PntCommand::ReleaseAll {
+                plugin_id: plugin_id.to_string(),
+                ack: Some(tx),
+            });
+            let _ = rx.recv();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn inspect_stats(&self) -> PntAuditStats {
+        if let Some(h) = &self.handle {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            h.send_cmd(PntCommand::InspectStats { reply: tx });
+            rx.recv().unwrap_or_default()
+        } else {
+            PntAuditStats::default()
+        }
+    }
+
     pub fn drain_ui_events(&self) -> Vec<(String, NetValue)> {
         match &self.handle {
             Some(h) => h.drain_ui_events(),
@@ -192,11 +233,71 @@ fn push_ui_event(
     }
 }
 
+#[derive(Default)]
+struct Ledger {
+    conns: HashSet<u64>,
+}
+
 struct ConnCallbacks {
+    plugin_id: String,
     on_connect: Option<LuaRegistryKey>,
     on_receive: Option<LuaRegistryKey>,
     on_close: Option<LuaRegistryKey>,
     config: LuaRegistryKey,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+fn ledger_insert_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id: &str, conn_id: u64) {
+    ledgers
+        .borrow_mut()
+        .entry(plugin_id.to_string())
+        .or_default()
+        .conns
+        .insert(conn_id);
+}
+
+fn ledger_remove_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id: &str, conn_id: u64) {
+    let mut map = ledgers.borrow_mut();
+    if let Some(ledger) = map.get_mut(plugin_id) {
+        ledger.conns.remove(&conn_id);
+        if ledger.conns.is_empty() {
+            map.remove(plugin_id);
+        }
+    }
+}
+
+fn release_all_for_plugin(
+    plugin_id: &str,
+    ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
+    writers: &Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
+    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
+    lua: &Lua,
+) {
+    let conns: Vec<u64> = {
+        let mut map = ledgers.borrow_mut();
+        map.remove(plugin_id)
+            .map(|l| l.conns.into_iter().collect())
+            .unwrap_or_default()
+    };
+    for conn_id in conns {
+        writers.borrow_mut().remove(&conn_id);
+        if let Some(cb) = handlers.borrow_mut().remove(&conn_id) {
+            if let Some(abort) = cb.abort {
+                abort.abort();
+            }
+            if let Some(k) = cb.on_connect {
+                let _ = lua.remove_registry_value(k);
+            }
+            if let Some(k) = cb.on_receive {
+                let _ = lua.remove_registry_value(k);
+            }
+            if let Some(k) = cb.on_close {
+                let _ = lua.remove_registry_value(k);
+            }
+            let _ = lua.remove_registry_value(cb.config);
+        }
+    }
+    lua.expire_registry_values();
 }
 
 fn run_pnt_thread(
@@ -267,6 +368,7 @@ fn run_pnt_thread(
     }
 
     let lua_rc = Rc::new(lua);
+    let ledgers: Rc<RefCell<HashMap<String, Ledger>>> = Rc::new(RefCell::new(HashMap::new()));
     let writers: Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>> =
@@ -276,7 +378,39 @@ fn run_pnt_thread(
     local.block_on(&rt, async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                PntCommand::Shutdown => break,
+                PntCommand::Shutdown => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let remaining = ledgers.borrow();
+                        for (pid, l) in remaining.iter() {
+                            if !l.conns.is_empty() {
+                                eprintln!(
+                                    "[pnt-leak-audit] plugin '{pid}' still holds {} open connections at shutdown",
+                                    l.conns.len()
+                                );
+                            }
+                        }
+                    }
+                    break;
+                }
+                PntCommand::InspectStats { reply } => {
+                    let l_map = ledgers.borrow();
+                    let ledger_plugins = l_map.len();
+                    let ledger_conns = l_map.values().map(|l| l.conns.len()).sum();
+                    let stats = PntAuditStats {
+                        ledger_plugins,
+                        ledger_conns,
+                        handlers_count: handlers.borrow().len(),
+                        writers_count: writers.borrow().len(),
+                    };
+                    let _ = reply.send(stats);
+                }
+                PntCommand::ReleaseAll { plugin_id, ack } => {
+                    release_all_for_plugin(&plugin_id, &ledgers, &writers, &handlers, &lua_rc);
+                    if let Some(tx) = ack {
+                        let _ = tx.send(());
+                    }
+                }
                 PntCommand::Send { conn_id, data } => {
                     if let Some(w) = writers.borrow().get(&conn_id) {
                         let _ = w.send(data);
@@ -287,6 +421,7 @@ fn run_pnt_thread(
                 }
                 PntCommand::Connect {
                     conn_id,
+                    plugin_id,
                     host,
                     port,
                     framing,
@@ -294,20 +429,53 @@ fn run_pnt_thread(
                     is_moon,
                     config,
                 } => {
+                    ledger_insert_conn(&ledgers, &plugin_id, conn_id);
                     if let Some(src) = script {
-                        if let Ok(cb) = compile_conn_handler(&lua_rc, &src, is_moon, &config) {
-                            handlers.borrow_mut().insert(conn_id, cb);
+                        match compile_conn_handler(&lua_rc, &plugin_id, &src, is_moon, &config) {
+                            Ok(cb) => {
+                                handlers.borrow_mut().insert(conn_id, cb);
+                            }
+                            Err(err) => {
+                                log_plugin_error(&plugin_id, "compile_handler", &err);
+                                if let Ok(cfg_key) = config.to_lua(&lua_rc).and_then(|v| lua_rc.create_registry_value(v)) {
+                                    handlers.borrow_mut().insert(
+                                        conn_id,
+                                        ConnCallbacks {
+                                            plugin_id: plugin_id.clone(),
+                                            on_connect: None,
+                                            on_receive: None,
+                                            on_close: None,
+                                            config: cfg_key,
+                                            abort: None,
+                                        },
+                                    );
+                                }
+                            }
                         }
+                    } else if let Ok(cfg_key) = config.to_lua(&lua_rc).and_then(|v| lua_rc.create_registry_value(v)) {
+                        handlers.borrow_mut().insert(
+                            conn_id,
+                            ConnCallbacks {
+                                plugin_id: plugin_id.clone(),
+                                on_connect: None,
+                                on_receive: None,
+                                on_close: None,
+                                config: cfg_key,
+                                abort: None,
+                            },
+                        );
                     }
 
+                    let ledgers_c = ledgers.clone();
                     let writers_c = writers.clone();
                     let handlers_c = handlers.clone();
                     let lua_c = lua_rc.clone();
                     let q_c = ui_queue.clone();
                     let wp_c = wake_pending.clone();
                     let wc_c = wake_cb.clone();
+                    let pid_c = plugin_id.clone();
 
-                    tokio::task::spawn_local(async move {
+                    let task = tokio::task::spawn_local(async move {
                         let addr = format!("{host}:{port}");
                         match TcpStream::connect(&addr).await {
                             Ok(stream) => {
@@ -348,6 +516,7 @@ fn run_pnt_thread(
                                     &wc_c,
                                 );
                                 handlers_c.borrow_mut().remove(&conn_id);
+                                ledger_remove_conn(&ledgers_c, &pid_c, conn_id);
                             }
                             Err(e) => {
                                 call_on_close(
@@ -360,17 +529,41 @@ fn run_pnt_thread(
                                     &wc_c,
                                 );
                                 handlers_c.borrow_mut().remove(&conn_id);
+                                ledger_remove_conn(&ledgers_c, &pid_c, conn_id);
                             }
                         }
                     });
+                    if let Some(cb) = handlers.borrow_mut().get_mut(&conn_id) {
+                        cb.abort = Some(task.abort_handle());
+                    }
                 }
             }
         }
     });
 }
 
+fn log_plugin_error(plugin_id: &str, hook: &str, err: &LuaError) {
+    eprintln!("[pyro-plugin:{plugin_id}] {hook} error:\n{err}");
+}
+
+fn invoke_pnt_callback<A: IntoLuaMulti>(
+    plugin_id: &str,
+    hook: &str,
+    f: &LuaFunction,
+    args: A,
+) -> bool {
+    match f.call::<()>(args) {
+        Ok(()) => true,
+        Err(err) => {
+            log_plugin_error(plugin_id, hook, &err);
+            false
+        }
+    }
+}
+
 fn compile_conn_handler(
     lua: &Lua,
+    plugin_id: &str,
     src: &str,
     is_moon: bool,
     config: &NetValue,
@@ -380,17 +573,19 @@ fn compile_conn_handler(
             .load(
                 r#"
                 local ms = require("moonscript.base")
-                return function(src)
-                    local fn, err = ms.loadstring(src, "@pnt_handler.moon")
+                return function(src, name)
+                    local fn, err = ms.loadstring(src, name)
                     if not fn then error(err) end
                     return fn()
                 end
                 "#,
             )
             .eval()?;
-        fn_compile.call(src)?
+        fn_compile.call((src, format!("@{plugin_id}/pnt_handler.moon")))?
     } else {
-        lua.load(src).set_name("@pnt_handler.lua").eval()?
+        lua.load(src)
+            .set_name(format!("@{plugin_id}/pnt_handler.lua"))
+            .eval()?
     };
 
     let mut on_connect = None;
@@ -410,10 +605,12 @@ fn compile_conn_handler(
     let cfg_v = config.to_lua(lua)?;
     let cfg_key = lua.create_registry_value(cfg_v)?;
     Ok(ConnCallbacks {
+        plugin_id: plugin_id.to_string(),
         on_connect,
         on_receive,
         on_close,
         config: cfg_key,
+        abort: None,
     })
 }
 
@@ -425,25 +622,19 @@ fn call_on_connect(
     wake_pending: &Arc<AtomicBool>,
     wake_cb: &WakeCallback,
 ) {
-    let called = {
+    let target = {
         let map = handlers.borrow();
-        if let Some(cb) = map.get(&conn_id) {
-            if let Some(ref key) = cb.on_connect {
-                if let (Ok(f), Ok(cfg)) = (
-                    lua.registry_value::<LuaFunction>(key),
-                    lua.registry_value::<LuaValue>(&cb.config),
-                ) {
-                    let _ = f.call::<()>((conn_id, cfg));
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        map.get(&conn_id).and_then(|cb| {
+            cb.on_connect.as_ref().and_then(|key| {
+                let f = lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                Some((cb.plugin_id.clone(), f, cfg))
+            })
+        })
     };
-    if !called {
+    if let Some((plugin_id, f, cfg)) = target {
+        invoke_pnt_callback(&plugin_id, "on_connect", &f, (conn_id, cfg));
+    } else {
         push_ui_event(
             ui_queue,
             wake_pending,
@@ -463,26 +654,20 @@ fn call_on_receive(
     wake_pending: &Arc<AtomicBool>,
     wake_cb: &WakeCallback,
 ) {
-    let handled = {
+    let target = {
         let map = handlers.borrow();
-        if let Some(cb) = map.get(&conn_id) {
-            if let Some(ref key) = cb.on_receive {
-                if let (Ok(f), Ok(cfg), Ok(s)) = (
-                    lua.registry_value::<LuaFunction>(key),
-                    lua.registry_value::<LuaValue>(&cb.config),
-                    lua.create_string(payload),
-                ) {
-                    let _ = f.call::<()>((conn_id, s, cfg));
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        map.get(&conn_id).and_then(|cb| {
+            cb.on_receive.as_ref().and_then(|key| {
+                let f = lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                let s = lua.create_string(payload).ok()?;
+                Some((cb.plugin_id.clone(), f, s, cfg))
+            })
+        })
     };
-    if !handled {
+    if let Some((plugin_id, f, s, cfg)) = target {
+        invoke_pnt_callback(&plugin_id, "on_receive", &f, (conn_id, s, cfg));
+    } else {
         let val = match std::str::from_utf8(payload) {
             Ok(txt) => NetValue::Str(txt.to_owned()),
             Err(_) => NetValue::Bytes(payload.to_vec()),
@@ -506,25 +691,19 @@ fn call_on_close(
     wake_pending: &Arc<AtomicBool>,
     wake_cb: &WakeCallback,
 ) {
-    let handled = {
+    let target = {
         let map = handlers.borrow();
-        if let Some(cb) = map.get(&conn_id) {
-            if let Some(ref key) = cb.on_close {
-                if let (Ok(f), Ok(cfg)) = (
-                    lua.registry_value::<LuaFunction>(key),
-                    lua.registry_value::<LuaValue>(&cb.config),
-                ) {
-                    let _ = f.call::<()>((conn_id, reason, cfg));
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
+        map.get(&conn_id).and_then(|cb| {
+            cb.on_close.as_ref().and_then(|key| {
+                let f = lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                Some((cb.plugin_id.clone(), f, cfg))
+            })
+        })
     };
-    if !handled {
+    if let Some((plugin_id, f, cfg)) = target {
+        invoke_pnt_callback(&plugin_id, "on_close", &f, (conn_id, reason, cfg));
+    } else {
         push_ui_event(
             ui_queue,
             wake_pending,
