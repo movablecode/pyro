@@ -979,7 +979,7 @@ impl GpuState {
                     &mut self.font_system,
                     &gutter_text,
                     Attrs::new().family(editor_family),
-                    Shaping::Advanced,
+                    Shaping::Basic,
                 );
                 self.gutter_buffer.shape_until_scroll(&mut self.font_system, false);
             }

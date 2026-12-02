@@ -694,6 +694,7 @@ impl FtpClient {
             return Err(format!("FTP USER failed ({uc}): {um}"));
         }
         let _ = client.cmd("TYPE I");
+        let _ = client.cmd("OPTS UTF8 ON");
         Ok(client)
     }
 
@@ -947,6 +948,8 @@ mod tests {
                         let _ = s.write_all(b"230 Logged in\r\n");
                     } else if u == "TYPE I" {
                         let _ = s.write_all(b"200 Type set to I\r\n");
+                    } else if u.starts_with("OPTS ") {
+                        let _ = s.write_all(b"200 UTF8 OK\r\n");
                     } else if u == "PWD" {
                         let _ = s.write_all(b"257 \"/home/smlee\" is current dir\r\n");
                     } else if u == "PASV" {
@@ -1028,6 +1031,8 @@ mod tests {
                         let _ = s.write_all(b"230 Logged in\r\n");
                     } else if u == "TYPE I" {
                         let _ = s.write_all(b"200 I\r\n");
+                    } else if u.starts_with("OPTS ") {
+                        let _ = s.write_all(b"200 UTF8 OK\r\n");
                     } else if u == "PWD" {
                         let _ = s.write_all(b"257 \"/\" cwd\r\n");
                     } else if u == "PASV" {

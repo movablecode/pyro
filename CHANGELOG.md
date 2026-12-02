@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.46
+## [2026-12-02] — v0.5.6 ~ v0.5.47
 
 ### Added & Fixed
+- **Gutter `Shaping::Basic` & FTP `OPTS UTF8 ON` (`v0.5.47`, `src/main.rs`, `src/sftp.rs`):**
+  - Switched line-number `gutter_buffer` shaping to `Shaping::Basic` (pure ASCII digits) to reduce frame shaping work.
+  - Added `OPTS UTF8 ON` negotiation after FTP login in `FtpClient::connect` (matching FileZilla) for proper UTF-8/Korean remote filename listings.
 - **Editor `Shaping::Basic` ASCII Fast-Path (`v0.5.46`, `src/main.rs`):**
   - Selected `Shaping::Basic` for ASCII-only editor buffers in `GpuState::render_editor_to_frame` (preserving `Shaping::Advanced` for Unicode/CJK/Emoji files) to accelerate large source-file shaping.
 - **Terminal Cursor Save/Restore (`ESC 7`/`8`, `CSI s`/`u`) (`v0.5.45`, `src/terminal.rs`):**
