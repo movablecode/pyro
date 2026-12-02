@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.101
+## [2026-12-02] — v0.5.6 ~ v0.5.102
 
 ### Added & Fixed
+- **Terminal & SFTP/FTP Refinement (`v0.5.102`, `src/terminal.rs`, `src/sftp.rs`):**
+  - Replaced repeated `O(N log N)` `to_lowercase()` allocations in `SftpBackend::list_dir` and `FtpBackend::list_dir` with a shared `sort_remote_entries` helper using `sort_by_cached_key`.
+  - Replaced full-buffer `to_ascii_lowercase()` allocation in `SftpBackend::wait_for_prompt` with a zero-allocation `eq_ignore_ascii_case` suffix check, and added `test_sort_remote_entries_dirs_first_case_insensitive`.
+  - Removed intermediate `Vec` allocation in `Terminal::resize` when draining top rows into scrollback via `push_scrollback_buf`.
 - **Editor Buffer & Multi-Cursor Refinement (`v0.5.101`, `src/editor/buffer.rs`):**
   - Added LF fast-path in `extra_render_info` so `char_to_byte` (`O(log N)`) is used directly when no `\r` exists in the rope instead of scanning `rope.slice(..x)` up to 4 times per cursor (`O(K * N)`).
   - Extracted shared `find_all_char_ranges` helper for `find_match_with_case` and `replace_all_with_case`, dropping the raw rope `String` before scanning on case-insensitive searches and avoiding redundant rope slice extraction on case-sensitive replacements.

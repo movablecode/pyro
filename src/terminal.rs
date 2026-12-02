@@ -157,8 +157,8 @@ impl TerminalSession {
             let extra = self.rows - new_rows;
             if self.alt_grid.is_none() {
                 let take = extra.min(self.cursor_row);
-                for top in self.grid.drain(..take).collect::<Vec<_>>() {
-                    self.push_scrollback(top);
+                for top in self.grid.drain(..take) {
+                    Self::push_scrollback_buf(&mut self.scrollback, top);
                 }
                 self.cursor_row = self.cursor_row.saturating_sub(take);
             }
@@ -179,16 +179,23 @@ impl TerminalSession {
         self.scroll_bottom = new_rows - 1;
     }
 
+    fn push_scrollback_buf(
+        scrollback: &mut VecDeque<Vec<TermCell>>,
+        row: Vec<TermCell>,
+    ) -> Option<Vec<TermCell>> {
+        scrollback.push_back(row);
+        let mut evicted = None;
+        while scrollback.len() > MAX_SCROLLBACK {
+            evicted = scrollback.pop_front();
+        }
+        evicted
+    }
+
     fn push_scrollback(&mut self, row: Vec<TermCell>) -> Option<Vec<TermCell>> {
         if self.alt_grid.is_some() {
             return Some(row);
         }
-        self.scrollback.push_back(row);
-        let mut evicted = None;
-        while self.scrollback.len() > MAX_SCROLLBACK {
-            evicted = self.scrollback.pop_front();
-        }
-        evicted
+        Self::push_scrollback_buf(&mut self.scrollback, row)
     }
 
     fn blank_cell(&self) -> TermCell {

@@ -496,7 +496,11 @@ impl SftpPtyClient {
                         if trimmed.ends_with("sftp>") {
                             return Ok(clean);
                         }
-                        if !sent_pw && !password.is_empty() && trimmed.to_ascii_lowercase().ends_with("password:") {
+                        if !sent_pw
+                            && !password.is_empty()
+                            && trimmed.len() >= 9
+                            && trimmed.as_bytes()[trimmed.len() - 9..].eq_ignore_ascii_case(b"password:")
+                        {
                             sent_pw = true;
                             let _ = self.mgr.send(self.id, format!("{password}\r").as_bytes());
                         }
@@ -557,7 +561,7 @@ impl SftpPtyClient {
                 }
             }
         }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        sort_remote_entries(&mut entries);
         Ok((resolved, entries))
     }
 
@@ -581,6 +585,10 @@ impl SftpPtyClient {
         let _ = self.mgr.send(self.id, b"bye\r");
         self.mgr.close(self.id);
     }
+}
+
+fn sort_remote_entries(entries: &mut [RemoteEntry]) {
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -813,7 +821,7 @@ impl FtpClient {
                 }
             }
         }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        sort_remote_entries(&mut entries);
         Ok((cwd, entries))
     }
 
@@ -1148,5 +1156,31 @@ mod tests {
         mgr.close(id);
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_sort_remote_entries_dirs_first_case_insensitive() {
+        let mut empty: Vec<RemoteEntry> = Vec::new();
+        sort_remote_entries(&mut empty);
+        assert!(empty.is_empty());
+
+        let mk = |name: &str, is_dir: bool| RemoteEntry {
+            name: name.to_string(),
+            is_dir,
+            size: 0,
+            perms: String::new(),
+        };
+        let mut entries = vec![
+            mk("zeta.rs", false),
+            mk("Src", true),
+            mk("Alpha.txt", false),
+            mk("docs", true),
+        ];
+        sort_remote_entries(&mut entries);
+        let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        assert_eq!(
+            names,
+            vec![("docs", true), ("Src", true), ("Alpha.txt", false), ("zeta.rs", false)]
+        );
     }
 }
