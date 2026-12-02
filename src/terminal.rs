@@ -287,10 +287,12 @@ impl TerminalSession {
                 AnsiParseState::Normal => {
                     if !self.utf8_buf.is_empty() {
                         self.utf8_buf.push(b);
-                        if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
-                            let chars: Vec<char> = s.chars().collect();
+                        let len = self.utf8_buf.len();
+                        let mut tmp = [0u8; 4];
+                        tmp[..len.min(4)].copy_from_slice(&self.utf8_buf[..len.min(4)]);
+                        if let Ok(s) = std::str::from_utf8(&tmp[..len.min(4)]) {
                             self.utf8_buf.clear();
-                            for ch in chars {
+                            for ch in s.chars() {
                                 self.put_char(ch);
                             }
                         } else if self.utf8_buf.len() >= 4 {

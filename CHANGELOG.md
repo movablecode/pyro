@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.61
+## [2026-12-02] — v0.5.6 ~ v0.5.62
 
 ### Added & Fixed
+- **Zero-Alloc UTF-8 Decoding in Terminal `write_bytes` (`v0.5.62`, `src/terminal.rs`):**
+  - Replaced per-character `Vec<char>` heap allocation in `TerminalSession::write_bytes` with a 4-byte stack buffer for Korean/UTF-8 terminal streams.
 - **Xterm Terminal Word-Jump & Modifier Key Encoding (`v0.5.61`, `src/main.rs`):**
   - Extracted `encode_terminal_key_bytes` and added xterm modifier encoding for `Ctrl`/`Alt`/`Shift` arrows (`\x1b[1;5D`/`C`), `Ctrl+Backspace` (`\x17`), `Alt+Backspace` (`\x1b\x7f`), `Ctrl+Delete` (`\x1b[3;5~`), and `Ctrl+Home`/`End`, verified in `test_encode_terminal_key_bytes_modifiers`.
 - **Final Release LTO & Full 102-Test Verification (`v0.5.60`):**
