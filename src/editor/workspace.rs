@@ -193,8 +193,8 @@ impl Workspace {
                 files.push((name, p));
             }
         }
-        dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-        files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        dirs.sort_by(|a, b| cmp_str_ci(&a.0, &b.0));
+        files.sort_by(|a, b| cmp_str_ci(&a.0, &b.0));
 
         for (name, p) in dirs {
             let expanded = self.expanded_dirs.contains(&p);
@@ -606,11 +606,7 @@ impl Workspace {
                 break;
             }
         }
-        out.sort_by(|a, b| {
-            a.0.bytes()
-                .map(|c| c.to_ascii_lowercase())
-                .cmp(b.0.bytes().map(|c| c.to_ascii_lowercase()))
-        });
+        out.sort_by(|a, b| cmp_str_ci(&a.0, &b.0));
         out
     }
 
@@ -707,6 +703,16 @@ fn is_excluded(name: &str, patterns: &[String]) -> bool {
             lower == p
         }
     })
+}
+
+fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
 }
 
 #[cfg(test)]

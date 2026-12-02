@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.50
+## [2026-12-02] — v0.5.6 ~ v0.5.51
 
 ### Added & Fixed
+- **Zero-Alloc Sidebar `collect_dir` Sort via Shared `cmp_str_ci` (`v0.5.51`, `src/editor/workspace.rs`):**
+  - Extracted `cmp_str_ci` and applied it to `Workspace::collect_dir` and `collect_project_files`, eliminating $O(N \log N)$ `to_lowercase()` allocations on every sidebar refresh.
 - **FTP/SFTP One-Key Reconnect (`r`/`F5`) & Release Verification (`v0.5.50`, `plugins/ftp_sftp.moon`):**
   - Added automatic reconnect via `r`/`F5`/`Ctrl+R` when an FTP/SFTP transfer tab is disconnected (`connect_remote`), matching SSH tab reconnect ergonomics.
   - Verified full 101-test suite and Release LTO build (`cargo build --release --offline`) with 0 warnings.
