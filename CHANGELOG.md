@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.54
+## [2026-12-02] — v0.5.6 ~ v0.5.55
 
 ### Added & Fixed
+- **Zero-Alloc `trim_trailing_whitespace` on Save (`v0.5.55`, `src/editor/buffer.rs`):**
+  - Replaced per-line `get_line_text()` `String` allocations in `Buffer::trim_trailing_whitespace` with direct `RopeSlice` trailing-whitespace scanning.
 - **Windows/DOS FTP `LIST` Parser (`parse_dos_dir_line`) (`v0.5.54`, `src/sftp.rs`):**
   - Added fallback `parse_dos_dir_line` in `parse_unix_ls_line` so Windows IIS / FileZilla Server DOS-format FTP directory listings (`<DIR>` and numeric sizes) parse cleanly alongside Unix `ls -la`.
 - **Zero-Alloc `pyro.fs.list_dir` Sort & `file_type()` Optimization (`v0.5.53`, `src/lua_vm.rs`):**

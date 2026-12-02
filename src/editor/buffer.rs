@@ -2362,15 +2362,23 @@ impl Buffer {
         let before_anchor = self.selection_anchor;
         let mut trimmed_lines = 0_usize;
         for line_idx in (0..total).rev() {
-            let line_txt = self.get_line_text(line_idx).unwrap_or_default();
-            let trimmed = line_txt.trim_end_matches([' ', '\t']);
-            if trimmed.len() < line_txt.len() {
+            let line = self.rope.line(line_idx);
+            let mut end_no_nl = line.len_chars();
+            if end_no_nl > 0 && line.char(end_no_nl - 1) == '\n' {
+                end_no_nl -= 1;
+                if end_no_nl > 0 && line.char(end_no_nl - 1) == '\r' {
+                    end_no_nl -= 1;
+                }
+            }
+            let mut new_chars = end_no_nl;
+            while new_chars > 0 && matches!(line.char(new_chars - 1), ' ' | '\t') {
+                new_chars -= 1;
+            }
+            if new_chars < end_no_nl {
                 trimmed_lines += 1;
                 let line_start = self.rope.line_to_char(line_idx);
-                let orig_chars = line_txt.chars().count();
-                let new_chars = trimmed.chars().count();
                 let del_start = line_start + new_chars;
-                let del_end = line_start + orig_chars;
+                let del_end = line_start + end_no_nl;
                 let removed = self.rope.slice(del_start..del_end).to_string();
                 self.rope.remove(del_start..del_end);
                 if self.cursor_line == line_idx && self.cursor_col > new_chars {
