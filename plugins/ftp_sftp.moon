@@ -170,7 +170,7 @@ open_transfer_tab = (entry) ->
     buf = { "\x1b[?25l\x1b[H" }
 
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn m:Mkdir f:Ren Del:Rm r:Ref "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir f:Ren Del:Rm r:Ref "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
 
     -- Pane titles
@@ -231,6 +231,10 @@ open_transfer_tab = (entry) ->
       " New Remote Dir: #{sess.prompt_text}_   (Enter:Create  Esc:Cancel)"
     elseif sess.prompt_mode == "rename"
       " Rename '#{sess.rename_from}' -> #{sess.prompt_text}_   (Enter:Apply  Esc:Cancel)"
+    elseif sess.prompt_mode == "goto_local"
+      " Go to Local Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
+    elseif sess.prompt_mode == "goto_remote"
+      " Go to Remote Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
     else
       " #{sess.status}"
     table.insert buf, "\x1b[1;32m" .. pad_right(bot_line, cols) .. "\x1b[0m\x1b[K"
@@ -260,16 +264,23 @@ open_transfer_tab = (entry) ->
           mode = sess.prompt_mode
           sess.prompt_mode = nil
           sess.prompt_text = ""
-          if val and val ~= "" and sess.xfer_id
-            if mode == "mkdir"
-              target = join_remote sess.remote_cwd, val
-              sess.status = "Creating #{target}..."
-              pyro.sftp.mkdir sess.xfer_id, target
-            elseif mode == "rename"
-              from_p = join_remote sess.remote_cwd, sess.rename_from
-              to_p = join_remote sess.remote_cwd, val
-              sess.status = "Renaming #{sess.rename_from} -> #{val}..."
-              pyro.sftp.rename sess.xfer_id, from_p, to_p
+          if val and val ~= ""
+            if mode == "goto_local"
+              load_local val
+              sess.status = "Local: #{sess.local_cwd}"
+            elseif sess.xfer_id
+              if mode == "mkdir"
+                target = join_remote sess.remote_cwd, val
+                sess.status = "Creating #{target}..."
+                pyro.sftp.mkdir sess.xfer_id, target
+              elseif mode == "rename"
+                from_p = join_remote sess.remote_cwd, sess.rename_from
+                to_p = join_remote sess.remote_cwd, val
+                sess.status = "Renaming #{sess.rename_from} -> #{val}..."
+                pyro.sftp.rename sess.xfer_id, from_p, to_p
+              elseif mode == "goto_remote"
+                sess.status = "Listing #{val}..."
+                pyro.sftp.list_dir sess.xfer_id, val
         elseif bytes == "\x7f"
           sess.prompt_text = sess.prompt_text\sub(1, #sess.prompt_text - 1) if #sess.prompt_text > 0
         elseif #bytes >= 1 and bytes\byte(1) >= 32 and bytes\byte(1) ~= 127
@@ -346,6 +357,20 @@ open_transfer_tab = (entry) ->
         if sess.xfer_id
           sess.status = "Refreshing #{sess.remote_cwd}..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+      elseif bytes == "g" or bytes == "G"
+        if sess.active_pane == "local"
+          sess.prompt_mode = "goto_local"
+          sess.prompt_text = sess.local_cwd
+        elseif sess.xfer_id
+          sess.prompt_mode = "goto_remote"
+          sess.prompt_text = sess.remote_cwd
+      elseif bytes == "o" or bytes == "O"
+        if sess.active_pane == "local"
+          e = sess.local_entries[sess.local_sel]
+          if e and not e.is_dir
+            lpath = pyro.fs.join sess.local_cwd, e.name
+            pyro.open_file lpath
+            sess.status = "Opened in editor: #{e.name}"
       elseif bytes == "m" or bytes == "M"
         if sess.xfer_id
           sess.prompt_mode = "mkdir"

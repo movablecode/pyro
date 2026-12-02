@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.31
+## [2026-12-02] — v0.5.6 ~ v0.5.32
 
 ### Added & Fixed
+- **FTP/SFTP Go-to-Path (`g`) & Open Local File in Editor (`o`) (`v0.5.32`, `plugins/ftp_sftp.moon`):**
+  - Added `g` inline path jump prompt for both Local (`load_local`) and Remote (`pyro.sftp.list_dir`) panes in FileZilla-style transfer tabs.
+  - Added `o` shortcut in the Local pane to open the selected file directly in a `pyro` editor tab (`pyro.open_file`).
 - **SSH Keepalive & ConnectTimeout Defaults (`v0.5.31`, `src/ssh.rs`):**
   - Added `ConnectTimeout=10`, `ServerAliveInterval=30`, and `ServerAliveCountMax=3` to `build_ssh_command` so unreachable hosts fail promptly and idle SSH tabs do not drop silently behind NAT/firewalls.
   - Added `test_build_ssh_command_options` verifying SSH CLI argument generation.
