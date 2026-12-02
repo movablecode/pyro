@@ -6723,6 +6723,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     if let Some(tid) = ws.tabs.get(tab_idx).and_then(|t| t.terminal_id()) {
                                         if let Some(term) = ws.terminal_by_id_mut(tid) {
                                             term.title = new_title;
+                                            term.title_locked = true;
                                         }
                                     }
                                 }

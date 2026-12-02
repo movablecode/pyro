@@ -36,6 +36,7 @@ enum AnsiParseState {
 pub struct TerminalSession {
     pub id: usize,
     pub title: String,
+    pub title_locked: bool,
     pub cols: usize,
     pub rows: usize,
     pub cursor_col: usize,
@@ -113,6 +114,7 @@ impl TerminalSession {
         Self {
             id,
             title: title.into(),
+            title_locked: false,
             cols,
             rows,
             cursor_col: 0,
@@ -364,10 +366,15 @@ impl TerminalSession {
     }
 
     fn handle_osc(&mut self) {
-        if let Some((_, title)) = self.osc_buf.split_once(';') {
-            let trimmed = title.trim();
-            if !trimmed.is_empty() {
-                self.title = trimmed.to_string();
+        if self.title_locked {
+            return;
+        }
+        if let Some((code, title)) = self.osc_buf.split_once(';') {
+            if matches!(code.trim(), "0" | "2") {
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    self.title = trimmed.to_string();
+                }
             }
         }
     }
@@ -834,5 +841,21 @@ mod tests {
         assert_eq!(term.selected_text(), "smlee@192.168.45.62");
         assert!(term.select_line_at(0));
         assert_eq!(term.selected_text(), "ssh smlee@192.168.45.62 ok");
+    }
+
+    #[test]
+    fn test_terminal_osc_title_and_lock() {
+        let mut term = TerminalSession::new(1, "ssh:prod", 40, 5);
+        // OSC 8 hyperlink must NOT overwrite tab title
+        term.write_bytes(b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        assert_eq!(term.title, "ssh:prod");
+        // OSC 0 / OSC 2 updates unlocked tab title
+        term.write_bytes(b"\x1b]0;smlee@prod: ~\x07");
+        assert_eq!(term.title, "smlee@prod: ~");
+        // Manual rename locks title against further OSC 0/2 overrides
+        term.title = "My Prod".into();
+        term.title_locked = true;
+        term.write_bytes(b"\x1b]2;ignored-title\x07");
+        assert_eq!(term.title, "My Prod");
     }
 }
