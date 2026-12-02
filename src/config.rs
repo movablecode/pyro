@@ -401,6 +401,8 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
   cursor_r: {}
   cursor_g: {}
   cursor_b: {}
+  plugin_index_ttl_hours: {}
+  plugin_auto_update: {}
 }}
 "#,
         lua_quote(&cfg.font_family),
@@ -420,6 +422,8 @@ pub fn save_settings_file(cfg: &PyroConfig) -> std::io::Result<()> {
         cfg.cursor_color[0],
         cfg.cursor_color[1],
         cfg.cursor_color[2],
+        cfg.plugin_index_ttl_hours,
+        cfg.plugin_auto_update,
     );
     std::fs::write(settings_file_path(), content)
 }

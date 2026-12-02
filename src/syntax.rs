@@ -35,7 +35,9 @@ impl SyntaxEngine {
         }
         let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
         if syntax_dir.is_dir() {
-            let _ = builder.add_from_folder(syntax_dir, true);
+            if let Err(e) = builder.add_from_folder(syntax_dir, true) {
+                eprintln!("[pyro-syntax] failed to load syntax folder {}: {e}", syntax_dir.display());
+            }
         }
         let syntax_set = builder.build();
         let mut ts = ThemeSet::load_defaults();
@@ -80,35 +82,8 @@ impl SyntaxEngine {
         false
     }
 
-    pub fn syntax_name(&self, file_path: Option<&Path>) -> String {
-        let Some(p) = file_path else {
-            return "Plain Text".to_string();
-        };
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext.eq_ignore_ascii_case("moon") {
-            return "MoonScript".to_string();
-        }
-        let syntax = self
-            .syntax_set
-            .find_syntax_for_file(p)
-            .ok()
-            .flatten()
-            .or_else(|| self.syntax_set.find_syntax_by_extension(ext))
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
-        syntax.name.clone()
-    }
-
-    pub fn highlight<'a>(
-        &self,
-        text: &'a str,
-        file_path: Option<&Path>,
-        cache: &mut IncrementalHighlightCache,
-    ) -> Vec<(&'a str, TextColor)> {
-        if text.is_empty() {
-            cache.lines.clear();
-            return Vec::new();
-        }
-        let syntax = file_path
+    fn resolve_syntax(&self, file_path: Option<&Path>) -> &syntect::parsing::SyntaxReference {
+        file_path
             .and_then(|p| {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if ext.eq_ignore_ascii_case("moon") {
@@ -123,7 +98,30 @@ impl SyntaxEngine {
                         .or_else(|| self.syntax_set.find_syntax_by_extension(ext))
                 }
             })
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
+            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text())
+    }
+
+    pub fn syntax_name(&self, file_path: Option<&Path>) -> String {
+        if file_path
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("moon"))
+        {
+            return "MoonScript".to_string();
+        }
+        self.resolve_syntax(file_path).name.clone()
+    }
+
+    pub fn highlight<'a>(
+        &self,
+        text: &'a str,
+        file_path: Option<&Path>,
+        cache: &mut IncrementalHighlightCache,
+    ) -> Vec<(&'a str, TextColor)> {
+        if text.is_empty() {
+            cache.lines.clear();
+            return Vec::new();
+        }
+        let syntax = self.resolve_syntax(file_path);
 
         if cache.syntax_name != syntax.name || cache.theme_rev != self.theme_rev {
             cache.syntax_name = syntax.name.clone();

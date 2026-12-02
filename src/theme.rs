@@ -204,14 +204,23 @@ fn collect_and_sort_themes(
     out: &mut Vec<ThemeEntry>,
 ) {
     scan_theme_files(themes_dir, ext, suffix, out);
-    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
-        for entry in entries.flatten() {
-            let sub = entry.path().join("themes");
-            if sub.is_dir() {
-                scan_theme_files(&sub, ext, suffix, out);
+    let scan_plugin_container = |container: &Path, out: &mut Vec<ThemeEntry>| {
+        if let Ok(entries) = std::fs::read_dir(container) {
+            for entry in entries.flatten() {
+                let sub = entry.path().join("themes");
+                if sub.is_dir() {
+                    scan_theme_files(&sub, ext, suffix, out);
+                }
             }
         }
+    };
+    for tier in ["local", "installed", "builtin"] {
+        let tier_dir = plugins_dir.join(tier);
+        if tier_dir.is_dir() {
+            scan_plugin_container(&tier_dir, out);
+        }
     }
+    scan_plugin_container(plugins_dir, out);
     out.sort_by(|a, b| {
         if a.name.is_ascii() && b.name.is_ascii() {
             a.name
@@ -607,5 +616,24 @@ mod tests {
         assert!(!parsed.scopes.is_empty());
         assert!(parsed.settings.background.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tier_plugin_theme_discovery() {
+        let tmp = std::env::temp_dir().join(format!("pyro_tier_themes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let themes_dir = tmp.join("themes");
+        let plugins_dir = tmp.join("plugins");
+        let inst_themes = plugins_dir.join("installed").join("custom_pack").join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::create_dir_all(&inst_themes).unwrap();
+        std::fs::write(inst_themes.join("PackNight.tmTheme"), MONOKAI_TMTHEME).unwrap();
+
+        let schemes = discover_color_schemes(&themes_dir, &plugins_dir);
+        assert!(
+            schemes.iter().any(|s| s.name == "PackNight"),
+            "installed/<plugin>/themes/*.tmTheme must be discovered"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

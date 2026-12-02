@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.86
+## [2026-12-02] — v0.5.6 ~ v0.5.87
 
 ### Added & Fixed
+- **Syntax / Theme / Config Refinement Round 6 (`v0.5.87`, `src/syntax.rs`, `src/theme.rs`, `src/config.rs`):**
+  - Extended `collect_and_sort_themes` to scan 3-tier plugin directories (`plugins/{local,installed,builtin}/*/themes/`) in addition to flat `plugins/*/themes/`.
+  - Extracted `SyntaxEngine::resolve_syntax` to deduplicate syntax lookup across `syntax_name`/`highlight`, logged `add_from_folder` errors instead of ignoring, and preserved `plugin_index_ttl_hours`/`plugin_auto_update` in `save_settings_file`.
 - **Terminal / SSH / SFTP Refinement Round 5 (`v0.5.86`, `src/terminal.rs`):**
   - Replaced `Vec::remove`/`insert` + `vec![blank; cols]` allocations in `scroll_up_region` / `scroll_down_region` with `rotate_left`/`rotate_right` in-place row reuse and evicted scrollback buffer recycling.
   - Eliminated temporary `String` allocations in `selected_text` (single preallocated buffer with in-place `truncate`) and redundant stack buffer copy in `write_bytes` UTF-8 decoding.

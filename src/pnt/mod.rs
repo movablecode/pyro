@@ -1906,103 +1906,78 @@ mod tests {
             tmp_l.local_addr().unwrap().port()
         };
 
-        // Warmup 1 full EOF + connect-error cycle so one-time mlua registry entries are initialized
-        let w_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let w_addr = w_listener.local_addr().unwrap();
-        let w_server = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = w_listener.accept() {
-                let _ = s.write_all(b"hi\n");
+        // Helper: run one EOF + one connect-error connection and wait for both to close naturally
+        let run_pair = |tag: &str, base_id: u64| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.write_all(b"hi\n");
+                }
+            });
+            h.send_cmd(PntCommand::Connect {
+                conn_id: base_id,
+                plugin_id: tag.into(),
+                host: a.ip().to_string(),
+                port: a.port(),
+                framing: FramingMode::Line,
+                script: Some(script.into()),
+                is_moon: false,
+                config: NetValue::Nil,
+            });
+            let _ = srv.join();
+            h.send_cmd(PntCommand::Connect {
+                conn_id: base_id + 1,
+                plugin_id: tag.into(),
+                host: "127.0.0.1".into(),
+                port: unbound_port,
+                framing: FramingMode::Line,
+                script: Some(script.into()),
+                is_moon: false,
+                config: NetValue::Nil,
+            });
+            let mut closed = 0usize;
+            while closed < 2 {
+                closed += h
+                    .drain_ui_events()
+                    .iter()
+                    .filter(|e| e.topic == "test.tcp_closed")
+                    .count();
+                if closed < 2 {
+                    std::thread::yield_now();
+                }
             }
-        });
-        h.send_cmd(PntCommand::Connect {
-            conn_id: 998,
-            plugin_id: "tcp_warmup".into(),
-            host: w_addr.ip().to_string(),
-            port: w_addr.port(),
-            framing: FramingMode::Line,
-            script: Some(script.into()),
-            is_moon: false,
-            config: NetValue::Nil,
-        });
-        let _ = w_server.join();
-        h.send_cmd(PntCommand::Connect {
-            conn_id: 999,
-            plugin_id: "tcp_warmup".into(),
-            host: "127.0.0.1".into(),
-            port: unbound_port,
-            framing: FramingMode::Line,
-            script: Some(script.into()),
-            is_moon: false,
-            config: NetValue::Nil,
-        });
-        let mut w_closed = 0usize;
-        while w_closed < 2 {
-            w_closed += h
-                .drain_ui_events()
-                .iter()
-                .filter(|e| e.topic == "test.tcp_closed")
-                .count();
-            if w_closed < 2 {
+            // Wait until async tasks finish natural cleanup BEFORE ReleaseAll
+            loop {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                h.send_cmd(PntCommand::InspectStats { reply: tx });
+                let st = rx.recv().unwrap();
+                if st.handlers_count == 0 && st.writers_count == 0 && st.ledger_conns == 0 {
+                    break;
+                }
                 std::thread::yield_now();
             }
-        }
-        let (tx_w, rx_w) = std::sync::mpsc::sync_channel(1);
-        h.send_cmd(PntCommand::ReleaseAll {
-            plugin_id: "tcp_warmup".into(),
-            ack: Some(tx_w),
-        });
-        rx_w.recv().unwrap();
+            let (tx_r, rx_r) = std::sync::mpsc::sync_channel(1);
+            h.send_cmd(PntCommand::ReleaseAll {
+                plugin_id: tag.into(),
+                ack: Some(tx_r),
+            });
+            rx_r.recv().unwrap();
+        };
 
-        // Baseline after warmup
+        // 1. Warmup pair + measure baseline
+        run_pair("tcp_leak_test", 100);
         let (tx0, rx0) = std::sync::mpsc::sync_channel(1);
         h.send_cmd(PntCommand::InspectStats { reply: tx0 });
         let base = rx0.recv().unwrap();
+        assert_eq!(base.handlers_count, 0);
+        assert_eq!(base.writers_count, 0);
+        assert_eq!(base.ledger_plugins, 0);
 
-        // 1. Connect to local server (receives EOF -> natural close)
-        h.send_cmd(PntCommand::Connect {
-            conn_id: 1,
-            plugin_id: "tcp_leak_test".into(),
-            host: addr.ip().to_string(),
-            port: addr.port(),
-            framing: FramingMode::Line,
-            script: Some(script.into()),
-            is_moon: false,
-            config: NetValue::Nil,
-        });
-        let _ = server.join();
-
-        // 2. Connect to unbound port (connect error -> on_close + cleanup)
-        h.send_cmd(PntCommand::Connect {
-            conn_id: 2,
-            plugin_id: "tcp_leak_test".into(),
-            host: "127.0.0.1".into(),
-            port: unbound_port,
-            framing: FramingMode::Line,
-            script: Some(script.into()),
-            is_moon: false,
-            config: NetValue::Nil,
-        });
-
-        // Deterministically wait until both close events arrive on ui_queue
-        let mut closed_seen = 0usize;
-        while closed_seen < 2 {
-            let evs = h.drain_ui_events();
-            closed_seen += evs
-                .iter()
-                .filter(|e| e.topic == "test.tcp_closed")
-                .count();
-            if closed_seen < 2 {
-                std::thread::yield_now();
-            }
+        // 2. Run 10 more pairs (20 connections) -> must leak 0 registry keys
+        for i in 0..10_u64 {
+            run_pair("tcp_leak_test", 200 + i * 2);
         }
-
-        // Release plugin env & inspect counts -> must match baseline with 0 leaked handlers/writers/registry keys
-        let (tx_rel, rx_rel) = std::sync::mpsc::sync_channel(1);
-        h.send_cmd(PntCommand::ReleaseAll {
-            plugin_id: "tcp_leak_test".into(),
-            ack: Some(tx_rel),
-        });
-        rx_rel.recv().unwrap();
 
         let (tx1, rx1) = std::sync::mpsc::sync_channel(1);
         h.send_cmd(PntCommand::InspectStats { reply: tx1 });
@@ -2011,5 +1986,7 @@ mod tests {
         assert_eq!(after.writers_count, 0);
         assert_eq!(after.ledger_plugins, 0);
         assert_eq!(after.registry_int_keys, base.registry_int_keys);
+        let _ = addr;
+        let _ = server;
     }
 }
