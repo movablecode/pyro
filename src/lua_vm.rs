@@ -2919,9 +2919,13 @@ impl LuaVm {
         .or_else(|| env.get::<Function>("on_deactivate").ok());
         if let Some(f) = hook_fn {
             if let Ok(key) = self.lua.create_registry_value(f) {
-                self.main_deactivate_hooks
+                if let Some(old_key) = self
+                    .main_deactivate_hooks
                     .borrow_mut()
-                    .insert(plugin_id.to_string(), key);
+                    .insert(plugin_id.to_string(), key)
+                {
+                    let _ = self.lua.remove_registry_value(old_key);
+                }
             }
         }
     }
@@ -3092,16 +3096,51 @@ impl LuaVm {
         res.map(|()| true)
     }
 
+    fn matches_lazy_command(e: &LazyPluginEntry, cmd_id: &str) -> bool {
+        !e.activated
+            && (e.manifest.activation.on_command.iter().any(|c| c == cmd_id)
+                || e.manifest.commands.iter().any(|c| c.id == cmd_id))
+    }
+
+    fn matches_lazy_event(e: &LazyPluginEntry, event: &str, arg: Option<&str>) -> bool {
+        if e.activated {
+            return false;
+        }
+        if e.manifest.activation.on_event.iter().any(|ev| ev == event) {
+            return true;
+        }
+        if event == "on_filetype" {
+            if let Some(ft) = arg {
+                return e
+                    .manifest
+                    .activation
+                    .on_filetype
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(ft));
+            }
+        }
+        if event == "on_key" {
+            if let Some(k) = arg {
+                return e
+                    .manifest
+                    .activation
+                    .on_key
+                    .iter()
+                    .any(|ak| ak.eq_ignore_ascii_case(k));
+            }
+        }
+        false
+    }
+
     fn activate_for_command(&self, cmd_id: &str) -> Result<bool, String> {
         let indices: Vec<usize> = {
             let lp = self.lazy_plugins.borrow();
+            if !lp.iter().any(|e| Self::matches_lazy_command(e, cmd_id)) {
+                return Ok(true);
+            }
             lp.iter()
                 .enumerate()
-                .filter(|(_, e)| {
-                    !e.activated
-                        && (e.manifest.activation.on_command.iter().any(|c| c == cmd_id)
-                            || e.manifest.commands.iter().any(|c| c.id == cmd_id))
-                })
+                .filter(|(_, e)| Self::matches_lazy_command(e, cmd_id))
                 .map(|(i, _)| i)
                 .collect()
         };
@@ -3117,37 +3156,12 @@ impl LuaVm {
     fn activate_for_event(&self, event: &str, arg: Option<&str>) {
         let indices: Vec<usize> = {
             let lp = self.lazy_plugins.borrow();
+            if !lp.iter().any(|e| Self::matches_lazy_event(e, event, arg)) {
+                return;
+            }
             lp.iter()
                 .enumerate()
-                .filter(|(_, e)| {
-                    if e.activated {
-                        return false;
-                    }
-                    if e.manifest.activation.on_event.iter().any(|ev| ev == event) {
-                        return true;
-                    }
-                    if event == "on_filetype" {
-                        if let Some(ft) = arg {
-                            return e
-                                .manifest
-                                .activation
-                                .on_filetype
-                                .iter()
-                                .any(|f| f.eq_ignore_ascii_case(ft));
-                        }
-                    }
-                    if event == "on_key" {
-                        if let Some(k) = arg {
-                            return e
-                                .manifest
-                                .activation
-                                .on_key
-                                .iter()
-                                .any(|ak| ak.eq_ignore_ascii_case(k));
-                        }
-                    }
-                    false
-                })
+                .filter(|(_, e)| Self::matches_lazy_event(e, event, arg))
                 .map(|(i, _)| i)
                 .collect()
         };
@@ -3210,6 +3224,9 @@ impl LuaVm {
         let Ok(alerts) = pyro_tbl.get::<Table>("_pending_alerts") else {
             return out;
         };
+        if alerts.raw_len() == 0 {
+            return out;
+        }
         for item in alerts.sequence_values::<Table>().flatten() {
             if let (Ok(t), Ok(b)) = (item.get::<String>("title"), item.get::<String>("body")) {
                 out.push((t, b));
@@ -4851,5 +4868,39 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(res, "ab  ");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_lazy_event_command_no_match_and_drain_alerts_empty() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+        vm.emit_event("on_key", Some("a"));
+        assert!(!vm.run_command("nonexistent.cmd").unwrap());
+        assert_eq!(vm.compiled_plugin_count(), 0);
+
+        // Empty _pending_alerts keeps the same table identity (no per-tick table allocation)
+        let before: LuaValue = vm
+            .lua
+            .load("return pyro._pending_alerts")
+            .eval()
+            .unwrap();
+        assert!(vm.drain_pending_alerts().is_empty());
+        let same: bool = vm
+            .lua
+            .load("local prev = ...; return rawequal(prev, pyro._pending_alerts)")
+            .call(before)
+            .unwrap();
+        assert!(same);
+
+        // Non-empty _pending_alerts drains and resets
+        vm.lua
+            .load(r#"table.insert(pyro._pending_alerts, { title = "T", body = "B" })"#)
+            .exec()
+            .unwrap();
+        assert_eq!(vm.drain_pending_alerts(), vec![("T".into(), "B".into())]);
+        assert!(vm.drain_pending_alerts().is_empty());
     }
 }

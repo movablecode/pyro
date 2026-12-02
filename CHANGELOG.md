@@ -2,9 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.90
+## [2026-12-02] — v0.5.6 ~ v0.5.91
 
 ### Added & Fixed
+- **Lua VM Refinement Round 10 (`v0.5.91`, `src/lua_vm.rs`):**
+  - Short-circuited `activate_for_command` and `activate_for_event` with `any(...)` before collecting `Vec<usize>` to eliminate per-event/command heap allocations when no inactive plugin matches.
+  - Returned early in `drain_pending_alerts` when `_pending_alerts` is empty (`raw_len() == 0`) to avoid allocating a new Lua table every poll tick.
+  - Freed overwritten `RegistryKey` in `capture_main_deactivate_hook` when replacing an existing hook.
+  - Added `test_lazy_event_command_no_match_and_drain_alerts_empty`.
 - **PNT Refinement Round 9 (`v0.5.90`, `src/pnt/mod.rs`):**
   - Reused `moonscript_loadstring` + `func.set_environment` directly in `compile_conn_handler`, removing per-connection Lua wrapper chunk compilation and `require("moonscript.base")` lookup.
   - Deduplicated `MAX_UI_QUEUE` bounded `push_back` logic in `push_ui_event`.
