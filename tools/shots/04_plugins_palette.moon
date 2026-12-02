@@ -3,8 +3,8 @@ shot.init {
   width: 1600
   height: 1000
   scale: 2.0
-  project: "."
-  file: "src/main.rs"
+  project: "/tmp/pyro-demo"
+  file: "/tmp/pyro-demo/src/main.rs"
 }
 shot.set_cursor 120, 10
 shot.palette "Package:"

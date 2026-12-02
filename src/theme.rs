@@ -95,10 +95,21 @@ impl UiTheme {
             ];
         }
         if let Some(c) = s.line_highlight {
+            let a = c.a as f32 / 255.0;
+            let r = (c.r as f32 / 255.0).powf(2.2);
+            let g = (c.g as f32 / 255.0).powf(2.2);
+            let b = (c.b as f32 / 255.0).powf(2.2);
             self.current_line_bg = [
-                (c.r as f32 / 255.0).powf(2.2),
-                (c.g as f32 / 255.0).powf(2.2),
-                (c.b as f32 / 255.0).powf(2.2),
+                self.editor_bg[0] * (1.0 - a) + r * a,
+                self.editor_bg[1] * (1.0 - a) + g * a,
+                self.editor_bg[2] * (1.0 - a) + b * a,
+                1.0,
+            ];
+        } else if self.editor_bg[0] + self.editor_bg[1] + self.editor_bg[2] > 1.5 {
+            self.current_line_bg = [
+                (self.editor_bg[0] * 0.94).max(0.0),
+                (self.editor_bg[1] * 0.94).max(0.0),
+                (self.editor_bg[2] * 0.94).max(0.0),
                 1.0,
             ];
         }

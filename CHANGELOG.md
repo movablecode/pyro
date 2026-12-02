@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.95
+## [2026-12-02] — v0.5.6 ~ v0.5.96
 
 ### Added & Fixed
+- **Clean Demo Screenshots, Light-Theme Highlight Fix & Sanitizer (`v0.5.96`, `src/theme.rs`, `src/shot.rs`, `tools/shots/*.moon`, `README.md`, `docs/`):**
+  - Fixed `UiTheme::apply_color_scheme_canvas` in `src/theme.rs` to alpha-blend `line_highlight` over `editor_bg` (fixing opaque dark bar over light themes like `InspiredGitHub`) and added a subtle light-bg tint fallback.
+  - Updated `pyro-shot` (`src/shot.rs`) to build a clean `/tmp/pyro-demo` workspace via `git archive` + `/tmp/pyro-demo-remote` dummy remote dir and enforce `assert_no_sensitive_text` on every captured frame.
+  - Replaced `themes.png` with full-screen cycling `themes.gif`, updated hero/gallery placement in `README.md`, and republished clean screenshots to `docs/public/screenshots/`.
 - **Headless Screenshot & GIF Generator (`v0.5.95`, `src/shot.rs`, `src/main.rs`, `tools/shots/*.moon`):**
   - Added opt-in `shot` Cargo feature (`default = []`, excluded from release builds) with `RenderTarget::Headless` reusing `GpuState::render` and `PyroApp::render_current_frame` with bundled fonts only.
   - Added MoonScript scenario runner (`cargo run --features shot -- --shot tools/shots`), `oxipng` PNG optimization, and `gif` palette-quantized GIF encoding.

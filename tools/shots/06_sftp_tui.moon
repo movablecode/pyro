@@ -1,12 +1,12 @@
--- 06_sftp_tui.moon: Real localhost SFTP dual-pane FileZilla-style TUI
+-- 06_sftp_tui.moon: Real localhost SFTP dual-pane FileZilla-style TUI (/tmp/pyro-demo <-> /tmp/pyro-demo-remote)
+shot.set_cwd "/tmp/pyro-demo"
 shot.init {
   width: 1600
   height: 1000
   scale: 2.0
-  project: "."
-  file: "README.md"
+  project: "/tmp/pyro-demo"
+  file: "/tmp/pyro-demo/README.md"
 }
-shot.command "toggle_sidebar"
 user = shot.env_user!
 cfg_dir = shot.config_dir!
 hosts_file = cfg_dir .. "/ftp_hosts.moon"
@@ -20,12 +20,11 @@ wf = assert io.open(hosts_file, "w")
 wf\write [[
 return {
   {
-    name: "demo-sftp (localhost)"
+    name: "demo-sftp (prod-01)"
     protocol: "sftp"
     host: "localhost"
     port: 22
     user: "]] .. user .. [["
-    remote_path: "/tmp"
   }
 }
 ]]
@@ -35,9 +34,26 @@ shot.command "ftp_sftp:open"
 shot.wait_ms 100
 shot.tui_key "Enter", false, false, false
 
+-- Wait for initial SFTP connection, then navigate remote pane to /tmp/pyro-demo-remote
 shot.wait_until (->
   txt = shot.term_text!
-  txt\find("LOCAL:", 1, true) ~= nil and txt\find("REMOTE:", 1, true) ~= nil and txt\find("Cargo.toml", 1, true) ~= nil
+  txt\find("LOCAL:", 1, true) ~= nil and txt\find("REMOTE:", 1, true) ~= nil and txt\find("Ready (", 1, true) ~= nil
+), 6000
+
+shot.term_input "\t"
+shot.wait_ms 30
+shot.term_input "g"
+shot.wait_ms 30
+for _ = 1, 24
+  shot.term_input "\x7f"
+target_remote = "/tmp/pyro-demo-remote"
+for i = 1, #target_remote
+  shot.term_input target_remote\sub(i, i)
+shot.term_input "\r"
+
+shot.wait_until (->
+  txt = shot.term_text!
+  txt\find("/tmp/pyro-demo-remote", 1, true) ~= nil and txt\find("deploy.sh", 1, true) ~= nil
 ), 6000
 
 shot.mask_term user, "demo"

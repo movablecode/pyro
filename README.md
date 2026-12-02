@@ -29,8 +29,21 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="pyro screenshot" width="840" />
+  <img src="assets/screenshots/edit-complex-code.png" alt="pyro screenshot" width="840" />
 </p>
+
+---
+
+## Screenshots
+
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/edit-complex-code.png" alt="Editing code with syntax highlighting and sidebar" width="400" /><br/><sub>Code Editing &amp; Sidebar</sub> | <img src="assets/screenshots/multi-cursor.gif" alt="Multi-cursor editing in action" width="400" /><br/><sub>Multi-Cursor Editing</sub> |
+| <img src="assets/screenshots/ssh-terminal.png" alt="SSH terminal tab and destination manager" width="400" /><br/><sub>SSH Terminal Tabs</sub> | <img src="assets/screenshots/sftp-tui.png" alt="Dual-pane FTP/SFTP client TUI" width="400" /><br/><sub>FileZilla-Style FTP/SFTP TUI</sub> |
+| <img src="assets/screenshots/themes.gif" alt="UI themes and tmTheme color schemes" width="400" /><br/><sub>UI Themes &amp; Color Schemes</sub> | <img src="assets/screenshots/plugins-palette.png" alt="Command Palette and plugin management" width="400" /><br/><sub>Command Palette &amp; Plugins</sub> |
+| <img src="assets/screenshots/auto-update.gif" alt="In-app auto-updater flow" width="400" /><br/><sub>In-App Auto-Updater</sub> | |
+
+<sub>Capture scenarios: <a href="assets/screenshots/SHOTLIST.md">assets/screenshots/SHOTLIST.md</a></sub>
 
 ---
 
@@ -48,21 +61,6 @@
 - **LuaJIT (FFI) + MoonScript Plugins & Lazy Loading:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/builtin`, `plugins/installed`, `plugins/local`) with `pyro-plugin.moon` manifests for on-demand lazy loading (`on_command`, `on_event`, `on_filetype`, `on_key`), package management (`Package: Install / Update / Remove / Refresh Index / Install from Local Archive`), and built-in `__FFI`.
 - **PNT Network Thread & Pub/Sub Bus:** Dedicated on-demand async network thread (`tokio` + isolated LuaJIT VM) for non-blocking TCP/TLS networking (`pyro.net.*`) and wildcard pub/sub messaging (`pyro.bus.*`) between plugins and the editor UI.
 - **In-App Auto-Updater:** Checks GitHub Releases on startup or manually (`About -> Check for Updates...`) with in-app download progress and self-relaunch.
-
----
-
-## Screenshots
-
-See [assets/screenshots/SHOTLIST.md](assets/screenshots/SHOTLIST.md) for the capture scenarios.
-
-<!--
-| | |
-| :---: | :---: |
-| <img src="assets/screenshots/edit-complex-code.png" alt="Editing code with syntax highlighting and sidebar" width="400" /><br/><sub>Code Editing &amp; Sidebar</sub> | <img src="assets/screenshots/multi-cursor.gif" alt="Multi-cursor editing in action" width="400" /><br/><sub>Multi-Cursor Editing</sub> |
-| <img src="assets/screenshots/ssh-terminal.png" alt="SSH terminal tab and destination manager" width="400" /><br/><sub>SSH Terminal Tabs</sub> | <img src="assets/screenshots/sftp-tui.png" alt="Dual-pane FTP/SFTP client TUI" width="400" /><br/><sub>FileZilla-Style FTP/SFTP TUI</sub> |
-| <img src="assets/screenshots/themes.png" alt="UI themes and tmTheme color schemes" width="400" /><br/><sub>UI Themes &amp; Color Schemes</sub> | <img src="assets/screenshots/plugins-palette.png" alt="Command Palette and plugin management" width="400" /><br/><sub>Command Palette &amp; Plugins</sub> |
-| <img src="assets/screenshots/auto-update.gif" alt="In-app auto-updater flow" width="400" /><br/><sub>In-App Auto-Updater</sub> | |
--->
 
 ---
 

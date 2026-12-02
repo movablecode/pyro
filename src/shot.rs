@@ -15,11 +15,14 @@ struct GifSession {
 }
 
 struct ShotState {
+    repo_root: PathBuf,
     app: Option<PyroApp>,
     gif: Option<GifSession>,
 }
 
 pub(crate) fn run_shot_cli(path: &Path) -> Result<(), String> {
+    let repo_root = std::env::current_dir().map_err(|e| e.to_string())?;
+    prepare_clean_demo_env(&repo_root)?;
     if path.is_dir() {
         let mut scripts: Vec<PathBuf> = std::fs::read_dir(path)
             .map_err(|e| format!("read_dir {}: {e}", path.display()))?
@@ -35,21 +38,69 @@ pub(crate) fn run_shot_cli(path: &Path) -> Result<(), String> {
         scripts.sort();
         for s in scripts {
             println!("[pyro-shot] running {}", s.display());
-            run_single_script(&s)?;
+            run_single_script(&s, &repo_root)?;
         }
         Ok(())
     } else {
-        run_single_script(path)
+        run_single_script(path, &repo_root)
     }
 }
 
-fn run_single_script(script_path: &Path) -> Result<(), String> {
+fn prepare_clean_demo_env(repo_root: &Path) -> Result<(), String> {
+    let demo_dir = Path::new("/tmp/pyro-demo");
+    let _ = std::fs::remove_dir_all(demo_dir);
+    std::fs::create_dir_all(demo_dir).map_err(|e| e.to_string())?;
+    let archive_out = std::process::Command::new("git")
+        .args(["archive", "--format=tar", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .map_err(|e| format!("git archive failed: {e}"))?;
+    if !archive_out.status.success() {
+        return Err(format!(
+            "git archive exited with {}: {}",
+            archive_out.status,
+            String::from_utf8_lossy(&archive_out.stderr)
+        ));
+    }
+    let mut tar_child = std::process::Command::new("tar")
+        .args(["-x", "-C"])
+        .arg(demo_dir)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("tar spawn failed: {e}"))?;
+    if let Some(mut stdin) = tar_child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(&archive_out.stdout)
+            .map_err(|e| format!("tar write failed: {e}"))?;
+    }
+    let tar_status = tar_child.wait().map_err(|e| e.to_string())?;
+    if !tar_status.success() {
+        return Err(format!("tar extract failed: {tar_status}"));
+    }
+
+    let remote_dir = Path::new("/tmp/pyro-demo-remote");
+    let _ = std::fs::remove_dir_all(remote_dir);
+    std::fs::create_dir_all(remote_dir.join("src")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(remote_dir.join("logs")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(remote_dir.join("releases")).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(remote_dir.join("README.md"), "# Demo Remote Server\n");
+    let _ = std::fs::write(remote_dir.join("config.toml"), "port = 8080\nworkers = 4\n");
+    let _ = std::fs::write(remote_dir.join("deploy.sh"), "#!/bin/sh\necho deploying\n");
+    let _ = std::fs::write(remote_dir.join("src/server.rs"), "fn main() {}\n");
+    let _ = std::fs::write(remote_dir.join("logs/app.log"), "ready on :8080\n");
+    Ok(())
+}
+
+fn run_single_script(script_path: &Path, repo_root: &Path) -> Result<(), String> {
+    let _ = std::env::set_current_dir(repo_root);
     let src = std::fs::read_to_string(script_path)
         .map_err(|e| format!("failed to read {}: {e}", script_path.display()))?;
     let lua = Lua::new();
     crate::lua_vm::register_moonscript_on(&lua).map_err(|e| e.to_string())?;
 
     let state = Rc::new(RefCell::new(ShotState {
+        repo_root: repo_root.to_path_buf(),
         app: None,
         gif: None,
     }));
@@ -313,7 +364,8 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                     .app
                     .as_mut()
                     .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
-                if let Some(tid) = app.workspace.borrow().active_terminal().map(|t| t.id) {
+                let active_tid = app.workspace.borrow().active_terminal().map(|t| t.id);
+                if let Some(tid) = active_tid {
                     app.lua_vm.emit_term_input(tid, text.as_bytes());
                 }
                 app.render_current_frame();
@@ -598,6 +650,14 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
         })?,
     )?;
 
+    // shot.set_cwd(dir)
+    shot_tbl.set(
+        "set_cwd",
+        lua.create_function(|_, dir: String| {
+            std::env::set_current_dir(&dir).map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+        })?,
+    )?;
+
     // shot.capture_png(out_path)
     {
         let st = Rc::clone(state);
@@ -605,11 +665,13 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
             "capture_png",
             lua.create_function(move |_, out_path: String| {
                 let mut guard = st.borrow_mut();
+                let repo_root = guard.repo_root.clone();
                 let app = guard
                     .app
                     .as_mut()
                     .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
                 app.render_current_frame();
+                assert_no_sensitive_text(app).map_err(mlua::Error::RuntimeError)?;
                 let gpu = app
                     .gpu
                     .as_ref()
@@ -617,7 +679,8 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                 let pixels = gpu
                     .headless_pixels()
                     .ok_or_else(|| mlua::Error::RuntimeError("not headless target".into()))?;
-                save_optimized_png(Path::new(&out_path), pixels, gpu.width, gpu.height)
+                let resolved = resolve_out_path(&repo_root, &out_path);
+                save_optimized_png(&resolved, pixels, gpu.width, gpu.height)
                     .map_err(mlua::Error::RuntimeError)?;
                 Ok(())
             })?,
@@ -653,6 +716,7 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                         .as_mut()
                         .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
                     app.render_current_frame();
+                    assert_no_sensitive_text(app).map_err(mlua::Error::RuntimeError)?;
                     let gpu = app.gpu.as_ref().unwrap();
                     let px = gpu.headless_pixels().unwrap();
                     (u32_to_rgba(px), gpu.width, gpu.height)
@@ -675,12 +739,13 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
         shot_tbl.set(
             "gif_end",
             lua.create_function(move |_, out_path: String| {
-                let gif = st
-                    .borrow_mut()
+                let mut guard = st.borrow_mut();
+                let resolved = resolve_out_path(&guard.repo_root, &out_path);
+                let gif = guard
                     .gif
                     .take()
                     .ok_or_else(|| mlua::Error::RuntimeError("gif_begin not called".into()))?;
-                encode_gif(Path::new(&out_path), gif.w, gif.h, gif.frames)
+                encode_gif(&resolved, gif.w, gif.h, gif.frames)
                     .map_err(mlua::Error::RuntimeError)?;
                 Ok(())
             })?,
@@ -800,4 +865,118 @@ fn build_collage_png(paths: &[String], out_path: &Path) -> Result<(), String> {
     let optimized = oxipng::optimize_from_memory(&raw_png, &opts).map_err(|e| e.to_string())?;
     std::fs::write(out_path, &optimized).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn resolve_out_path(repo_root: &Path, out_path: &str) -> PathBuf {
+    let p = Path::new(out_path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    }
+}
+
+fn check_text_clean(source: &str, text: &str, extra_forbidden: &[String]) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        concat!("ge", "mi", "ni"),
+        concat!("anti", "gra", "vity"),
+        concat!("cl", "au", "de"),
+        concat!("co", "de", "x"),
+        concat!("duck", "dns"),
+        concat!("ku", "an", "ta"),
+        "aidoc",
+        "testdoc",
+    ];
+    for word in FORBIDDEN {
+        if lower.contains(word) {
+            return Err(format!(
+                "Sensitive/forbidden token '{word}' detected in {source}"
+            ));
+        }
+    }
+    for word in extra_forbidden {
+        if !word.is_empty() && lower.contains(&word.to_ascii_lowercase()) {
+            return Err(format!(
+                "Sensitive user/path token '{word}' detected in {source}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_no_sensitive_text(app: &PyroApp) -> Result<(), String> {
+    let mut extra = Vec::new();
+    if let Ok(u) = std::env::var("USER").or_else(|_| std::env::var("USERNAME")) {
+        if u.len() >= 3 && u != "demo" && u != "root" {
+            extra.push(format!("/home/{u}"));
+            extra.push(format!("/Users/{u}"));
+            extra.push(u);
+        }
+    }
+
+    let ws = app.workspace.borrow();
+    for item in &ws.sidebar_items {
+        check_text_clean("sidebar item", &item.name, &extra)?;
+        check_text_clean("sidebar path", &item.path.to_string_lossy(), &extra)?;
+    }
+    for (title, _, _) in ws.tab_titles() {
+        check_text_clean("tab title", &title, &extra)?;
+    }
+    if let Some(term) = ws.active_terminal() {
+        let mut ttxt = String::new();
+        for r in 0..term.rows {
+            if let Some(row) = term.visible_row(r) {
+                for cell in row {
+                    ttxt.push(cell.ch);
+                }
+            }
+            ttxt.push('\n');
+        }
+        check_text_clean("terminal grid", &ttxt, &extra)?;
+    }
+    drop(ws);
+
+    {
+        let tui = app.tui.borrow();
+        if tui.active {
+            let mut ttxt = String::new();
+            for r in 0..tui.rows {
+                for c in 0..tui.cols {
+                    ttxt.push(tui.cells.get(r * tui.cols + c).map_or(' ', |cell| cell.ch));
+                }
+                ttxt.push('\n');
+            }
+            check_text_clean("TUI grid", &ttxt, &extra)?;
+        }
+    }
+
+    if let Some(m) = &app.modal {
+        check_text_clean("modal title", &m.title, &extra)?;
+        check_text_clean("modal body", &m.body, &extra)?;
+    }
+    if let Some(p) = &app.palette {
+        check_text_clean("palette query", &p.query, &extra)?;
+        for item in &p.filtered {
+            check_text_clean("palette item", &item.label, &extra)?;
+        }
+    }
+    if let Some(n) = &app.pnt_status_notice {
+        check_text_clean("status notice", n, &extra)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_text_clean;
+
+    #[test]
+    fn test_shot_sensitive_text_guard() {
+        assert!(check_text_clean("sidebar", "Cargo.toml\nsrc\nplugins", &["/home/alice".into()]).is_ok());
+        assert!(check_text_clean("sidebar", "aidoc", &[]).is_err());
+        assert!(check_text_clean("sidebar", concat!("GE", "MI", "NI.md"), &[]).is_err());
+        assert!(check_text_clean("terminal", "cd /home/alice/work", &["/home/alice".into()]).is_err());
+        assert!(check_text_clean("terminal", concat!(".duck", "dns/key"), &[]).is_err());
+    }
 }
