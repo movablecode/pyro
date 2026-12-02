@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.28
+## [2026-12-02] — v0.5.6 ~ v0.5.29
 
 ### Added & Fixed
+- **SFTP Error Propagation & `parse_unix_ls_line` Pointer-Offset Fix (`v0.5.29`, `src/sftp.rs`):**
+  - Added `check_sftp_output_err` / `SftpPtyClient::run_cmd_checked` so SFTP `cd`, `get`, `put`, `mkdir`, `remove`, and `rename` failures (`Permission denied`, `No such file or directory`, `Couldn't ...`) propagate as `TransferEvent::Error` instead of silent success.
+  - Fixed `parse_unix_ls_line` to compute the filename start index from the 8th token's exact pointer offset rather than `line.find(time_or_year)`, preventing false matches when owner or file size equals the year/time token.
 - **$O(N)$ `find_ranges_in_lines` Optimization & `pyro.term.clear` API (`v0.5.28`, `src/editor/buffer.rs`, `src/lua_vm.rs`, `aidoc/PLUGIN_API.md`, `docs/plugins/api/term-ssh-sftp.md`):**
   - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::find_ranges_in_lines` for viewport match highlighting.
   - Added `pyro.term.clear(term_id)` to clear a terminal screen and reset its cursor (`ESC[2J ESC[H`), documented and verified in `test_pyro_term_lua_api`.

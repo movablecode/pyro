@@ -382,7 +382,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Mkdir { path } => match sftp.run_cmd(&format!("mkdir \"{}\"", escape_sftp(&path))) {
+                    WorkerCmd::Mkdir { path } => match sftp.run_cmd_checked(&format!("mkdir \"{}\"", escape_sftp(&path))) {
                         Ok(_) => emit(TransferEvent::OpOk {
                             id,
                             op: "mkdir".into(),
@@ -400,7 +400,7 @@ fn worker_loop(
                         } else {
                             format!("rm \"{}\"", escape_sftp(&path))
                         };
-                        match sftp.run_cmd(&c) {
+                        match sftp.run_cmd_checked(&c) {
                             Ok(_) => emit(TransferEvent::OpOk {
                                 id,
                                 op: "remove".into(),
@@ -415,7 +415,7 @@ fn worker_loop(
                     }
                     WorkerCmd::Rename { from, to } => {
                         let c = format!("rename \"{}\" \"{}\"", escape_sftp(&from), escape_sftp(&to));
-                        match sftp.run_cmd(&c) {
+                        match sftp.run_cmd_checked(&c) {
                             Ok(_) => emit(TransferEvent::OpOk {
                                 id,
                                 op: "rename".into(),
@@ -522,6 +522,12 @@ impl SftpPtyClient {
         self.wait_for_prompt("", Duration::from_secs(30))
     }
 
+    fn run_cmd_checked(&mut self, command: &str) -> Result<String, String> {
+        let out = self.run_cmd(command)?;
+        check_sftp_output_err(&out)?;
+        Ok(out)
+    }
+
     fn pwd(&mut self) -> Result<String, String> {
         let out = self.run_cmd("pwd")?;
         for line in out.lines() {
@@ -535,7 +541,7 @@ impl SftpPtyClient {
 
     fn list_dir(&mut self, path: &str) -> Result<(String, Vec<RemoteEntry>), String> {
         if !path.trim().is_empty() {
-            let _ = self.run_cmd(&format!("cd \"{}\"", escape_sftp(path.trim())));
+            self.run_cmd_checked(&format!("cd \"{}\"", escape_sftp(path.trim())))?;
         }
         let resolved = self.pwd().unwrap_or_else(|_| path.to_string());
         let out = self.run_cmd("ls -la")?;
@@ -560,14 +566,14 @@ impl SftpPtyClient {
             let _ = std::fs::create_dir_all(parent);
         }
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.run_cmd(&format!("get \"{}\" \"{}\"", escape_sftp(remote), escape_sftp(&local_s)))?;
+        self.run_cmd_checked(&format!("get \"{}\" \"{}\"", escape_sftp(remote), escape_sftp(&local_s)))?;
         Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
     }
 
     fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
         let sz = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.run_cmd(&format!("put \"{}\" \"{}\"", escape_sftp(&local_s), escape_sftp(remote)))?;
+        self.run_cmd_checked(&format!("put \"{}\" \"{}\"", escape_sftp(&local_s), escape_sftp(remote)))?;
         Ok(sz)
     }
 
@@ -612,6 +618,27 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+fn check_sftp_output_err(out: &str) -> Result<(), String> {
+    for line in out.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("sftp>") {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("couldn't ")
+            || low.contains("permission denied")
+            || low.contains("no such file or directory")
+            || low.ends_with("not found")
+            || low.ends_with(": failure")
+            || low == "failure"
+            || low.starts_with("cannot ")
+        {
+            return Err(t.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn resolve_sftp_bin() -> &'static str {
@@ -840,7 +867,7 @@ pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
     let _mon = parts.next()?;
     let _day = parts.next()?;
     let time_or_year = parts.next()?;
-    let idx = line.find(time_or_year)? + time_or_year.len();
+    let idx = (time_or_year.as_ptr() as usize - line.as_ptr() as usize) + time_or_year.len();
     let name_raw = line[idx..].trim_start();
     let name = name_raw
         .split(" -> ")
@@ -874,6 +901,20 @@ mod tests {
         assert!(!file.is_dir);
         assert_eq!(file.name, "app.log");
         assert_eq!(file.size, 12345);
+
+        let same_year_as_size = parse_unix_ls_line("-rw-r--r-- 1 2026 users 2026 Dec  2 2026 report 2026.txt").unwrap();
+        assert!(!same_year_as_size.is_dir);
+        assert_eq!(same_year_as_size.name, "report 2026.txt");
+        assert_eq!(same_year_as_size.size, 2026);
+    }
+
+    #[test]
+    fn test_check_sftp_output_err() {
+        assert!(check_sftp_output_err("sftp> mkdir \"test\"\nsftp>").is_ok());
+        let err = check_sftp_output_err("sftp> mkdir \"/root/x\"\nCouldn't create directory: Permission denied\nsftp>").unwrap_err();
+        assert!(err.contains("Permission denied"));
+        let err2 = check_sftp_output_err("sftp> cd \"/missing\"\nCouldn't stat remote file: No such file or directory\nsftp>").unwrap_err();
+        assert!(err2.contains("No such file"));
     }
 
     #[test]
