@@ -1767,11 +1767,12 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let server = std::thread::spawn(move || {
             use std::io::Write;
             if let Ok((mut s, _)) = listener.accept() {
                 let _ = s.write_all(b"line1\nline2\nline3\n");
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = done_rx.recv();
             }
         });
 
@@ -1806,6 +1807,7 @@ mod tests {
         let alerts = mgr.drain_alerts();
         assert!(alerts.iter().any(|a| a.plugin_id == "err_plug" && a.state == PluginState::Suspended));
         assert!(mgr.resume_plugin("err_plug"));
+        let _ = done_tx.send(());
         let stats_after = mgr.query_plugin_stats();
         assert_eq!(
             stats_after

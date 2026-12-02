@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.88
+## [2026-12-02] — v0.5.6 ~ v0.5.89
 
 ### Added & Fixed
+- **Test Suite Refinement Round 8 (`v0.5.89`, `src/lua_vm.rs`, `src/pnt/mod.rs`, `src/main.rs`):**
+  - Replaced blind `thread::sleep(200ms)`/`80ms` holds in mock TCP test servers with deterministic `mpsc::sync_channel` handshakes (`done_tx`/`done_rx`) + `join()`.
+  - Scoped fixed test temp directories (`pyro_find_in_files_test`, `pyro_menu_palette_regression`, `pyro_test_vm_both`) by `std::process::id()` to prevent cross-process collisions.
 - **Bundled Plugins Refinement Round 7 (`v0.5.88`, `plugins/*.moon`, `src/lua_vm.rs`):**
   - Guarded `pad_right(s, width)` against `width <= 0` in `ssh_terminal`, `ftp_sftp`, and `term_file_selector` (preventing Lua `sub(1, -1)` overflow on narrow panes).
   - Surfaced `pcall` runtime errors to `status_msg` in `load_hosts` and added `on_deactivate` TUI cleanup hooks to `ssh_terminal` and `ftp_sftp`.

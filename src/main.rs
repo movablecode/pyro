@@ -9140,7 +9140,7 @@ mod tests {
 
     #[test]
     fn test_find_in_files_search_perf() {
-        let tmp = std::env::temp_dir().join("pyro_find_in_files_test");
+        let tmp = std::env::temp_dir().join(format!("pyro_find_in_files_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let f1 = tmp.join("a.rs");
         let f2 = tmp.join("b.bin");
@@ -9172,7 +9172,7 @@ mod tests {
 
     #[test]
     fn test_all_menu_actions_and_palette_commands_no_double_borrow() {
-        let tmp = std::env::temp_dir().join("pyro_menu_palette_regression");
+        let tmp = std::env::temp_dir().join(format!("pyro_menu_palette_regression_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let sample_file = tmp.join("sample.rs");
         std::fs::write(&sample_file, "fn alpha() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();

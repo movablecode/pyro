@@ -3921,14 +3921,15 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let _server = std::thread::spawn(move || {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let server = std::thread::spawn(move || {
             let mut held = Vec::new();
             for _ in 0..2 {
                 if let Ok((s, _)) = listener.accept() {
                     held.push(s);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let _ = done_rx.recv();
         });
 
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
@@ -3968,6 +3969,8 @@ mod tests {
         assert_eq!(pnt_end.ledger_conns, 0);
         assert_eq!(pnt_end.handlers_count, 0);
         assert_eq!(pnt_end.writers_count, 0);
+        let _ = done_tx.send(());
+        let _ = server.join();
     }
 
     #[test]
@@ -4274,16 +4277,7 @@ mod tests {
 
     #[test]
     fn test_vm_both_lazy_pnt_entry_and_on_deactivate_cleanup() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let _server = std::thread::spawn(move || {
-            let _accepted = listener.accept();
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        });
-
-        let tmp_dir = std::env::temp_dir().join("pyro_test_vm_both");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_vm_both_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(tmp_dir.join("installed/live")).unwrap();
 
@@ -4317,18 +4311,15 @@ pyro.command "open", (-> nil), "Open Live App"
         .unwrap();
         std::fs::write(
             tmp_dir.join("installed/live/pnt_worker.moon"),
-            format!(
-                r#"
+            r#"
 pyro.bus.publish "live.ready", "PNT_UP"
-{{
+{
   on_deactivate: ->
     pyro.bus.publish "live.pnt_stopped", true
-}}
-"#
-            ),
+}
+"#,
         )
         .unwrap();
-        let _ = port;
 
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
