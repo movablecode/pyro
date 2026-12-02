@@ -9,6 +9,8 @@ mod package_mgr;
 mod plugin_manifest;
 mod pnt;
 mod sftp;
+#[cfg(feature = "shot")]
+mod shot;
 mod ssh;
 mod syntax;
 mod terminal;
@@ -114,9 +116,25 @@ fn build_chord_prefixes(bindings: &HashMap<String, String>) -> std::collections:
     prefixes
 }
 
+enum RenderTarget {
+    Window {
+        _context: SoftContext<Arc<Window>>,
+        surface: SoftSurface<Arc<Window>, Arc<Window>>,
+    },
+    #[cfg(feature = "shot")]
+    Headless {
+        pixels: Vec<u32>,
+    },
+}
+
+enum FrameGuard<'a> {
+    Window(softbuffer::Buffer<'a, Arc<Window>, Arc<Window>>),
+    #[cfg(feature = "shot")]
+    Headless(&'a mut [u32]),
+}
+
 struct GpuState {
-    _context: SoftContext<Arc<Window>>,
-    surface: SoftSurface<Arc<Window>, Arc<Window>>,
+    target: RenderTarget,
     width: u32,
     height: u32,
     scale_factor: f32,
@@ -172,24 +190,67 @@ impl GpuState {
         if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
             let _ = surface.resize(w, h);
         }
+        Self::init_with_target(
+            RenderTarget::Window {
+                _context: context,
+                surface,
+            },
+            width,
+            height,
+            scale_factor,
+            false,
+        )
+    }
 
+    #[cfg(feature = "shot")]
+    fn new_headless(width: u32, height: u32, scale_factor: f32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self::init_with_target(
+            RenderTarget::Headless {
+                pixels: vec![0; (w as usize).saturating_mul(h as usize)],
+            },
+            w,
+            h,
+            scale_factor.max(0.5),
+            true,
+        )
+    }
+
+    #[cfg(feature = "shot")]
+    fn headless_pixels(&self) -> Option<&[u32]> {
+        match &self.target {
+            RenderTarget::Headless { pixels } => Some(pixels.as_slice()),
+            RenderTarget::Window { .. } => None,
+        }
+    }
+
+    fn init_with_target(
+        target: RenderTarget,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        bundled_fonts_only: bool,
+    ) -> Self {
         // Load only embedded fonts + 1 OS CJK fallback font (skip full system font scan at startup)
         let mut db = fontdb::Database::new();
         db.load_font_data(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").to_vec());
         db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
         db.load_font_data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
         db.set_monospace_family("JetBrains Mono");
-        for fallback_path in [
-            r"C:\Windows\Fonts\malgun.ttf",
-            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-        ] {
-            let p = Path::new(fallback_path);
-            if p.exists() {
-                let _ = db.load_font_file(p);
-                break;
+        if !bundled_fonts_only {
+            for fallback_path in [
+                r"C:\Windows\Fonts\malgun.ttf",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            ] {
+                let p = Path::new(fallback_path);
+                if p.exists() {
+                    let _ = db.load_font_file(p);
+                    break;
+                }
             }
         }
         let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
@@ -263,8 +324,7 @@ impl GpuState {
         let syntax_engine = SyntaxEngine::new(&syntax_dir_path());
 
         Self {
-            _context: context,
-            surface,
+            target,
             width,
             height,
             scale_factor,
@@ -636,8 +696,16 @@ impl GpuState {
         if width > 0 && height > 0 {
             self.width = width;
             self.height = height;
-            if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
-                let _ = self.surface.resize(w, h);
+            match &mut self.target {
+                RenderTarget::Window { surface, .. } => {
+                    if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                        let _ = surface.resize(w, h);
+                    }
+                }
+                #[cfg(feature = "shot")]
+                RenderTarget::Headless { pixels } => {
+                    pixels.resize((width as usize).saturating_mul(height as usize), 0);
+                }
             }
             // Invalidate editor/gutter shaping cache so the next render() re-shapes
             // with the exact wrap_w and unbounded height (None), preventing tail clipping.
@@ -1983,11 +2051,29 @@ impl GpuState {
             }
         }
 
-        let Ok(mut frame) = self.surface.buffer_mut() else {
-            return;
-        };
         let bw = self.width;
         let bh = self.height;
+        let mut guard = match &mut self.target {
+            RenderTarget::Window { surface, .. } => {
+                let Ok(b) = surface.buffer_mut() else {
+                    return;
+                };
+                FrameGuard::Window(b)
+            }
+            #[cfg(feature = "shot")]
+            RenderTarget::Headless { pixels } => {
+                let need = (bw as usize).saturating_mul(bh as usize);
+                if pixels.len() != need {
+                    pixels.resize(need, 0);
+                }
+                FrameGuard::Headless(pixels.as_mut_slice())
+            }
+        };
+        let mut frame: &mut [u32] = match &mut guard {
+            FrameGuard::Window(b) => &mut *b,
+            #[cfg(feature = "shot")]
+            FrameGuard::Headless(p) => p,
+        };
         let bg_u32 = rgba_to_u32(
             linear_to_srgb_u8(self.ui_theme.editor_bg[0]),
             linear_to_srgb_u8(self.ui_theme.editor_bg[1]),
@@ -2140,7 +2226,13 @@ impl GpuState {
             );
         }
 
-        let _ = frame.present();
+        match guard {
+            FrameGuard::Window(b) => {
+                let _ = b.present();
+            }
+            #[cfg(feature = "shot")]
+            FrameGuard::Headless(_) => {}
+        }
     }
 }
 
@@ -8241,174 +8333,180 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                let term_resize_event = if let Some(gpu) = &self.gpu {
-                    let cfg = self.config.borrow();
-                    let s = gpu.scale_factor.max(0.1);
-                    let logical_w = gpu.width as f32 / s;
-                    let logical_h = gpu.height as f32 / s;
-                    let sb_w = if cfg.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
-                    let tbar_top = tab_bar_top(cfg.show_menu_bar);
-                    let term_w = (logical_w - sb_w - 16.0).max(40.0);
-                    let term_h = (logical_h - tbar_top - TAB_BAR_HEIGHT - 4.0 - STATUS_BAR_HEIGHT).max(20.0);
-                    let new_cols = (term_w / 8.4).floor().max(10.0) as usize;
-                    let new_rows = (term_h / 20.0).floor().max(2.0) as usize;
-                    let mut ws_mut = self.workspace.borrow_mut();
-                    if let Some(term) = ws_mut.active_terminal_mut() {
-                        if term.cols != new_cols || term.rows != new_rows {
-                            let tid = term.id;
-                            term.resize(new_cols, new_rows);
-                            Some((tid, new_cols, new_rows))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((tid, cols, rows)) = term_resize_event {
-                    self.lua_vm.emit_term_resize(tid, cols, rows);
-                }
-                let preedit_hash = if self.ime_preedit.is_empty() {
-                    0
-                } else {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    self.ime_preedit.hash(&mut h);
-                    h.finish()
-                };
-                static EMPTY_BOOKMARKS: std::sync::OnceLock<std::collections::BTreeSet<usize>> =
-                    std::sync::OnceLock::new();
-                let empty_bm = EMPTY_BOOKMARKS.get_or_init(std::collections::BTreeSet::new);
-                let ws = self.workspace.borrow();
-                let tabs = ws.tab_titles();
-                let active_buf = ws.active_buffer();
-                let file_path = active_buf.and_then(|b| b.path.as_deref());
-                let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
-                let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
-                    .map(|b| {
-                        let lc = b.rope.len_lines();
-                        let len_chars = b.rope.len_chars();
-                        let e_nl = len_chars > 0 && b.rope.char(len_chars - 1) == '\n';
-                        let idx = b.cursor_char_idx();
-                        let render_cbyte = b.char_idx_to_render_byte(idx);
-                        let sel = b.selected_byte_range(self.ime_preedit.len(), render_cbyte);
-                        let sel_chars = b.selected_range().map_or(0, |(s, e)| e - s);
-                        let crlf = b.has_crlf();
-                        let b_bytes = if self.ime_preedit.is_empty() {
-                            b.matching_bracket_pair().map(|(c1, c2)| {
-                                (b.char_idx_to_render_byte(c1), b.char_idx_to_render_byte(c2))
-                            })
-                        } else {
-                            None
-                        };
-                        let extra = b.extra_render_info(self.ime_preedit.len(), render_cbyte);
-                        let line_start_b = b.char_idx_to_render_byte(
-                            b.rope.line_to_char(b.cursor_line.min(lc.saturating_sub(1))),
-                        );
-                        let cbyte_in_line = render_cbyte.saturating_sub(line_start_b) + self.ime_preedit.len();
-                        (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.scroll_y, b.scroll_x)
-                    })
-                    .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, None, Vec::new(), 0.0, 0.0));
-                let body_text = {
-                    let cfg = self.config.borrow();
-                    let need_text = self.gpu.as_ref().map_or(false, |g| {
-                        g.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, &cfg)
-                            != g.editor_cache_key
-                    });
-                    if need_text {
-                        active_buf
-                            .map(|b| b.display_text(&self.ime_preedit).0)
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                };
-                let ensure_vis = self.ensure_cursor_visible;
-                self.ensure_cursor_visible = false;
-                let shot_path = if self.gpu.as_ref().map_or(false, |g| g.width >= 400 && g.height >= 300) {
-                    self.screenshot_out.take()
-                } else {
-                    None
-                };
-                let find_highlights = if let Some(sb) = &self.search_bar {
-                    if matches!(sb.mode, SearchMode::Find | SearchMode::Replace) && !sb.query.is_empty() {
-                        let line_h = self.config.borrow().line_height.max(1.0);
-                        let est_top = (cur_scroll_y / line_h).floor().max(0.0) as usize;
-                        let est_vis = ((self.gpu.as_ref().map_or(800.0, |g| g.last_viewport_h) / line_h).ceil() as usize) + 4;
-                        let start_l = est_top.saturating_sub(2);
-                        let end_l = est_top + est_vis;
-                        ws.active_buffer()
-                            .map(|b| b.find_ranges_in_lines(&sb.query, start_l, end_l, 256, sb.case_sensitive))
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                if let Some(gpu) = &mut self.gpu {
-                    let cfg = self.config.borrow();
-                    gpu.render(
-                        &tabs,
-                        &ws.sidebar_items,
-                        self.selected_sidebar_idx,
-                        self.sidebar_scroll_y,
-                        buf_id,
-                        edit_version,
-                        preedit_hash,
-                        &body_text,
-                        line_count,
-                        body_is_empty,
-                        ends_with_newline,
-                        file_path,
-                        cursor_line,
-                        cursor_col,
-                        raw_cbyte_in_line,
-                        selection,
-                        selected_chars,
-                        is_crlf,
-                        bracket_bytes,
-                        &extra_cursors,
-                        bookmarks,
-                        &find_highlights,
-                        &mut cur_scroll_y,
-                        &mut cur_scroll_x,
-                        ensure_vis,
-                        self.open_menu,
-                        self.collapsed_menu_open,
-                        self.hover_top_menu,
-                        self.hover_dropdown,
-                        self.modal.as_ref(),
-                        self.palette.as_ref(),
-                        self.search_bar.as_ref(),
-                        self.pending_chord.as_deref(),
-                        self.available_update.as_deref(),
-                        self.pnt_status_notice.as_deref(),
-                        self.context_menu.as_ref(),
-                        self.tab_fm.as_ref(),
-                        self.hover_tab_fm,
-                        self.editor_fm.as_ref(),
-                        self.hover_editor_fm,
-                        &self.tui.borrow(),
-                        ws.active_terminal(),
-                        &self.ime_preedit,
-                        shot_path.as_deref(),
-                        &cfg,
-                    );
-                }
-                drop(ws);
-                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.scroll_y = cur_scroll_y;
-                    buf.scroll_x = cur_scroll_x;
-                }
-                if shot_path.is_some() {
+                if self.render_current_frame() {
                     event_loop.exit();
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl PyroApp {
+    fn render_current_frame(&mut self) -> bool {
+        let term_resize_event = if let Some(gpu) = &self.gpu {
+            let cfg = self.config.borrow();
+            let s = gpu.scale_factor.max(0.1);
+            let logical_w = gpu.width as f32 / s;
+            let logical_h = gpu.height as f32 / s;
+            let sb_w = if cfg.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+            let tbar_top = tab_bar_top(cfg.show_menu_bar);
+            let term_w = (logical_w - sb_w - 16.0).max(40.0);
+            let term_h = (logical_h - tbar_top - TAB_BAR_HEIGHT - 4.0 - STATUS_BAR_HEIGHT).max(20.0);
+            let new_cols = (term_w / 8.4).floor().max(10.0) as usize;
+            let new_rows = (term_h / 20.0).floor().max(2.0) as usize;
+            let mut ws_mut = self.workspace.borrow_mut();
+            if let Some(term) = ws_mut.active_terminal_mut() {
+                if term.cols != new_cols || term.rows != new_rows {
+                    let tid = term.id;
+                    term.resize(new_cols, new_rows);
+                    Some((tid, new_cols, new_rows))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((tid, cols, rows)) = term_resize_event {
+            self.lua_vm.emit_term_resize(tid, cols, rows);
+        }
+        let preedit_hash = if self.ime_preedit.is_empty() {
+            0
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.ime_preedit.hash(&mut h);
+            h.finish()
+        };
+        static EMPTY_BOOKMARKS: std::sync::OnceLock<std::collections::BTreeSet<usize>> =
+            std::sync::OnceLock::new();
+        let empty_bm = EMPTY_BOOKMARKS.get_or_init(std::collections::BTreeSet::new);
+        let ws = self.workspace.borrow();
+        let tabs = ws.tab_titles();
+        let active_buf = ws.active_buffer();
+        let file_path = active_buf.and_then(|b| b.path.as_deref());
+        let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
+        let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
+            .map(|b| {
+                let lc = b.rope.len_lines();
+                let len_chars = b.rope.len_chars();
+                let e_nl = len_chars > 0 && b.rope.char(len_chars - 1) == '\n';
+                let idx = b.cursor_char_idx();
+                let render_cbyte = b.char_idx_to_render_byte(idx);
+                let sel = b.selected_byte_range(self.ime_preedit.len(), render_cbyte);
+                let sel_chars = b.selected_range().map_or(0, |(s, e)| e - s);
+                let crlf = b.has_crlf();
+                let b_bytes = if self.ime_preedit.is_empty() {
+                    b.matching_bracket_pair().map(|(c1, c2)| {
+                        (b.char_idx_to_render_byte(c1), b.char_idx_to_render_byte(c2))
+                    })
+                } else {
+                    None
+                };
+                let extra = b.extra_render_info(self.ime_preedit.len(), render_cbyte);
+                let line_start_b = b.char_idx_to_render_byte(
+                    b.rope.line_to_char(b.cursor_line.min(lc.saturating_sub(1))),
+                );
+                let cbyte_in_line = render_cbyte.saturating_sub(line_start_b) + self.ime_preedit.len();
+                (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.scroll_y, b.scroll_x)
+            })
+            .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, None, Vec::new(), 0.0, 0.0));
+        let body_text = {
+            let cfg = self.config.borrow();
+            let need_text = self.gpu.as_ref().map_or(false, |g| {
+                g.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, &cfg)
+                    != g.editor_cache_key
+            });
+            if need_text {
+                active_buf
+                    .map(|b| b.display_text(&self.ime_preedit).0)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
+        let ensure_vis = self.ensure_cursor_visible;
+        self.ensure_cursor_visible = false;
+        let shot_path = if self.gpu.as_ref().map_or(false, |g| g.width >= 400 && g.height >= 300) {
+            self.screenshot_out.take()
+        } else {
+            None
+        };
+        let find_highlights = if let Some(sb) = &self.search_bar {
+            if matches!(sb.mode, SearchMode::Find | SearchMode::Replace) && !sb.query.is_empty() {
+                let line_h = self.config.borrow().line_height.max(1.0);
+                let est_top = (cur_scroll_y / line_h).floor().max(0.0) as usize;
+                let est_vis = ((self.gpu.as_ref().map_or(800.0, |g| g.last_viewport_h) / line_h).ceil() as usize) + 4;
+                let start_l = est_top.saturating_sub(2);
+                let end_l = est_top + est_vis;
+                ws.active_buffer()
+                    .map(|b| b.find_ranges_in_lines(&sb.query, start_l, end_l, 256, sb.case_sensitive))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if let Some(gpu) = &mut self.gpu {
+            let cfg = self.config.borrow();
+            gpu.render(
+                &tabs,
+                &ws.sidebar_items,
+                self.selected_sidebar_idx,
+                self.sidebar_scroll_y,
+                buf_id,
+                edit_version,
+                preedit_hash,
+                &body_text,
+                line_count,
+                body_is_empty,
+                ends_with_newline,
+                file_path,
+                cursor_line,
+                cursor_col,
+                raw_cbyte_in_line,
+                selection,
+                selected_chars,
+                is_crlf,
+                bracket_bytes,
+                &extra_cursors,
+                bookmarks,
+                &find_highlights,
+                &mut cur_scroll_y,
+                &mut cur_scroll_x,
+                ensure_vis,
+                self.open_menu,
+                self.collapsed_menu_open,
+                self.hover_top_menu,
+                self.hover_dropdown,
+                self.modal.as_ref(),
+                self.palette.as_ref(),
+                self.search_bar.as_ref(),
+                self.pending_chord.as_deref(),
+                self.available_update.as_deref(),
+                self.pnt_status_notice.as_deref(),
+                self.context_menu.as_ref(),
+                self.tab_fm.as_ref(),
+                self.hover_tab_fm,
+                self.editor_fm.as_ref(),
+                self.hover_editor_fm,
+                &self.tui.borrow(),
+                ws.active_terminal(),
+                &self.ime_preedit,
+                shot_path.as_deref(),
+                &cfg,
+            );
+        }
+        drop(ws);
+        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+            buf.scroll_y = cur_scroll_y;
+            buf.scroll_x = cur_scroll_x;
+        }
+        shot_path.is_some()
     }
 }
 
@@ -8552,12 +8650,27 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut target: Option<PathBuf> = None;
     let mut screenshot_out: Option<PathBuf> = None;
+    #[cfg(feature = "shot")]
+    let mut shot_script: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         if arg == "--screenshot" {
             screenshot_out = args.next().map(PathBuf::from);
+        } else if cfg!(feature = "shot") && arg == "--shot" {
+            #[cfg(feature = "shot")]
+            {
+                shot_script = args.next().map(PathBuf::from);
+            }
         } else if target.is_none() {
             target = Some(PathBuf::from(arg));
         }
+    }
+    #[cfg(feature = "shot")]
+    if let Some(script_path) = shot_script {
+        if let Err(e) = shot::run_shot_cli(&script_path) {
+            eprintln!("[pyro-shot] ERROR: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let (project_root, initial_file) = match target {
         Some(p) if p.is_dir() => (Some(p), None),

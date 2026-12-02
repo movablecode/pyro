@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.94
+## [2026-12-02] — v0.5.6 ~ v0.5.95
 
 ### Added & Fixed
+- **Headless Screenshot & GIF Generator (`v0.5.95`, `src/shot.rs`, `src/main.rs`, `tools/shots/*.moon`):**
+  - Added opt-in `shot` Cargo feature (`default = []`, excluded from release builds) with `RenderTarget::Headless` reusing `GpuState::render` and `PyroApp::render_current_frame` with bundled fonts only.
+  - Added MoonScript scenario runner (`cargo run --features shot -- --shot tools/shots`), `oxipng` PNG optimization, and `gif` palette-quantized GIF encoding.
+  - Generated and verified all 7 showcase assets in `assets/screenshots/` (`edit-complex-code.png`, `multi-cursor.gif`, `themes.png`, `plugins-palette.png`, `ssh-terminal.png`, `sftp-tui.png`, `auto-update.gif`) and linked them in `README.md` and VitePress `docs/index.md`.
 - **Terminal & SFTP Refinement Round 13 (`v0.5.94`, `src/terminal.rs`, `src/sftp.rs`):**
   - Reused existing `grid` row allocations in `ESC c` (RIS reset) via `row.fill(TermCell::default())` instead of reallocating all rows.
   - Replaced repeated `grid.remove(0)` shifts on shrink `resize` with single `grid.drain(..take)`.

@@ -1,6 +1,6 @@
 [package]
 name = "pyro"
-version = "0.5.94"
+version = "0.5.95"
 edition = "2021"
 authors = ["movablecode / BillyCrew Inc."]
 license = "Apache-2.0"
@@ -8,7 +8,13 @@ repository = "https://github.com/movablecode/pyro"
 homepage = "https://www.billycrew.com/"
 description = "Lightweight text editor with LuaJIT/MoonScript scripting and hybrid rendering"
 
+[features]
+default = []
+shot = ["dep:gif", "dep:oxipng"]
+
 [dependencies]
+gif = { version = "0.14", optional = true }
+oxipng = { version = "10", optional = true }
 winit = "0.30"
 softbuffer = "0.4"
 cosmic-text = "0.12"
