@@ -2655,7 +2655,21 @@ fn line_byte_offsets(s: &str) -> Vec<usize> {
 
 fn find_url_at_byte(body: &str, byte_idx: usize) -> Option<&str> {
     let mut search = 0_usize;
-    while let Some(rel) = body[search..].find("https://") {
+    loop {
+        let next_https = body[search..].find("https://").map(|o| (o, 8));
+        let next_http = body[search..].find("http://").map(|o| (o, 7));
+        let (rel, scheme_len) = match (next_https, next_http) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
         let start = search + rel;
         let rest = &body[start..];
         let end_rel = rest
@@ -2665,7 +2679,7 @@ fn find_url_at_byte(body: &str, byte_idx: usize) -> Option<&str> {
         if byte_idx >= start && byte_idx <= end {
             return Some(&body[start..end]);
         }
-        search = end.max(start + 8);
+        search = end.max(start + scheme_len);
     }
     None
 }
@@ -8210,6 +8224,9 @@ mod tests {
         assert_eq!(find_url_at_byte(body, gh_idx), Some("https://github.com/movablecode/pyro"));
         let web_idx = body.find("billycrew").unwrap();
         assert_eq!(find_url_at_byte(body, web_idx), Some("https://www.billycrew.com/"));
+        let http_body = "Local: http://127.0.0.1:8080/api ok";
+        let http_idx = http_body.find("127.0.0.1").unwrap();
+        assert_eq!(find_url_at_byte(http_body, http_idx), Some("http://127.0.0.1:8080/api"));
         assert_eq!(find_url_at_byte(body, 0), None);
     }
 

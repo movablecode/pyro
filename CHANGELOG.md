@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.63
+## [2026-12-02] — v0.5.6 ~ v0.5.64
 
 ### Added & Fixed
+- **`http://` & `https://` Modal URL Hit-Testing (`v0.5.64`, `src/main.rs`):**
+  - Extended `find_url_at_byte` to detect both `http://` and `https://` links in modal dialogs and About/Release popups.
 - **Terminal Shortcuts Docs Sync & Release LTO Verification (`v0.5.63`, `docs/manual/shortcuts.md`):**
   - Documented terminal word-navigation (`Ctrl+Left`/`Right`/`Backspace`/`Delete`) in `docs/manual/shortcuts.md` and verified Release LTO build (`target/release/pyro`) + 103-test suite with 0 warnings.
 - **Zero-Alloc UTF-8 Decoding in Terminal `write_bytes` (`v0.5.62`, `src/terminal.rs`):**
