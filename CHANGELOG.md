@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.48
+## [2026-12-02] — v0.5.6 ~ v0.5.49
 
 ### Added & Fixed
+- **Zero-Alloc ASCII `sort_lines` & Status Bar `Shaping::Basic` (`v0.5.49`, `src/editor/buffer.rs`, `src/main.rs`):**
+  - Eliminated $O(N \log N)$ `to_lowercase()` allocations in `Buffer::sort_lines` for ASCII lines (keeping Unicode fallback for non-ASCII).
+  - Used `Shaping::Basic` for ASCII status bar text in `render_editor_to_frame`.
 - **Zero-Alloc `handle_csi` & CSI `E`/`F` (CNL/CPL) (`v0.5.48`, `src/terminal.rs`):**
   - Replaced per-CSI-sequence `String::clone()` + `Vec<usize>` heap allocations in `TerminalSession::handle_csi` with a fixed stack buffer `[usize; 16]`, and added CSI `E` (Cursor Next Line) and `F` (Cursor Previous Line).
 - **Gutter `Shaping::Basic` & FTP `OPTS UTF8 ON` (`v0.5.47`, `src/main.rs`, `src/sftp.rs`):**

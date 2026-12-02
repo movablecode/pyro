@@ -2578,7 +2578,16 @@ impl Buffer {
 
     pub fn sort_lines(&mut self) -> bool {
         self.transform_line_block(|lines| {
-            lines.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+            lines.sort_by(|a, b| {
+                if a.is_ascii() && b.is_ascii() {
+                    a.bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+                        .then_with(|| a.cmp(b))
+                } else {
+                    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+                }
+            });
         })
     }
 

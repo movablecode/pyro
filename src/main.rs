@@ -1403,11 +1403,12 @@ impl GpuState {
         let status_key = (status_text, (status_w * 10.0) as u32);
         if self.cached_status_key != status_key {
             self.status_buffer.set_size(&mut self.font_system, Some(status_w), Some(STATUS_BAR_HEIGHT));
+            let status_shaping = if status_key.0.is_ascii() { Shaping::Basic } else { Shaping::Advanced };
             self.status_buffer.set_text(
                 &mut self.font_system,
                 &status_key.0,
                 Attrs::new().family(Family::Name("Fira Code")),
-                Shaping::Advanced,
+                status_shaping,
             );
             self.status_buffer.shape_until_scroll(&mut self.font_system, false);
             self.cached_status_key = status_key;
