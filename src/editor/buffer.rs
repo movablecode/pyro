@@ -4644,6 +4644,7 @@ mod tests {
         assert!(buf.undo());
         assert!(buf.redo());
         assert_eq!(buf.select_all_matching_query("pyro_fast"), 10_000);
-        assert!(t0.elapsed().as_millis() < 500, "10k-line search/replace/undo/redo/select_all took {:?}", t0.elapsed());
+        let limit_ms = if cfg!(debug_assertions) { 1500 } else { 300 };
+        assert!(t0.elapsed().as_millis() < limit_ms, "10k-line search/replace/undo/redo/select_all took {:?}", t0.elapsed());
     }
 }

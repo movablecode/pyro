@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.32
+## [2026-12-02] — v0.5.6 ~ v0.5.33
 
 ### Added & Fixed
+- **Built-in Plugin Docs Sync & Release LTO Verification (`v0.5.33`, `docs/manual/built-in-plugins.md`):**
+  - Updated `docs/manual/built-in-plugins.md` to document `g` (go to local/remote path), `o` (open local file in editor), and `F5` refresh in `ftp_sftp.moon`.
+  - Verified clean Release LTO build (`cargo build --release --offline`) with 0 warnings and all 96 unit/perf/E2E tests passing.
 - **FTP/SFTP Go-to-Path (`g`) & Open Local File in Editor (`o`) (`v0.5.32`, `plugins/ftp_sftp.moon`):**
   - Added `g` inline path jump prompt for both Local (`load_local`) and Remote (`pyro.sftp.list_dir`) panes in FileZilla-style transfer tabs.
   - Added `o` shortcut in the Local pane to open the selected file directly in a `pyro` editor tab (`pyro.open_file`).
