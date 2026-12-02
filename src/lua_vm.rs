@@ -351,6 +351,7 @@ impl LuaVm {
                         }
                         dispatched += 1;
                     }
+                    self.lua.expire_registry_values();
                 }
             }
         }
@@ -365,7 +366,8 @@ impl LuaVm {
                 | TransferEvent::Error { id, .. }
                 | TransferEvent::Closed { id } => *id,
             };
-            let cb_opt = if matches!(ev, TransferEvent::Closed { .. }) {
+            let is_closed = matches!(ev, TransferEvent::Closed { .. });
+            let cb_opt = if is_closed {
                 self.xfer_callbacks
                     .borrow_mut()
                     .remove(&sid)
@@ -425,6 +427,9 @@ impl LuaVm {
                     }
                     dispatched += 1;
                 }
+            }
+            if is_closed {
+                self.lua.expire_registry_values();
             }
         }
 
@@ -549,6 +554,7 @@ impl LuaVm {
         self.bus_grants.borrow().clone()
     }
 
+    #[allow(dead_code)]
     pub fn add_bus_grant(&self, grant: crate::plugin_manifest::BusGrant) -> Result<(), String> {
         let mut grants = self.bus_grants.borrow_mut();
         if !grants.iter().any(|g| {
@@ -4902,5 +4908,33 @@ pyro.bus.publish "live.ready", "PNT_UP"
             .unwrap();
         assert_eq!(vm.drain_pending_alerts(), vec![("T".into(), "B".into())]);
         assert!(vm.drain_pending_alerts().is_empty());
+    }
+
+    #[test]
+    fn test_bus_grant_add_dedup_and_revoke_persist() {
+        let tmp = std::env::temp_dir().join(format!("pyro_bus_grant_r2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+        assert!(vm.load_plugins_dir(&tmp).is_empty());
+
+        let grant = crate::plugin_manifest::BusGrant {
+            subscriber: "sub_a".into(),
+            topic_pattern: "market.*".into(),
+            publisher: "pub_x".into(),
+            granted_at: 1_700_000_000,
+        };
+        vm.add_bus_grant(grant.clone()).unwrap();
+        vm.add_bus_grant(grant).unwrap();
+        assert_eq!(vm.list_bus_grants().len(), 1);
+        assert_eq!(vm.revoke_bus_grant("sub_a", "market.*", "pub_x").unwrap(), 0);
+        assert!(vm.list_bus_grants().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

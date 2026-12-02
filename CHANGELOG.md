@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.98
+## [2026-12-02] — v0.5.6 ~ v0.5.99
 
 ### Added & Fixed
+- **Lua VM Refinement (`v0.5.99`, `src/lua_vm.rs`):**
+  - Expired Lua registry values immediately when `SshEvent::Closed` removes closed session callbacks in `dispatch_pnt_events`.
+  - Silenced `dead_code` warning on `LuaVm::add_bus_grant` under `--features shot` and added `test_bus_grant_add_dedup_and_revoke_persist`.
 - **PNT Value & Bus Refinement (`v0.5.98`, `src/pnt/value.rs`, `src/pnt/bus.rs`):**
   - Eliminated the redundant first `pairs()` traversal in `NetValue::from_lua` when `raw_len() == 0` (all string-keyed maps and empty tables) and extracted `lua_key_to_string`.
   - Added `test_net_value_empty_and_mixed_table` and wildcard edge-case assertions in `test_topic_matches_wildcards`.
