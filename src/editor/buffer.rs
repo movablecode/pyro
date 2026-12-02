@@ -623,6 +623,8 @@ impl Buffer {
         let Some(top_gid) = self.undo_stack.last().map(|e| e.group_id) else {
             return false;
         };
+        let mut last_cursor = None;
+        let mut last_anchor = None;
         while self.undo_stack.last().map_or(false, |e| e.group_id == top_gid) {
             let entry = self.undo_stack.pop().unwrap();
             let ins_chars = entry.inserted.chars().count();
@@ -632,10 +634,14 @@ impl Buffer {
             if !entry.removed.is_empty() {
                 self.rope.insert(entry.start, &entry.removed);
             }
-            self.cursor_line = entry.before_cursor.0.min(self.rope.len_lines().saturating_sub(1));
-            self.cursor_col = entry.before_cursor.1.min(self.line_len_chars(self.cursor_line));
-            self.selection_anchor = entry.before_anchor.map(|a| a.min(self.rope.len_chars()));
+            last_cursor = Some(entry.before_cursor);
+            last_anchor = entry.before_anchor;
             self.redo_stack.push(entry);
+        }
+        if let Some((line, col)) = last_cursor {
+            self.cursor_line = line.min(self.rope.len_lines().saturating_sub(1));
+            self.cursor_col = col.min(self.line_len_chars(self.cursor_line));
+            self.selection_anchor = last_anchor.map(|a| a.min(self.rope.len_chars()));
         }
         self.edit_version += 1;
         self.update_dirty_from_undo();
@@ -648,6 +654,8 @@ impl Buffer {
         let Some(top_gid) = self.redo_stack.last().map(|e| e.group_id) else {
             return false;
         };
+        let mut last_cursor = None;
+        let mut last_anchor = None;
         while self.redo_stack.last().map_or(false, |e| e.group_id == top_gid) {
             let entry = self.redo_stack.pop().unwrap();
             let rem_chars = entry.removed.chars().count();
@@ -657,10 +665,14 @@ impl Buffer {
             if !entry.inserted.is_empty() {
                 self.rope.insert(entry.start, &entry.inserted);
             }
-            self.cursor_line = entry.after_cursor.0.min(self.rope.len_lines().saturating_sub(1));
-            self.cursor_col = entry.after_cursor.1.min(self.line_len_chars(self.cursor_line));
-            self.selection_anchor = entry.after_anchor.map(|a| a.min(self.rope.len_chars()));
+            last_cursor = Some(entry.after_cursor);
+            last_anchor = entry.after_anchor;
             self.undo_stack.push(entry);
+        }
+        if let Some((line, col)) = last_cursor {
+            self.cursor_line = line.min(self.rope.len_lines().saturating_sub(1));
+            self.cursor_col = col.min(self.line_len_chars(self.cursor_line));
+            self.selection_anchor = last_anchor.map(|a| a.min(self.rope.len_chars()));
         }
         self.edit_version += 1;
         self.update_dirty_from_undo();
@@ -2432,12 +2444,13 @@ impl Buffer {
         let len = self.rope.len_chars();
         let idx = self.cursor_char_idx();
         let (pos, ch, partner, is_open) = if idx < len {
-            if let Some((p, open)) = bracket_info(self.rope.char(idx)) {
-                (idx, self.rope.char(idx), p, open)
+            let c = self.rope.char(idx);
+            if let Some((p, open)) = bracket_info(c) {
+                (idx, c, p, open)
             } else if idx > 0 {
-                let c = self.rope.char(idx - 1);
-                let (p, open) = bracket_info(c)?;
-                (idx - 1, c, p, open)
+                let c_prev = self.rope.char(idx - 1);
+                let (p, open) = bracket_info(c_prev)?;
+                (idx - 1, c_prev, p, open)
             } else {
                 return None;
             }
@@ -2453,27 +2466,27 @@ impl Buffer {
         let max_scan = 100_000_usize;
         if is_open {
             let end = (pos + 1 + max_scan).min(len);
-            for i in (pos + 1)..end {
-                let c = self.rope.char(i);
+            for (offset, c) in self.rope.slice((pos + 1)..end).chars().enumerate() {
                 if c == ch {
                     depth += 1;
                 } else if c == partner {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((pos, i));
+                        return Some((pos, pos + 1 + offset));
                     }
                 }
             }
         } else {
             let start = pos.saturating_sub(max_scan);
-            for i in (start..pos).rev() {
-                let c = self.rope.char(i);
+            let mut it = self.rope.chars_at(pos);
+            for offset in 0..(pos - start) {
+                let Some(c) = it.prev() else { break };
                 if c == ch {
                     depth += 1;
                 } else if c == partner {
                     depth -= 1;
                     if depth == 0 {
-                        return Some((pos, i));
+                        return Some((pos, pos - 1 - offset));
                     }
                 }
             }
@@ -4821,5 +4834,34 @@ mod tests {
         let (lines, words, _, _) = buf.stats();
         assert_eq!(lines, 3);
         assert_eq!(words, 6);
+    }
+
+    #[test]
+    fn test_matching_bracket_chunk_iter_and_multi_cursor_undo_group() {
+        // Multi-chunk rope (> 4KB) nested bracket match forward and backward
+        let mut big = String::from("(");
+        big.push_str(&"a".repeat(5000));
+        big.push_str("(inner)");
+        big.push_str(&"b".repeat(5000));
+        big.push(')');
+        let mut buf = Buffer::new(2);
+        buf.set_text(&big);
+        buf.set_cursor_clamped(0, 0);
+        assert_eq!(buf.matching_bracket_pair(), Some((0, big.len() - 1)));
+        buf.set_cursor_clamped(0, big.len() - 1);
+        assert_eq!(buf.matching_bracket_pair(), Some((big.len() - 1, 0)));
+
+        // Multi-cursor group undo/redo restores final cursor position
+        let mut mc = Buffer::new(3);
+        mc.set_text("one\ntwo\nthree");
+        mc.set_cursor_clamped(0, 0);
+        mc.add_cursor_at_line_byte(1, 0);
+        mc.add_cursor_at_line_byte(2, 0);
+        mc.insert_typing_str("X");
+        assert_eq!(mc.rope.to_string(), "Xone\nXtwo\nXthree");
+        assert!(mc.undo());
+        assert_eq!(mc.rope.to_string(), "one\ntwo\nthree");
+        assert!(mc.redo());
+        assert_eq!(mc.rope.to_string(), "Xone\nXtwo\nXthree");
     }
 }

@@ -1952,8 +1952,11 @@ mod tests {
             rx_r.recv().unwrap();
         };
 
-        // 1. Warmup pair + measure baseline
+        // 1. Warmup pairs (including steady-state luaL_ref high-water mark) + measure baseline
         run_pair("tcp_leak_test", 100);
+        for i in 0..5_u64 {
+            run_pair("tcp_leak_test", 150 + i * 2);
+        }
         let (tx0, rx0) = std::sync::mpsc::sync_channel(1);
         h.send_cmd(PntCommand::InspectStats { reply: tx0 });
         let base = rx0.recv().unwrap();

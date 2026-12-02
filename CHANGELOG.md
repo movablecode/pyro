@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.92
+## [2026-12-02] — v0.5.6 ~ v0.5.93
 
 ### Added & Fixed
+- **Editor Buffer/Undo Refinement Round 12 (`v0.5.93`, `src/editor/buffer.rs`):**
+  - Replaced per-char `rope.char(i)` B-tree lookups in `matching_bracket_pair` with chunked `rope.slice(..).chars()` / `rope.chars_at(pos).prev()` iteration and eliminated the duplicate `rope.char(idx)` lookup.
+  - Deferred `cursor_line`/`cursor_col`/`selection_anchor` clamping until after the `undo`/`redo` group loop instead of recalculating line/char bounds on every entry in multi-cursor groups.
+  - Added `test_matching_bracket_chunk_iter_and_multi_cursor_undo_group`.
 - **Main Render & Input Refinement Round 11 (`v0.5.92`, `src/main.rs`):**
   - Deferred `workspace` borrow and `cur_line_text` allocation in `KeyboardInput` exclusively to visual navigation keys (`ArrowUp`/`ArrowDown`/`PageUp`/`PageDown`/`Home`/`End`), eliminating 2 `String` allocations and redundant `cursor_count()` borrows on every keystroke.
   - Used `Cow<str>` for tab titles in `GpuState::render` to avoid cloning `title` on cache hits.
