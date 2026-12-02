@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.53
+## [2026-12-02] — v0.5.6 ~ v0.5.54
 
 ### Added & Fixed
+- **Windows/DOS FTP `LIST` Parser (`parse_dos_dir_line`) (`v0.5.54`, `src/sftp.rs`):**
+  - Added fallback `parse_dos_dir_line` in `parse_unix_ls_line` so Windows IIS / FileZilla Server DOS-format FTP directory listings (`<DIR>` and numeric sizes) parse cleanly alongside Unix `ls -la`.
 - **Zero-Alloc `pyro.fs.list_dir` Sort & `file_type()` Optimization (`v0.5.53`, `src/lua_vm.rs`):**
   - Avoided `metadata()` syscalls for directories in `pyro.fs.list_dir` and replaced $O(N \log N)$ `to_lowercase()` allocations with zero-alloc ASCII case-insensitive sorting for `ftp_sftp.moon` and `term_file_selector.moon`.
 - **Unified Theme Discovery Helper & Zero-Alloc Sort (`v0.5.52`, `src/theme.rs`):**

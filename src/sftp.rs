@@ -858,6 +858,9 @@ pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
     let perms = parts.next()?.to_string();
     let first = perms.as_bytes().first().copied()?;
     if !matches!(first, b'd' | b'-' | b'l') {
+        if first.is_ascii_digit() && (perms.contains('-') || perms.contains('/')) {
+            return parse_dos_dir_line(line);
+        }
         return None;
     }
     let is_dir = first == b'd' || first == b'l';
@@ -875,6 +878,31 @@ pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
         .next()
         .unwrap_or(name_raw)
         .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(RemoteEntry {
+        name,
+        is_dir,
+        size,
+        perms,
+    })
+}
+
+fn parse_dos_dir_line(line: &str) -> Option<RemoteEntry> {
+    let mut parts = line.split_whitespace();
+    let _date = parts.next()?;
+    let _time = parts.next()?;
+    let size_or_dir = parts.next()?;
+    let (is_dir, size, perms) = if size_or_dir.eq_ignore_ascii_case("<DIR>") {
+        (true, 0, "drwxr-xr-x".to_string())
+    } else if let Ok(sz) = size_or_dir.parse::<u64>() {
+        (false, sz, "-rw-r--r--".to_string())
+    } else {
+        return None;
+    };
+    let idx = (size_or_dir.as_ptr() as usize - line.as_ptr() as usize) + size_or_dir.len();
+    let name = line[idx..].trim_start().to_string();
     if name.is_empty() {
         return None;
     }
@@ -907,6 +935,15 @@ mod tests {
         assert!(!same_year_as_size.is_dir);
         assert_eq!(same_year_as_size.name, "report 2026.txt");
         assert_eq!(same_year_as_size.size, 2026);
+
+        let dos_dir = parse_unix_ls_line("12-02-26  09:30AM       <DIR>          Windows Folder").unwrap();
+        assert!(dos_dir.is_dir);
+        assert_eq!(dos_dir.name, "Windows Folder");
+
+        let dos_file = parse_unix_ls_line("12-02-26  09:30AM                 1234 hello world.txt").unwrap();
+        assert!(!dos_file.is_dir);
+        assert_eq!(dos_file.size, 1234);
+        assert_eq!(dos_file.name, "hello world.txt");
     }
 
     #[test]
