@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.37
+## [2026-12-02] — v0.5.6 ~ v0.5.38
 
 ### Added & Fixed
+- **Zero-Alloc `collect_project_files` Sort & `file_type()` Optimization (`v0.5.38`, `src/editor/workspace.rs`):**
+  - Replaced $O(N \log N)$ `to_lowercase()` heap allocations in `Workspace::collect_project_files` with zero-alloc ASCII case-insensitive byte comparison, and switched `p.is_dir()` to `entry.file_type()` to avoid redundant `stat()` syscalls during `Ctrl+P` / `Ctrl+Shift+F` indexing.
 - **Strict OSC `0`/`2` Terminal Title Parsing & Manual-Rename Lock (`v0.5.37`, `src/terminal.rs`, `src/main.rs`):**
   - Restricted `TerminalSession::handle_osc` to OSC `0` and `2` so OSC `8` hyperlinks and color queries never overwrite terminal tab titles.
   - Added `title_locked` set on manual `Rename Tab` so remote shell `PROMPT_COMMAND` does not override user-renamed tabs (Windows Terminal parity).

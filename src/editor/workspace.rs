@@ -184,7 +184,8 @@ impl Workspace {
         for entry in entries.flatten() {
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
+            let is_dir = entry.file_type().map_or_else(|_| p.is_dir(), |ft| ft.is_dir());
+            if is_dir {
                 if !is_excluded(&name, &self.project.folder_exclude_patterns) {
                     dirs.push((name, p));
                 }
@@ -605,7 +606,11 @@ impl Workspace {
                 break;
             }
         }
-        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out.sort_by(|a, b| {
+            a.0.bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.0.bytes().map(|c| c.to_ascii_lowercase()))
+        });
         out
     }
 
@@ -629,7 +634,8 @@ impl Workspace {
             }
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
+            let is_dir = entry.file_type().map_or_else(|_| p.is_dir(), |ft| ft.is_dir());
+            if is_dir {
                 if !is_excluded(&name, &self.project.folder_exclude_patterns) {
                     self.walk_project_files(base, &p, depth + 1, limit, out);
                 }
