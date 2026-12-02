@@ -179,14 +179,16 @@ impl TerminalSession {
         self.scroll_bottom = new_rows - 1;
     }
 
-    fn push_scrollback(&mut self, row: Vec<TermCell>) {
+    fn push_scrollback(&mut self, row: Vec<TermCell>) -> Option<Vec<TermCell>> {
         if self.alt_grid.is_some() {
-            return;
+            return Some(row);
         }
         self.scrollback.push_back(row);
+        let mut evicted = None;
         while self.scrollback.len() > MAX_SCROLLBACK {
-            self.scrollback.pop_front();
+            evicted = self.scrollback.pop_front();
         }
+        evicted
     }
 
     fn blank_cell(&self) -> TermCell {
@@ -205,11 +207,22 @@ impl TerminalSession {
         if top > bot {
             return;
         }
-        let removed = self.grid.remove(top);
-        if top == 0 {
-            self.push_scrollback(removed);
+        let blank = self.blank_cell();
+        if top == 0 && self.alt_grid.is_none() {
+            self.grid[top..=bot].rotate_left(1);
+            let old_row = std::mem::take(&mut self.grid[bot]);
+            let old_top = if let Some(mut recycled) = self.push_scrollback(old_row) {
+                recycled.resize(self.cols, blank);
+                recycled.fill(blank);
+                recycled
+            } else {
+                vec![blank; self.cols]
+            };
+            self.grid[bot] = old_top;
+        } else {
+            self.grid[top..=bot].rotate_left(1);
+            self.grid[bot].fill(blank);
         }
-        self.grid.insert(bot, vec![self.blank_cell(); self.cols]);
     }
 
     fn scroll_down_region(&mut self) {
@@ -218,8 +231,9 @@ impl TerminalSession {
         if top > bot {
             return;
         }
-        self.grid.remove(bot);
-        self.grid.insert(top, vec![self.blank_cell(); self.cols]);
+        let blank = self.blank_cell();
+        self.grid[top..=bot].rotate_right(1);
+        self.grid[top].fill(blank);
     }
 
     fn line_feed(&mut self) {
@@ -287,14 +301,12 @@ impl TerminalSession {
                 AnsiParseState::Normal => {
                     if !self.utf8_buf.is_empty() {
                         self.utf8_buf.push(b);
-                        let len = self.utf8_buf.len();
-                        let mut tmp = [0u8; 4];
-                        tmp[..len.min(4)].copy_from_slice(&self.utf8_buf[..len.min(4)]);
-                        if let Ok(s) = std::str::from_utf8(&tmp[..len.min(4)]) {
+                        if let Some(ch) = std::str::from_utf8(&self.utf8_buf)
+                            .ok()
+                            .and_then(|s| s.chars().next())
+                        {
                             self.utf8_buf.clear();
-                            for ch in s.chars() {
-                                self.put_char(ch);
-                            }
+                            self.put_char(ch);
                         } else if self.utf8_buf.len() >= 4 {
                             self.utf8_buf.clear();
                         }
@@ -726,30 +738,32 @@ impl TerminalSession {
         let Some(((r0, c0), (r1, c1))) = self.selection_bounds() else {
             return String::new();
         };
-        let mut lines = Vec::new();
+        let mut out = String::with_capacity((r1 - r0 + 1) * 32);
         for r in r0..=r1 {
             let Some(cells) = self.visible_row(r) else {
                 continue;
             };
+            if r > r0 {
+                out.push('\n');
+            }
             let sc = if r == r0 { c0 } else { 0 };
             let ec = if r == r1 {
                 c1.min(cells.len().saturating_sub(1))
             } else {
                 cells.len().saturating_sub(1)
             };
-            if sc > ec || sc >= cells.len() {
-                lines.push(String::new());
-                continue;
-            }
-            let mut s = String::new();
-            for cell in &cells[sc..=ec] {
-                if cell.ch != '\0' {
-                    s.push(cell.ch);
+            if sc <= ec && sc < cells.len() {
+                let row_start = out.len();
+                for cell in &cells[sc..=ec] {
+                    if cell.ch != '\0' {
+                        out.push(cell.ch);
+                    }
                 }
+                let trimmed_len = row_start + out[row_start..].trim_end().len();
+                out.truncate(trimmed_len);
             }
-            lines.push(s.trim_end().to_string());
         }
-        lines.join("\n")
+        out
     }
 
     pub fn select_word_at(&mut self, row: usize, col: usize) -> bool {
@@ -1008,5 +1022,29 @@ mod tests {
         term.write_bytes(b"\x1b[?1049l");
         assert_eq!(term.grid.len(), 15);
         assert_eq!(term.grid[0].len(), 60);
+    }
+
+    #[test]
+    fn test_scrollback_eviction_and_subregion_scroll_reuse() {
+        let mut term = TerminalSession::new(1, "evict", 20, 4);
+        // Push past MAX_SCROLLBACK (2000) to exercise evicted-row recycling
+        for i in 0..2010 {
+            let line = format!("row-{i:04}\r\n");
+            term.write_bytes(line.as_bytes());
+        }
+        assert_eq!(term.scrollback.len(), MAX_SCROLLBACK);
+        let oldest: String = term.scrollback.front().unwrap().iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(oldest, "row-0007");
+
+        // Subregion scroll (rows 2..=3, top != 0) must not push to scrollback
+        let sb_before = term.scrollback.len();
+        term.write_bytes(b"\x1b[2;3r\x1b[3;1HsubA\r\nsubB\r\n");
+        assert_eq!(term.scrollback.len(), sb_before);
+
+        // Single-buffer selected_text multi-line trim
+        term.sel_anchor = Some((0, 0));
+        term.sel_cursor = Some((1, 5));
+        let sel = term.selected_text();
+        assert!(sel.contains('\n'));
     }
 }

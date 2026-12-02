@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.85
+## [2026-12-02] — v0.5.6 ~ v0.5.86
 
 ### Added & Fixed
+- **Terminal / SSH / SFTP Refinement Round 5 (`v0.5.86`, `src/terminal.rs`):**
+  - Replaced `Vec::remove`/`insert` + `vec![blank; cols]` allocations in `scroll_up_region` / `scroll_down_region` with `rotate_left`/`rotate_right` in-place row reuse and evicted scrollback buffer recycling.
+  - Eliminated temporary `String` allocations in `selected_text` (single preallocated buffer with in-place `truncate`) and redundant stack buffer copy in `write_bytes` UTF-8 decoding.
 - **Editor Buffer Refinement Round 4 (`v0.5.85`, `src/editor/buffer.rs`):**
   - Replaced per-match O(N) `char_idx_to_render_byte` calls in `find_ranges_in_lines` with once-per-line anchor + local render offset tracking.
   - Optimized `char_idx_to_render_byte` (SIMD `contains('\r')` chunk skipping) and `display_text` (single-pass chunked `\r` strip with 1 allocation instead of 4 on CRLF).
