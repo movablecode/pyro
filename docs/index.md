@@ -28,20 +28,36 @@ features:
     details: O(log N) binary-search viewport culling, edit_version layout caching, incremental syntect highlighting, and zero-span plain-text fast path.
   - icon: 🎯
     title: Sublime-Inspired Ergonomics
-    details: Multi-cursor (Ctrl+D, Alt+F3, Ctrl+Shift+L), Goto Anything (Ctrl+P), Command Palette (Ctrl+Shift+P), 2-key chords, and bookmarks.
+    details: Multi-cursor (Ctrl+D, Alt+F3, Ctrl+Shift+L), Goto Anything (Ctrl+P), Command Palette (Ctrl+Shift+P), Find in Files (Ctrl+Shift+F), 2-key chords, and bookmarks.
+  - icon: 🎨
+    title: Themes & Color Schemes
+    details: Supports .tmTheme syntax color schemes and .pyro-theme.moon UI themes across built-in, installed, and local tiers.
   - icon: 🌙
-    title: LuaJIT (FFI) + MoonScript
-    details: Configure settings, keybindings, themes, and full-featured plugins in MoonScript or Lua with pyro.* APIs and built-in __FFI.
+    title: LuaJIT (FFI) + MoonScript & Lazy Plugins
+    details: Configure settings, keybindings, themes, and lazy-loaded plugins (pyro-plugin.moon) in MoonScript or Lua with package management and __FFI.
   - icon: 📺
     title: Virtual TUI Subsystem
     details: Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from plugins via pyro.tui.*.
   - icon: 🌐
-    title: Built-in Terminal, SSH & SFTP
-    details: Integrated PTY terminal, SSH client, and SFTP file browser plugins ready out of the box and extensible via pyro.term, pyro.ssh, and pyro.sftp.
+    title: Built-in Terminal, SSH & FileZilla-Style FTP/SFTP
+    details: Integrated PTY terminal tabs, PuTTY-style SSH manager, dual-pane FTP/SFTP client, and MDIR file selector ready out of the box.
+  - icon: 🔌
+    title: PNT Network Thread & Pub/Sub Bus
+    details: Dedicated on-demand async network thread (tokio + isolated LuaJIT VM) for non-blocking TCP/TLS networking and wildcard pub/sub events.
+  - icon: 🔄
+    title: In-App Auto-Updater
+    details: Startup and manual GitHub Release checks with in-app download progress and self-relaunch.
 ---
 
 <div class="pyro-showcase">
   <img class="pyro-screenshot" src="/screenshot.png" alt="pyro editor screenshot" />
+
+  <div class="pyro-built">
+    <h2>How pyro is built</h2>
+    <p>
+      <code>pyro</code> is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents (Gemini via Google Antigravity CLI, with Claude used for design and oversight). Every change is verified with <code>137</code> passing unit &amp; integration tests (<code>142</code> total including <code>5</code> ignored release performance benchmarks), 4-target OS CI builds (Windows, Linux, macOS arm64/x86_64), resource-leak regression tests (including 1,000-cycle plugin load/unload and TCP registry-key checks), and <code>0</code> compiler warnings.
+    </p>
+  </div>
 
   <div class="pyro-sponsor">
     <a href="https://www.billycrew.com/" target="_blank" rel="noopener noreferrer">

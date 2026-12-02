@@ -27,14 +27,40 @@
 
 ## Highlights
 
-- **Ultra-Lightweight Hybrid Rendering:** Built on `winit` + `softbuffer` + `cosmic-text` CPU 2D blitting and `ropey` ropes—designed for instant startup, low memory footprint, and crisp text without heavy GPU/Electron overhead.
+- **Ultra-Lightweight Hybrid Rendering:** Built on `winit` + `softbuffer` + `cosmic-text` CPU 2D blitting and `ropey` ropes—designed for instant startup, low memory footprint, and crisp text without Electron or heavy GPU overhead.
 - **Fast on Large Files:** `O(log N)` binary-search viewport culling and hit-testing, `edit_version`-based layout caching, incremental line-state `syntect` highlighting (`IncrementalHighlightCache`), and a zero-span fast path for plain-text files.
 - **Sublime Text-Inspired Editing:**
   - **Multi-Cursor & Multi-Selection:** `Ctrl+D`, `Ctrl+K Ctrl+D`, `Alt+F3`, `Ctrl+Shift+L` (split into lines), `Alt+Shift+Up/Down`, `Ctrl+Click`, and simultaneous typing/deletion/navigation with atomic Undo.
-  - **Quick Navigation:** `Ctrl+P` (Goto Anything fuzzy file picker), `Ctrl+Shift+P` (Command Palette), `Ctrl+R` (Goto Symbol), `Ctrl+G` (Go to Line), `Alt+Left/Right` (jump history), and gutter bookmarks (`Ctrl+F2` / `F2`).
-  - **Rich Ergonomics:** Auto-pairing & selection surround, `Ctrl+K` 2-key chords, progressive expand selection (`Ctrl+Shift+Space`), indent block selection (`Ctrl+Shift+J`), word wrap toggle (`Alt+Z`) with horizontal scrolling, and CRLF-safe editing.
-- **LuaJIT (FFI) + MoonScript Scripting:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/*.moon` / `*.lua`) with `pyro.*` APIs and built-in `__FFI`.
-- **Virtual TUI Subsystem:** Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from MoonScript/Lua via `pyro.tui.*` (see [`plugins/term_file_selector.moon`](plugins/term_file_selector.moon)).
+  - **Quick Navigation & Search:** `Ctrl+P` (Goto Anything fuzzy file picker), `Ctrl+Shift+P` (Command Palette), `Ctrl+R` (Goto Symbol), `Ctrl+G` (Go to Line), `Ctrl+F` / `Ctrl+H` (Find / Replace), `Ctrl+Shift+F` (Find in Files across the workspace), `Alt+Left/Right` (jump history), and gutter bookmarks (`Ctrl+F2` / `F2`).
+  - **Rich Ergonomics:** Auto-pairing & selection surround, `Ctrl+K` 2-key chords, progressive expand selection (`Ctrl+Shift+Space`), indent block selection (`Ctrl+Shift+J`), word wrap toggle (`Alt+Z`) with horizontal scrolling, indent guides, save confirmation on closing unsaved tabs, and CRLF-safe editing.
+- **Themes & Color Schemes:** Supports `.tmTheme` syntax color schemes and `.pyro-theme.moon` UI themes across built-in, installed, and local tiers, switchable via settings, the Command Palette, or `pyro.theme.*`.
+- **Built-in Terminal, SSH & FileZilla-Style FTP/SFTP:** Integrated PTY terminal tabs, a PuTTY-style SSH connection manager (`Ctrl+Alt+T`), a dual-pane FileZilla-inspired FTP/SFTP client (`Ctrl+Alt+F`), and an MDIR-style file/folder selector (`Ctrl+Shift+O`).
+- **Virtual TUI Subsystem:** Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from MoonScript/Lua via `pyro.tui.*`.
+- **LuaJIT (FFI) + MoonScript Plugins & Lazy Loading:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/builtin`, `plugins/installed`, `plugins/local`) with `pyro-plugin.moon` manifests for on-demand lazy loading (`on_command`, `on_event`, `on_filetype`, `on_key`), package management (`Package: Install / Update / Remove / Refresh Index / Install from Local Archive`), and built-in `__FFI`.
+- **PNT Network Thread & Pub/Sub Bus:** Dedicated on-demand async network thread (`tokio` + isolated LuaJIT VM) for non-blocking TCP/TLS networking (`pyro.net.*`) and wildcard pub/sub messaging (`pyro.bus.*`) between plugins and the editor UI.
+- **In-App Auto-Updater:** Checks GitHub Releases on startup or manually (`About -> Check for Updates...`) with in-app download progress and self-relaunch.
+
+---
+
+## Documentation & Shortcuts
+
+- **User Manual & Plugin API:** [https://movablecode.github.io/pyro/](https://movablecode.github.io/pyro/)
+- **Full Shortcuts Cheat Sheet:** [docs/manual/shortcuts.md](docs/manual/shortcuts.md) · [Online Docs](https://movablecode.github.io/pyro/manual/shortcuts)
+
+---
+
+## Screenshots
+
+See [assets/screenshots/SHOTLIST.md](assets/screenshots/SHOTLIST.md) for the capture scenarios.
+
+<!--
+| | |
+| :---: | :---: |
+| <img src="assets/screenshots/edit-complex-code.png" alt="Editing code with syntax highlighting and sidebar" width="400" /><br/><sub>Code Editing &amp; Sidebar</sub> | <img src="assets/screenshots/multi-cursor.gif" alt="Multi-cursor editing in action" width="400" /><br/><sub>Multi-Cursor Editing</sub> |
+| <img src="assets/screenshots/ssh-terminal.png" alt="SSH terminal tab and destination manager" width="400" /><br/><sub>SSH Terminal Tabs</sub> | <img src="assets/screenshots/sftp-tui.png" alt="Dual-pane FTP/SFTP client TUI" width="400" /><br/><sub>FileZilla-Style FTP/SFTP TUI</sub> |
+| <img src="assets/screenshots/themes.png" alt="UI themes and tmTheme color schemes" width="400" /><br/><sub>UI Themes &amp; Color Schemes</sub> | <img src="assets/screenshots/plugins-palette.png" alt="Command Palette and plugin management" width="400" /><br/><sub>Command Palette &amp; Plugins</sub> |
+| <img src="assets/screenshots/auto-update.gif" alt="In-app auto-updater flow" width="400" /><br/><sub>In-App Auto-Updater</sub> | |
+-->
 
 ---
 
@@ -48,7 +74,7 @@ Pre-built binaries for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS
 
 ### Prerequisites
 - [Rust toolchain](https://www.rust-lang.org/tools/install) (`cargo`, edition 2021)
-- A C compiler toolchain (MSVC on Windows, `gcc`/`clang` on Linux) for the vendored `LuaJIT` and `lpeg` build
+- A C compiler toolchain (MSVC on Windows, `gcc`/`clang` on Linux, Xcode CLT on macOS) for the vendored `LuaJIT` and `lpeg` build
 
 ### Compile from Source
 ```bash
@@ -58,7 +84,7 @@ cargo build --release
 ```
 
 ### Run
-- **Linux:**
+- **Linux / macOS:**
   ```bash
   ./target/release/pyro [path]
   ```
@@ -68,31 +94,6 @@ cargo build --release
   ```
 
 *(Pass an optional file or directory path to open it directly on startup.)*
-
----
-
-## Essential Shortcuts
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Ctrl+P` | Goto Anything (fuzzy file picker) |
-| `Ctrl+Shift+P` | Command Palette |
-| `Ctrl+R` | Goto Symbol in file |
-| `Ctrl+G` | Go to Line |
-| `Ctrl+F` / `Ctrl+H` | Find / Replace (`Alt+C` case toggle, `Alt+Enter` Find All) |
-| `Ctrl+D` / `Alt+F3` | Add next occurrence / Select all occurrences |
-| `Ctrl+Shift+L` | Split selection into lines |
-| `Alt+Shift+Up/Down` | Add column cursor above / below |
-| `Ctrl+Shift+Space` | Progressive expand selection |
-| `Ctrl+Shift+J` | Expand selection to indentation |
-| `Ctrl+K, Ctrl+B` / `Ctrl+B` | Toggle sidebar |
-| `Ctrl+K, Ctrl+U/L/T` | Uppercase / Lowercase / Title Case |
-| `Ctrl+F2` / `F2` / `Shift+F2` | Toggle / Next / Previous bookmark |
-| `Alt+Z` | Toggle word wrap |
-| `Alt+Left` / `Alt+Right` | Jump back / forward |
-| `Alt+1` .. `Alt+9` | Switch to tab 1..9 |
-| `Ctrl+Shift+T` | Reopen closed tab |
-| `Ctrl+Alt+M` | Toggle top menu bar |
 
 ---
 
@@ -107,6 +108,18 @@ cargo build --release
   <strong><a href="https://www.billycrew.com/">BillyCrew Inc.</a></strong><br />
   <sub>Supported by BillyCrew Inc.</sub>
 </p>
+
+---
+
+## How pyro is built
+
+`pyro` is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents (Gemini via Google Antigravity CLI, with Claude used for design and oversight).
+
+To keep changes reliable without relying on trust alone, every change is verified against:
+- **Automated Test Suite:** `137` passing unit & integration tests (`142` total including `5` `#[ignore]` release performance benchmarks) run via `cargo test --offline`.
+- **4-Target OS CI Builds:** Automated release builds across `Windows x86_64`, `Linux x86_64`, `macOS arm64`, and `macOS x86_64`.
+- **Resource-Leak Regression Tests:** Deterministic checks including 1,000-cycle plugin activate/deactivate zero-leak assertions and TCP connection/close Lua registry key leak verification.
+- **Zero Compiler Warnings:** Clean builds with `0` compiler warnings.
 
 ---
 

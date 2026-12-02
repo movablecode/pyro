@@ -6,6 +6,8 @@
 | :--- | :--- |
 | `Ctrl+F` | Open **Find** bar |
 | `Ctrl+H` | Open **Replace** bar |
+| `Ctrl+Shift+F` | Open **Find in Files** (project-wide search across workspace files) |
+| `F3` / `Shift+F3` | Jump to next / previous match |
 | `Alt+C` | Toggle **Case Sensitive** matching |
 | `Alt+Enter` | **Find All** (creates multi-cursors at every match) |
 
