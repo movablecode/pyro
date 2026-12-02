@@ -2280,6 +2280,7 @@ fn render_terminal_to_frame(
     };
 
     term_buffer.set_size(font_system, Some(term_w), Some(cell_h));
+    let mut span = String::with_capacity(128);
     for row in 0..term.rows {
         let Some(cells) = term.visible_row(row) else {
             continue;
@@ -2370,7 +2371,7 @@ fn render_terminal_to_frame(
             } else {
                 c.fg
             };
-            let mut span = String::new();
+            span.clear();
             if is_wide_char(c.ch) {
                 span.push(c.ch);
                 col += 2;
@@ -2406,11 +2407,12 @@ fn render_terminal_to_frame(
                     col += 1;
                 }
             }
+            let shaping = if span.is_ascii() { Shaping::Basic } else { Shaping::Advanced };
             term_buffer.set_text(
                 font_system,
                 &span,
                 Attrs::new().family(Family::Name("Fira Code")),
-                Shaping::Advanced,
+                shaping,
             );
             term_buffer.shape_until_scroll(font_system, false);
             draw_text_buffer(
