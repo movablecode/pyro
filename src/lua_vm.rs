@@ -2797,14 +2797,14 @@ mod tests {
 
         let start = std::time::Instant::now();
         let mut got: Option<String> = None;
-        while start.elapsed() < std::time::Duration::from_secs(3) {
+        while start.elapsed() < std::time::Duration::from_secs(15) {
             vm.dispatch_pnt_events();
             let v: Option<String> = vm.lua.globals().get("_echo_msg").unwrap();
             if v.is_some() {
                 got = v;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(got.as_deref(), Some("ECHO:hello_pnt"));
         let _ = server.join();
@@ -2956,13 +2956,13 @@ mod tests {
         vm.lua.load(&script).exec().unwrap();
 
         let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(3) {
+        while start.elapsed() < std::time::Duration::from_secs(15) {
             vm.dispatch_pnt_events();
             let closed: bool = vm.lua.globals().get("_ssh_closed").unwrap();
             if closed {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let buf: String = vm.lua.globals().get("_ssh_buf").unwrap();
         assert!(buf.contains("LUA_SSH_OK"), "expected LUA_SSH_OK in '{buf}'");

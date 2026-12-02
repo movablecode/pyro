@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.68
+## [2026-12-02] — v0.5.6 ~ v0.5.69
 
 ### Added & Fixed
+- **Windows ConPTY `STARTF_USESTDHANDLES` Fix & Deterministic/Perf-Separated Test Suite (`v0.5.69`, `src/ssh.rs`, `src/editor/buffer.rs`, `src/syntax.rs`, `src/terminal.rs`, `src/main.rs`, `src/lua_vm.rs`, `src/sftp.rs`):**
+  - Set `STARTF_USESTDHANDLES` with null standard handles in Windows `CreateProcessW` (`STARTUPINFOEXW`) so children spawned under redirected parent stdio (such as `cargo test` / CI runners) bind strictly to ConPTY instead of inheriting the parent's redirected stdout pipe.
+  - Removed all wall-clock millisecond assertions from normal `cargo test` runs, separating 5 release-only `#[ignore]` performance/linearity benchmarks (`perf_*`).
+  - Replaced `sleep`-based PTY polling in `test_ssh_pty_echo_and_resize` with event-driven `Condvar` wakeups, switched mock FTP test servers to deterministic `BufReader::read_line` framing, and raised safety-net timeouts on async IPC/TCP tests.
 - **Windows ConPTY `ClosePseudoConsole`-Before-Drain Fix & macOS ARM64 Test Stability (`v0.5.68`, `src/ssh.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Fixed Windows ConPTY `pty_read_loop` to call `ClosePseudoConsole(hpc)` when the child process exits and then drain `out_read` via `ReadFile` until EOF, ensuring `conhost.exe` flushes all buffered stdout before pipe closure.
   - Pointer-aligned `InitializeProcThreadAttributeList` buffer (`Vec<usize>`) and sized the `Shaping::Basic` smoke benchmark in `test_mouse_wheel_scroll_perf_and_tab_rename` cleanly for debug CI runners.

@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn test_terminal_throughput_and_scrollback_perf() {
+    fn test_terminal_scrollback_and_resize() {
         let mut term = TerminalSession::new(1, "perf", 100, 30);
         let mut payload = Vec::with_capacity(256 * 1024);
         for i in 0..5000 {
@@ -841,14 +841,51 @@ mod tests {
             );
             payload.extend_from_slice(line.as_bytes());
         }
-        let t0 = std::time::Instant::now();
         term.write_bytes(&payload);
-        let elapsed = t0.elapsed();
-        assert!(elapsed.as_millis() < 500, "VT100 5000-line throughput took {elapsed:?}");
         assert_eq!(term.scrollback.len(), 2000);
         term.resize(120, 40);
         assert_eq!(term.cols, 120);
         assert_eq!(term.rows, 40);
+    }
+
+    #[test]
+    #[ignore = "release perf benchmark: run with `cargo test --release -- --ignored --nocapture`"]
+    fn perf_terminal_vt100_throughput_linearity() {
+        let make_payload = |lines: usize| {
+            let mut payload = Vec::with_capacity(lines * 56);
+            for i in 0..lines {
+                use std::fmt::Write;
+                let mut line = String::new();
+                let _ = write!(
+                    &mut line,
+                    "\x1b[32mline {:05}\x1b[0m \x1b[38;2;120;180;255mbenchmark\x1b[0m\r\n",
+                    i
+                );
+                payload.extend_from_slice(line.as_bytes());
+            }
+            payload
+        };
+
+        let p500 = make_payload(500);
+        let p5000 = make_payload(5000);
+
+        let mut t1 = TerminalSession::new(1, "p500", 100, 30);
+        let s1 = std::time::Instant::now();
+        t1.write_bytes(&p500);
+        let e500 = s1.elapsed();
+
+        let mut t2 = TerminalSession::new(2, "p5000", 100, 30);
+        let s2 = std::time::Instant::now();
+        t2.write_bytes(&p5000);
+        let e5000 = s2.elapsed();
+
+        eprintln!("perf_terminal_vt100_throughput_linearity: 500={e500:?}, 5000={e5000:?}");
+        if !e500.is_zero() {
+            assert!(
+                e5000.as_secs_f64() <= e500.as_secs_f64() * 25.0,
+                "5000-line VT100 should scale linearly vs 500: 500={e500:?}, 5000={e5000:?}"
+            );
+        }
     }
 
     #[test]

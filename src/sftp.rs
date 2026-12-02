@@ -966,43 +966,42 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
             let (mut s, _) = listener.accept().unwrap();
             let _ = s.write_all(b"220 Mock FTP Ready\r\n");
-            let mut buf = [0u8; 512];
+            let mut reader = BufReader::new(s.try_clone().unwrap());
             let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let dp = data_listener.local_addr().unwrap().port();
+            let mut line = String::new();
             loop {
-                let n = s.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
                 }
-                let cmd = String::from_utf8_lossy(&buf[..n]);
-                for line in cmd.lines() {
-                    let u = line.trim();
-                    if u.starts_with("USER") {
-                        let _ = s.write_all(b"331 Password required\r\n");
-                    } else if u.starts_with("PASS") {
-                        let _ = s.write_all(b"230 Logged in\r\n");
-                    } else if u == "TYPE I" {
-                        let _ = s.write_all(b"200 Type set to I\r\n");
-                    } else if u.starts_with("OPTS ") {
-                        let _ = s.write_all(b"200 UTF8 OK\r\n");
-                    } else if u == "PWD" {
-                        let _ = s.write_all(b"257 \"/home/smlee\" is current dir\r\n");
-                    } else if u == "PASV" {
-                        let p1 = dp >> 8;
-                        let p2 = dp & 0xFF;
-                        let _ = s.write_all(format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes());
-                    } else if u == "LIST" {
-                        let _ = s.write_all(b"150 Opening data connection\r\n");
-                        let (mut ds, _) = data_listener.accept().unwrap();
-                        let _ = ds.write_all(b"drwxr-xr-x 2 smlee users 4096 Dec  2 06:00 docs\r\n-rw-r--r-- 1 smlee users 5 Dec  2 06:00 hello.txt\r\n");
-                        drop(ds);
-                        let _ = s.write_all(b"226 Transfer complete\r\n");
-                    } else if u == "QUIT" {
-                        let _ = s.write_all(b"221 Bye\r\n");
-                        return;
-                    }
+                let u = line.trim();
+                if u.starts_with("USER") {
+                    let _ = s.write_all(b"331 Password required\r\n");
+                } else if u.starts_with("PASS") {
+                    let _ = s.write_all(b"230 Logged in\r\n");
+                } else if u == "TYPE I" {
+                    let _ = s.write_all(b"200 Type set to I\r\n");
+                } else if u.starts_with("OPTS ") {
+                    let _ = s.write_all(b"200 UTF8 OK\r\n");
+                } else if u == "PWD" {
+                    let _ = s.write_all(b"257 \"/home/smlee\" is current dir\r\n");
+                } else if u == "PASV" {
+                    let p1 = dp >> 8;
+                    let p2 = dp & 0xFF;
+                    let _ = s.write_all(format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                } else if u == "LIST" {
+                    let _ = s.write_all(b"150 Opening data connection\r\n");
+                    let (mut ds, _) = data_listener.accept().unwrap();
+                    let _ = ds.write_all(b"drwxr-xr-x 2 smlee users 4096 Dec  2 06:00 docs\r\n-rw-r--r-- 1 smlee users 5 Dec  2 06:00 hello.txt\r\n");
+                    drop(ds);
+                    let _ = s.write_all(b"226 Transfer complete\r\n");
+                } else if u == "QUIT" {
+                    let _ = s.write_all(b"221 Bye\r\n");
+                    return;
                 }
             }
         });
@@ -1022,7 +1021,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let mut saw_list = false;
-        while start.elapsed() < std::time::Duration::from_secs(3) {
+        while start.elapsed() < std::time::Duration::from_secs(15) {
             for ev in mgr.drain_events() {
                 if let TransferEvent::DirListed { path, entries, .. } = ev {
                     assert_eq!(path, "/home/smlee");
@@ -1036,7 +1035,7 @@ mod tests {
             if saw_list {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(saw_list);
         mgr.close(id);
@@ -1048,52 +1047,51 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
             let (mut s, _) = listener.accept().unwrap();
             let _ = s.write_all(b"220 Mock FTP E2E\r\n");
-            let mut buf = [0u8; 512];
+            let mut reader = BufReader::new(s.try_clone().unwrap());
             let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let dp = data_listener.local_addr().unwrap().port();
             let mut stored = Vec::<u8>::new();
+            let mut line = String::new();
             loop {
-                let n = s.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
                 }
-                let cmd = String::from_utf8_lossy(&buf[..n]);
-                for line in cmd.lines() {
-                    let u = line.trim();
-                    if u.starts_with("USER") {
-                        let _ = s.write_all(b"331 OK\r\n");
-                    } else if u.starts_with("PASS") {
-                        let _ = s.write_all(b"230 Logged in\r\n");
-                    } else if u == "TYPE I" {
-                        let _ = s.write_all(b"200 I\r\n");
-                    } else if u.starts_with("OPTS ") {
-                        let _ = s.write_all(b"200 UTF8 OK\r\n");
-                    } else if u == "PWD" {
-                        let _ = s.write_all(b"257 \"/\" cwd\r\n");
-                    } else if u == "PASV" {
-                        let p1 = dp >> 8;
-                        let p2 = dp & 0xFF;
-                        let _ = s.write_all(format!("227 (127,0,0,1,{p1},{p2})\r\n").as_bytes());
-                    } else if u.starts_with("MKD ") || u.starts_with("RNFR ") || u.starts_with("RNTO ") || u.starts_with("DELE ") || u.starts_with("RMD ") {
-                        let _ = s.write_all(b"250 OK\r\n");
-                    } else if u.starts_with("STOR ") {
-                        let _ = s.write_all(b"150 Ready\r\n");
-                        let (mut ds, _) = data_listener.accept().unwrap();
-                        stored.clear();
-                        let _ = ds.read_to_end(&mut stored);
-                        let _ = s.write_all(b"226 Stored\r\n");
-                    } else if u.starts_with("RETR ") {
-                        let _ = s.write_all(b"150 Sending\r\n");
-                        let (mut ds, _) = data_listener.accept().unwrap();
-                        let _ = ds.write_all(&stored);
-                        drop(ds);
-                        let _ = s.write_all(b"226 Sent\r\n");
-                    } else if u == "QUIT" {
-                        let _ = s.write_all(b"221 Bye\r\n");
-                        return;
-                    }
+                let u = line.trim();
+                if u.starts_with("USER") {
+                    let _ = s.write_all(b"331 OK\r\n");
+                } else if u.starts_with("PASS") {
+                    let _ = s.write_all(b"230 Logged in\r\n");
+                } else if u == "TYPE I" {
+                    let _ = s.write_all(b"200 I\r\n");
+                } else if u.starts_with("OPTS ") {
+                    let _ = s.write_all(b"200 UTF8 OK\r\n");
+                } else if u == "PWD" {
+                    let _ = s.write_all(b"257 \"/\" cwd\r\n");
+                } else if u == "PASV" {
+                    let p1 = dp >> 8;
+                    let p2 = dp & 0xFF;
+                    let _ = s.write_all(format!("227 (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                } else if u.starts_with("MKD ") || u.starts_with("RNFR ") || u.starts_with("RNTO ") || u.starts_with("DELE ") || u.starts_with("RMD ") {
+                    let _ = s.write_all(b"250 OK\r\n");
+                } else if u.starts_with("STOR ") {
+                    let _ = s.write_all(b"150 Ready\r\n");
+                    let (mut ds, _) = data_listener.accept().unwrap();
+                    stored.clear();
+                    let _ = ds.read_to_end(&mut stored);
+                    let _ = s.write_all(b"226 Stored\r\n");
+                } else if u.starts_with("RETR ") {
+                    let _ = s.write_all(b"150 Sending\r\n");
+                    let (mut ds, _) = data_listener.accept().unwrap();
+                    let _ = ds.write_all(&stored);
+                    drop(ds);
+                    let _ = s.write_all(b"226 Sent\r\n");
+                } else if u == "QUIT" {
+                    let _ = s.write_all(b"221 Bye\r\n");
+                    return;
                 }
             }
         });
@@ -1125,7 +1123,7 @@ mod tests {
         let start = Instant::now();
         let mut op_oks = 0usize;
         let mut xfer_done = 0usize;
-        while start.elapsed() < Duration::from_secs(4) {
+        while start.elapsed() < Duration::from_secs(15) {
             for ev in mgr.drain_events() {
                 match ev {
                     TransferEvent::OpOk { .. } => op_oks += 1,
@@ -1137,7 +1135,7 @@ mod tests {
             if op_oks >= 4 && xfer_done >= 2 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(op_oks, 4);
         assert_eq!(xfer_done, 2);

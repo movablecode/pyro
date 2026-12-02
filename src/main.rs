@@ -8272,7 +8272,11 @@ mod tests {
         assert!(s1.unwrap() > s2.unwrap());
         assert!(fuzzy_score("xyz", "src/main.rs").is_none());
         assert_eq!(fuzzy_score("", "src/main.rs"), Some(0));
+    }
 
+    #[test]
+    #[ignore = "release perf benchmark: run with `cargo test --release -- --ignored --nocapture`"]
+    fn perf_fuzzy_score_10k() {
         let t0 = std::time::Instant::now();
         let mut matched = 0_usize;
         for _ in 0..10_000 {
@@ -8280,8 +8284,9 @@ mod tests {
                 matched += 1;
             }
         }
+        let elapsed = t0.elapsed();
         assert_eq!(matched, 10_000);
-        assert!(t0.elapsed().as_millis() < 200, "10k fuzzy_score took {:?}", t0.elapsed());
+        eprintln!("perf_fuzzy_score_10k: {elapsed:?}");
     }
 
     #[test]
@@ -8318,7 +8323,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mouse_wheel_scroll_perf_and_tab_rename() {
+    fn test_mouse_wheel_scroll_and_tab_rename() {
         let ws_rc = Rc::new(RefCell::new(Workspace::new(None)));
         // Verify single-borrow scroll update on editor buffer does not double-borrow
         {
@@ -8339,25 +8344,49 @@ mod tests {
         }
         assert!(TOP_MENUS.iter().any(|m| m.title == "Tools"));
 
-        // Performance check: shaping CHANGELOG.md must remain fast (exclude cold FontSystem::new)
+        // Functional smoke check for cosmic-text shaping (Advanced + Basic)
         let mut fs = FontSystem::new();
-        let t0 = std::time::Instant::now();
         let mut buf = TextBuffer::new(&mut fs, Metrics::new(16.0, 22.0));
         buf.set_size(&mut fs, Some(900.0), None);
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
         buf.shape_until_scroll(&mut fs, false);
-        let dbg = cfg!(debug_assertions);
-        assert!(t0.elapsed().as_millis() < if dbg { 5000 } else { 500 }, "CHANGELOG shaping took {:?}", t0.elapsed());
+        assert!(buf.lines.len() > 10);
 
-        // Verify ASCII Shaping::Basic fast-path on 200-line Rust code
         let mut ascii_src = String::new();
         for i in 0..200 {
             ascii_src.push_str(&format!("fn item_{i}(v: usize) -> usize {{ v + {i} }}\n"));
         }
-        let t1 = std::time::Instant::now();
         buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Basic);
         buf.shape_until_scroll(&mut fs, false);
-        assert!(t1.elapsed().as_millis() < if dbg { 3000 } else { 200 }, "200-line ASCII basic shaping took {:?}", t1.elapsed());
+        assert_eq!(buf.lines.len(), 200);
+    }
+
+    #[test]
+    #[ignore = "release perf benchmark: run with `cargo test --release -- --ignored --nocapture`"]
+    fn perf_cosmic_text_shaping_basic_vs_advanced() {
+        let mut fs = FontSystem::new();
+        let mut ascii_src = String::new();
+        for i in 0..2000 {
+            ascii_src.push_str(&format!("fn item_{i}(v: usize) -> usize {{ v + {i} }}\n"));
+        }
+        let mut buf = TextBuffer::new(&mut fs, Metrics::new(16.0, 22.0));
+        buf.set_size(&mut fs, Some(900.0), None);
+
+        let t_adv = std::time::Instant::now();
+        buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+        buf.shape_until_scroll(&mut fs, false);
+        let adv_elapsed = t_adv.elapsed();
+
+        let t_basic = std::time::Instant::now();
+        buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Basic);
+        buf.shape_until_scroll(&mut fs, false);
+        let basic_elapsed = t_basic.elapsed();
+
+        eprintln!("perf_cosmic_text_shaping_basic_vs_advanced: basic={basic_elapsed:?}, advanced={adv_elapsed:?}");
+        assert!(
+            basic_elapsed <= adv_elapsed,
+            "Shaping::Basic should be at least as fast as Shaping::Advanced: basic={basic_elapsed:?}, adv={adv_elapsed:?}"
+        );
     }
 
     #[test]

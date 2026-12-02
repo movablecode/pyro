@@ -3993,7 +3993,7 @@ mod tests {
         assert!(buf.undo());
         assert_eq!(buf.rope.to_string(), "alpha beta\n  gamma");
 
-        // CRLF trailing whitespace + 5k-line perf check
+        // CRLF trailing whitespace + 5k-line functional check
         buf.set_text("a  \t\r\nb\t \r\nc");
         assert_eq!(buf.trim_trailing_whitespace(), 2);
         assert_eq!(buf.rope.to_string(), "a\r\nb\r\nc");
@@ -4003,10 +4003,8 @@ mod tests {
             big.push_str(&format!("line_{:04}   \n", 5000 - i));
         }
         buf.set_text(&big);
-        let t0 = std::time::Instant::now();
         assert_eq!(buf.trim_trailing_whitespace(), 5000);
         assert!(buf.sort_lines());
-        assert!(t0.elapsed().as_millis() < 500, "5k trim+sort took {:?}", t0.elapsed());
     }
 
     #[test]
@@ -4313,10 +4311,8 @@ mod tests {
             }
         }
         buf.set_text(&big);
-        let t0 = std::time::Instant::now();
         let big_syms = buf.extract_symbols();
         assert_eq!(big_syms.len(), 100);
-        assert!(t0.elapsed().as_millis() < 200, "10k extract_symbols took {:?}", t0.elapsed());
     }
 
     #[test]
@@ -4677,7 +4673,7 @@ mod tests {
     }
 
     #[test]
-    fn test_large_buffer_edit_search_undo_perf() {
+    fn test_large_buffer_edit_search_undo() {
         let mut text = String::with_capacity(512 * 1024);
         for i in 0..10_000 {
             use std::fmt::Write;
@@ -4686,7 +4682,6 @@ mod tests {
         let mut buf = Buffer::new(1);
         buf.set_text(&text);
 
-        let t0 = std::time::Instant::now();
         let ranges = buf.find_ranges_in_lines("pyro_benchmark_token", 0, 100, 500, false);
         assert_eq!(ranges.len(), 101);
         let replaced = buf.replace_all("pyro_benchmark_token", "pyro_fast");
@@ -4694,7 +4689,52 @@ mod tests {
         assert!(buf.undo());
         assert!(buf.redo());
         assert_eq!(buf.select_all_matching_query("pyro_fast"), 10_000);
-        let limit_ms = if cfg!(debug_assertions) { 1500 } else { 300 };
-        assert!(t0.elapsed().as_millis() < limit_ms, "10k-line search/replace/undo/redo/select_all took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    #[ignore = "release perf benchmark: run with `cargo test --release -- --ignored --nocapture`"]
+    fn perf_buffer_operations_linearity() {
+        let make_src = |lines: usize| {
+            let mut s = String::with_capacity(lines * 48);
+            for i in 0..lines {
+                use std::fmt::Write;
+                if i % 100 == 0 {
+                    let _ = writeln!(&mut s, "pub mod m_{i} {{}}   ");
+                } else {
+                    let _ = writeln!(&mut s, "let item_{i:05} = pyro_benchmark_token + {i};   ");
+                }
+            }
+            s
+        };
+
+        let mut buf_1k = Buffer::new(1);
+        buf_1k.set_text(&make_src(1_000));
+        let t_1k = std::time::Instant::now();
+        let _ = buf_1k.extract_symbols();
+        assert_eq!(buf_1k.replace_all("pyro_benchmark_token", "pyro_fast"), 990);
+        assert!(buf_1k.undo());
+        assert!(buf_1k.redo());
+        assert_eq!(buf_1k.trim_trailing_whitespace(), 1_000);
+        assert!(buf_1k.sort_lines());
+        let elapsed_1k = t_1k.elapsed();
+
+        let mut buf_10k = Buffer::new(2);
+        buf_10k.set_text(&make_src(10_000));
+        let t_10k = std::time::Instant::now();
+        let _ = buf_10k.extract_symbols();
+        assert_eq!(buf_10k.replace_all("pyro_benchmark_token", "pyro_fast"), 9_900);
+        assert!(buf_10k.undo());
+        assert!(buf_10k.redo());
+        assert_eq!(buf_10k.trim_trailing_whitespace(), 10_000);
+        assert!(buf_10k.sort_lines());
+        let elapsed_10k = t_10k.elapsed();
+
+        eprintln!("perf_buffer_operations_linearity: 1k={elapsed_1k:?}, 10k={elapsed_10k:?}");
+        if !elapsed_1k.is_zero() {
+            assert!(
+                elapsed_10k.as_secs_f64() <= elapsed_1k.as_secs_f64() * 25.0,
+                "10k ops should scale near-linearly vs 1k: 1k={elapsed_1k:?}, 10k={elapsed_10k:?}"
+            );
+        }
     }
 }

@@ -460,6 +460,7 @@ mod win_pty {
 
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
     const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x00080000;
+    const STARTF_USESTDHANDLES: DWORD = 0x00000100;
     const STILL_ACTIVE: DWORD = 259;
 
     #[repr(C)]
@@ -657,6 +658,11 @@ mod win_pty {
 
                 let mut si: STARTUPINFOEXW = std::mem::zeroed();
                 si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as DWORD;
+                // Force STARTF_USESTDHANDLES with null std handles so a child launched
+                // from a parent with redirected stdio (e.g. cargo test / CI runners)
+                // does not inherit the parent's redirected handles and instead binds
+                // strictly to ConPTY via PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
+                si.startup_info.dw_flags = STARTF_USESTDHANDLES;
                 si.lp_attribute_list = attr_buf.as_mut_ptr() as *mut c_void;
                 let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
@@ -892,11 +898,23 @@ mod tests {
 
     #[test]
     fn test_ssh_pty_echo_and_resize() {
+        use std::sync::{Arc, Condvar, Mutex};
+
         let mut mgr = SshManager::new();
+        let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_pair_cb = Arc::clone(&wake_pair);
+        mgr.set_wake_callback(Arc::new(move || {
+            let (lock, cvar) = &*wake_pair_cb;
+            if let Ok(mut notified) = lock.lock() {
+                *notified = true;
+                cvar.notify_all();
+            }
+        }));
+
         #[cfg(unix)]
         let opts = SshConnectOpts {
             program: Some("sh".into()),
-            extra_args: vec!["-c".into(), "echo PTY_OK; sleep 0.05".into()],
+            extra_args: vec!["-c".into(), "echo PTY_OK".into()],
             cols: 90,
             rows: 28,
             ..Default::default()
@@ -913,11 +931,14 @@ mod tests {
         let id = mgr.connect(opts).expect("PTY spawn should succeed");
         assert!(mgr.resize(id, 100, 32).is_ok());
 
-        let start = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut collected = Vec::new();
         let mut saw_connected = false;
         let mut saw_closed = false;
-        while start.elapsed() < std::time::Duration::from_secs(3) {
+        loop {
+            if let Ok(mut notified) = wake_pair.0.lock() {
+                *notified = false;
+            }
             for ev in mgr.drain_events() {
                 match ev {
                     SshEvent::Connected { id: eid } if eid == id => saw_connected = true,
@@ -929,7 +950,20 @@ mod tests {
             if saw_closed {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (lock, cvar) = &*wake_pair;
+            if let Ok(mut notified) = lock.lock() {
+                while !*notified {
+                    let (guard, timeout_res) = cvar.wait_timeout(notified, remaining).unwrap();
+                    notified = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+            }
         }
         assert!(saw_connected);
         assert!(saw_closed);

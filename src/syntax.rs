@@ -221,8 +221,37 @@ mod tests {
     }
 
     #[test]
-    fn test_syntax_incremental_highlight_perf_and_theme_invalidation() {
+    fn test_syntax_incremental_highlight_and_theme_invalidation() {
         let mut engine = SyntaxEngine::new(&PathBuf::from("."));
+        let mut cache = IncrementalHighlightCache::default();
+        let path = Some(PathBuf::from("bench.rs"));
+
+        let mut lines = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            lines.push(format!("fn func_{i}(arg: usize) -> usize {{ arg + {i} }}"));
+        }
+        let text1 = lines.join("\n");
+        let s1 = engine.highlight(&text1, path.as_deref(), &mut cache);
+        assert!(!s1.is_empty());
+
+        // Single-line edit near the bottom
+        lines[1990] = "fn func_1990(arg: usize) -> usize { arg * 2 }".to_string();
+        let text2 = lines.join("\n");
+        let s2 = engine.highlight(&text2, path.as_deref(), &mut cache);
+        assert!(!s2.is_empty());
+
+        // Switching color scheme must automatically invalidate cached span colors
+        let before_colors: Vec<TextColor> = s2.iter().take(12).map(|(_, c)| *c).collect();
+        assert!(engine.set_color_scheme("InspiredGitHub", Path::new("."), Path::new(".")));
+        let s3 = engine.highlight(&text2, path.as_deref(), &mut cache);
+        let after_colors: Vec<TextColor> = s3.iter().take(12).map(|(_, c)| *c).collect();
+        assert_ne!(before_colors, after_colors, "Theme switch must invalidate highlight cache colors");
+    }
+
+    #[test]
+    #[ignore = "release perf benchmark: run with `cargo test --release -- --ignored --nocapture`"]
+    fn perf_syntax_incremental_highlight_speedup() {
+        let engine = SyntaxEngine::new(&PathBuf::from("."));
         let mut cache = IncrementalHighlightCache::default();
         let path = Some(PathBuf::from("bench.rs"));
 
@@ -236,23 +265,17 @@ mod tests {
         let full_elapsed = t0.elapsed();
         assert!(!s1.is_empty());
 
-        // Single-line edit near the bottom
         lines[1990] = "fn func_1990(arg: usize) -> usize { arg * 2 }".to_string();
         let text2 = lines.join("\n");
         let t1 = std::time::Instant::now();
         let s2 = engine.highlight(&text2, path.as_deref(), &mut cache);
         let inc_elapsed = t1.elapsed();
         assert!(!s2.is_empty());
-        assert!(
-            inc_elapsed <= full_elapsed + std::time::Duration::from_millis(50),
-            "Incremental highlight should stay fast: inc={inc_elapsed:?}, full={full_elapsed:?}"
-        );
 
-        // Switching color scheme must automatically invalidate cached span colors
-        let before_colors: Vec<TextColor> = s2.iter().take(12).map(|(_, c)| *c).collect();
-        assert!(engine.set_color_scheme("InspiredGitHub", Path::new("."), Path::new(".")));
-        let s3 = engine.highlight(&text2, path.as_deref(), &mut cache);
-        let after_colors: Vec<TextColor> = s3.iter().take(12).map(|(_, c)| *c).collect();
-        assert_ne!(before_colors, after_colors, "Theme switch must invalidate highlight cache colors");
+        eprintln!("perf_syntax_incremental_highlight_speedup: full={full_elapsed:?}, inc={inc_elapsed:?}");
+        assert!(
+            inc_elapsed < full_elapsed,
+            "Incremental highlight must be faster than full highlight: inc={inc_elapsed:?}, full={full_elapsed:?}"
+        );
     }
 }
