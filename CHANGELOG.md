@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.45
+## [2026-12-02] — v0.5.6 ~ v0.5.46
 
 ### Added & Fixed
+- **Editor `Shaping::Basic` ASCII Fast-Path (`v0.5.46`, `src/main.rs`):**
+  - Selected `Shaping::Basic` for ASCII-only editor buffers in `GpuState::render_editor_to_frame` (preserving `Shaping::Advanced` for Unicode/CJK/Emoji files) to accelerate large source-file shaping.
 - **Terminal Cursor Save/Restore (`ESC 7`/`8`, `CSI s`/`u`) (`v0.5.45`, `src/terminal.rs`):**
   - Added DECSC/DECRC (`ESC 7`/`ESC 8`) and SCOSC/SCORC (`CSI s`/`CSI u`) cursor save/restore sequences for full `vim`/`tmux`/`bash` compatibility, verified in `test_terminal_cursor_save_restore`.
 - **Zero-Alloc Terminal Span Buffer & `Shaping::Basic` ASCII Fast-Path (`v0.5.44`, `src/main.rs`):**

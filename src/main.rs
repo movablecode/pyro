@@ -805,12 +805,17 @@ impl GpuState {
 
             let default_attrs = Attrs::new().family(editor_family);
             let hl_spans = self.syntax_engine.highlight(body_text, file_path, &mut self.highlight_cache);
+            let shaping = if body_text.is_ascii() {
+                Shaping::Basic
+            } else {
+                Shaping::Advanced
+            };
             if hl_spans.is_empty() {
                 self.editor_buffer.set_text(
                     &mut self.font_system,
                     body_text,
                     default_attrs,
-                    Shaping::Advanced,
+                    shaping,
                 );
             } else {
                 let rich: Vec<(&str, Attrs)> = hl_spans
@@ -821,7 +826,7 @@ impl GpuState {
                     &mut self.font_system,
                     rich,
                     default_attrs,
-                    Shaping::Advanced,
+                    shaping,
                 );
             }
             self.editor_buffer
@@ -8193,6 +8198,16 @@ mod tests {
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
         buf.shape_until_scroll(&mut fs, false);
         assert!(t0.elapsed().as_millis() < 1500, "CHANGELOG shaping took {:?}", t0.elapsed());
+
+        // Verify ASCII Shaping::Basic fast-path on 2,000-line Rust code
+        let mut ascii_src = String::new();
+        for i in 0..2000 {
+            ascii_src.push_str(&format!("fn item_{i}(v: usize) -> usize {{ v + {i} }}\n"));
+        }
+        let t1 = std::time::Instant::now();
+        buf.set_text(&mut fs, &ascii_src, Attrs::new().family(Family::Name("Fira Code")), Shaping::Basic);
+        buf.shape_until_scroll(&mut fs, false);
+        assert!(t1.elapsed().as_millis() < 1000, "2k ASCII basic shaping took {:?}", t1.elapsed());
     }
 
     #[test]
