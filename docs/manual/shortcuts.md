@@ -25,3 +25,5 @@
 | `Alt+1` .. `Alt+9` | Switch to tab 1..9 |
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+Alt+M` | Toggle top menu bar |
+| `Shift+PageUp` / `PageDown` / `Home` / `End` | Scroll terminal scrollback history (in terminal tabs) |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection / Paste into terminal tab |

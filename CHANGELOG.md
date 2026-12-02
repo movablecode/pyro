@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.41
+## [2026-12-02] — v0.5.6 ~ v0.5.42
 
 ### Added & Fixed
+- **VitePress Docs Sync & Release Verification (`v0.5.42`, `docs/manual/shortcuts.md`, `docs/manual/built-in-plugins.md`):**
+  - Updated `docs/manual/shortcuts.md` and `docs/manual/built-in-plugins.md` with terminal scrollback keys, double/triple-click auto-copy, and `Ctrl+K` Clone Host/Site.
 - **PuTTY-Style `Shift+PageUp`/`PageDown`/`Home`/`End` Terminal Scrollback (`v0.5.41`, `src/main.rs`, `src/terminal.rs`):**
   - Added `Shift+PageUp`/`Shift+PageDown` (page scrollback) and `Shift+Home`/`Shift+End` (jump to top/bottom of scrollback) in active terminal tabs, matching PuTTY and Windows Terminal behavior.
 - **FTP/SFTP Site Manager Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.40`, `plugins/ftp_sftp.moon`, `src/lua_vm.rs`):**
