@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.99
+## [2026-12-02] — v0.5.6 ~ v0.5.100
 
 ### Added & Fixed
+- **Main Render & Pointer Refinement (`v0.5.100`, `src/main.rs`):**
+  - Scaled `rects` in place in `GpuState::render` instead of allocating a second `Vec<Rect>` (`scaled_rects`) on every frame.
+  - Skipped no-op `MouseWheel` redraws when terminal `scroll_offset` is unchanged or wheel deltas are zero, and merged adjacent `config.borrow()` calls during `scrollbar_dragging`.
+  - Added `test_ui_theme_light_line_highlight_blended_and_readable`.
 - **Lua VM Refinement (`v0.5.99`, `src/lua_vm.rs`):**
   - Expired Lua registry values immediately when `SshEvent::Closed` removes closed session callbacks in `dispatch_pnt_events`.
   - Silenced `dead_code` warning on `LuaVm::add_bus_grant` under `--features shot` and added `test_bus_grant_add_dedup_and_revoke_persist`.

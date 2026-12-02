@@ -1523,16 +1523,13 @@ impl GpuState {
             self.cached_status_key = status_key;
         }
 
-        let scaled_rects: Vec<Rect> = rects
-            .into_iter()
-            .map(|r| Rect {
-                x: r.x * s,
-                y: r.y * s,
-                w: r.w * s,
-                h: r.h * s,
-                color: r.color,
-            })
-            .collect();
+        for r in &mut rects {
+            r.x *= s;
+            r.y *= s;
+            r.w *= s;
+            r.h *= s;
+        }
+        let scaled_rects = rects;
 
         let mut overlay_rects_scaled: Vec<Rect> = Vec::new();
         let mut overlay_draws: Vec<(usize, f32, f32, TextColor, ClipBounds)> = Vec::new();
@@ -6319,16 +6316,23 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 } else {
                     let mut ws = self.workspace.borrow_mut();
                     if let Some(term) = ws.active_terminal_mut() {
+                        let prev_off = term.scroll_offset;
                         let lines = (vert_dy.abs() / line_h.max(1.0)).round().max(1.0) as usize;
                         if vert_dy < 0.0 {
                             term.scroll_offset = (term.scroll_offset + lines).min(term.scrollback.len());
                         } else if vert_dy > 0.0 {
                             term.scroll_offset = term.scroll_offset.saturating_sub(lines);
                         }
+                        let changed = term.scroll_offset != prev_off;
                         drop(ws);
-                        self.request_redraw();
+                        if changed {
+                            self.request_redraw();
+                        }
                         return;
                     } else if let Some(buf) = ws.active_buffer_mut() {
+                        if vert_dy == 0.0 && dx == 0.0 {
+                            return;
+                        }
                         buf.scroll_y = (buf.scroll_y + vert_dy).max(0.0);
                         if !word_wrap && dx != 0.0 {
                             buf.scroll_x = (buf.scroll_x + dx).max(0.0);
@@ -6361,11 +6365,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let s = gpu.scale_factor;
                         let ly = y / s;
                         let logical_h = gpu.height as f32 / s;
-                        let show_mb = self.config.borrow().show_menu_bar;
+                        let (show_mb, line_h) = {
+                            let c = self.config.borrow();
+                            (c.show_menu_bar, c.line_height)
+                        };
                         let track_y = tab_bar_top(show_mb) + TAB_BAR_HEIGHT;
                         let content_bottom = (logical_h - STATUS_BAR_HEIGHT).max(track_y + 1.0);
                         let track_h = (content_bottom - track_y).max(1.0);
-                        let line_h = self.config.borrow().line_height;
                         let max_scroll = (gpu.last_content_h - gpu.last_viewport_h + line_h).max(0.0);
                         let total_h = gpu.last_content_h.max(gpu.last_viewport_h);
                         let thumb_h = ((gpu.last_viewport_h / total_h) * track_h).clamp(24.0_f32.min(track_h), track_h);
@@ -9408,5 +9414,19 @@ mod tests {
         let prefixes = build_chord_prefixes(&kb);
         assert!(prefixes.contains("ctrl+k"));
         assert!(!prefixes.contains("ctrl+c"));
+    }
+
+    #[test]
+    fn test_ui_theme_light_line_highlight_blended_and_readable() {
+        let mut engine = SyntaxEngine::new(Path::new("."));
+        assert!(engine.set_color_scheme("InspiredGitHub", Path::new("."), Path::new(".")));
+        let mut ui = UiTheme::pyro_dark();
+        ui.apply_color_scheme_canvas(engine.active_theme());
+        assert!(ui.editor_bg[0] > 0.8 && ui.editor_bg[1] > 0.8 && ui.editor_bg[2] > 0.8);
+        assert!(
+            ui.current_line_bg[0] > 0.7 && ui.current_line_bg[1] > 0.7 && ui.current_line_bg[2] > 0.7,
+            "light theme current_line_bg must stay light, got {:?}",
+            ui.current_line_bg
+        );
     }
 }
