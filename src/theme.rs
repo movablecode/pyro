@@ -196,6 +196,35 @@ fn scan_theme_files(dir: &Path, ext: &str, suffix_strip: Option<&str>, out: &mut
     }
 }
 
+fn collect_and_sort_themes(
+    themes_dir: &Path,
+    plugins_dir: &Path,
+    ext: &str,
+    suffix: Option<&str>,
+    out: &mut Vec<ThemeEntry>,
+) {
+    scan_theme_files(themes_dir, ext, suffix, out);
+    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
+        for entry in entries.flatten() {
+            let sub = entry.path().join("themes");
+            if sub.is_dir() {
+                scan_theme_files(&sub, ext, suffix, out);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        if a.name.is_ascii() && b.name.is_ascii() {
+            a.name
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+        } else {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        }
+    });
+    out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+}
+
 pub fn discover_color_schemes(themes_dir: &Path, plugins_dir: &Path) -> Vec<ThemeEntry> {
     let mut out: Vec<ThemeEntry> = BUILTIN_SYNTECT_SCHEMES
         .iter()
@@ -204,17 +233,7 @@ pub fn discover_color_schemes(themes_dir: &Path, plugins_dir: &Path) -> Vec<Them
             path: None,
         })
         .collect();
-    scan_theme_files(themes_dir, "tmTheme", None, &mut out);
-    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
-        for entry in entries.flatten() {
-            let sub = entry.path().join("themes");
-            if sub.is_dir() {
-                scan_theme_files(&sub, "tmTheme", None, &mut out);
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    collect_and_sort_themes(themes_dir, plugins_dir, "tmTheme", None, &mut out);
     out
 }
 
@@ -223,17 +242,7 @@ pub fn discover_ui_themes(themes_dir: &Path, plugins_dir: &Path) -> Vec<ThemeEnt
         name: "Pyro Dark".to_string(),
         path: None,
     }];
-    scan_theme_files(themes_dir, "moon", Some(".pyro-theme.moon"), &mut out);
-    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
-        for entry in entries.flatten() {
-            let sub = entry.path().join("themes");
-            if sub.is_dir() {
-                scan_theme_files(&sub, "moon", Some(".pyro-theme.moon"), &mut out);
-            }
-        }
-    }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
+    collect_and_sort_themes(themes_dir, plugins_dir, "moon", Some(".pyro-theme.moon"), &mut out);
     out
 }
 
