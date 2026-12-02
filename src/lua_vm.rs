@@ -2874,16 +2874,18 @@ mod tests {
         }
 
         vm.emit_term_input(tid, b"ls\r");
+        vm.emit_term_input(tid, "한글".as_bytes());
         vm.emit_term_resize(tid, 120, 40);
         vm.emit_term_close(tid);
 
         vm.lua
             .load(
                 r#"
-                assert(#_term_events == 3)
+                assert(#_term_events == 4)
                 assert(_term_events[1] == "in:" .. tostring(_tid) .. ":ls\r")
-                assert(_term_events[2] == "resize:" .. tostring(_tid) .. ":120x40")
-                assert(_term_events[3] == "close:" .. tostring(_tid))
+                assert(_term_events[2] == "in:" .. tostring(_tid) .. ":한글")
+                assert(_term_events[3] == "resize:" .. tostring(_tid) .. ":120x40")
+                assert(_term_events[4] == "close:" .. tostring(_tid))
                 pyro.term.close(_tid)
                 assert(#pyro.term.list() == 0)
                 "#,

@@ -673,6 +673,7 @@ impl GpuState {
         hover_editor_fm: Option<usize>,
         tui: &TuiState,
         active_terminal: Option<&TerminalSession>,
+        ime_preedit: &str,
         screenshot_out: Option<&Path>,
         cfg: &PyroConfig,
     ) {
@@ -2006,6 +2007,7 @@ impl GpuState {
                 &mut self.font_system,
                 &mut self.swash_cache,
                 &mut self.tui_buffer,
+                ime_preedit,
             );
         } else {
             if cfg.show_line_numbers {
@@ -2246,6 +2248,7 @@ fn render_terminal_to_frame(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     term_buffer: &mut TextBuffer,
+    ime_preedit: &str,
 ) {
     let cell_w = 8.4_f32;
     let cell_h = 20.0_f32;
@@ -2441,23 +2444,75 @@ fn render_terminal_to_frame(
         let cx = tx0 + (term.cursor_col.min(term.cols.saturating_sub(1)) as f32 * cell_w);
         let cy = ty0 + (term.cursor_row as f32 * cell_h);
         if cy < ty0 + term_h {
-            fill_rect(
-                frame,
-                bw,
-                bh,
-                &Rect {
-                    x: cx * s,
-                    y: (cy + 1.0) * s,
-                    w: (cell_w.max(2.0)) * s,
-                    h: (cell_h - 2.0).max(2.0) * s,
-                    color: [
-                        ui_theme.cursor_color[0],
-                        ui_theme.cursor_color[1],
-                        ui_theme.cursor_color[2],
-                        0.45,
-                    ],
-                },
-            );
+            if !ime_preedit.is_empty() {
+                let pre_w = ((ime_preedit.chars().count().max(1) as f32) * cell_w * 2.0).min(term_w - (cx - tx0)).max(cell_w);
+                fill_rect(
+                    frame,
+                    bw,
+                    bh,
+                    &Rect {
+                        x: cx * s,
+                        y: cy * s,
+                        w: pre_w * s,
+                        h: cell_h * s,
+                        color: ui_theme.editor_bg,
+                    },
+                );
+                fill_rect(
+                    frame,
+                    bw,
+                    bh,
+                    &Rect {
+                        x: cx * s,
+                        y: (cy + cell_h - 2.0) * s,
+                        w: pre_w * s,
+                        h: 2.0 * s,
+                        color: ui_theme.cursor_color,
+                    },
+                );
+                term_buffer.set_text(
+                    font_system,
+                    ime_preedit,
+                    Attrs::new().family(Family::Name("Fira Code")),
+                    Shaping::Advanced,
+                );
+                term_buffer.shape_until_scroll(font_system, false);
+                draw_text_buffer(
+                    frame,
+                    bw,
+                    bh,
+                    font_system,
+                    swash_cache,
+                    term_buffer,
+                    cx * s,
+                    (cy + 1.0) * s,
+                    s,
+                    TextColor::rgb(
+                        (ui_theme.cursor_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                        (ui_theme.cursor_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                        (ui_theme.cursor_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    ),
+                    term_clip,
+                );
+            } else {
+                fill_rect(
+                    frame,
+                    bw,
+                    bh,
+                    &Rect {
+                        x: cx * s,
+                        y: (cy + 1.0) * s,
+                        w: (cell_w.max(2.0)) * s,
+                        h: (cell_h - 2.0).max(2.0) * s,
+                        color: [
+                            ui_theme.cursor_color[0],
+                            ui_theme.cursor_color[1],
+                            ui_theme.cursor_color[2],
+                            0.45,
+                        ],
+                    },
+                );
+            }
         }
     }
 
@@ -6446,11 +6501,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 Ime::Commit(text) => {
                     self.ime_preedit.clear();
-                    self.workspace.borrow_mut().promote_active_preview();
-                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                        buf.insert_str(&text);
+                    let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
+                    if let Some(tid) = active_tid {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            term.scroll_offset = 0;
+                            term.clear_selection();
+                        }
+                        if !text.is_empty() {
+                            self.lua_vm.emit_term_input(tid, text.as_bytes());
+                        }
+                    } else {
+                        self.workspace.borrow_mut().promote_active_preview();
+                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                            buf.insert_str(&text);
+                        }
+                        self.ensure_cursor_visible = true;
                     }
-                    self.ensure_cursor_visible = true;
                     self.request_redraw();
                 }
                 Ime::Disabled => {
@@ -7574,6 +7640,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.hover_editor_fm,
                         &self.tui.borrow(),
                         ws.active_terminal(),
+                        &self.ime_preedit,
                         shot_path.as_deref(),
                         &cfg,
                     );

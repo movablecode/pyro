@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.65
+## [2026-12-02] — v0.5.6 ~ v0.5.66
 
 ### Added & Fixed
+- **Terminal IME Hangul Input/Preedit & FTP/SFTP `Enter` Upload/Download Confirmation (`v0.5.66`, `src/main.rs`, `plugins/ftp_sftp.moon`, `docs/manual/built-in-plugins.md`):**
+  - Routed `WindowEvent::Ime(Ime::Commit)` to active terminal tabs via `emit_term_input` and rendered `Ime::Preedit` composition inline at the terminal cursor so Korean/CJK IME input works directly inside SSH/terminal tabs.
+  - Updated `Enter` on regular files in `plugins/ftp_sftp.moon` to prompt for Upload (Local pane) or Download (Remote pane) confirmation (`Enter`/`y` to transfer, `Esc`/`n` to cancel) alongside direct `u`/`d` shortcuts.
 - **Final Release LTO & 103-Test Suite Verification (`v0.5.65`):**
   - Verified clean Release LTO build (`target/release/pyro`), `--all-targets` zero-warning check, and all 103 unit, performance, and E2E tests passing.
 - **`http://` & `https://` Modal URL Hit-Testing (`v0.5.64`, `src/main.rs`):**

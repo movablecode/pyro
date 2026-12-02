@@ -235,6 +235,10 @@ open_transfer_tab = (entry) ->
       " Go to Local Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
     elseif sess.prompt_mode == "goto_remote"
       " Go to Remote Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
+    elseif sess.prompt_mode == "confirm_upload"
+      " Upload '#{sess.confirm_xfer and sess.confirm_xfer.name or ''}' -> remote? (Enter/y:Upload  Esc/n:Cancel)"
+    elseif sess.prompt_mode == "confirm_download"
+      " Download '#{sess.confirm_xfer and sess.confirm_xfer.name or ''}' -> local? (Enter/y:Download  Esc/n:Cancel)"
     else
       " #{sess.status}"
     table.insert buf, "\x1b[1;32m" .. pad_right(bot_line, cols) .. "\x1b[0m\x1b[K"
@@ -297,7 +301,26 @@ open_transfer_tab = (entry) ->
         pyro.sftp.close sess.xfer_id
         sess.xfer_id = nil
     on_input: (tid, bytes) ->
-      if sess.prompt_mode
+      if sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
+        mode = sess.prompt_mode
+        xf = sess.confirm_xfer
+        if bytes == "\r" or bytes == "y" or bytes == "Y"
+          sess.prompt_mode = nil
+          sess.confirm_xfer = nil
+          if xf and sess.xfer_id
+            if mode == "confirm_upload"
+              sess.status = "Uploading #{xf.name} -> #{xf.rpath}..."
+              pyro.sftp.put sess.xfer_id, xf.lpath, xf.rpath
+            else
+              sess.status = "Downloading #{xf.name} -> #{xf.lpath}..."
+              pyro.sftp.get sess.xfer_id, xf.rpath, xf.lpath
+        elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
+          sess.prompt_mode = nil
+          sess.confirm_xfer = nil
+          sess.status = "Transfer cancelled."
+        draw_tab!
+        return
+      elseif sess.prompt_mode
         if bytes == "\x1b"
           sess.prompt_mode = nil
           sess.prompt_text = ""
@@ -366,12 +389,26 @@ open_transfer_tab = (entry) ->
           if e and e.is_dir
             next_p = if e.name == ".." then (pyro.fs.parent(sess.local_cwd) or sess.local_cwd) else pyro.fs.join(sess.local_cwd, e.name)
             load_local next_p
+          elseif e and not e.is_dir and sess.xfer_id
+            sess.prompt_mode = "confirm_upload"
+            sess.confirm_xfer = {
+              name: e.name
+              lpath: pyro.fs.join(sess.local_cwd, e.name)
+              rpath: join_remote(sess.remote_cwd, e.name)
+            }
         else
           e = sess.remote_entries[sess.remote_sel]
           if e and e.is_dir and sess.xfer_id
             next_p = if e.name == ".." then parent_remote(sess.remote_cwd) else join_remote(sess.remote_cwd, e.name)
             sess.status = "Listing #{next_p}..."
             pyro.sftp.list_dir sess.xfer_id, next_p
+          elseif e and not e.is_dir and sess.xfer_id
+            sess.prompt_mode = "confirm_download"
+            sess.confirm_xfer = {
+              name: e.name
+              lpath: pyro.fs.join(sess.local_cwd, e.name)
+              rpath: join_remote(sess.remote_cwd, e.name)
+            }
       elseif bytes == "\x7f" -- Backspace
         if sess.active_pane == "local"
           par = pyro.fs.parent sess.local_cwd
