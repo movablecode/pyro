@@ -7,7 +7,7 @@ use mlua::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -19,6 +19,8 @@ use value::NetValue;
 
 const MAX_UI_QUEUE: usize = 16_384;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONN_SEND_MSGS: usize = 4_096;
+const MAX_CONN_SEND_BYTES: usize = 4 * 1024 * 1024;
 
 /// Packet framing strategy handled in Rust before dispatching to PNT LuaJIT VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +239,7 @@ pub enum PntCommand {
     Send {
         conn_id: u64,
         data: Vec<u8>,
+        reply: Option<std::sync::mpsc::SyncSender<bool>>,
     },
     Close {
         conn_id: u64,
@@ -306,8 +309,8 @@ impl PntHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn publish_from_ui(&self, topic: String, val: NetValue) {
-        push_ui_event(&self.ui_queue, &self.wake_pending, &self.wake_cb, topic, val);
+    pub fn publish_from_ui(&self, topic: String, val: NetValue, coalesce: bool) {
+        push_ui_event(&self.ui_queue, &self.wake_pending, &self.wake_cb, topic, val, coalesce);
     }
 
     pub fn drain_ui_events(&self) -> Vec<(String, NetValue)> {
@@ -461,13 +464,25 @@ fn push_ui_event(
     wake_cb: &WakeCallback,
     topic: String,
     val: NetValue,
+    coalesce: bool,
 ) {
     {
         let mut q = ui_queue.lock().unwrap();
-        if q.len() >= MAX_UI_QUEUE {
-            q.pop_front();
+        if coalesce {
+            if let Some(slot) = q.iter_mut().rfind(|(t, _)| t == &topic) {
+                slot.1 = val;
+            } else {
+                if q.len() >= MAX_UI_QUEUE {
+                    q.pop_front();
+                }
+                q.push_back((topic, val));
+            }
+        } else {
+            if q.len() >= MAX_UI_QUEUE {
+                q.pop_front();
+            }
+            q.push_back((topic, val));
         }
-        q.push_back((topic, val));
     }
     if wake_pending
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -503,10 +518,16 @@ impl Default for Ledger {
     }
 }
 
+struct ConnWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+    plugin_id: String,
+}
+
 struct PntCtx {
     lua: Rc<Lua>,
     ledgers: Rc<RefCell<HashMap<String, Ledger>>>,
-    writers: Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
+    writers: Rc<RefCell<HashMap<u64, ConnWriter>>>,
     handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
     plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     deactivate_hooks: Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
@@ -760,7 +781,7 @@ pub(crate) fn clear_scoped_package_loaded(lua: &Lua, plugin_id: &str) {
 fn release_all_for_plugin(
     plugin_id: &str,
     ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
-    writers: &Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
+    writers: &Rc<RefCell<HashMap<u64, ConnWriter>>>,
     handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
     plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     deactivate_hooks: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
@@ -812,6 +833,32 @@ fn release_all_for_plugin(
     lua.expire_registry_values();
 }
 
+fn try_send_conn_bytes(ctx: &PntCtx, conn_id: u64, data: Vec<u8>) -> bool {
+    let data_len = data.len();
+    let strike_pid: Option<String> = {
+        let map = ctx.writers.borrow();
+        let Some(w) = map.get(&conn_id) else {
+            return false;
+        };
+        let cur = w.queued_bytes.load(Ordering::SeqCst);
+        if cur.saturating_add(data_len) > MAX_CONN_SEND_BYTES {
+            Some(w.plugin_id.clone())
+        } else {
+            match w.tx.try_send(data) {
+                Ok(()) => {
+                    w.queued_bytes.fetch_add(data_len, Ordering::SeqCst);
+                    return true;
+                }
+                Err(_) => Some(w.plugin_id.clone()),
+            }
+        }
+    };
+    if let Some(pid) = strike_pid {
+        ctx.record_strike(&pid, StrikeKind::Backpressure);
+    }
+    false
+}
+
 fn run_pnt_thread(
     mut cmd_rx: UnboundedReceiver<PntCommand>,
     cmd_tx: UnboundedSender<PntCommand>,
@@ -841,53 +888,9 @@ fn run_pnt_thread(
         )
         .exec();
 
-    // Register PNT-side `pyro.bus.publish(topic, val)` and `pyro.net.send/close`
-    let q_c = ui_queue.clone();
-    let wp_c = wake_pending.clone();
-    let wc_c = wake_cb.clone();
-    if let Ok(pyro_tbl) = lua.globals().get::<LuaTable>("pyro") {
-        if let Ok(bus_tbl) = pyro_tbl.get::<LuaTable>("bus") {
-            let _ = bus_tbl.set(
-                "publish",
-                lua.create_function(move |_, (topic, val): (String, LuaValue)| {
-                    let nv = NetValue::from_lua(val)?;
-                    push_ui_event(&q_c, &wp_c, &wc_c, topic, nv);
-                    Ok(())
-                })
-                .unwrap(),
-            );
-        }
-        if let Ok(net_tbl) = pyro_tbl.get::<LuaTable>("net") {
-            let tx_s = cmd_tx.clone();
-            let _ = net_tbl.set(
-                "send",
-                lua.create_function(move |_, (conn_id, data): (u64, LuaString)| {
-                    let _ = tx_s.send(PntCommand::Send {
-                        conn_id,
-                        data: data.as_bytes().to_vec(),
-                    });
-                    Ok(true)
-                })
-                .unwrap(),
-            );
-            let tx_c = cmd_tx.clone();
-            let _ = net_tbl.set(
-                "close",
-                lua.create_function(move |_, conn_id: u64| {
-                    let _ = tx_c.send(PntCommand::Close { conn_id });
-                    Ok(true)
-                })
-                .unwrap(),
-            );
-        }
-    }
-
-    let _ = lua.load(SHARED_GLOBALS_RO_LUA).exec();
-
     let lua_rc = Rc::new(lua);
     let ledgers: Rc<RefCell<HashMap<String, Ledger>>> = Rc::new(RefCell::new(HashMap::new()));
-    let writers: Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let writers: Rc<RefCell<HashMap<u64, ConnWriter>>> = Rc::new(RefCell::new(HashMap::new()));
     let handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
@@ -909,6 +912,58 @@ fn run_pnt_thread(
         wake_pending: wake_pending.clone(),
         wake_cb: wake_cb.clone(),
     });
+
+    // Register PNT-side `pyro.bus.publish(topic, val, opts)` and `pyro.net.send/close`
+    if let Ok(pyro_tbl) = lua_rc.globals().get::<LuaTable>("pyro") {
+        if let Ok(bus_tbl) = pyro_tbl.get::<LuaTable>("bus") {
+            let q_c = ui_queue.clone();
+            let wp_c = wake_pending.clone();
+            let wc_c = wake_cb.clone();
+            let _ = bus_tbl.set(
+                "publish",
+                lua_rc
+                    .create_function(
+                        move |_, (topic, val, opts): (String, LuaValue, Option<LuaTable>)| {
+                            let coalesce = opts
+                                .as_ref()
+                                .and_then(|t| t.get::<bool>("coalesce").ok())
+                                .unwrap_or(false);
+                            let nv = NetValue::from_lua(val)?;
+                            push_ui_event(&q_c, &wp_c, &wc_c, topic, nv, coalesce);
+                            Ok(())
+                        },
+                    )
+                    .unwrap(),
+            );
+        }
+        if let Ok(net_tbl) = pyro_tbl.get::<LuaTable>("net") {
+            let ctx_s = ctx.clone();
+            let _ = net_tbl.set(
+                "send",
+                lua_rc
+                    .create_function(move |_, (conn_id, data): (u64, LuaString)| {
+                        Ok(try_send_conn_bytes(
+                            &ctx_s,
+                            conn_id,
+                            data.as_bytes().to_vec(),
+                        ))
+                    })
+                    .unwrap(),
+            );
+            let tx_c = cmd_tx.clone();
+            let _ = net_tbl.set(
+                "close",
+                lua_rc
+                    .create_function(move |_, conn_id: u64| {
+                        let _ = tx_c.send(PntCommand::Close { conn_id });
+                        Ok(true)
+                    })
+                    .unwrap(),
+            );
+        }
+    }
+
+    let _ = lua_rc.load(SHARED_GLOBALS_RO_LUA).exec();
     let local = LocalSet::new();
     local.block_on(&rt, async move {
         while let Some(cmd) = cmd_rx.recv().await {
@@ -1056,9 +1111,10 @@ fn run_pnt_thread(
                         let _ = tx.send(res);
                     }
                 }
-                PntCommand::Send { conn_id, data } => {
-                    if let Some(w) = writers.borrow().get(&conn_id) {
-                        let _ = w.send(data);
+                PntCommand::Send { conn_id, data, reply } => {
+                    let ok = try_send_conn_bytes(&ctx, conn_id, data);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(ok);
                     }
                 }
                 PntCommand::Close { conn_id } => {
@@ -1122,11 +1178,20 @@ fn run_pnt_thread(
                         match TcpStream::connect(&addr).await {
                             Ok(stream) => {
                                 let (read_half, mut write_half) = stream.into_split();
-                                let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                                ctx_c.writers.borrow_mut().insert(conn_id, w_tx);
+                                let (w_tx, mut w_rx) = mpsc::channel::<Vec<u8>>(MAX_CONN_SEND_MSGS);
+                                let queued_bytes = Arc::new(AtomicUsize::new(0));
+                                ctx_c.writers.borrow_mut().insert(
+                                    conn_id,
+                                    ConnWriter {
+                                        tx: w_tx,
+                                        queued_bytes: Arc::clone(&queued_bytes),
+                                        plugin_id: pid_c.clone(),
+                                    },
+                                );
 
                                 tokio::task::spawn_local(async move {
                                     while let Some(bytes) = w_rx.recv().await {
+                                        queued_bytes.fetch_sub(bytes.len(), Ordering::SeqCst);
                                         if write_half.write_all(&bytes).await.is_err() {
                                             break;
                                         }
@@ -1282,6 +1347,7 @@ fn call_on_connect(ctx: &PntCtx, conn_id: u64) {
             &ctx.wake_cb,
             format!("net.connected.{conn_id}"),
             NetValue::Bool(true),
+            false,
         );
     }
 }
@@ -1311,6 +1377,7 @@ fn call_on_receive(ctx: &PntCtx, conn_id: u64, payload: &[u8]) {
             &ctx.wake_cb,
             format!("net.data.{conn_id}"),
             val,
+            false,
         );
     }
 }
@@ -1335,6 +1402,7 @@ fn call_on_close(ctx: &PntCtx, conn_id: u64, reason: &str) {
             &ctx.wake_cb,
             format!("net.closed.{conn_id}"),
             NetValue::Str(reason.to_owned()),
+            false,
         );
     }
 }
@@ -1546,5 +1614,64 @@ mod tests {
             PluginState::Active
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_pnt_send_channel_backpressure_returns_false_and_strikes() {
+        let clock = MockClock::new();
+        let budget = PntBudgetConfig {
+            soft_ms: 5,
+            hard_ms: 250,
+            window_s: 10,
+            warn: 1,
+            suspend: 3,
+        };
+        let lua = Rc::new(unsafe { Lua::unsafe_new() });
+        let _ = lua.load(SHARED_GLOBALS_RO_LUA).exec();
+        let ctx = Rc::new(PntCtx {
+            lua,
+            ledgers: Rc::new(RefCell::new(HashMap::new())),
+            writers: Rc::new(RefCell::new(HashMap::new())),
+            handlers: Rc::new(RefCell::new(HashMap::new())),
+            plugin_envs: Rc::new(RefCell::new(HashMap::new())),
+            deactivate_hooks: Rc::new(RefCell::new(HashMap::new())),
+            budget,
+            clock,
+            alert_queue: Arc::new(Mutex::new(VecDeque::new())),
+            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            wake_cb: Arc::new(|| {}),
+        });
+
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(MAX_CONN_SEND_MSGS);
+        let queued = Arc::new(AtomicUsize::new(0));
+        ctx.writers.borrow_mut().insert(
+            1,
+            ConnWriter {
+                tx,
+                queued_bytes: queued,
+                plugin_id: "bp_plug".into(),
+            },
+        );
+        ctx.ledgers
+            .borrow_mut()
+            .entry("bp_plug".into())
+            .or_default()
+            .conns
+            .insert(1);
+
+        // Exceed 4 MiB byte cap -> returns false and records Backpressure strike
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..4 {
+            assert!(try_send_conn_bytes(&ctx, 1, chunk.clone()));
+        }
+        assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
+        assert_eq!(ctx.ledgers.borrow()["bp_plug"].state, PluginState::Warned);
+        assert_eq!(ctx.ledgers.borrow()["bp_plug"].strike_times_us.len(), 1);
+
+        // Two more backpressure strikes -> Suspended (total 3 == suspend)
+        assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
+        assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
+        assert_eq!(ctx.ledgers.borrow()["bp_plug"].state, PluginState::Suspended);
     }
 }

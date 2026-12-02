@@ -2283,11 +2283,13 @@ impl LuaVm {
             "send",
             self.lua.create_function(move |_, (conn_id, data): (u64, LuaString)| {
                 let mut mgr = pnt_c.borrow_mut();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 mgr.ensure_pnt().send_cmd(PntCommand::Send {
                     conn_id,
                     data: data.as_bytes().to_vec(),
+                    reply: Some(tx),
                 });
-                Ok(true)
+                Ok(rx.recv().unwrap_or(false))
             })?,
         )?;
         let pnt_c = self.pnt.clone();
@@ -2307,9 +2309,13 @@ impl LuaVm {
         let pnt_c = self.pnt.clone();
         bus_tbl.set(
             "publish",
-            self.lua.create_function(move |_, (topic, val): (String, LuaValue)| {
+            self.lua.create_function(move |_, (topic, val, opts): (String, LuaValue, Option<Table>)| {
+                let coalesce = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<bool>("coalesce").ok())
+                    .unwrap_or(false);
                 let nv = NetValue::from_lua(val)?;
-                pnt_c.borrow_mut().ensure_pnt().publish_from_ui(topic, nv);
+                pnt_c.borrow_mut().ensure_pnt().publish_from_ui(topic, nv, coalesce);
                 Ok(())
             })?,
         )?;
@@ -3972,5 +3978,45 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(pnt_end.plugin_envs_count, 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_pnt_bus_publish_coalesce_10k_to_1_per_topic() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                _seen_aapl = 0
+                _seen_msft = 0
+                _last_aapl = 0
+                _last_msft = 0
+                pyro.bus.subscribe("mkt.AAPL", function(t, v)
+                    _seen_aapl = _seen_aapl + 1
+                    _last_aapl = v
+                end)
+                pyro.bus.subscribe("mkt.MSFT", function(t, v)
+                    _seen_msft = _seen_msft + 1
+                    _last_msft = v
+                end)
+                for i = 1, 10000 do
+                    pyro.bus.publish("mkt.AAPL", i, { coalesce = true })
+                    pyro.bus.publish("mkt.MSFT", i * 2, { coalesce = true })
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let dispatched = vm.dispatch_pnt_events();
+        assert_eq!(dispatched, 2);
+        assert_eq!(vm.lua.globals().get::<usize>("_seen_aapl").unwrap(), 1);
+        assert_eq!(vm.lua.globals().get::<usize>("_seen_msft").unwrap(), 1);
+        assert_eq!(vm.lua.globals().get::<i64>("_last_aapl").unwrap(), 10000);
+        assert_eq!(vm.lua.globals().get::<i64>("_last_msft").unwrap(), 20000);
     }
 }

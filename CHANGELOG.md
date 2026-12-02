@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.77
+## [2026-12-02] — v0.5.6 ~ v0.5.78
 
 ### Added & Fixed
+- **PNT Isolation I-4: Bus Topic Coalescing & Bounded Send Backpressure (`v0.5.78`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
+  - Added `{ coalesce = true }` option to `pyro.bus.publish(topic, val, opts)` in both Main and PNT VMs so pending events for the same topic overwrite in-place instead of queuing duplicates.
+  - Replaced `unbounded_channel` in per-connection `writers` with a bounded channel (`4,096` messages / `4 MiB` cap), returning `false` from `pyro.net.send` and recording a `Backpressure` strike when exceeded.
 - **PNT Isolation I-3: Callback Budget, Strikes, `Active→Warned→Suspended` Fuse & Stats/Resume UI (`v0.5.77`, `src/config.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Added `pnt.budget.{soft_ms, hard_ms}` and `pnt.strikes.{window_s, warn, suspend}` settings (`pyro_settings.moon`, defaults `5/250/10/20/100`).
   - Measured callback duration via injectable `PntClock` (`RealClock` / `MockClock`) in `invoke_pnt_callback`, recording `Error`/`Slow`/`Hard` strikes and transitioning `Active → Warned → Suspended` (auto-running `release_all`, skipping suspended callbacks, and emitting statusbar alerts).
