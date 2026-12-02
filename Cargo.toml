@@ -1,6 +1,6 @@
 [package]
 name = "pyro"
-version = "0.5.59"
+version = "0.5.60"
 edition = "2021"
 authors = ["movablecode / BillyCrew Inc."]
 license = "Apache-2.0"

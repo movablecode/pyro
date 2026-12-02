@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.59
+## [2026-12-02] — v0.5.6 ~ v0.5.60
 
 ### Added & Fixed
+- **Final Release LTO & Full 102-Test Verification (`v0.5.60`):**
+  - Verified full 102-test suite (`cargo test --offline`), `--all-targets` check (0 warnings), and Release LTO binary (`target/release/pyro`, 15 MB).
 - **`Find in Files` Match-Column Jump & Selection (`v0.5.59`, `src/main.rs`):**
   - Selecting a `Find in Files` (`Ctrl+Shift+F`) result now jumps directly to the matched column and selects the matched query on that line (matching Sublime Text).
 - **Unified `Workspace::record_closed_tab` Helper (`v0.5.58`, `src/editor/workspace.rs`):**
