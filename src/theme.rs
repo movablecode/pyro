@@ -612,7 +612,7 @@ mod tests {
     fn test_hex_parsing_and_default_themes_discovery() {
         let rgba = parse_hex_rgba("#ff0000").unwrap();
         assert!((rgba[0] - 1.0).abs() < 1e-4 && rgba[1] == 0.0 && rgba[3] == 1.0);
-        let dir = std::env::temp_dir().join("pyro_test_themes_v050");
+        let dir = std::env::temp_dir().join(format!("pyro_test_themes_v050_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         ensure_default_themes(&dir).unwrap();
         let schemes = discover_color_schemes(&dir, &dir);

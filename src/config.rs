@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn test_ensure_default_plugins_installs_all_three() {
-        let dir = std::env::temp_dir().join("pyro_test_1st_plugins");
+        let dir = std::env::temp_dir().join(format!("pyro_test_1st_plugins_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Seed stale bundled ssh_terminal.moon, user-modified ftp_sftp.moon, and custom my_macro.moon

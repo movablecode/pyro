@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn test_workspace_preview_promote_and_switch() {
-        let dir = std::env::temp_dir().join("pyro_ws_test_preview");
+        let dir = std::env::temp_dir().join(format!("pyro_ws_test_preview_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let f1 = dir.join("a.txt");
         let f2 = dir.join("b.txt");
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn test_reopen_closed_tab_and_save_all() {
-        let tmp = std::env::temp_dir().join("pyro_test_reopen_save_all.txt");
+        let tmp = std::env::temp_dir().join(format!("pyro_test_reopen_save_all_{}.txt", std::process::id()));
         let _ = std::fs::write(&tmp, "initial");
         let mut ws = Workspace::new(None);
         ws.open_file(tmp.clone()).unwrap();
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn test_collect_project_files_respects_excludes() {
-        let root = std::env::temp_dir().join("pyro_test_collect_files");
+        let root = std::env::temp_dir().join(format!("pyro_test_collect_files_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();

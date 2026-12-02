@@ -9429,4 +9429,20 @@ mod tests {
             ui.current_line_bg
         );
     }
+
+    #[test]
+    fn test_fuzzy_score_and_url_boundaries() {
+        assert_eq!(fuzzy_score("", ""), Some(0));
+        assert!(fuzzy_score("longer_than_target", "short").is_none());
+        assert!(fuzzy_score("PYRO", "src/pyro_app.rs").is_some());
+
+        let punctuated = "See (https://example.com/docs/v1.0).";
+        let idx = punctuated.find("example").unwrap();
+        assert_eq!(
+            find_url_at_byte(punctuated, idx),
+            Some("https://example.com/docs/v1.0")
+        );
+        assert_eq!(find_url_at_byte(punctuated, punctuated.len() + 10), None);
+        assert_eq!(find_url_at_byte("", 0), None);
+    }
 }

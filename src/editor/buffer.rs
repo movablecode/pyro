@@ -3960,13 +3960,14 @@ mod tests {
         assert!(!buf.dirty);
         assert_eq!(buf.title(), "untitled");
 
-        let tmp = std::env::temp_dir().join("pyro_test_save_as.txt");
+        let fname = format!("pyro_test_save_as_{}.txt", std::process::id());
+        let tmp = std::env::temp_dir().join(&fname);
         buf.insert_str("hello");
         assert!(buf.dirty);
         assert_eq!(buf.title(), "untitled *");
         buf.save_as(tmp.clone()).unwrap();
         assert!(!buf.dirty);
-        assert_eq!(buf.title(), "pyro_test_save_as.txt");
+        assert_eq!(buf.title(), fname);
         let _ = std::fs::remove_file(&tmp);
     }
 

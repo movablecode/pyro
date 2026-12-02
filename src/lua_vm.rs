@@ -3800,7 +3800,7 @@ mod tests {
         let tui = Rc::new(RefCell::new(TuiState::new()));
         let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
-        let tmp_dir = std::env::temp_dir().join("pyro_test_ssh_plugin");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ssh_plugin_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let plugin_file = tmp_dir.join("ssh_terminal.moon");
         std::fs::write(&plugin_file, include_str!("../plugins/ssh_terminal.moon")).unwrap();
@@ -3874,7 +3874,7 @@ mod tests {
         let tui = Rc::new(RefCell::new(TuiState::new()));
         let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
-        let tmp_dir = std::env::temp_dir().join("pyro_test_ftp_plugin");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_plugin_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -3899,7 +3899,7 @@ mod tests {
 
     #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
-        let tmp_dir = std::env::temp_dir().join("pyro_test_3tier_priority");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(tmp_dir.join("builtin/demo")).unwrap();
         std::fs::create_dir_all(tmp_dir.join("installed/demo")).unwrap();
@@ -4082,7 +4082,7 @@ mod tests {
 
     #[test]
     fn test_plugin_env_isolation_no_global_collision_and_ro_shared_globals() {
-        let tmp_dir = std::env::temp_dir().join("pyro_test_env_isolation");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_env_isolation_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(tmp_dir.join("local/p1")).unwrap();
         std::fs::create_dir_all(tmp_dir.join("local/p2")).unwrap();
@@ -4139,7 +4139,7 @@ mod tests {
 
     #[test]
     fn test_bundled_plugins_lazy_load_zero_compile_on_startup() {
-        let tmp_dir = std::env::temp_dir().join("pyro_test_lazy_bundled");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_lazy_bundled_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(tmp_dir.join("builtin/term_file_selector")).unwrap();
         std::fs::create_dir_all(tmp_dir.join("builtin/ssh_terminal")).unwrap();
@@ -4221,7 +4221,7 @@ mod tests {
 
     #[test]
     fn test_scoped_require_namespace_isolation() {
-        let tmp_dir = std::env::temp_dir().join("pyro_test_scoped_require");
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_scoped_require_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(tmp_dir.join("local/mod_a/lib")).unwrap();
         std::fs::create_dir_all(tmp_dir.join("local/mod_b/lib")).unwrap();

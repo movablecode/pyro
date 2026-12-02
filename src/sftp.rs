@@ -1108,7 +1108,7 @@ mod tests {
             }
         });
 
-        let tmp = std::env::temp_dir().join("pyro_ftp_e2e");
+        let tmp = std::env::temp_dir().join(format!("pyro_ftp_e2e_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let src_file = tmp.join("up.txt");
         let dst_file = tmp.join("down.txt");

@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.104
+## [2026-12-02] — v0.5.6 ~ v0.5.105
 
 ### Added & Fixed
+- **Test Suite Hygiene & Boundary Coverage (`v0.5.105`):**
+  - Isolated 13 fixed-name temporary directories/files across tests (`config.rs`, `theme.rs`, `sftp.rs`, `buffer.rs`, `workspace.rs`, `lua_vm.rs`) with `std::process::id()` to eliminate cross-process test race conditions.
+  - Added `test_fuzzy_score_and_url_boundaries` in `src/main.rs` covering empty/oversized fuzzy queries and out-of-bounds/punctuated URL detection.
 - **Bundled MoonScript Plugins Refinement (`v0.5.104`, `plugins/*.moon`):**
   - Added `on_deactivate` cleanup to `term_file_selector.moon` so deactivating while open closes the TUI and clears cached entry/callback references (verified in `test_bundled_plugins_pad_right_zero_negative_and_deactivate`).
   - Precomputed empty-row padding strings (`blank_l`, `blank_r`) outside the row loop in `ftp_sftp.moon`'s `render_session` instead of calling `string.rep` per empty row.
