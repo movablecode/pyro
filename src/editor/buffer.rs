@@ -3590,6 +3590,10 @@ impl Buffer {
             "enum ",
             "pub trait ",
             "trait ",
+            "pub mod ",
+            "mod ",
+            "pub type ",
+            "type ",
             "impl ",
             "async def ",
             "def ",
@@ -3605,8 +3609,8 @@ impl Buffer {
         ];
         let mut out = Vec::new();
         for (line_i, line) in self.rope.lines().enumerate() {
-            let s = line.to_string();
-            let trimmed = s.trim();
+            let cow = std::borrow::Cow::from(line);
+            let trimmed = cow.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -4267,6 +4271,20 @@ mod tests {
                 (5, "pub fn bar(&self)".to_string()),
             ]
         );
+
+        let mut big = String::new();
+        for i in 0..10_000 {
+            if i % 100 == 0 {
+                big.push_str(&format!("pub mod m_{i} {{}}\n"));
+            } else {
+                big.push_str("    let x = 1 + 2;\n");
+            }
+        }
+        buf.set_text(&big);
+        let t0 = std::time::Instant::now();
+        let big_syms = buf.extract_symbols();
+        assert_eq!(big_syms.len(), 100);
+        assert!(t0.elapsed().as_millis() < 200, "10k extract_symbols took {:?}", t0.elapsed());
     }
 
     #[test]

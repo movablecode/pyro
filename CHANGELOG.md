@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.34
+## [2026-12-02] — v0.5.6 ~ v0.5.35
 
 ### Added & Fixed
+- **Zero-Alloc `extract_symbols` (`Ctrl+R`) & 10k-Line Perf Check (`v0.5.35`, `src/editor/buffer.rs`):**
+  - Replaced per-line `line.to_string()` heap allocations in `Buffer::extract_symbols` with `Cow::from(line)` and added `pub mod`/`mod`/`pub type`/`type` symbol prefixes, verified on 10,000 lines.
 - **PuTTY-Style Terminal Double-Click Word & Triple-Click Line Selection (`v0.5.34`, `src/terminal.rs`, `src/main.rs`):**
   - Added `TerminalSession::select_word_at` and `select_line_at` with automatic clipboard copy on double-click (word/URL/host) and triple-click (entire row) inside terminal tabs.
 - **Built-in Plugin Docs Sync & Release LTO Verification (`v0.5.33`, `docs/manual/built-in-plugins.md`):**
