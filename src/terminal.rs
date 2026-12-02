@@ -164,6 +164,13 @@ impl TerminalSession {
             }
             self.grid.truncate(new_rows);
         }
+        if let Some(ref mut alt) = self.alt_grid {
+            for row in alt.iter_mut() {
+                row.resize(new_cols, TermCell::default());
+            }
+            alt.resize(new_rows, vec![TermCell::default(); new_cols]);
+        }
+        self.clear_selection();
         self.cols = new_cols;
         self.rows = new_rows;
         self.cursor_col = self.cursor_col.min(new_cols - 1);
@@ -952,5 +959,15 @@ mod tests {
         assert_eq!(term.grid[3][6].ch, 'X');
         term.write_bytes(b"\x1b[6;9H\x1b[s\x1b[2;2H\x1b[uY");
         assert_eq!(term.grid[5][8].ch, 'Y');
+    }
+
+    #[test]
+    fn test_terminal_resize_while_in_alt_screen() {
+        let mut term = TerminalSession::new(1, "alt_rsz", 40, 10);
+        term.write_bytes(b"shell\r\n\x1b[?1049h");
+        term.resize(60, 15);
+        term.write_bytes(b"\x1b[?1049l");
+        assert_eq!(term.grid.len(), 15);
+        assert_eq!(term.grid[0].len(), 60);
     }
 }

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.56
+## [2026-12-02] — v0.5.6 ~ v0.5.57
 
 ### Added & Fixed
+- **Terminal Alt-Screen Resize Synchronization (`v0.5.57`, `src/terminal.rs`):**
+  - Updated `TerminalSession::resize` to also resize the saved `alt_grid` and clear stale selection bounds, preventing grid dimension mismatch after exiting `vim`/`htop` following a window resize.
 - **5k-Line Trim+Sort Benchmark & CRLF Edge-Case Verification (`v0.5.56`, `src/editor/buffer.rs`):**
   - Added CRLF trailing-whitespace preservation test and 5,000-line `trim_trailing_whitespace` + `sort_lines` performance verification in `test_join_lines_and_trim_trailing_whitespace`.
   - Verified full 101-test suite and Release LTO build (`cargo build --release --offline`) with 0 warnings.
