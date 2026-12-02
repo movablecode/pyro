@@ -4817,4 +4817,48 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(d2, 1);
         assert_eq!(vm.lua.globals().get::<i64>("__hits_b").unwrap(), 22);
     }
+
+    #[test]
+    fn test_bundled_plugins_pad_right_zero_negative_and_deactivate() {
+        let tmp = std::env::temp_dir().join(format!("pyro_builtin_r7_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::config::ensure_plugins_in_dir(&tmp).unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).unwrap();
+        assert!(vm.load_plugins_dir(&tmp).is_empty());
+
+        // Trigger lazy load for ssh_terminal and ftp_sftp, verify TUI opens and on_deactivate closes cleanly
+        assert!(vm.run_command("ssh_terminal:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.deactivate_plugin("ssh_terminal");
+        assert!(!tui.borrow().active);
+
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.deactivate_plugin("ftp_sftp");
+        assert!(!tui.borrow().active);
+
+        // Verify pad_right handles width <= 0 without negative-index overflow
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@ssh_test"))
+                local mod = fn()
+                assert(mod.pad_right("abcdef", 0) == "")
+                assert(mod.pad_right("abcdef", -3) == "")
+                return mod.pad_right("ab", 4)
+                "#,
+            )
+            .call(tmp.join("builtin").join("ssh_terminal").join("init.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ab  ");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

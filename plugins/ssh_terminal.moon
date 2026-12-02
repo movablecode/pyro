@@ -90,9 +90,11 @@ load_hosts = ->
           identity_file: tostring(item.identity_file or "")
         }
   else
+    state.status_msg = "Runtime error in ssh_hosts.moon: #{tostring res}" unless ok
     state.hosts = {}
 
 pad_right = (s, width) ->
+  return "" if width <= 0
   str = tostring(s or "")
   n = #str
   return str\sub(1, width) if n >= width
@@ -451,3 +453,10 @@ open_ui = (mode) ->
 
 pyro.command "open", (-> open_ui("list")), "SSH: Connect / Manage Destinations"
 pyro.command "quick", (-> open_ui("quick")), "SSH: Quick Connect"
+
+on_deactivate = ->
+  if state.open
+    state.open = false
+    pyro.tui.close!
+
+{ :on_deactivate, :pad_right }

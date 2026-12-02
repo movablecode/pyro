@@ -92,9 +92,11 @@ load_hosts = ->
           identity_file: tostring(item.identity_file or "")
         }
   else
+    ui.status_msg = "Runtime error: #{tostring res}" unless ok
     ui.hosts = {}
 
 pad_right = (s, width) ->
+  return "" if width <= 0
   str = tostring(s or "")
   n = #str
   return str\sub(1, width) if n >= width
@@ -712,3 +714,10 @@ open_ui = ->
   render_ui!
 
 pyro.command "open", open_ui, "FTP / SFTP: Site Manager & Dual-Pane Client"
+
+on_deactivate = ->
+  if ui.open
+    ui.open = false
+    pyro.tui.close!
+
+{ :on_deactivate, :pad_right }

@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.87
+## [2026-12-02] — v0.5.6 ~ v0.5.88
 
 ### Added & Fixed
+- **Bundled Plugins Refinement Round 7 (`v0.5.88`, `plugins/*.moon`, `src/lua_vm.rs`):**
+  - Guarded `pad_right(s, width)` against `width <= 0` in `ssh_terminal`, `ftp_sftp`, and `term_file_selector` (preventing Lua `sub(1, -1)` overflow on narrow panes).
+  - Surfaced `pcall` runtime errors to `status_msg` in `load_hosts` and added `on_deactivate` TUI cleanup hooks to `ssh_terminal` and `ftp_sftp`.
 - **Syntax / Theme / Config Refinement Round 6 (`v0.5.87`, `src/syntax.rs`, `src/theme.rs`, `src/config.rs`):**
   - Extended `collect_and_sort_themes` to scan 3-tier plugin directories (`plugins/{local,installed,builtin}/*/themes/`) in addition to flat `plugins/*/themes/`.
   - Extracted `SyntaxEngine::resolve_syntax` to deduplicate syntax lookup across `syntax_name`/`highlight`, logged `add_from_folder` errors instead of ignoring, and preserved `plugin_index_ttl_hours`/`plugin_auto_update` in `save_settings_file`.

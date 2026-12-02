@@ -493,7 +493,7 @@ pub fn ensure_default_plugins() -> std::io::Result<()> {
     ensure_plugins_in_dir(&plugins_dir_path())
 }
 
-fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
     let builtin_dir = dir.join("builtin");
     let installed_dir = dir.join("installed");
     let local_dir = dir.join("local");

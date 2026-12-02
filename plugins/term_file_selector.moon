@@ -53,9 +53,11 @@ fmt_size = (sz) ->
     string.format "%.2f GB", sz / (1024 * 1024 * 1024)
 
 pad_right = (s, width) ->
-  n = #s
-  return s\sub(1, width) if n >= width
-  s .. string.rep(" ", width - n)
+  return "" if width <= 0
+  str = tostring(s or "")
+  n = #str
+  return str\sub(1, width) if n >= width
+  str .. string.rep(" ", width - n)
 
 apply_filter = ->
   state.filtered = {}
