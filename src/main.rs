@@ -5,6 +5,7 @@ mod config;
 mod editor;
 mod lua_vm;
 mod menu;
+mod plugin_manifest;
 mod pnt;
 mod sftp;
 mod ssh;

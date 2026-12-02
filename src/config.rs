@@ -456,21 +456,24 @@ fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(&installed_dir)?;
     std::fs::create_dir_all(&local_dir)?;
 
-    let bundled: &[(&str, &str, &str)] = &[
+    let bundled: &[(&str, &str, &str, &str)] = &[
         (
             "term_file_selector",
             "term_file_selector.moon",
             include_str!("../plugins/term_file_selector.moon"),
+            include_str!("../plugins/term_file_selector.pyro-plugin.moon"),
         ),
         (
             "ssh_terminal",
             "ssh_terminal.moon",
             include_str!("../plugins/ssh_terminal.moon"),
+            include_str!("../plugins/ssh_terminal.pyro-plugin.moon"),
         ),
         (
             "ftp_sftp",
             "ftp_sftp.moon",
             include_str!("../plugins/ftp_sftp.moon"),
+            include_str!("../plugins/ftp_sftp.pyro-plugin.moon"),
         ),
     ];
 
@@ -486,7 +489,7 @@ fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
             {
                 continue;
             }
-            if let Some(&(_, _, bundled_src)) = bundled.iter().find(|&&(_, f, _)| f == fname) {
+            if let Some(&(_, _, bundled_src, _)) = bundled.iter().find(|&&(_, f, _, _)| f == fname) {
                 let existing = std::fs::read_to_string(&path).unwrap_or_default();
                 let is_unmodified_bundled = existing == bundled_src
                     || existing.contains("pyro.tui.line_v")
@@ -508,8 +511,8 @@ fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
         }
     }
 
-    // Write/refresh core bundled plugins under plugins/builtin/<name>/init.moon
-    for &(pkg_name, _, src) in bundled {
+    // Write/refresh core bundled plugins under plugins/builtin/<name>/{init.moon,pyro-plugin.moon}
+    for &(pkg_name, _, src, manifest_src) in bundled {
         let pkg_dir = builtin_dir.join(pkg_name);
         std::fs::create_dir_all(&pkg_dir)?;
         let init_path = pkg_dir.join("init.moon");
@@ -519,6 +522,14 @@ fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
         };
         if need_write {
             std::fs::write(&init_path, src)?;
+        }
+        let manifest_path = pkg_dir.join("pyro-plugin.moon");
+        let need_manifest = match std::fs::read_to_string(&manifest_path) {
+            Ok(existing) => existing != manifest_src,
+            Err(_) => true,
+        };
+        if need_manifest {
+            std::fs::write(&manifest_path, manifest_src)?;
         }
     }
     Ok(())

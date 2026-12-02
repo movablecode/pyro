@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.73
+## [2026-12-02] — v0.5.6 ~ v0.5.74
 
 ### Added & Fixed
+- **Plugin Packaging Phase 2: Sandboxed `pyro-plugin.moon` Manifests & Lazy Activation (`v0.5.74`, `src/plugin_manifest.rs`, `src/lua_vm.rs`, `src/config.rs`, `plugins/*.pyro-plugin.moon`):**
+  - Added unprivileged sandboxed `pyro-plugin.moon` manifest loader (`StdLib::NONE`, empty `_ENV`, instruction-count limit, 1 MiB memory limit) rejecting infinite loops, memory bombs, and forbidden APIs.
+  - Registered manifest command stubs and default keybindings at startup while deferring `.moon` entry compilation until the first matching `on_command` / `on_key` / `on_filetype` / `on_event` trigger; single-file shorthand plugins remain unchanged.
+  - Added `pyro-plugin.moon` manifests for all 3 bundled plugins (`term_file_selector`, `ssh_terminal`, `ftp_sftp`) so startup compiles 0 bundled `.moon` entry files.
 - **PNT 1000-Cycle Zero-Leak Regression Test (`v0.5.73`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
   - Added `registry_int_keys` auditing to `PntAuditStats` and `count_lua_registry_int_keys` for both Main and PNT LuaJIT VMs.
   - Added `test_pnt_1000_cycle_activate_deactivate_zero_leak` repeating activate → connect + subscribe → `release_plugin` 1,000 times and asserting exact zero-leak counts across ledgers, `handlers`, `writers`, `bus_subs`, and Lua registry keys.

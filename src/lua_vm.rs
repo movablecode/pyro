@@ -60,6 +60,14 @@ struct SshCallbacks {
     on_close: Option<RegistryKey>,
 }
 
+struct LazyPluginEntry {
+    manifest: crate::plugin_manifest::PluginManifest,
+    dir: PathBuf,
+    entry_path: PathBuf,
+    is_moon: bool,
+    activated: bool,
+}
+
 /// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
 pub struct LuaVm {
     pub lua: Lua,
@@ -71,6 +79,8 @@ pub struct LuaVm {
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
     xfer_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
+    lazy_plugins: Rc<RefCell<Vec<LazyPluginEntry>>>,
+    compiled_plugin_count: Rc<Cell<usize>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -163,6 +173,8 @@ impl LuaVm {
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
         let xfer_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let lazy_plugins = Rc::new(RefCell::new(Vec::new()));
+        let compiled_plugin_count = Rc::new(Cell::new(0));
         let vm = Self {
             lua,
             pnt,
@@ -173,6 +185,8 @@ impl LuaVm {
             ssh_callbacks,
             xfer_mgr,
             xfer_callbacks,
+            lazy_plugins,
+            compiled_plugin_count,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -2295,17 +2309,60 @@ impl LuaVm {
 
         for path in paths {
             if path.is_dir() {
-                let plugin_name = path
+                let dir_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("plugin")
                     .to_string();
                 if skip_tier_dirs
-                    && matches!(plugin_name.as_str(), "builtin" | "installed" | "local" | "cache")
+                    && matches!(dir_name.as_str(), "builtin" | "installed" | "local" | "cache")
                 {
                     continue;
                 }
-                if !seen_names.insert(plugin_name.clone()) {
+
+                let manifest_path = path.join("pyro-plugin.moon");
+                if manifest_path.exists() {
+                    let manifest = match crate::plugin_manifest::parse_plugin_manifest_moon(&self.lua, &manifest_path) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            errors.push((manifest_path.display().to_string(), e));
+                            continue;
+                        }
+                    };
+                    if !seen_names.insert(manifest.name.clone()) {
+                        continue;
+                    }
+                    self.register_manifest_stubs(&manifest);
+                    let mut entry_path = path.join(&manifest.entry);
+                    if !entry_path.exists() && manifest.entry == "init.moon" && path.join("init.lua").exists() {
+                        entry_path = path.join("init.lua");
+                    }
+                    let is_moon = entry_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("moon"))
+                        .unwrap_or(true);
+                    let eager = manifest.activation.on_event.iter().any(|e| e == "startup");
+                    let idx = {
+                        let mut lp = self.lazy_plugins.borrow_mut();
+                        lp.push(LazyPluginEntry {
+                            manifest,
+                            dir: path.clone(),
+                            entry_path,
+                            is_moon,
+                            activated: false,
+                        });
+                        lp.len() - 1
+                    };
+                    if eager {
+                        if let Err(e) = self.activate_lazy_plugin_at(idx) {
+                            errors.push((path.display().to_string(), e));
+                        }
+                    }
+                    continue;
+                }
+
+                if !seen_names.insert(dir_name.clone()) {
                     continue;
                 }
                 let sub_str = path.to_string_lossy().replace('\\', "/");
@@ -2319,12 +2376,14 @@ impl LuaVm {
 
                 let init_moon = path.join("init.moon");
                 let init_lua = path.join("init.lua");
-                let _ = self.set_current_plugin(Some(&plugin_name));
+                let _ = self.set_current_plugin(Some(&dir_name));
                 if init_moon.exists() {
+                    self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
                     if let Err(e) = self.exec_moon_file(&init_moon) {
                         errors.push((init_moon.display().to_string(), e));
                     }
                 } else if init_lua.exists() {
+                    self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
                     if let Err(e) = self.exec_lua_file(&init_lua) {
                         errors.push((init_lua.display().to_string(), e));
                     }
@@ -2344,10 +2403,12 @@ impl LuaVm {
                 }
                 let _ = self.set_current_plugin(Some(&plugin_name));
                 if ext.eq_ignore_ascii_case("moon") {
+                    self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
                     if let Err(e) = self.exec_moon_file(&path) {
                         errors.push((path.display().to_string(), e));
                     }
                 } else if ext.eq_ignore_ascii_case("lua") {
+                    self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
                     if let Err(e) = self.exec_lua_file(&path) {
                         errors.push((path.display().to_string(), e));
                     }
@@ -2441,7 +2502,137 @@ impl LuaVm {
         map
     }
 
+    #[allow(dead_code)]
+    pub fn compiled_plugin_count(&self) -> usize {
+        self.compiled_plugin_count.get()
+    }
+
+    fn register_manifest_stubs(&self, manifest: &crate::plugin_manifest::PluginManifest) {
+        let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
+            return;
+        };
+        if let Ok(meta) = pyro_tbl.get::<Table>("_command_meta") {
+            for cmd in &manifest.commands {
+                if let Ok(info) = self.lua.create_table() {
+                    let _ = info.set("id", cmd.id.as_str());
+                    let _ = info.set("desc", cmd.desc.as_str());
+                    let _ = info.set("plugin_id", manifest.name.as_str());
+                    let _ = meta.set(cmd.id.as_str(), info);
+                }
+            }
+        }
+        if let Ok(bindings) = pyro_tbl.get::<Table>("_bindings") {
+            for cmd in &manifest.commands {
+                if let Some(dk) = &cmd.default_key {
+                    let _ = bindings.set(dk.to_ascii_lowercase(), cmd.id.as_str());
+                }
+            }
+        }
+    }
+
+    fn activate_lazy_plugin_at(&self, idx: usize) -> Result<(), String> {
+        let (plugin_name, dir, entry_path, is_moon) = {
+            let mut lp = self.lazy_plugins.borrow_mut();
+            let Some(entry) = lp.get_mut(idx) else {
+                return Ok(());
+            };
+            if entry.activated {
+                return Ok(());
+            }
+            entry.activated = true;
+            (
+                entry.manifest.name.clone(),
+                entry.dir.clone(),
+                entry.entry_path.clone(),
+                entry.is_moon,
+            )
+        };
+
+        let sub_str = dir.to_string_lossy().replace('\\', "/");
+        let add_sub = format!(
+            r#"
+            package.moonpath = "{sub_str}/?.moon;" .. (package.moonpath or "")
+            package.path = "{sub_str}/?.lua;" .. package.path
+            "#
+        );
+        let _ = self.lua.load(&add_sub).exec();
+
+        let _ = self.set_current_plugin(Some(&plugin_name));
+        self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
+        let res = if is_moon {
+            self.exec_moon_file(&entry_path)
+        } else {
+            self.exec_lua_file(&entry_path)
+        };
+        let _ = self.set_current_plugin(None);
+        res
+    }
+
+    fn activate_for_command(&self, cmd_id: &str) -> Result<(), String> {
+        let indices: Vec<usize> = {
+            let lp = self.lazy_plugins.borrow();
+            lp.iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    !e.activated
+                        && (e.manifest.activation.on_command.iter().any(|c| c == cmd_id)
+                            || e.manifest.commands.iter().any(|c| c.id == cmd_id))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for idx in indices {
+            self.activate_lazy_plugin_at(idx)?;
+        }
+        Ok(())
+    }
+
+    fn activate_for_event(&self, event: &str, arg: Option<&str>) {
+        let indices: Vec<usize> = {
+            let lp = self.lazy_plugins.borrow();
+            lp.iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    if e.activated {
+                        return false;
+                    }
+                    if e.manifest.activation.on_event.iter().any(|ev| ev == event) {
+                        return true;
+                    }
+                    if event == "on_filetype" {
+                        if let Some(ft) = arg {
+                            return e
+                                .manifest
+                                .activation
+                                .on_filetype
+                                .iter()
+                                .any(|f| f.eq_ignore_ascii_case(ft));
+                        }
+                    }
+                    if event == "on_key" {
+                        if let Some(k) = arg {
+                            return e
+                                .manifest
+                                .activation
+                                .on_key
+                                .iter()
+                                .any(|ak| ak.eq_ignore_ascii_case(k));
+                        }
+                    }
+                    false
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for idx in indices {
+            if let Err(e) = self.activate_lazy_plugin_at(idx) {
+                eprintln!("[pyro-plugin] lazy activation error on '{event}': {e}");
+            }
+        }
+    }
+
     pub fn run_command(&self, name: &str) -> Result<bool, String> {
+        self.activate_for_command(name)?;
         let pyro_tbl: Table = self
             .lua
             .globals()
@@ -2469,6 +2660,7 @@ impl LuaVm {
     }
 
     pub fn emit_event(&self, event: &str, arg: Option<&str>) {
+        self.activate_for_event(event, arg);
         let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
             return;
         };
@@ -3266,5 +3458,87 @@ mod tests {
         assert_eq!(pnt_end.writers_count, 0);
         assert_eq!(pnt_end.registry_int_keys, pnt_base.registry_int_keys);
         assert_eq!(main_reg_end, main_reg_base);
+    }
+
+    #[test]
+    fn test_bundled_plugins_lazy_load_zero_compile_on_startup() {
+        let tmp_dir = std::env::temp_dir().join("pyro_test_lazy_bundled");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("builtin/term_file_selector")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("builtin/ssh_terminal")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("builtin/ftp_sftp")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("builtin/term_file_selector/init.moon"),
+            include_str!("../plugins/term_file_selector.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("builtin/term_file_selector/pyro-plugin.moon"),
+            include_str!("../plugins/term_file_selector.pyro-plugin.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("builtin/ssh_terminal/init.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("builtin/ssh_terminal/pyro-plugin.moon"),
+            include_str!("../plugins/ssh_terminal.pyro-plugin.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("builtin/ftp_sftp/init.moon"),
+            include_str!("../plugins/ftp_sftp.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("builtin/ftp_sftp/pyro-plugin.moon"),
+            include_str!("../plugins/ftp_sftp.pyro-plugin.moon"),
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        assert!(errs.is_empty(), "lazy startup errors: {errs:?}");
+        // Startup must NOT compile any of the 3 bundled .moon entry files
+        assert_eq!(vm.compiled_plugin_count(), 0);
+
+        // Yet all 6 command stubs must already be visible in Command Palette metadata
+        let cmds = vm.list_plugin_commands();
+        for expected in [
+            "term_file_selector:open",
+            "term_file_selector:open_window",
+            "term_file_selector:open_folder",
+            "ssh_terminal:open",
+            "ssh_terminal:quick",
+            "ftp_sftp:open",
+        ] {
+            assert!(
+                cmds.iter().any(|(id, _)| id == expected),
+                "missing lazy command stub: {expected}"
+            );
+        }
+
+        // First invocation of ssh_terminal:open compiles ssh_terminal/init.moon once
+        assert!(vm.run_command("ssh_terminal:open").unwrap());
+        assert_eq!(vm.compiled_plugin_count(), 1);
+        assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        assert!(!tui.borrow().active);
+
+        // Second command from the same plugin reuses already-compiled module
+        assert!(vm.run_command("ssh_terminal:quick").unwrap());
+        assert_eq!(vm.compiled_plugin_count(), 1);
+        assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
