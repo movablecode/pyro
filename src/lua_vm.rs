@@ -2194,7 +2194,30 @@ impl LuaVm {
             return errors;
         }
 
-        let dir_str = plugins_dir.to_string_lossy().replace('\\', "/");
+        let mut seen_names = std::collections::HashSet::<String>::new();
+        let tiers = [
+            plugins_dir.join("local"),
+            plugins_dir.join("installed"),
+            plugins_dir.join("builtin"),
+        ];
+        for tier_dir in &tiers {
+            if tier_dir.is_dir() {
+                self.load_plugins_from_single_dir(tier_dir, &mut seen_names, &mut errors, false);
+            }
+        }
+        // Backward compatibility for flat test directories or unmigrated root entries
+        self.load_plugins_from_single_dir(plugins_dir, &mut seen_names, &mut errors, true);
+        errors
+    }
+
+    fn load_plugins_from_single_dir(
+        &self,
+        dir: &Path,
+        seen_names: &mut std::collections::HashSet<String>,
+        errors: &mut Vec<(String, String)>,
+        skip_tier_dirs: bool,
+    ) {
+        let dir_str = dir.to_string_lossy().replace('\\', "/");
         let add_root_paths = format!(
             r#"
             package.moonpath = "{dir_str}/?.moon;{dir_str}/?/init.moon;" .. (package.moonpath or "")
@@ -2203,11 +2226,11 @@ impl LuaVm {
         );
         if let Err(e) = self.lua.load(&add_root_paths).exec() {
             errors.push(("plugins_init".to_string(), e.to_string()));
-            return errors;
+            return;
         }
 
-        let Ok(entries) = std::fs::read_dir(plugins_dir) else {
-            return errors;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
@@ -2219,6 +2242,14 @@ impl LuaVm {
                     .and_then(|s| s.to_str())
                     .unwrap_or("plugin")
                     .to_string();
+                if skip_tier_dirs
+                    && matches!(plugin_name.as_str(), "builtin" | "installed" | "local" | "cache")
+                {
+                    continue;
+                }
+                if !seen_names.insert(plugin_name.clone()) {
+                    continue;
+                }
                 let sub_str = path.to_string_lossy().replace('\\', "/");
                 let add_sub = format!(
                     r#"
@@ -2242,11 +2273,17 @@ impl LuaVm {
                 }
                 let _ = self.set_current_plugin(None);
             } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                if !ext.eq_ignore_ascii_case("moon") && !ext.eq_ignore_ascii_case("lua") {
+                    continue;
+                }
                 let plugin_name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("plugin")
                     .to_string();
+                if !seen_names.insert(plugin_name.clone()) {
+                    continue;
+                }
                 let _ = self.set_current_plugin(Some(&plugin_name));
                 if ext.eq_ignore_ascii_case("moon") {
                     if let Err(e) = self.exec_moon_file(&path) {
@@ -2260,7 +2297,6 @@ impl LuaVm {
                 let _ = self.set_current_plugin(None);
             }
         }
-        errors
     }
 
     fn set_current_plugin(&self, name: Option<&str>) -> LuaResult<()> {
@@ -2997,5 +3033,34 @@ mod tests {
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         assert!(!tui.borrow().active);
+    }
+
+    #[test]
+    fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
+        let tmp_dir = std::env::temp_dir().join("pyro_test_3tier_priority");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("builtin/demo")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("installed/demo")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("local/demo")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("builtin/core_only")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("installed/core_only")).unwrap();
+
+        std::fs::write(tmp_dir.join("builtin/demo/init.moon"), "export _tier_demo = 'builtin'").unwrap();
+        std::fs::write(tmp_dir.join("installed/demo/init.moon"), "export _tier_demo = 'installed'").unwrap();
+        std::fs::write(tmp_dir.join("local/demo/init.moon"), "export _tier_demo = 'local'").unwrap();
+        std::fs::write(tmp_dir.join("builtin/core_only/init.moon"), "export _tier_core = 'builtin'").unwrap();
+        std::fs::write(tmp_dir.join("installed/core_only/init.moon"), "export _tier_core = 'installed'").unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "unexpected plugin errors: {errs:?}");
+        assert_eq!(vm.lua.globals().get::<String>("_tier_demo").unwrap(), "local");
+        assert_eq!(vm.lua.globals().get::<String>("_tier_core").unwrap(), "installed");
     }
 }

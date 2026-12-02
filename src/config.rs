@@ -429,42 +429,97 @@ pub fn plugins_dir_path() -> PathBuf {
     exe_dir_file("plugins")
 }
 
+#[allow(dead_code)]
+pub fn plugins_builtin_dir_path() -> PathBuf {
+    plugins_dir_path().join("builtin")
+}
+
+#[allow(dead_code)]
+pub fn plugins_installed_dir_path() -> PathBuf {
+    plugins_dir_path().join("installed")
+}
+
+#[allow(dead_code)]
+pub fn plugins_local_dir_path() -> PathBuf {
+    plugins_dir_path().join("local")
+}
+
 pub fn ensure_default_plugins() -> std::io::Result<()> {
     ensure_plugins_in_dir(&plugins_dir_path())
 }
 
 fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let tfs = dir.join("term_file_selector.moon");
-    if !tfs.exists() {
-        std::fs::write(&tfs, include_str!("../plugins/term_file_selector.moon"))?;
+    let builtin_dir = dir.join("builtin");
+    let installed_dir = dir.join("installed");
+    let local_dir = dir.join("local");
+    std::fs::create_dir_all(&builtin_dir)?;
+    std::fs::create_dir_all(&installed_dir)?;
+    std::fs::create_dir_all(&local_dir)?;
+
+    let bundled: &[(&str, &str, &str)] = &[
+        (
+            "term_file_selector",
+            "term_file_selector.moon",
+            include_str!("../plugins/term_file_selector.moon"),
+        ),
+        (
+            "ssh_terminal",
+            "ssh_terminal.moon",
+            include_str!("../plugins/ssh_terminal.moon"),
+        ),
+        (
+            "ftp_sftp",
+            "ftp_sftp.moon",
+            include_str!("../plugins/ftp_sftp.moon"),
+        ),
+    ];
+
+    // Migrate legacy root plugins/* entries without overwriting user customizations.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if matches!(fname, "builtin" | "installed" | "local" | "cache" | "plugins.lock")
+                || fname.starts_with('.')
+            {
+                continue;
+            }
+            if let Some(&(_, _, bundled_src)) = bundled.iter().find(|&&(_, f, _)| f == fname) {
+                let existing = std::fs::read_to_string(&path).unwrap_or_default();
+                let is_unmodified_bundled = existing == bundled_src
+                    || existing.contains("pyro.tui.line_v")
+                    || existing.contains("pyro.tui.write");
+                if is_unmodified_bundled {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let dst = local_dir.join(fname);
+                    if !dst.exists() {
+                        let _ = std::fs::rename(&path, &dst);
+                    }
+                }
+            } else {
+                let dst = local_dir.join(fname);
+                if !dst.exists() {
+                    let _ = std::fs::rename(&path, &dst);
+                }
+            }
+        }
     }
-    let ssh_term = dir.join("ssh_terminal.moon");
-    let need_ssh_write = if !ssh_term.exists() {
-        true
-    } else {
-        std::fs::read_to_string(&ssh_term)
-            .map(|s| {
-                s.contains("pyro.tui.line_v")
-                    || s.contains("pyro.tui.write")
-                    || !s.contains("password:")
-                    || !s.contains("Press [r] or [Enter] to reconnect")
-            })
-            .unwrap_or(false)
-    };
-    if need_ssh_write {
-        std::fs::write(&ssh_term, include_str!("../plugins/ssh_terminal.moon"))?;
-    }
-    let ftp_sftp = dir.join("ftp_sftp.moon");
-    let need_ftp_write = if !ftp_sftp.exists() {
-        true
-    } else {
-        std::fs::read_to_string(&ftp_sftp)
-            .map(|s| !s.contains("prompt_mode") || !s.contains("15~"))
-            .unwrap_or(false)
-    };
-    if need_ftp_write {
-        std::fs::write(&ftp_sftp, include_str!("../plugins/ftp_sftp.moon"))?;
+
+    // Write/refresh core bundled plugins under plugins/builtin/<name>/init.moon
+    for &(pkg_name, _, src) in bundled {
+        let pkg_dir = builtin_dir.join(pkg_name);
+        std::fs::create_dir_all(&pkg_dir)?;
+        let init_path = pkg_dir.join("init.moon");
+        let need_write = match std::fs::read_to_string(&init_path) {
+            Ok(existing) => existing != src,
+            Err(_) => true,
+        };
+        if need_write {
+            std::fs::write(&init_path, src)?;
+        }
     }
     Ok(())
 }
@@ -553,16 +608,29 @@ mod tests {
         let dir = std::env::temp_dir().join("pyro_test_1st_plugins");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // Seed stale ssh_terminal.moon and ftp_sftp.moon to verify auto-upgrade
+        // Seed stale bundled ssh_terminal.moon, user-modified ftp_sftp.moon, and custom my_macro.moon
         std::fs::write(dir.join("ssh_terminal.moon"), "pyro.tui.write 0,0,'old'").unwrap();
-        std::fs::write(dir.join("ftp_sftp.moon"), "-- old").unwrap();
+        std::fs::write(dir.join("ftp_sftp.moon"), "-- user customized").unwrap();
+        std::fs::write(dir.join("my_macro.moon"), "_my_macro = true").unwrap();
 
         ensure_plugins_in_dir(&dir).unwrap();
-        assert!(dir.join("term_file_selector.moon").exists());
-        let ssh_src = std::fs::read_to_string(dir.join("ssh_terminal.moon")).unwrap();
-        let ftp_src = std::fs::read_to_string(dir.join("ftp_sftp.moon")).unwrap();
+        assert!(dir.join("builtin/term_file_selector/init.moon").exists());
+        let ssh_src = std::fs::read_to_string(dir.join("builtin/ssh_terminal/init.moon")).unwrap();
+        let ftp_src = std::fs::read_to_string(dir.join("builtin/ftp_sftp/init.moon")).unwrap();
         assert!(ssh_src.contains("Press [r] or [Enter] to reconnect"));
         assert!(ftp_src.contains("prompt_mode") && ftp_src.contains("15~"));
+
+        // Stale unmodified bundled ssh_terminal.moon removed from root; user files protected in local/
+        assert!(!dir.join("ssh_terminal.moon").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local/ftp_sftp.moon")).unwrap(),
+            "-- user customized"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local/my_macro.moon")).unwrap(),
+            "_my_macro = true"
+        );
+        assert!(dir.join("installed").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

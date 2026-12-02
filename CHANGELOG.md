@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.70
+## [2026-12-02] — v0.5.6 ~ v0.5.71
 
 ### Added & Fixed
+- **Plugin Packaging Phase 1: 3-Tier Directories & Safe Migration (`v0.5.71`, `src/config.rs`, `src/lua_vm.rs`):**
+  - Introduced `plugins/builtin`, `plugins/installed`, and `plugins/local` directories with `local > installed > builtin` load priority.
+  - Migrated bundled `term_file_selector`, `ssh_terminal`, and `ftp_sftp` into `plugins/builtin/<name>/init.moon` while preserving user-modified or custom root `plugins/*.moon` files into `plugins/local/` without overwriting.
 - **`Ctrl+X` (`MenuAction::Cut`) & `MenuAction::SaveAll` `RefCell` Double-Borrow Fix (`v0.5.70`, `src/main.rs`):**
   - Fixed `RefCell already borrowed` panic when pressing `Ctrl+X` (`MenuAction::Cut`) with an active selection by binding `cut_selected_text()` to a local `let` before calling `self.workspace.borrow_mut().promote_active_preview()`.
   - Fixed the same scrutinee `RefMut` lifetime hazard in `MenuAction::SaveAll` before calling `self.save_session()` in the `else` branch.
