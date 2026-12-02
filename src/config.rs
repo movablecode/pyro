@@ -589,6 +589,7 @@ pub fn themes_dir_path() -> PathBuf {
 }
 
 pub fn lua_quote(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -599,7 +600,7 @@ pub fn lua_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\{:03}", c as u32));
+                let _ = write!(out, "\\{:03}", c as u32);
             }
             c => out.push(c),
         }
@@ -609,30 +610,31 @@ pub fn lua_quote(s: &str) -> String {
 }
 
 pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
+    use std::fmt::Write as _;
     let mut out = String::from("-- pyro portable session state\nreturn {\n");
-    out.push_str(&format!("    active_tab = {},\n", session.active_tab));
+    let _ = writeln!(out, "    active_tab = {},", session.active_tab);
     if let Some(dir) = &session.last_dir {
-        out.push_str(&format!("    last_dir = {},\n", lua_quote(dir)));
+        let _ = writeln!(out, "    last_dir = {},", lua_quote(dir));
     }
     if let Some(pf) = &session.project_file {
-        out.push_str(&format!("    project_file = {},\n", lua_quote(pf)));
+        let _ = writeln!(out, "    project_file = {},", lua_quote(pf));
     }
     out.push_str("    folders = {\n");
     for f in &session.folders {
-        out.push_str(&format!("        {},\n", lua_quote(f)));
+        let _ = writeln!(out, "        {},", lua_quote(f));
     }
     out.push_str("    },\n");
     out.push_str("    tabs = {\n");
     for tab in &session.tabs {
         out.push_str("        {\n");
         if let Some(p) = &tab.path {
-            out.push_str(&format!("            path = {},\n", lua_quote(p)));
+            let _ = writeln!(out, "            path = {},", lua_quote(p));
         }
-        out.push_str(&format!("            dirty = {},\n", tab.dirty));
-        out.push_str(&format!("            cursor_line = {},\n", tab.cursor_line));
-        out.push_str(&format!("            cursor_col = {},\n", tab.cursor_col));
+        let _ = writeln!(out, "            dirty = {},", tab.dirty);
+        let _ = writeln!(out, "            cursor_line = {},", tab.cursor_line);
+        let _ = writeln!(out, "            cursor_col = {},", tab.cursor_col);
         if let Some(content) = &tab.content {
-            out.push_str(&format!("            content = {},\n", lua_quote(content)));
+            let _ = writeln!(out, "            content = {},", lua_quote(content));
         }
         out.push_str("        },\n");
     }

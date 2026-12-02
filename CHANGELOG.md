@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.102
+## [2026-12-02] — v0.5.6 ~ v0.5.103
 
 ### Added & Fixed
+- **Theme & Config Refinement (`v0.5.103`, `src/theme.rs`, `src/config.rs`):**
+  - Borrowed `scope_str` as `Option<&str>` in `parse_tmtheme_str` instead of allocating a `String` per scope rule, and added `test_parse_tmtheme_edge_cases`.
+  - Wrote directly to the output buffer with `std::fmt::Write` in `lua_quote` and `save_session_file` instead of allocating intermediate `format!` strings per line.
 - **Terminal & SFTP/FTP Refinement (`v0.5.102`, `src/terminal.rs`, `src/sftp.rs`):**
   - Replaced repeated `O(N log N)` `to_lowercase()` allocations in `SftpBackend::list_dir` and `FtpBackend::list_dir` with a shared `sort_remote_entries` helper using `sort_by_cached_key`.
   - Replaced full-buffer `to_ascii_lowercase()` allocation in `SftpBackend::wait_for_prompt` with a zero-allocation `eq_ignore_ascii_case` suffix check, and added `test_sort_remote_entries_dirs_first_case_insensitive`.

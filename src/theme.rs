@@ -391,7 +391,7 @@ pub fn parse_tmtheme_str(xml: &str) -> Option<syntect::highlighting::Theme> {
         cursor = pos;
 
         // Parse <key>k</key><string>v</string> pairs in this item
-        let mut scope_str: Option<String> = None;
+        let mut scope_str: Option<&str> = None;
         let mut fg: Option<syntect::highlighting::Color> = None;
         let mut bg: Option<syntect::highlighting::Color> = None;
         let mut caret: Option<syntect::highlighting::Color> = None;
@@ -409,7 +409,7 @@ pub fn parse_tmtheme_str(xml: &str) -> Option<syntect::highlighting::Theme> {
             }
             if let Some((val, after_val)) = extract_tag_value(after_key, "string") {
                 match key {
-                    "scope" => scope_str = Some(val.to_string()),
+                    "scope" => scope_str = Some(val),
                     "foreground" => fg = parse_syntect_color(val),
                     "background" => bg = parse_syntect_color(val),
                     "caret" => caret = parse_syntect_color(val),
@@ -451,7 +451,7 @@ pub fn parse_tmtheme_str(xml: &str) -> Option<syntect::highlighting::Theme> {
                 ..ThemeSettings::default()
             };
         } else if let Some(sc) = scope_str {
-            if let Ok(selectors) = ScopeSelectors::from_str(&sc) {
+            if let Ok(selectors) = ScopeSelectors::from_str(sc) {
                 theme.scopes.push(ThemeItem {
                     scope: selectors,
                     style: StyleModifier {
@@ -646,5 +646,21 @@ mod tests {
             "installed/<plugin>/themes/*.tmTheme must be discovered"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_tmtheme_edge_cases() {
+        assert!(parse_tmtheme_str("<plist><dict></dict></plist>").is_none());
+        let minimal = r#"<plist><dict>
+            <key>name</key><string>Edge</string>
+            <key>settings</key><array>
+                <dict><key>settings</key><dict><key>foreground</key><string>#112233</string></dict></dict>
+                <dict><key>scope</key><string>comment</string><key>settings</key><dict><key>fontStyle</key><string>bold italic underline</string></dict></dict>
+            </array>
+        </dict></plist>"#;
+        let t = parse_tmtheme_str(minimal).unwrap();
+        assert_eq!(t.name.as_deref(), Some("Edge"));
+        assert_eq!(t.scopes.len(), 1);
+        assert!(t.scopes[0].style.font_style.is_some());
     }
 }
