@@ -499,8 +499,9 @@ render_ui = ->
     pyro.tui.print info_x + 1, 13, "[Enter]  Open Transfer Tab", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 14, "[Ctrl+N] New Site", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 15, "[Ctrl+E] Edit Site", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 16, "[Ctrl+D] Delete Site", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 17, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 16, "[Ctrl+K] Clone Site", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 17, "[Ctrl+D] Delete Site", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 18, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif ui.mode == "form"
     fields = {
@@ -584,6 +585,14 @@ on_key = (ev) ->
     ui.selected -= 1 if ui.selected > 1
   elseif key == "Down"
     ui.selected += 1 if ui.selected < #ui.filtered
+  elseif key == "PageUp"
+    ui.selected = math.max(1, ui.selected - 10)
+  elseif key == "PageDown"
+    ui.selected = math.min(#ui.filtered, ui.selected + 10) if #ui.filtered > 0
+  elseif key == "Home"
+    ui.selected = 1 if #ui.filtered > 0
+  elseif key == "End"
+    ui.selected = #ui.filtered if #ui.filtered > 0
   elseif key == "Enter"
     cur = ui.filtered[ui.selected]
     if cur
@@ -604,6 +613,22 @@ on_key = (ev) ->
       ui.form_idx = 1
       ui.form = {
         name: h.name or ""
+        protocol: h.protocol or "sftp"
+        host: h.host or ""
+        port: tostring(h.port or 22)
+        user: h.user or ""
+        password: h.password or ""
+        identity_file: h.identity_file or ""
+      }
+  elseif ctrl_ch == "k"
+    cur = ui.filtered[ui.selected]
+    if cur
+      h = cur.host
+      ui.mode = "form"
+      ui.edit_idx = nil
+      ui.form_idx = 1
+      ui.form = {
+        name: (h.name or h.host or "") .. " (Copy)"
         protocol: h.protocol or "sftp"
         host: h.host or ""
         port: tostring(h.port or 22)

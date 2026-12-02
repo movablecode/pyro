@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.39
+## [2026-12-02] — v0.5.6 ~ v0.5.40
 
 ### Added & Fixed
+- **FTP/SFTP Site Manager Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.40`, `plugins/ftp_sftp.moon`, `src/lua_vm.rs`):**
+  - Added `Ctrl+K` (Clone Site) and `PageUp`/`PageDown`/`Home`/`End` navigation in the FileZilla-style Site Manager for full parity with SSH Destinations, verified in `test_pyro_sftp_and_ftp_plugin_load`.
 - **SSH Destinations Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.39`, `plugins/ssh_terminal.moon`, `src/lua_vm.rs`):**
   - Added `Ctrl+K` (Clone Host) and `PageUp`/`PageDown`/`Home`/`End` navigation in the SSH Destinations Sub-GUI, verified in `test_pyro_ssh_and_moon_plugin_load`.
 - **Zero-Alloc `collect_project_files` Sort & `file_type()` Optimization (`v0.5.38`, `src/editor/workspace.rs`):**
