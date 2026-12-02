@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.89
+## [2026-12-02] — v0.5.6 ~ v0.5.90
 
 ### Added & Fixed
+- **PNT Refinement Round 9 (`v0.5.90`, `src/pnt/mod.rs`):**
+  - Reused `moonscript_loadstring` + `func.set_environment` directly in `compile_conn_handler`, removing per-connection Lua wrapper chunk compilation and `require("moonscript.base")` lookup.
+  - Deduplicated `MAX_UI_QUEUE` bounded `push_back` logic in `push_ui_event`.
+  - Added deterministic unit tests `test_push_ui_event_bounded_cap_and_coalesce` and `test_compile_conn_handler_moonscript_uses_loadstring`.
 - **Test Suite Refinement Round 8 (`v0.5.89`, `src/lua_vm.rs`, `src/pnt/mod.rs`, `src/main.rs`):**
   - Replaced blind `thread::sleep(200ms)`/`80ms` holds in mock TCP test servers with deterministic `mpsc::sync_channel` handshakes (`done_tx`/`done_rx`) + `join()`.
   - Scoped fixed test temp directories (`pyro_find_in_files_test`, `pyro_menu_palette_regression`, `pyro_test_vm_both`) by `std::process::id()` to prevent cross-process collisions.

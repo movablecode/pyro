@@ -510,23 +510,14 @@ fn push_ui_event(
 ) {
     {
         let mut q = ui_queue.lock().unwrap();
-        if coalesce {
-            if let Some(slot) = q
-                .iter_mut()
+        let slot = if coalesce {
+            q.iter_mut()
                 .rfind(|ev| ev.topic == topic && ev.publisher_id == publisher_id)
-            {
-                slot.val = val;
-            } else {
-                if q.len() >= MAX_UI_QUEUE {
-                    q.pop_front();
-                }
-                q.push_back(UiBusEvent {
-                    topic,
-                    publisher_id,
-                    conn_owner,
-                    val,
-                });
-            }
+        } else {
+            None
+        };
+        if let Some(slot) = slot {
+            slot.val = val;
         } else {
             if q.len() >= MAX_UI_QUEUE {
                 q.pop_front();
@@ -1461,20 +1452,14 @@ fn compile_conn_handler(
     env: LuaTable,
 ) -> LuaResult<ConnCallbacks> {
     let chunk_val: LuaValue = if is_moon {
-        let fn_compile: LuaFunction = lua
-            .load(
-                r#"
-                local ms = require("moonscript.base")
-                return function(src, name, env)
-                    local fn, err = ms.loadstring(src, name)
-                    if not fn then error(err) end
-                    setfenv(fn, env)
-                    return fn()
-                end
-                "#,
-            )
-            .eval()?;
-        fn_compile.call((src, format!("@{plugin_id}/pnt_handler.moon"), env))?
+        let loadstring = moonscript_loadstring(lua)?;
+        let (fn_opt, err_opt): (Option<LuaFunction>, Option<String>) =
+            loadstring.call((src, format!("@{plugin_id}/pnt_handler.moon")))?;
+        let func = fn_opt.ok_or_else(|| {
+            LuaError::RuntimeError(err_opt.unwrap_or_else(|| "MoonScript compile error".into()))
+        })?;
+        func.set_environment(env)?;
+        func.call(())?
     } else {
         lua.load(src)
             .set_name(format!("@{plugin_id}/pnt_handler.lua"))
@@ -1990,5 +1975,90 @@ mod tests {
         assert_eq!(after.registry_int_keys, base.registry_int_keys);
         let _ = addr;
         let _ = server;
+    }
+
+    #[test]
+    fn test_push_ui_event_bounded_cap_and_coalesce() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicUsize;
+
+        let ui_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let wake_calls_c = Arc::clone(&wake_calls);
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_calls_c.fetch_add(1, Ordering::Relaxed);
+        });
+
+        for i in 0..(MAX_UI_QUEUE + 5) {
+            push_ui_event(
+                &ui_queue,
+                &wake_pending,
+                &wake_cb,
+                format!("topic.{i}"),
+                "pub".into(),
+                None,
+                NetValue::Int(i as i64),
+                false,
+            );
+        }
+        assert_eq!(wake_calls.load(Ordering::Relaxed), 1);
+
+        {
+            let q = ui_queue.lock().unwrap();
+            assert_eq!(q.len(), MAX_UI_QUEUE);
+            assert_eq!(q.front().unwrap().topic, "topic.5");
+            assert_eq!(q.back().unwrap().topic, format!("topic.{}", MAX_UI_QUEUE + 4));
+        }
+
+        // Coalesce updates existing slot in-place without evicting or growing
+        push_ui_event(
+            &ui_queue,
+            &wake_pending,
+            &wake_cb,
+            "topic.5".into(),
+            "pub".into(),
+            None,
+            NetValue::Int(999_999),
+            true,
+        );
+        let q = ui_queue.lock().unwrap();
+        assert_eq!(q.len(), MAX_UI_QUEUE);
+        assert!(matches!(q.front().unwrap().val, NetValue::Int(999_999)));
+    }
+
+    #[test]
+    fn test_compile_conn_handler_moonscript_uses_loadstring() {
+        let lua = Lua::new();
+        register_moonscript_on(&lua).unwrap();
+        let env = lua.create_table().unwrap();
+        env.set("tag", "moon_env").unwrap();
+        let mt = lua.create_table().unwrap();
+        mt.set("__index", lua.globals()).unwrap();
+        let _ = env.set_metatable(Some(mt));
+
+        let src = r#"
+{
+  on_connect: (conn, cfg) -> tag .. ":" .. cfg.host
+  on_receive: (conn, data) -> data
+}
+"#;
+        let cbs = compile_conn_handler(
+            &lua,
+            "moon_test",
+            src,
+            true,
+            &NetValue::Map(vec![("host".into(), NetValue::Str("127.0.0.1".into()))]),
+            env,
+        )
+        .unwrap();
+        assert!(cbs.on_connect.is_some());
+        assert!(cbs.on_receive.is_some());
+        assert!(cbs.on_close.is_none());
+
+        let on_conn: LuaFunction = lua.registry_value(cbs.on_connect.as_ref().unwrap()).unwrap();
+        let cfg_v: LuaValue = lua.registry_value(&cbs.config).unwrap();
+        let out: String = on_conn.call((LuaValue::Nil, cfg_v)).unwrap();
+        assert_eq!(out, "moon_env:127.0.0.1");
     }
 }
