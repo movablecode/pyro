@@ -1,14 +1,16 @@
 pub mod bus;
 pub mod value;
 
+use crate::config::PntBudgetConfig;
 use crate::lua_vm::register_moonscript_on;
 use mlua::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -36,6 +38,107 @@ impl FramingMode {
             _ => Self::Raw,
         }
     }
+}
+
+pub trait PntClock: Send + Sync {
+    fn now_us(&self) -> u64;
+}
+
+pub struct RealClock {
+    start: Instant,
+}
+
+impl RealClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl PntClock for RealClock {
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+}
+
+#[cfg(test)]
+pub struct MockClock {
+    now_us: AtomicU64,
+}
+
+#[cfg(test)]
+impl MockClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now_us: AtomicU64::new(0),
+        })
+    }
+
+    pub fn advance_us(&self, delta_us: u64) {
+        self.now_us.fetch_add(delta_us, Ordering::SeqCst);
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.advance_us(delta_ms * 1_000);
+    }
+
+    pub fn advance_s(&self, delta_s: u64) {
+        self.advance_us(delta_s * 1_000_000);
+    }
+}
+
+#[cfg(test)]
+impl PntClock for MockClock {
+    fn now_us(&self) -> u64 {
+        self.now_us.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginState {
+    Active,
+    Warned,
+    Suspended,
+}
+
+impl PluginState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Warned => "Warned",
+            Self::Suspended => "Suspended",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrikeKind {
+    Error,
+    Slow,
+    Hard,
+    #[allow(dead_code)]
+    Backpressure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginStatsSnapshot {
+    pub plugin_id: String,
+    pub state: PluginState,
+    pub conns: usize,
+    pub calls: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+    pub strikes_in_window: usize,
+    pub hard_exceeded: usize,
+    pub errors: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PntAlert {
+    pub plugin_id: String,
+    pub state: PluginState,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +250,13 @@ pub enum PntCommand {
     InspectStats {
         reply: std::sync::mpsc::SyncSender<PntAuditStats>,
     },
+    QueryPluginStats {
+        reply: std::sync::mpsc::SyncSender<Vec<PluginStatsSnapshot>>,
+    },
+    ResumePlugin {
+        plugin_id: String,
+        ack: Option<std::sync::mpsc::SyncSender<bool>>,
+    },
     Shutdown,
 }
 
@@ -156,18 +266,21 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct PntHandle {
     cmd_tx: UnboundedSender<PntCommand>,
     ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
     wake_pending: Arc<AtomicBool>,
     wake_cb: WakeCallback,
     join: Option<JoinHandle<()>>,
 }
 
 impl PntHandle {
-    fn spawn(wake_cb: WakeCallback) -> Self {
+    fn spawn(wake_cb: WakeCallback, budget: PntBudgetConfig, clock: Arc<dyn PntClock>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let ui_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let alert_queue = Arc::new(Mutex::new(VecDeque::new()));
         let wake_pending = Arc::new(AtomicBool::new(false));
 
         let q_c = ui_queue.clone();
+        let a_c = alert_queue.clone();
         let wp_c = wake_pending.clone();
         let wc_c = wake_cb.clone();
         let tx_c = cmd_tx.clone();
@@ -175,13 +288,14 @@ impl PntHandle {
         let join = std::thread::Builder::new()
             .name("pyro-pnt".into())
             .spawn(move || {
-                run_pnt_thread(cmd_rx, tx_c, q_c, wp_c, wc_c);
+                run_pnt_thread(cmd_rx, tx_c, q_c, a_c, wp_c, wc_c, budget, clock);
             })
             .expect("failed to spawn pyro-pnt thread");
 
         Self {
             cmd_tx,
             ui_queue,
+            alert_queue,
             wake_pending,
             wake_cb,
             join: Some(join),
@@ -201,6 +315,11 @@ impl PntHandle {
         let mut q = self.ui_queue.lock().unwrap();
         q.drain(..).collect()
     }
+
+    pub fn drain_alerts(&self) -> Vec<PntAlert> {
+        let mut q = self.alert_queue.lock().unwrap();
+        q.drain(..).collect()
+    }
 }
 
 impl Drop for PntHandle {
@@ -217,15 +336,32 @@ pub struct PntManager {
     handle: Option<PntHandle>,
     next_conn_id: u64,
     wake_cb: WakeCallback,
+    budget: PntBudgetConfig,
+    clock: Arc<dyn PntClock>,
 }
 
 impl PntManager {
+    #[allow(dead_code)]
     pub fn new(wake_cb: WakeCallback) -> Self {
+        Self::new_with_clock_and_budget(wake_cb, Arc::new(RealClock::new()), PntBudgetConfig::default())
+    }
+
+    pub fn new_with_clock_and_budget(
+        wake_cb: WakeCallback,
+        clock: Arc<dyn PntClock>,
+        budget: PntBudgetConfig,
+    ) -> Self {
         Self {
             handle: None,
             next_conn_id: 1,
             wake_cb,
+            budget,
+            clock,
         }
+    }
+
+    pub fn set_budget(&mut self, budget: PntBudgetConfig) {
+        self.budget = budget;
     }
 
     pub fn set_wake_callback(&mut self, wake_cb: WakeCallback) {
@@ -243,7 +379,11 @@ impl PntManager {
     /// Lazily spawns the PNT OS thread, `tokio` `current_thread` runtime, and PNT LuaJIT VM.
     pub fn ensure_pnt(&mut self) -> &PntHandle {
         if self.handle.is_none() {
-            self.handle = Some(PntHandle::spawn(self.wake_cb.clone()));
+            self.handle = Some(PntHandle::spawn(
+                self.wake_cb.clone(),
+                self.budget.clone(),
+                Arc::clone(&self.clock),
+            ));
         }
         self.handle.as_ref().unwrap()
     }
@@ -277,9 +417,39 @@ impl PntManager {
         }
     }
 
+    pub fn query_plugin_stats(&self) -> Vec<PluginStatsSnapshot> {
+        if let Some(h) = &self.handle {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            h.send_cmd(PntCommand::QueryPluginStats { reply: tx });
+            rx.recv().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn resume_plugin(&self, plugin_id: &str) -> bool {
+        if let Some(h) = &self.handle {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            h.send_cmd(PntCommand::ResumePlugin {
+                plugin_id: plugin_id.to_string(),
+                ack: Some(tx),
+            });
+            rx.recv().unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
     pub fn drain_ui_events(&self) -> Vec<(String, NetValue)> {
         match &self.handle {
             Some(h) => h.drain_ui_events(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn drain_alerts(&self) -> Vec<PntAlert> {
+        match &self.handle {
+            Some(h) => h.drain_alerts(),
             None => Vec::new(),
         }
     }
@@ -307,9 +477,138 @@ fn push_ui_event(
     }
 }
 
-#[derive(Default)]
 struct Ledger {
     conns: HashSet<u64>,
+    state: PluginState,
+    calls: u64,
+    total_us: u64,
+    max_us: u64,
+    errors: u64,
+    hard_exceeded: usize,
+    strike_times_us: VecDeque<u64>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            conns: HashSet::new(),
+            state: PluginState::Active,
+            calls: 0,
+            total_us: 0,
+            max_us: 0,
+            errors: 0,
+            hard_exceeded: 0,
+            strike_times_us: VecDeque::new(),
+        }
+    }
+}
+
+struct PntCtx {
+    lua: Rc<Lua>,
+    ledgers: Rc<RefCell<HashMap<String, Ledger>>>,
+    writers: Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
+    handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
+    plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
+    deactivate_hooks: Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
+    budget: PntBudgetConfig,
+    clock: Arc<dyn PntClock>,
+    alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
+    ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    wake_pending: Arc<AtomicBool>,
+    wake_cb: WakeCallback,
+}
+
+impl PntCtx {
+    fn push_alert(&self, plugin_id: &str, state: PluginState, message: String) {
+        {
+            let mut q = self.alert_queue.lock().unwrap();
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back(PntAlert {
+                plugin_id: plugin_id.to_string(),
+                state,
+                message,
+            });
+        }
+        if self
+            .wake_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            (self.wake_cb)();
+        }
+    }
+
+    fn is_suspended(&self, plugin_id: &str) -> bool {
+        self.ledgers
+            .borrow()
+            .get(plugin_id)
+            .is_some_and(|l| l.state == PluginState::Suspended)
+    }
+
+    fn record_strike(&self, plugin_id: &str, kind: StrikeKind) {
+        let now_us = self.clock.now_us();
+        let window_us = self.budget.window_s.saturating_mul(1_000_000);
+        let mut should_suspend = false;
+        let mut alert_msg: Option<(PluginState, String)> = None;
+
+        {
+            let mut map = self.ledgers.borrow_mut();
+            let ledger = map.entry(plugin_id.to_string()).or_default();
+            if ledger.state == PluginState::Suspended {
+                return;
+            }
+            if kind == StrikeKind::Error {
+                ledger.errors += 1;
+            }
+            if kind == StrikeKind::Hard {
+                ledger.hard_exceeded += 1;
+            }
+            ledger.strike_times_us.push_back(now_us);
+            while let Some(&front) = ledger.strike_times_us.front() {
+                if now_us.saturating_sub(front) > window_us {
+                    ledger.strike_times_us.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let count = ledger.strike_times_us.len();
+            if count >= self.budget.suspend || ledger.hard_exceeded >= 3 {
+                ledger.state = PluginState::Suspended;
+                should_suspend = true;
+                alert_msg = Some((
+                    PluginState::Suspended,
+                    format!(
+                        "PNT plugin '{plugin_id}' suspended (strikes={count}, hard={})",
+                        ledger.hard_exceeded
+                    ),
+                ));
+            } else if ledger.state == PluginState::Active && count >= self.budget.warn {
+                ledger.state = PluginState::Warned;
+                alert_msg = Some((
+                    PluginState::Warned,
+                    format!("PNT plugin '{plugin_id}' warned (strikes={count} in {}s)", self.budget.window_s),
+                ));
+            }
+        }
+
+        if let Some((st, msg)) = alert_msg {
+            self.push_alert(plugin_id, st, msg);
+        }
+        if should_suspend {
+            release_all_for_plugin(
+                plugin_id,
+                &self.ledgers,
+                &self.writers,
+                &self.handlers,
+                &self.plugin_envs,
+                &self.deactivate_hooks,
+                &self.lua,
+                true,
+            );
+        }
+    }
 }
 
 struct ConnCallbacks {
@@ -334,7 +633,7 @@ fn ledger_remove_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id:
     let mut map = ledgers.borrow_mut();
     if let Some(ledger) = map.get_mut(plugin_id) {
         ledger.conns.remove(&conn_id);
-        if ledger.conns.is_empty() {
+        if ledger.conns.is_empty() && ledger.state == PluginState::Active && ledger.calls == 0 {
             map.remove(plugin_id);
         }
     }
@@ -466,18 +765,27 @@ fn release_all_for_plugin(
     plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     deactivate_hooks: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     lua: &Lua,
+    keep_suspended_ledger: bool,
 ) {
     if let Some(hook_key) = deactivate_hooks.borrow_mut().remove(plugin_id) {
         if let Ok(f) = lua.registry_value::<LuaFunction>(&hook_key) {
-            invoke_pnt_callback(plugin_id, "on_deactivate", &f, ());
+            if let Err(err) = f.call::<()>(()) {
+                log_plugin_error(plugin_id, "on_deactivate", &err);
+            }
         }
         let _ = lua.remove_registry_value(hook_key);
     }
     let conns: Vec<u64> = {
         let mut map = ledgers.borrow_mut();
-        map.remove(plugin_id)
-            .map(|l| l.conns.into_iter().collect())
-            .unwrap_or_default()
+        if keep_suspended_ledger {
+            map.get_mut(plugin_id)
+                .map(|l| l.conns.drain().collect())
+                .unwrap_or_default()
+        } else {
+            map.remove(plugin_id)
+                .map(|l| l.conns.into_iter().collect())
+                .unwrap_or_default()
+        }
     };
     for conn_id in conns {
         writers.borrow_mut().remove(&conn_id);
@@ -508,8 +816,11 @@ fn run_pnt_thread(
     mut cmd_rx: UnboundedReceiver<PntCommand>,
     cmd_tx: UnboundedSender<PntCommand>,
     ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
     wake_pending: Arc<AtomicBool>,
     wake_cb: WakeCallback,
+    budget: PntBudgetConfig,
+    clock: Arc<dyn PntClock>,
 ) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -584,6 +895,20 @@ fn run_pnt_thread(
     let deactivate_hooks: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
         Rc::new(RefCell::new(HashMap::new()));
 
+    let ctx = Rc::new(PntCtx {
+        lua: lua_rc.clone(),
+        ledgers: ledgers.clone(),
+        writers: writers.clone(),
+        handlers: handlers.clone(),
+        plugin_envs: plugin_envs.clone(),
+        deactivate_hooks: deactivate_hooks.clone(),
+        budget,
+        clock,
+        alert_queue,
+        ui_queue: ui_queue.clone(),
+        wake_pending: wake_pending.clone(),
+        wake_cb: wake_cb.clone(),
+    });
     let local = LocalSet::new();
     local.block_on(&rt, async move {
         while let Some(cmd) = cmd_rx.recv().await {
@@ -618,6 +943,48 @@ fn run_pnt_thread(
                     };
                     let _ = reply.send(stats);
                 }
+                PntCommand::QueryPluginStats { reply } => {
+                    let now_us = ctx.clock.now_us();
+                    let window_us = ctx.budget.window_s.saturating_mul(1_000_000);
+                    let mut out = Vec::new();
+                    let mut map = ledgers.borrow_mut();
+                    for (pid, l) in map.iter_mut() {
+                        while let Some(&front) = l.strike_times_us.front() {
+                            if now_us.saturating_sub(front) > window_us {
+                                l.strike_times_us.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push(PluginStatsSnapshot {
+                            plugin_id: pid.clone(),
+                            state: l.state,
+                            conns: l.conns.len(),
+                            calls: l.calls,
+                            total_us: l.total_us,
+                            max_us: l.max_us,
+                            strikes_in_window: l.strike_times_us.len(),
+                            hard_exceeded: l.hard_exceeded,
+                            errors: l.errors,
+                        });
+                    }
+                    out.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+                    let _ = reply.send(out);
+                }
+                PntCommand::ResumePlugin { plugin_id, ack } => {
+                    let mut resumed = false;
+                    if let Some(l) = ledgers.borrow_mut().get_mut(&plugin_id) {
+                        if l.state != PluginState::Active {
+                            l.state = PluginState::Active;
+                            l.hard_exceeded = 0;
+                            l.strike_times_us.clear();
+                            resumed = true;
+                        }
+                    }
+                    if let Some(tx) = ack {
+                        let _ = tx.send(resumed);
+                    }
+                }
                 PntCommand::ReleaseAll { plugin_id, ack } => {
                     release_all_for_plugin(
                         &plugin_id,
@@ -627,6 +994,7 @@ fn run_pnt_thread(
                         &plugin_envs,
                         &deactivate_hooks,
                         &lua_rc,
+                        false,
                     );
                     if let Some(tx) = ack {
                         let _ = tx.send(());
@@ -746,13 +1114,7 @@ fn run_pnt_thread(
                         );
                     }
 
-                    let ledgers_c = ledgers.clone();
-                    let writers_c = writers.clone();
-                    let handlers_c = handlers.clone();
-                    let lua_c = lua_rc.clone();
-                    let q_c = ui_queue.clone();
-                    let wp_c = wake_pending.clone();
-                    let wc_c = wake_cb.clone();
+                    let ctx_c = ctx.clone();
                     let pid_c = plugin_id.clone();
 
                     let task = tokio::task::spawn_local(async move {
@@ -761,7 +1123,7 @@ fn run_pnt_thread(
                             Ok(stream) => {
                                 let (read_half, mut write_half) = stream.into_split();
                                 let (w_tx, mut w_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                                writers_c.borrow_mut().insert(conn_id, w_tx);
+                                ctx_c.writers.borrow_mut().insert(conn_id, w_tx);
 
                                 tokio::task::spawn_local(async move {
                                     while let Some(bytes) = w_rx.recv().await {
@@ -771,45 +1133,20 @@ fn run_pnt_thread(
                                     }
                                 });
 
-                                call_on_connect(&lua_c, &handlers_c, conn_id, &q_c, &wp_c, &wc_c);
+                                call_on_connect(&ctx_c, conn_id);
 
-                                let close_reason = read_framed_loop(
-                                    read_half,
-                                    framing,
-                                    conn_id,
-                                    &lua_c,
-                                    &handlers_c,
-                                    &q_c,
-                                    &wp_c,
-                                    &wc_c,
-                                )
-                                .await;
+                                let close_reason =
+                                    read_framed_loop(read_half, framing, conn_id, &ctx_c).await;
 
-                                writers_c.borrow_mut().remove(&conn_id);
-                                call_on_close(
-                                    &lua_c,
-                                    &handlers_c,
-                                    conn_id,
-                                    &close_reason,
-                                    &q_c,
-                                    &wp_c,
-                                    &wc_c,
-                                );
-                                handlers_c.borrow_mut().remove(&conn_id);
-                                ledger_remove_conn(&ledgers_c, &pid_c, conn_id);
+                                ctx_c.writers.borrow_mut().remove(&conn_id);
+                                call_on_close(&ctx_c, conn_id, &close_reason);
+                                ctx_c.handlers.borrow_mut().remove(&conn_id);
+                                ledger_remove_conn(&ctx_c.ledgers, &pid_c, conn_id);
                             }
                             Err(e) => {
-                                call_on_close(
-                                    &lua_c,
-                                    &handlers_c,
-                                    conn_id,
-                                    &e.to_string(),
-                                    &q_c,
-                                    &wp_c,
-                                    &wc_c,
-                                );
-                                handlers_c.borrow_mut().remove(&conn_id);
-                                ledger_remove_conn(&ledgers_c, &pid_c, conn_id);
+                                call_on_close(&ctx_c, conn_id, &e.to_string());
+                                ctx_c.handlers.borrow_mut().remove(&conn_id);
+                                ledger_remove_conn(&ctx_c.ledgers, &pid_c, conn_id);
                             }
                         }
                     });
@@ -827,18 +1164,46 @@ fn log_plugin_error(plugin_id: &str, hook: &str, err: &LuaError) {
 }
 
 fn invoke_pnt_callback<A: IntoLuaMulti>(
+    ctx: &PntCtx,
     plugin_id: &str,
     hook: &str,
     f: &LuaFunction,
     args: A,
 ) -> bool {
-    match f.call::<()>(args) {
+    if ctx.is_suspended(plugin_id) {
+        return false;
+    }
+    let t0 = ctx.clock.now_us();
+    let res = f.call::<()>(args);
+    let dt_us = ctx.clock.now_us().saturating_sub(t0);
+
+    {
+        let mut map = ctx.ledgers.borrow_mut();
+        let l = map.entry(plugin_id.to_string()).or_default();
+        l.calls += 1;
+        l.total_us += dt_us;
+        if dt_us > l.max_us {
+            l.max_us = dt_us;
+        }
+    }
+
+    let ok = match res {
         Ok(()) => true,
         Err(err) => {
             log_plugin_error(plugin_id, hook, &err);
+            ctx.record_strike(plugin_id, StrikeKind::Error);
             false
         }
+    };
+
+    let hard_us = ctx.budget.hard_ms.saturating_mul(1_000);
+    let soft_us = ctx.budget.soft_ms.saturating_mul(1_000);
+    if dt_us >= hard_us {
+        ctx.record_strike(plugin_id, StrikeKind::Hard);
+    } else if dt_us > soft_us {
+        ctx.record_strike(plugin_id, StrikeKind::Slow);
     }
+    ok
 }
 
 fn compile_conn_handler(
@@ -897,100 +1262,77 @@ fn compile_conn_handler(
     })
 }
 
-fn call_on_connect(
-    lua: &Lua,
-    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
-    conn_id: u64,
-    ui_queue: &Arc<Mutex<VecDeque<(String, NetValue)>>>,
-    wake_pending: &Arc<AtomicBool>,
-    wake_cb: &WakeCallback,
-) {
+fn call_on_connect(ctx: &PntCtx, conn_id: u64) {
     let target = {
-        let map = handlers.borrow();
+        let map = ctx.handlers.borrow();
         map.get(&conn_id).and_then(|cb| {
             cb.on_connect.as_ref().and_then(|key| {
-                let f = lua.registry_value::<LuaFunction>(key).ok()?;
-                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                let f = ctx.lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = ctx.lua.registry_value::<LuaValue>(&cb.config).ok()?;
                 Some((cb.plugin_id.clone(), f, cfg))
             })
         })
     };
     if let Some((plugin_id, f, cfg)) = target {
-        invoke_pnt_callback(&plugin_id, "on_connect", &f, (conn_id, cfg));
+        invoke_pnt_callback(ctx, &plugin_id, "on_connect", &f, (conn_id, cfg));
     } else {
         push_ui_event(
-            ui_queue,
-            wake_pending,
-            wake_cb,
+            &ctx.ui_queue,
+            &ctx.wake_pending,
+            &ctx.wake_cb,
             format!("net.connected.{conn_id}"),
             NetValue::Bool(true),
         );
     }
 }
 
-fn call_on_receive(
-    lua: &Lua,
-    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
-    conn_id: u64,
-    payload: &[u8],
-    ui_queue: &Arc<Mutex<VecDeque<(String, NetValue)>>>,
-    wake_pending: &Arc<AtomicBool>,
-    wake_cb: &WakeCallback,
-) {
+fn call_on_receive(ctx: &PntCtx, conn_id: u64, payload: &[u8]) {
     let target = {
-        let map = handlers.borrow();
+        let map = ctx.handlers.borrow();
         map.get(&conn_id).and_then(|cb| {
             cb.on_receive.as_ref().and_then(|key| {
-                let f = lua.registry_value::<LuaFunction>(key).ok()?;
-                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
-                let s = lua.create_string(payload).ok()?;
+                let f = ctx.lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = ctx.lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                let s = ctx.lua.create_string(payload).ok()?;
                 Some((cb.plugin_id.clone(), f, s, cfg))
             })
         })
     };
     if let Some((plugin_id, f, s, cfg)) = target {
-        invoke_pnt_callback(&plugin_id, "on_receive", &f, (conn_id, s, cfg));
+        invoke_pnt_callback(ctx, &plugin_id, "on_receive", &f, (conn_id, s, cfg));
     } else {
         let val = match std::str::from_utf8(payload) {
             Ok(txt) => NetValue::Str(txt.to_owned()),
             Err(_) => NetValue::Bytes(payload.to_vec()),
         };
         push_ui_event(
-            ui_queue,
-            wake_pending,
-            wake_cb,
+            &ctx.ui_queue,
+            &ctx.wake_pending,
+            &ctx.wake_cb,
             format!("net.data.{conn_id}"),
             val,
         );
     }
 }
 
-fn call_on_close(
-    lua: &Lua,
-    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
-    conn_id: u64,
-    reason: &str,
-    ui_queue: &Arc<Mutex<VecDeque<(String, NetValue)>>>,
-    wake_pending: &Arc<AtomicBool>,
-    wake_cb: &WakeCallback,
-) {
+fn call_on_close(ctx: &PntCtx, conn_id: u64, reason: &str) {
     let target = {
-        let map = handlers.borrow();
+        let map = ctx.handlers.borrow();
         map.get(&conn_id).and_then(|cb| {
             cb.on_close.as_ref().and_then(|key| {
-                let f = lua.registry_value::<LuaFunction>(key).ok()?;
-                let cfg = lua.registry_value::<LuaValue>(&cb.config).ok()?;
+                let f = ctx.lua.registry_value::<LuaFunction>(key).ok()?;
+                let cfg = ctx.lua.registry_value::<LuaValue>(&cb.config).ok()?;
                 Some((cb.plugin_id.clone(), f, cfg))
             })
         })
     };
     if let Some((plugin_id, f, cfg)) = target {
-        invoke_pnt_callback(&plugin_id, "on_close", &f, (conn_id, reason, cfg));
+        invoke_pnt_callback(ctx, &plugin_id, "on_close", &f, (conn_id, reason, cfg));
     } else {
         push_ui_event(
-            ui_queue,
-            wake_pending,
-            wake_cb,
+            &ctx.ui_queue,
+            &ctx.wake_pending,
+            &ctx.wake_cb,
             format!("net.closed.{conn_id}"),
             NetValue::Str(reason.to_owned()),
         );
@@ -1001,11 +1343,7 @@ async fn read_framed_loop(
     read_half: tokio::net::tcp::OwnedReadHalf,
     framing: FramingMode,
     conn_id: u64,
-    lua: &Lua,
-    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
-    ui_queue: &Arc<Mutex<VecDeque<(String, NetValue)>>>,
-    wake_pending: &Arc<AtomicBool>,
-    wake_cb: &WakeCallback,
+    ctx: &PntCtx,
 ) -> String {
     match framing {
         FramingMode::Raw => {
@@ -1014,15 +1352,7 @@ async fn read_framed_loop(
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => return "eof".into(),
-                    Ok(n) => call_on_receive(
-                        lua,
-                        handlers,
-                        conn_id,
-                        &buf[..n],
-                        ui_queue,
-                        wake_pending,
-                        wake_cb,
-                    ),
+                    Ok(n) => call_on_receive(ctx, conn_id, &buf[..n]),
                     Err(e) => return e.to_string(),
                 }
             }
@@ -1038,15 +1368,7 @@ async fn read_framed_loop(
                         while line.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
                             line.pop();
                         }
-                        call_on_receive(
-                            lua,
-                            handlers,
-                            conn_id,
-                            &line,
-                            ui_queue,
-                            wake_pending,
-                            wake_cb,
-                        );
+                        call_on_receive(ctx, conn_id, &line);
                     }
                     Err(e) => return e.to_string(),
                 }
@@ -1064,15 +1386,7 @@ async fn read_framed_loop(
                 if let Err(e) = reader.read_exact(&mut payload).await {
                     return e.to_string();
                 }
-                call_on_receive(
-                    lua,
-                    handlers,
-                    conn_id,
-                    &payload,
-                    ui_queue,
-                    wake_pending,
-                    wake_cb,
-                );
+                call_on_receive(ctx, conn_id, &payload);
             }
         }
         FramingMode::LengthU32 => {
@@ -1090,16 +1404,147 @@ async fn read_framed_loop(
                 if let Err(e) = reader.read_exact(&mut payload).await {
                     return e.to_string();
                 }
-                call_on_receive(
-                    lua,
-                    handlers,
-                    conn_id,
-                    &payload,
-                    ui_queue,
-                    wake_pending,
-                    wake_cb,
-                );
+                call_on_receive(ctx, conn_id, &payload);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pnt_budget_strikes_warn_suspend_resume_with_mock_clock() {
+        let clock = MockClock::new();
+        let budget = PntBudgetConfig {
+            soft_ms: 5,
+            hard_ms: 250,
+            window_s: 10,
+            warn: 2,
+            suspend: 4,
+        };
+        let lua = Rc::new(unsafe { Lua::unsafe_new() });
+        let _ = lua.load(SHARED_GLOBALS_RO_LUA).exec();
+        let ctx = Rc::new(PntCtx {
+            lua: lua.clone(),
+            ledgers: Rc::new(RefCell::new(HashMap::new())),
+            writers: Rc::new(RefCell::new(HashMap::new())),
+            handlers: Rc::new(RefCell::new(HashMap::new())),
+            plugin_envs: Rc::new(RefCell::new(HashMap::new())),
+            deactivate_hooks: Rc::new(RefCell::new(HashMap::new())),
+            budget,
+            clock: clock.clone(),
+            alert_queue: Arc::new(Mutex::new(VecDeque::new())),
+            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            wake_cb: Arc::new(|| {}),
+        });
+
+        let clock_c = clock.clone();
+        let slow_fn = lua
+            .create_function(move |_, ms: u64| {
+                clock_c.advance_ms(ms);
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Two slow calls (6ms > soft_ms=5) -> Active -> Warned
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Active);
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Warned);
+        assert_eq!(ctx.alert_queue.lock().unwrap().len(), 1);
+
+        // 2. Advance MockClock past window_s (11s) -> strikes expire; 1 slow call stays Warned (count=1)
+        clock.advance_s(11);
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].strike_times_us.len(), 1);
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Warned);
+
+        // 3. Three more slow calls in window (total 4 == suspend) -> Suspended + release_all + blocked
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Suspended);
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].calls, 6);
+
+        // Subsequent invoke while Suspended must NOT execute Lua or increment calls
+        assert!(!invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert_eq!(ctx.ledgers.borrow()["plug_a"].calls, 6);
+
+        // 4. Hard budget (250ms x 3) on plug_b -> Suspended even if suspend=100
+        for _ in 0..3 {
+            invoke_pnt_callback(&ctx, "plug_b", "on_receive", &slow_fn, 250_u64);
+        }
+        assert_eq!(ctx.ledgers.borrow()["plug_b"].state, PluginState::Suspended);
+        assert_eq!(ctx.ledgers.borrow()["plug_b"].hard_exceeded, 3);
+    }
+
+    #[test]
+    fn test_pnt_manager_resume_suspended_plugin_with_mock_clock() {
+        let clock = MockClock::new();
+        let budget = PntBudgetConfig {
+            soft_ms: 5,
+            hard_ms: 250,
+            window_s: 10,
+            warn: 1,
+            suspend: 2,
+        };
+        let mut mgr = PntManager::new_with_clock_and_budget(Arc::new(|| {}), clock, budget);
+        let cid = mgr.alloc_conn_id();
+        let h = mgr.ensure_pnt();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(b"line1\nline2\nline3\n");
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        });
+
+        h.send_cmd(PntCommand::Connect {
+            conn_id: cid,
+            plugin_id: "err_plug".into(),
+            host: "127.0.0.1".into(),
+            port,
+            framing: FramingMode::Line,
+            script: Some(
+                "return { on_connect = function() error('c1') end, on_receive = function() error('r1') end }".into(),
+            ),
+            is_moon: false,
+            config: NetValue::Nil,
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stats = mgr.query_plugin_stats();
+            if stats
+                .iter()
+                .any(|s| s.plugin_id == "err_plug" && s.state == PluginState::Suspended)
+            {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!("err_plug did not transition to Suspended: {stats:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let alerts = mgr.drain_alerts();
+        assert!(alerts.iter().any(|a| a.plugin_id == "err_plug" && a.state == PluginState::Suspended));
+        assert!(mgr.resume_plugin("err_plug"));
+        let stats_after = mgr.query_plugin_stats();
+        assert_eq!(
+            stats_after
+                .iter()
+                .find(|s| s.plugin_id == "err_plug")
+                .unwrap()
+                .state,
+            PluginState::Active
+        );
+        let _ = server.join();
     }
 }

@@ -667,6 +667,7 @@ impl GpuState {
         search_bar: Option<&SearchBar>,
         pending_chord: Option<&str>,
         available_update: Option<&str>,
+        pnt_notice: Option<&str>,
         context_menu: Option<&SidebarContextMenu>,
         tab_fm: Option<&TabFloatingMenu>,
         hover_tab_fm: Option<usize>,
@@ -1375,6 +1376,9 @@ impl GpuState {
         let update_suffix = available_update
             .map(|tag| format!("   |   Update: {tag}"))
             .unwrap_or_default();
+        let pnt_suffix = pnt_notice
+            .map(|msg| format!("   |   [!] {msg}"))
+            .unwrap_or_default();
         let status_text = if let Some(chord_prefix) = pending_chord {
             format!("({chord_prefix}) waiting for second key...  [Esc to cancel]")
         } else if let Some(term) = active_terminal {
@@ -1384,12 +1388,12 @@ impl GpuState {
                 String::new()
             };
             format!(
-                "TERM   |   {}x{}   |   {}{}{}",
-                term.cols, term.rows, term.title, sb_info, update_suffix
+                "TERM   |   {}x{}   |   {}{}{}{}",
+                term.cols, term.rows, term.title, sb_info, update_suffix, pnt_suffix
             )
         } else {
             format!(
-                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}",
+                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}{}",
                 cursor_line + 1,
                 cursor_col + 1,
                 sel_info,
@@ -1398,7 +1402,8 @@ impl GpuState {
                 eol_label,
                 wrap_label,
                 syntax_label,
-                update_suffix
+                update_suffix,
+                pnt_suffix
             )
         };
         let status_w = (logical_w - 24.0).max(100.0);
@@ -3237,6 +3242,7 @@ struct PyroApp {
     nav_forward: Vec<(usize, usize, usize)>,
     event_proxy: Option<winit::event_loop::EventLoopProxy<UserEvent>>,
     available_update: Option<String>,
+    pnt_status_notice: Option<String>,
     update_check_started: bool,
 }
 
@@ -3322,6 +3328,7 @@ impl PyroApp {
         }
 
         // Load portable plugins (plugins/*.moon, plugins/*.lua, plugins/*/init.moon)
+        lua_vm.set_pnt_budget(config.borrow().pnt.clone());
         let _ = ensure_default_plugins();
         let _ = ensure_default_themes(&themes_dir_path());
         let plugin_errors = lua_vm.load_plugins_dir(&plugins_dir_path());
@@ -3383,6 +3390,7 @@ impl PyroApp {
             nav_forward: Vec::new(),
             event_proxy: None,
             available_update: None,
+            pnt_status_notice: None,
             update_check_started: false,
         }
     }
@@ -4084,6 +4092,8 @@ impl PyroApp {
             PaletteItem { id: "check_updates".into(), label: "Help: Check for Updates...".into() },
             PaletteItem { id: "jump_back".into(), label: "Navigate: Jump Back (Alt+Left)".into() },
             PaletteItem { id: "jump_forward".into(), label: "Navigate: Jump Forward (Alt+Right)".into() },
+            PaletteItem { id: "pnt_show_stats".into(), label: "PNT: Show Plugin Stats".into() },
+            PaletteItem { id: "pnt_resume_plugin".into(), label: "PNT: Resume Plugin".into() },
             PaletteItem { id: "about".into(), label: "Help: About pyro".into() },
         ];
         for (id, desc) in self.lua_vm.list_plugin_commands() {
@@ -4883,6 +4893,81 @@ impl PyroApp {
             "select_color_scheme" => self.open_color_scheme_picker(),
             "select_ui_theme" => self.open_ui_theme_picker(),
             "check_updates" => self.execute_action(MenuAction::CheckUpdates, event_loop),
+            "pnt_show_stats" => {
+                if !self.lua_vm.is_pnt_active() {
+                    self.modal = Some(ModalDialog::new(
+                        "PNT Plugin Stats",
+                        "PNT inactive (0 bytes)".to_string(),
+                    ));
+                } else {
+                    let stats = self.lua_vm.pnt_plugin_stats();
+                    let body = if stats.is_empty() {
+                        "PNT active (no plugin ledgers recorded)".to_string()
+                    } else {
+                        let mut lines = vec![
+                            "Plugin           | State     | Conns | Calls | Avg ms | Max ms | Strikes | Errors".to_string(),
+                            "-----------------+-----------+-------+-------+--------+--------+---------+-------".to_string(),
+                        ];
+                        for s in stats {
+                            let avg_ms = if s.calls > 0 {
+                                (s.total_us as f64 / s.calls as f64) / 1000.0
+                            } else {
+                                0.0
+                            };
+                            let max_ms = s.max_us as f64 / 1000.0;
+                            lines.push(format!(
+                                "{:<16} | {:<9} | {:>5} | {:>5} | {:>6.2} | {:>6.2} | {:>7} | {:>6}",
+                                s.plugin_id,
+                                s.state.as_str(),
+                                s.conns,
+                                s.calls,
+                                avg_ms,
+                                max_ms,
+                                s.strikes_in_window,
+                                s.errors
+                            ));
+                        }
+                        lines.join("\n")
+                    };
+                    self.modal = Some(ModalDialog::new("PNT Plugin Stats", body));
+                }
+                self.request_redraw();
+            }
+            "pnt_resume_plugin" => {
+                if !self.lua_vm.is_pnt_active() {
+                    self.modal = Some(ModalDialog::new(
+                        "PNT: Resume Plugin",
+                        "PNT inactive (no suspended plugins)".to_string(),
+                    ));
+                } else {
+                    let suspended: Vec<String> = self
+                        .lua_vm
+                        .pnt_plugin_stats()
+                        .into_iter()
+                        .filter(|s| s.state == crate::pnt::PluginState::Suspended)
+                        .map(|s| s.plugin_id)
+                        .collect();
+                    if suspended.is_empty() {
+                        self.modal = Some(ModalDialog::new(
+                            "PNT: Resume Plugin",
+                            "No suspended PNT plugins.".to_string(),
+                        ));
+                    } else {
+                        let mut resumed = Vec::new();
+                        for pid in suspended {
+                            if self.lua_vm.resume_pnt_plugin(&pid) {
+                                resumed.push(pid);
+                            }
+                        }
+                        self.pnt_status_notice = None;
+                        self.modal = Some(ModalDialog::new(
+                            "PNT: Resume Plugin",
+                            format!("Resumed: {}", resumed.join(", ")),
+                        ));
+                    }
+                }
+                self.request_redraw();
+            }
             "next_tab" => {
                 self.workspace.borrow_mut().next_tab();
                 self.preferred_visual_x = None;
@@ -5352,7 +5437,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::PntWake => {
-                if self.lua_vm.dispatch_pnt_events() > 0 {
+                let dispatched = self.lua_vm.dispatch_pnt_events();
+                let alerts = self.lua_vm.drain_pnt_alerts();
+                if let Some(last) = alerts.last() {
+                    self.pnt_status_notice = Some(last.message.clone());
+                }
+                if dispatched > 0 || !alerts.is_empty() {
                     self.flush_lua_effects();
                     self.request_redraw();
                 }
@@ -7637,6 +7727,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.search_bar.as_ref(),
                         self.pending_chord.as_deref(),
                         self.available_update.as_deref(),
+                        self.pnt_status_notice.as_deref(),
                         self.context_menu.as_ref(),
                         self.tab_fm.as_ref(),
                         self.hover_tab_fm,
@@ -8517,5 +8608,15 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_pnt_show_stats_inactive_does_not_spawn_pnt() {
+        let mut app = PyroApp::new(None, None, None);
+        assert!(!app.lua_vm.is_pnt_active());
+        assert!(app.execute_command("pnt_show_stats", None));
+        assert!(!app.lua_vm.is_pnt_active());
+        let modal = app.modal.as_ref().expect("PNT stats modal should open");
+        assert!(modal.body.contains("PNT inactive (0 bytes)"));
     }
 }

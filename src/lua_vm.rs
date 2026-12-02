@@ -159,6 +159,25 @@ impl LuaVm {
         reload_syntax_flag: Rc<Cell<bool>>,
         tui: Rc<RefCell<TuiState>>,
     ) -> LuaResult<Self> {
+        let budget = config.borrow().pnt.clone();
+        Self::new_with_clock_and_budget(
+            workspace,
+            config,
+            reload_syntax_flag,
+            tui,
+            Arc::new(crate::pnt::RealClock::new()),
+            budget,
+        )
+    }
+
+    pub fn new_with_clock_and_budget(
+        workspace: Rc<RefCell<Workspace>>,
+        config: Rc<RefCell<PyroConfig>>,
+        reload_syntax_flag: Rc<Cell<bool>>,
+        tui: Rc<RefCell<TuiState>>,
+        clock: Arc<dyn crate::pnt::PntClock>,
+        budget: crate::config::PntBudgetConfig,
+    ) -> LuaResult<Self> {
         let lua = unsafe { Lua::unsafe_new() };
         let has_ffi: bool = lua
             .load("local ok, f = pcall(require, 'ffi'); if ok then __FFI = f end; return ok")
@@ -167,7 +186,11 @@ impl LuaVm {
             eprintln!("[pyro] Warning: LuaJIT FFI module could not be loaded.");
         }
 
-        let pnt = Rc::new(RefCell::new(PntManager::new(Arc::new(|| {}))));
+        let pnt = Rc::new(RefCell::new(PntManager::new_with_clock_and_budget(
+            Arc::new(|| {}),
+            clock,
+            budget,
+        )));
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
         let term_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -477,6 +500,22 @@ impl LuaVm {
     #[allow(dead_code)]
     pub fn audit_pnt_and_bus_counts(&self) -> (usize, crate::pnt::PntAuditStats) {
         (self.bus_subs.borrow().len(), self.pnt.borrow().inspect_stats())
+    }
+
+    pub fn pnt_plugin_stats(&self) -> Vec<crate::pnt::PluginStatsSnapshot> {
+        self.pnt.borrow().query_plugin_stats()
+    }
+
+    pub fn resume_pnt_plugin(&self, plugin_id: &str) -> bool {
+        self.pnt.borrow().resume_plugin(plugin_id)
+    }
+
+    pub fn drain_pnt_alerts(&self) -> Vec<crate::pnt::PntAlert> {
+        self.pnt.borrow().drain_alerts()
+    }
+
+    pub fn set_pnt_budget(&self, budget: crate::config::PntBudgetConfig) {
+        self.pnt.borrow_mut().set_budget(budget);
     }
 
     fn register_pyro_api(
@@ -2947,6 +2986,27 @@ impl LuaVm {
             tbl.get::<f32>("cursor_b"),
         ) {
             cfg.cursor_color = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        }
+        if let Ok(pnt_tbl) = tbl.get::<Table>("pnt") {
+            if let Ok(b_tbl) = pnt_tbl.get::<Table>("budget") {
+                if let Ok(v) = b_tbl.get::<u64>("soft_ms") {
+                    cfg.pnt.soft_ms = v;
+                }
+                if let Ok(v) = b_tbl.get::<u64>("hard_ms") {
+                    cfg.pnt.hard_ms = v;
+                }
+            }
+            if let Ok(s_tbl) = pnt_tbl.get::<Table>("strikes") {
+                if let Ok(v) = s_tbl.get::<u64>("window_s") {
+                    cfg.pnt.window_s = v;
+                }
+                if let Ok(v) = s_tbl.get::<usize>("warn") {
+                    cfg.pnt.warn = v;
+                }
+                if let Ok(v) = s_tbl.get::<usize>("suspend") {
+                    cfg.pnt.suspend = v;
+                }
+            }
         }
         Ok(cfg)
     }

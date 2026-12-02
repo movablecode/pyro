@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.76
+## [2026-12-02] — v0.5.6 ~ v0.5.77
 
 ### Added & Fixed
+- **PNT Isolation I-3: Callback Budget, Strikes, `Active→Warned→Suspended` Fuse & Stats/Resume UI (`v0.5.77`, `src/config.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Added `pnt.budget.{soft_ms, hard_ms}` and `pnt.strikes.{window_s, warn, suspend}` settings (`pyro_settings.moon`, defaults `5/250/10/20/100`).
+  - Measured callback duration via injectable `PntClock` (`RealClock` / `MockClock`) in `invoke_pnt_callback`, recording `Error`/`Slow`/`Hard` strikes and transitioning `Active → Warned → Suspended` (auto-running `release_all`, skipping suspended callbacks, and emitting statusbar alerts).
+  - Added Command Palette commands `PNT: Show Plugin Stats` (displays `PNT inactive (0 bytes)` without spawning PNT when inactive) and `PNT: Resume Plugin`.
 - **Plugin Packaging Phase 3: Scoped `require`, Dual-VM `vm = "main"|"pnt"|"both"`, and `on_deactivate` Lifecycle (`v0.5.76`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
   - Isolated per-plugin `require` namespaces (`package.loaded["<plugin>::<mod>"]`, searching `<plugin_dir>` and `lib/` without polluting global `package.path`).
   - Implemented `vm = "main" | "pnt" | "both"` and lazy `pnt_entry` loading in PNT VM (`PntCommand::LoadPlugin`).

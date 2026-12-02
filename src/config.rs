@@ -1,6 +1,27 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PntBudgetConfig {
+    pub soft_ms: u64,
+    pub hard_ms: u64,
+    pub window_s: u64,
+    pub warn: usize,
+    pub suspend: usize,
+}
+
+impl Default for PntBudgetConfig {
+    fn default() -> Self {
+        Self {
+            soft_ms: 5,
+            hard_ms: 250,
+            window_s: 10,
+            warn: 20,
+            suspend: 100,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PyroConfig {
     pub font_family: String,
@@ -16,6 +37,7 @@ pub struct PyroConfig {
     pub theme: String,
     pub bg_color: [f64; 3],
     pub cursor_color: [f32; 3],
+    pub pnt: PntBudgetConfig,
 }
 
 impl Default for PyroConfig {
@@ -34,6 +56,7 @@ impl Default for PyroConfig {
             theme: "Pyro Dark".to_string(),
             bg_color: [0.015, 0.017, 0.020],
             cursor_color: [0.95, 0.80, 0.35],
+            pnt: PntBudgetConfig::default(),
         }
     }
 }
