@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.100
+## [2026-12-02] — v0.5.6 ~ v0.5.101
 
 ### Added & Fixed
+- **Editor Buffer & Multi-Cursor Refinement (`v0.5.101`, `src/editor/buffer.rs`):**
+  - Added LF fast-path in `extra_render_info` so `char_to_byte` (`O(log N)`) is used directly when no `\r` exists in the rope instead of scanning `rope.slice(..x)` up to 4 times per cursor (`O(K * N)`).
+  - Extracted shared `find_all_char_ranges` helper for `find_match_with_case` and `replace_all_with_case`, dropping the raw rope `String` before scanning on case-insensitive searches and avoiding redundant rope slice extraction on case-sensitive replacements.
+  - Replaced linear `hay[..abs_b].chars().count()` in `select_next_occurrence` with `self.rope.byte_to_char(abs_b)`, and added `test_extra_render_info_lf_crlf_and_find_replace_boundaries`.
 - **Main Render & Pointer Refinement (`v0.5.100`, `src/main.rs`):**
   - Scaled `rects` in place in `GpuState::render` instead of allocating a second `Vec<Rect>` (`scaled_rects`) on every frame.
   - Skipped no-op `MouseWheel` redraws when terminal `scroll_offset` is unchanged or wheel deltas are zero, and merged adjacent `config.borrow()` calls during `scrollbar_dragging`.

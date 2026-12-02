@@ -347,7 +347,7 @@ impl Buffer {
             .map(|off| start_byte + off)
             .or_else(|| hay[..start_byte].find(&query));
         if let Some(abs_b) = found {
-            let cs = hay[..abs_b].chars().count();
+            let cs = self.rope.byte_to_char(abs_b);
             let ce = cs + query.chars().count();
             list.push((ce, Some(cs), false));
             list.sort_by_key(|&(c, a, _)| a.map_or(c, |anc| anc.min(c)));
@@ -517,25 +517,34 @@ impl Buffer {
         if self.extra_cursors.is_empty() {
             return Vec::new();
         }
+        let max_c = self.rope.len_chars();
+        let has_cr = self.rope.chunks().any(|c| c.contains('\r'));
+        let to_rbyte = |char_idx: usize| -> usize {
+            if has_cr {
+                self.char_idx_to_render_byte(char_idx)
+            } else {
+                self.rope.char_to_byte(char_idx.min(max_c))
+            }
+        };
         self.extra_cursors
             .iter()
             .map(|&(c, a)| {
-                let c = c.min(self.rope.len_chars());
+                let c = c.min(max_c);
                 let line = self.rope.char_to_line(c);
-                let line_start_b = self.char_idx_to_render_byte(self.rope.line_to_char(line));
-                let mut cb = self.char_idx_to_render_byte(c);
+                let line_start_b = to_rbyte(self.rope.line_to_char(line));
+                let mut cb = to_rbyte(c);
                 if preedit_len > 0 && cb >= raw_render_cbyte {
                     cb += preedit_len;
                 }
                 let byte_in_line = cb.saturating_sub(line_start_b);
                 let sel = a.and_then(|anc| {
-                    let anc = anc.min(self.rope.len_chars());
+                    let anc = anc.min(max_c);
                     if anc == c {
                         None
                     } else {
                         let (sc, ec) = if anc < c { (anc, c) } else { (c, anc) };
-                        let mut sb = self.char_idx_to_render_byte(sc);
-                        let mut eb = self.char_idx_to_render_byte(ec);
+                        let mut sb = to_rbyte(sc);
+                        let mut eb = to_rbyte(ec);
                         if preedit_len > 0 {
                             if sb >= raw_render_cbyte {
                                 sb += preedit_len;
@@ -1961,24 +1970,20 @@ impl Buffer {
         self.find_match_with_case(query, forward, from_start_of_sel, false)
     }
 
-    pub fn find_match_with_case(
-        &mut self,
-        query: &str,
-        forward: bool,
-        from_start_of_sel: bool,
-        case_sensitive: bool,
-    ) -> (usize, usize) {
+    fn find_all_char_ranges(&self, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
         if query.is_empty() {
-            return (0, 0);
+            return Vec::new();
         }
-        let text = self.rope.to_string();
-        let hay_owned = if case_sensitive { String::new() } else { text.to_lowercase() };
-        let hay: &str = if case_sensitive { &text } else { &hay_owned };
         let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
         let needle: &str = if case_sensitive { query } else { &needle_owned };
         if needle.is_empty() {
-            return (0, 0);
+            return Vec::new();
         }
+        let hay: String = if case_sensitive {
+            self.rope.to_string()
+        } else {
+            self.rope.to_string().to_lowercase()
+        };
         let mut matches: Vec<(usize, usize)> = Vec::new();
         let mut search_byte = 0_usize;
         let mut prev_byte = 0_usize;
@@ -1995,6 +2000,17 @@ impl Buffer {
             matches.push((c_start, c_end));
             search_byte = abs_end;
         }
+        matches
+    }
+
+    pub fn find_match_with_case(
+        &mut self,
+        query: &str,
+        forward: bool,
+        from_start_of_sel: bool,
+        case_sensitive: bool,
+    ) -> (usize, usize) {
+        let matches = self.find_all_char_ranges(query, case_sensitive);
         if matches.is_empty() {
             return (0, 0);
         }
@@ -2053,33 +2069,7 @@ impl Buffer {
     }
 
     pub fn replace_all_with_case(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let text = self.rope.to_string();
-        let hay_owned = if case_sensitive { String::new() } else { text.to_lowercase() };
-        let hay: &str = if case_sensitive { &text } else { &hay_owned };
-        let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
-        let needle: &str = if case_sensitive { query } else { &needle_owned };
-        if needle.is_empty() {
-            return 0;
-        }
-        let mut matches: Vec<(usize, usize)> = Vec::new();
-        let mut search_byte = 0_usize;
-        let mut prev_byte = 0_usize;
-        let mut prev_chars = 0_usize;
-        let needle_chars = needle.chars().count();
-        let total_chars = self.rope.len_chars();
-        while let Some(pos) = hay[search_byte..].find(needle) {
-            let abs_start = search_byte + pos;
-            let abs_end = abs_start + needle.len();
-            prev_chars += hay[prev_byte..abs_start].chars().count();
-            prev_byte = abs_start;
-            let c_start = prev_chars.min(total_chars);
-            let c_end = (c_start + needle_chars).min(total_chars);
-            matches.push((c_start, c_end));
-            search_byte = abs_end;
-        }
+        let matches = self.find_all_char_ranges(query, case_sensitive);
         if matches.is_empty() {
             return 0;
         }
@@ -2089,7 +2079,11 @@ impl Buffer {
         let before_anchor = self.selection_anchor;
         self.selection_anchor = None;
         for &(cs, ce) in matches.iter().rev() {
-            let removed = self.rope.slice(cs..ce).to_string();
+            let removed = if case_sensitive {
+                query.to_string()
+            } else {
+                self.rope.slice(cs..ce).to_string()
+            };
             self.rope.remove(cs..ce);
             if !replacement.is_empty() {
                 self.rope.insert(cs, replacement);
@@ -2097,7 +2091,11 @@ impl Buffer {
             self.push_undo_entry(
                 cs,
                 removed,
-                replacement.to_string(),
+                if replacement.is_empty() {
+                    String::new()
+                } else {
+                    replacement.to_string()
+                },
                 before_cursor,
                 before_anchor,
                 gid,
@@ -4863,5 +4861,42 @@ mod tests {
         assert_eq!(mc.rope.to_string(), "one\ntwo\nthree");
         assert!(mc.redo());
         assert_eq!(mc.rope.to_string(), "Xone\nXtwo\nXthree");
+    }
+
+    #[test]
+    fn test_extra_render_info_lf_crlf_and_find_replace_boundaries() {
+        // LF fast path in extra_render_info matches expected render byte offsets with & without preedit
+        let mut lf = Buffer::new(1);
+        lf.set_text("alpha\nbeta\ngamma");
+        lf.set_cursor_clamped(0, 2); // primary at byte 2
+        lf.select_all_matching_query("a");
+        let info_no_preedit = lf.extra_render_info(0, 0);
+        assert_eq!(info_no_preedit.len(), 4);
+        assert_eq!(info_no_preedit[0], (0, 5, Some((4, 5))));
+        assert_eq!(info_no_preedit[1], (1, 4, Some((9, 10))));
+        let info_with_preedit = lf.extra_render_info(3, 2);
+        assert_eq!(info_with_preedit[0], (0, 8, Some((7, 8))));
+
+        // CRLF path strips \r from render byte offsets
+        let mut crlf = Buffer::new(2);
+        crlf.set_text("ab\r\ncd\r\nef");
+        crlf.set_cursor_clamped(0, 0);
+        crlf.add_cursor_at_line_byte(2, 1);
+        let crlf_info = crlf.extra_render_info(0, 0);
+        assert_eq!(crlf_info, vec![(2, 1, None)]);
+
+        // Empty query / no match / case-sensitive vs case-insensitive replace_all + undo
+        let mut rep = Buffer::new(3);
+        rep.set_text("Foo foo FOO");
+        assert_eq!(rep.find_match_with_case("", true, false, false), (0, 0));
+        assert_eq!(rep.replace_all_with_case("", "x", true), 0);
+        assert_eq!(rep.replace_all_with_case("Foo", "Bar", true), 1);
+        assert_eq!(rep.rope.to_string(), "Bar foo FOO");
+        assert!(rep.undo());
+        assert_eq!(rep.rope.to_string(), "Foo foo FOO");
+        assert_eq!(rep.replace_all_with_case("foo", "", false), 3);
+        assert_eq!(rep.rope.to_string(), "  ");
+        assert!(rep.undo());
+        assert_eq!(rep.rope.to_string(), "Foo foo FOO");
     }
 }
