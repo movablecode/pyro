@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.35
+## [2026-12-02] — v0.5.6 ~ v0.5.36
 
 ### Added & Fixed
+- **Zero-Alloc `fuzzy_score` (`Ctrl+P`) & `Find in Files` (`Ctrl+Shift+F`) (`v0.5.36`, `src/main.rs`):**
+  - Eliminated 4 heap allocations per item in `fuzzy_score` by streaming `chars()` with ASCII case folding, and eliminated per-line `to_ascii_lowercase()` allocations in `search_files_for_query` via `contains_ascii_ci`.
 - **Zero-Alloc `extract_symbols` (`Ctrl+R`) & 10k-Line Perf Check (`v0.5.35`, `src/editor/buffer.rs`):**
   - Replaced per-line `line.to_string()` heap allocations in `Buffer::extract_symbols` with `Cow::from(line)` and added `pub mod`/`mod`/`pub type`/`type` symbol prefixes, verified on 10,000 lines.
 - **PuTTY-Style Terminal Double-Click Word & Triple-Click Line Selection (`v0.5.34`, `src/terminal.rs`, `src/main.rs`):**

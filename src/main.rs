@@ -2917,31 +2917,38 @@ struct PaletteItem {
 }
 
 fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
-    if query.is_empty() {
+    let mut q_iter = query.chars().map(|c| c.to_ascii_lowercase());
+    let Some(mut q_cur) = q_iter.next() else {
         return Some(0);
-    }
-    let q_chars: Vec<char> = query.to_ascii_lowercase().chars().collect();
-    let t_chars: Vec<char> = target.to_ascii_lowercase().chars().collect();
-    let mut qi = 0_usize;
+    };
+    let mut qi_done = false;
     let mut score = 0_i32;
     let mut prev_match: Option<usize> = None;
-    for (ti, &tc) in t_chars.iter().enumerate() {
-        if qi < q_chars.len() && tc == q_chars[qi] {
+    let mut prev_tc = '\0';
+    let mut t_len = 0_usize;
+    for (ti, tc_raw) in target.chars().enumerate() {
+        t_len = ti + 1;
+        let tc = tc_raw.to_ascii_lowercase();
+        if !qi_done && tc == q_cur {
             score += 10;
             if let Some(pm) = prev_match {
                 if ti == pm + 1 {
                     score += 15; // consecutive match bonus
                 }
             }
-            if ti == 0 || matches!(t_chars[ti - 1], '/' | '\\' | '_' | '-' | '.' | ' ' | ':') {
+            if ti == 0 || matches!(prev_tc, '/' | '\\' | '_' | '-' | '.' | ' ' | ':') {
                 score += 12; // boundary match bonus
             }
             prev_match = Some(ti);
-            qi += 1;
+            match q_iter.next() {
+                Some(next_q) => q_cur = next_q,
+                None => qi_done = true,
+            }
         }
+        prev_tc = tc;
     }
-    if qi == q_chars.len() {
-        Some(score - (t_chars.len() as i32 / 4))
+    if qi_done {
+        Some(score - (t_len as i32 / 4))
     } else {
         None
     }
@@ -3035,6 +3042,20 @@ impl CommandPalette {
     }
 }
 
+fn contains_ascii_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        if nb.is_empty() {
+            return true;
+        }
+        hay.as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        hay.to_ascii_lowercase().contains(needle_lower)
+    }
+}
+
 fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -> Vec<PaletteItem> {
     let q = raw_q.trim();
     if q.len() < 2 {
@@ -3061,7 +3082,7 @@ fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -
         }
         let text = String::from_utf8_lossy(&bytes);
         for (idx, line) in text.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(&q_lower) {
+            if contains_ascii_ci(line, &q_lower) {
                 let trimmed = line.trim();
                 let snippet: String = trimmed.chars().take(72).collect();
                 hits.push(PaletteItem {
@@ -8061,6 +8082,17 @@ mod tests {
         assert!(s2.is_some());
         assert!(s1.unwrap() > s2.unwrap());
         assert!(fuzzy_score("xyz", "src/main.rs").is_none());
+        assert_eq!(fuzzy_score("", "src/main.rs"), Some(0));
+
+        let t0 = std::time::Instant::now();
+        let mut matched = 0_usize;
+        for _ in 0..10_000 {
+            if fuzzy_score("ebuf", "src/editor/buffer.rs").is_some() {
+                matched += 1;
+            }
+        }
+        assert_eq!(matched, 10_000);
+        assert!(t0.elapsed().as_millis() < 200, "10k fuzzy_score took {:?}", t0.elapsed());
     }
 
     #[test]
