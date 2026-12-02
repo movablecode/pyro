@@ -26,5 +26,8 @@ mod tests {
         assert!(topic_matches("quote.*", "quote.005930"));
         assert!(topic_matches("quote.*", "quote.us.aapl"));
         assert!(!topic_matches("quote.*", "quotes.aapl"));
+        assert!(topic_matches("quote.*", "quote"));
+        assert!(topic_matches("net*", "network.up"));
+        assert!(!topic_matches("net.up", ""));
     }
 }

@@ -31,7 +31,18 @@ impl NetValue {
             }
             LuaValue::Table(tbl) => {
                 let len = tbl.raw_len();
-                let mut is_array = len > 0;
+                if len == 0 {
+                    let mut map = Vec::new();
+                    for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                        let (k, v) = pair?;
+                        if let Some(key) = lua_key_to_string(k)? {
+                            map.push((key, Self::from_lua(v)?));
+                        }
+                    }
+                    map.sort_by(|a, b| a.0.cmp(&b.0));
+                    return Ok(NetValue::Map(map));
+                }
+                let mut is_array = true;
                 let mut count = 0_usize;
                 for pair in tbl.pairs::<LuaValue, LuaValue>() {
                     let (k, _) = pair?;
@@ -55,14 +66,9 @@ impl NetValue {
                     let mut map = Vec::with_capacity(count);
                     for pair in tbl.pairs::<LuaValue, LuaValue>() {
                         let (k, v) = pair?;
-                        let key = match k {
-                            LuaValue::String(s) => s.to_str()?.to_owned(),
-                            LuaValue::Integer(i) => i.to_string(),
-                            LuaValue::Number(n) => n.to_string(),
-                            LuaValue::Boolean(b) => b.to_string(),
-                            _ => continue,
-                        };
-                        map.push((key, Self::from_lua(v)?));
+                        if let Some(key) = lua_key_to_string(k)? {
+                            map.push((key, Self::from_lua(v)?));
+                        }
                     }
                     map.sort_by(|a, b| a.0.cmp(&b.0));
                     Ok(NetValue::Map(map))
@@ -120,4 +126,30 @@ mod tests {
         let round = NetValue::from_lua(lua_v).unwrap();
         assert_eq!(round, val);
     }
+
+    #[test]
+    fn test_net_value_empty_and_mixed_table() {
+        let lua = Lua::new();
+        let empty = lua.create_table().unwrap();
+        assert_eq!(NetValue::from_lua(LuaValue::Table(empty)).unwrap(), NetValue::Map(vec![]));
+
+        let mixed = lua.load(r#"return { "a", extra = 42 }"#).eval::<LuaValue>().unwrap();
+        assert_eq!(
+            NetValue::from_lua(mixed).unwrap(),
+            NetValue::Map(vec![
+                ("1".into(), NetValue::Str("a".into())),
+                ("extra".into(), NetValue::Int(42)),
+            ])
+        );
+    }
+}
+
+fn lua_key_to_string(k: LuaValue) -> LuaResult<Option<String>> {
+    Ok(match k {
+        LuaValue::String(s) => Some(s.to_str()?.to_owned()),
+        LuaValue::Integer(i) => Some(i.to_string()),
+        LuaValue::Number(n) => Some(n.to_string()),
+        LuaValue::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    })
 }

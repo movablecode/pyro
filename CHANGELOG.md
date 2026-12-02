@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.97
+## [2026-12-02] — v0.5.6 ~ v0.5.98
 
 ### Added & Fixed
+- **PNT Value & Bus Refinement (`v0.5.98`, `src/pnt/value.rs`, `src/pnt/bus.rs`):**
+  - Eliminated the redundant first `pairs()` traversal in `NetValue::from_lua` when `raw_len() == 0` (all string-keyed maps and empty tables) and extracted `lua_key_to_string`.
+  - Added `test_net_value_empty_and_mixed_table` and wildcard edge-case assertions in `test_topic_matches_wildcards`.
 - **Screenshot Polish & Light-Theme Rect Fix (`v0.5.97`, `src/main.rs`, `src/shot.rs`, `tools/shots/*.moon`):**
   - Wired `GpuState::render` current-line highlight rect to `self.ui_theme.current_line_bg` (fixing hardcoded dark `[0.020, 0.025, 0.034, 1.0]` over light themes like `InspiredGitHub`).
   - Unified all 7 PNG/GIF assets to `1200x750`, started `multi-cursor.gif` and `auto-update.gif` on active feature frames with 1s end holds, added `shot.snap_scroll()`, and replaced `/tmp/pyro-demo*` display paths with `~/projects/pyro` and `/srv/app` (plus `ls -lA` in SSH).
