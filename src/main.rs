@@ -1476,6 +1476,7 @@ impl GpuState {
                 PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
                 PaletteMode::RenameTab(_) => format!("Rename Tab: {}|", pal.query),
                 PaletteMode::FindInFiles => format!("Find in Files: {}|", pal.query),
+                PaletteMode::BusGrants => format!("Revoke Bus Grant: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -3087,6 +3088,7 @@ enum PaletteMode {
     UiThemes,
     RenameTab(usize),
     FindInFiles,
+    BusGrants,
 }
 
 struct CommandPalette {
@@ -4190,6 +4192,7 @@ impl PyroApp {
             PaletteItem { id: "jump_forward".into(), label: "Navigate: Jump Forward (Alt+Right)".into() },
             PaletteItem { id: "pnt_show_stats".into(), label: "PNT: Show Plugin Stats".into() },
             PaletteItem { id: "pnt_resume_plugin".into(), label: "PNT: Resume Plugin".into() },
+            PaletteItem { id: "package_review_bus_grants".into(), label: "Package: Review Bus Grants".into() },
             PaletteItem { id: "about".into(), label: "Help: About pyro".into() },
         ];
         for (id, desc) in self.lua_vm.list_plugin_commands() {
@@ -5061,6 +5064,28 @@ impl PyroApp {
                             format!("Resumed: {}", resumed.join(", ")),
                         ));
                     }
+                }
+                self.request_redraw();
+            }
+            "package_review_bus_grants" => {
+                let grants = self.lua_vm.list_bus_grants();
+                if grants.is_empty() {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: Review Bus Grants",
+                        "No bus grants recorded in plugins/local/grants.moon.".to_string(),
+                    ));
+                } else {
+                    let items: Vec<PaletteItem> = grants
+                        .into_iter()
+                        .map(|g| PaletteItem {
+                            id: format!("{}\t{}\t{}", g.subscriber, g.topic_pattern, g.publisher),
+                            label: format!(
+                                "{} <- {} (publisher: {}) [Enter to Revoke]",
+                                g.subscriber, g.topic_pattern, g.publisher
+                            ),
+                        })
+                        .collect();
+                    self.palette = Some(CommandPalette::new(items, PaletteMode::BusGrants));
                 }
                 self.request_redraw();
             }
@@ -7137,6 +7162,25 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                             let _ = save_settings_file(&cfg);
                                         }
                                         self.apply_active_themes();
+                                    }
+                                    PaletteMode::BusGrants => {
+                                        let parts: Vec<&str> = cmd_id.split('\t').collect();
+                                        if parts.len() == 3 {
+                                            match self.lua_vm.revoke_bus_grant(parts[0], parts[1], parts[2]) {
+                                                Ok(unsub) => {
+                                                    self.modal = Some(ModalDialog::new(
+                                                        "Bus Grant Revoked",
+                                                        format!(
+                                                            "Revoked '{}' <- '{}' (publisher: {}).\nUnsubscribed {} active handler(s).",
+                                                            parts[0], parts[1], parts[2], unsub
+                                                        ),
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.modal = Some(ModalDialog::new("Revoke Failed", e));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

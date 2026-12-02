@@ -37,6 +37,29 @@ pub struct ManifestPermissions {
     pub process: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BusVisibility {
+    #[default]
+    Public,
+    Restricted,
+    Private,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BusSpec {
+    pub publish: Vec<String>,
+    pub exports: HashMap<String, BusVisibility>,
+    pub subscribe: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusGrant {
+    pub subscriber: String,
+    pub topic_pattern: String,
+    pub publisher: String,
+    pub granted_at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
     pub name: String,
@@ -54,6 +77,7 @@ pub struct PluginManifest {
     pub syntax: Vec<String>,
     pub dependencies: HashMap<String, String>,
     pub permissions: ManifestPermissions,
+    pub bus: BusSpec,
 }
 
 impl Default for PluginManifest {
@@ -74,6 +98,7 @@ impl Default for PluginManifest {
             syntax: Vec::new(),
             dependencies: HashMap::new(),
             permissions: ManifestPermissions::default(),
+            bus: BusSpec::default(),
         }
     }
 }
@@ -333,7 +358,85 @@ fn extract_manifest_from_table(tbl: &LuaTable) -> Result<PluginManifest, String>
         m.permissions.process = perms.get::<bool>("process").unwrap_or(false);
     }
 
+    if let Ok(LuaValue::Table(bus)) = tbl.get::<LuaValue>("bus") {
+        m.bus.publish = read_str_list(&bus, "publish")?;
+        m.bus.subscribe = read_str_list(&bus, "subscribe")?;
+        if let Ok(LuaValue::Table(exports)) = bus.get::<LuaValue>("exports") {
+            for pair in exports.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair.map_err(|e| e.to_string())?;
+                let (LuaValue::String(ks), LuaValue::String(vs)) = (k, v) else {
+                    return Err("Manifest 'bus.exports' must map string -> visibility string".into());
+                };
+                let pat = ks.to_str().map_err(|e| e.to_string())?.to_string();
+                let vis_s = vs.to_str().map_err(|e| e.to_string())?;
+                let vis = match vis_s.as_ref() {
+                    "public" => BusVisibility::Public,
+                    "restricted" => BusVisibility::Restricted,
+                    "private" => BusVisibility::Private,
+                    other => {
+                        return Err(format!(
+                            "Invalid bus.exports visibility '{other}' for '{pat}'"
+                        ))
+                    }
+                };
+                m.bus.exports.insert(pat, vis);
+            }
+        }
+    }
+
     Ok(m)
+}
+
+pub fn bus_grants_path(plugins_root: &Path) -> std::path::PathBuf {
+    plugins_root.join("local").join("grants.moon")
+}
+
+pub fn load_bus_grants(compiler_lua: &Lua, plugins_root: &Path) -> Vec<BusGrant> {
+    let path = bus_grants_path(plugins_root);
+    let Ok(src) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    with_sandboxed_moon_table(compiler_lua, "@grants.moon", &src, |tbl| {
+        let mut out = Vec::new();
+        for item in tbl.sequence_values::<LuaTable>() {
+            if let Ok(gt) = item {
+                let subscriber = gt.get::<String>("subscriber").unwrap_or_default();
+                let topic_pattern = gt.get::<String>("topic_pattern").unwrap_or_default();
+                let publisher = gt.get::<String>("publisher").unwrap_or_default();
+                let granted_at = gt.get::<u64>("granted_at").unwrap_or(0);
+                if !subscriber.is_empty() && !topic_pattern.is_empty() && !publisher.is_empty() {
+                    out.push(BusGrant {
+                        subscriber,
+                        topic_pattern,
+                        publisher,
+                        granted_at,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+pub fn save_bus_grants(plugins_root: &Path, grants: &[BusGrant]) -> Result<(), String> {
+    let path = bus_grants_path(plugins_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::from("-- Managed by pyro (bus subscription grants)\n{\n");
+    for g in grants {
+        out.push_str(&format!(
+            "  {{ subscriber: \"{}\", topic_pattern: \"{}\", publisher: \"{}\", granted_at: {} }}\n",
+            esc(&g.subscriber),
+            esc(&g.topic_pattern),
+            esc(&g.publisher),
+            g.granted_at
+        ));
+    }
+    out.push_str("}\n");
+    std::fs::write(&path, out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

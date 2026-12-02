@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.79
+## [2026-12-02] — v0.5.6 ~ v0.5.80
 
 ### Added & Fixed
+- **PNT Isolation I-5: Bus Visibility (`public`/`restricted`/`private`), Publisher-Bound Grants & Review UI (`v0.5.80`, `src/plugin_manifest.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
+  - Parsed `bus.publish`, `bus.exports` (`public` default, `restricted`, `private`), and `bus.subscribe` in `pyro-plugin.moon`.
+  - Enforced visibility and reserved prefix guards (`pyro.*` core-only, `net.*` connection-owner-only, undeclared shared publish logs warning without strike; unapproved `restricted`/`private` subscribe blocks delivery and records a strike).
+  - Persisted publisher-bound bus grants in `plugins/local/grants.moon` and added Command Palette `Package: Review Bus Grants` to inspect and revoke grants (immediately unsubscribing active handlers).
 - **Plugin Packaging Phase 4: Runtime Permission Gate & High-Risk Approval Modal (`v0.5.79`, `src/plugin_manifest.rs`, `src/pnt/mod.rs`, `src/lua_vm.rs`, `src/main.rs`):**
   - Tracked plugin origin (`Builtin` / `Installed` / `Local`) and enforced runtime permission gates for `installed/` plugins in both Main and PNT VMs (blocking undeclared `require("ffi")` and `os.execute`/`io.popen`, while keeping `builtin/` and `local/` trusted).
   - Added first-activation confirmation modal (`Allow` / `Deny`) when an `installed/` plugin declares `ffi` or `process` permissions, persisting approvals in `plugins/local/permission_approvals.moon` so approved plugins do not re-prompt.

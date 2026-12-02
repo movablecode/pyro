@@ -96,6 +96,8 @@ pub struct LuaVm {
     permission_approvals: Rc<RefCell<std::collections::HashMap<String, crate::plugin_manifest::ManifestPermissions>>>,
     pending_permission_requests: Rc<RefCell<std::collections::VecDeque<PendingPermissionRequest>>>,
     plugin_permissions: Rc<RefCell<std::collections::HashMap<String, (crate::plugin_manifest::PluginOrigin, crate::plugin_manifest::ManifestPermissions)>>>,
+    bus_grants: Rc<RefCell<Vec<crate::plugin_manifest::BusGrant>>>,
+    plugin_bus_specs: Rc<RefCell<std::collections::HashMap<String, crate::plugin_manifest::BusSpec>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -219,6 +221,8 @@ impl LuaVm {
         let permission_approvals = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let pending_permission_requests = Rc::new(RefCell::new(std::collections::VecDeque::new()));
         let plugin_permissions = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let bus_grants = Rc::new(RefCell::new(Vec::new()));
+        let plugin_bus_specs = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
@@ -237,6 +241,8 @@ impl LuaVm {
             permission_approvals,
             pending_permission_requests,
             plugin_permissions,
+            bus_grants,
+            plugin_bus_specs,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -427,7 +433,12 @@ impl LuaVm {
         if events.is_empty() {
             return dispatched;
         }
-        for (topic, val) in events {
+        for ev in events {
+            let topic = ev.topic;
+            let publisher_id = ev.publisher_id;
+            let conn_owner = ev.conn_owner;
+            let val = ev.val;
+            let visibility = self.topic_visibility(&publisher_id, &topic);
             let matching_ids: Vec<(u64, String)> = {
                 let subs = self.bus_subs.borrow();
                 subs.iter()
@@ -436,6 +447,20 @@ impl LuaVm {
                     .collect()
             };
             for (sub_id, plugin_id) in matching_ids {
+                if !self.can_deliver_bus_event(
+                    &plugin_id,
+                    &publisher_id,
+                    &topic,
+                    visibility,
+                    conn_owner.as_deref(),
+                ) {
+                    self.pnt.borrow_mut().record_strike(
+                        &plugin_id,
+                        crate::pnt::StrikeKind::Error,
+                        &format!("unauthorized bus subscribe on '{topic}' from '{publisher_id}'"),
+                    );
+                    continue;
+                }
                 let func_opt: Option<Function> = {
                     let subs = self.bus_subs.borrow();
                     subs.iter()
@@ -456,6 +481,120 @@ impl LuaVm {
             }
         }
         dispatched
+    }
+
+    fn topic_visibility(
+        &self,
+        publisher_id: &str,
+        topic: &str,
+    ) -> crate::plugin_manifest::BusVisibility {
+        let specs = self.plugin_bus_specs.borrow();
+        let Some(spec) = specs.get(publisher_id) else {
+            return crate::plugin_manifest::BusVisibility::Public;
+        };
+        let mut best: Option<(usize, crate::plugin_manifest::BusVisibility)> = None;
+        for (pat, vis) in &spec.exports {
+            if topic_matches(pat, topic) {
+                let score = pat.len();
+                if best.map_or(true, |(b_score, _)| score > b_score) {
+                    best = Some((score, *vis));
+                }
+            }
+        }
+        best.map(|(_, v)| v)
+            .unwrap_or(crate::plugin_manifest::BusVisibility::Public)
+    }
+
+    fn can_deliver_bus_event(
+        &self,
+        subscriber_id: &str,
+        publisher_id: &str,
+        topic: &str,
+        visibility: crate::plugin_manifest::BusVisibility,
+        conn_owner: Option<&str>,
+    ) -> bool {
+        if subscriber_id == "user" {
+            return true;
+        }
+        if topic.starts_with("net.") {
+            return conn_owner == Some(subscriber_id);
+        }
+        match visibility {
+            crate::plugin_manifest::BusVisibility::Public => true,
+            crate::plugin_manifest::BusVisibility::Private => subscriber_id == publisher_id,
+            crate::plugin_manifest::BusVisibility::Restricted => {
+                if subscriber_id == publisher_id {
+                    return true;
+                }
+                let declared = self
+                    .plugin_bus_specs
+                    .borrow()
+                    .get(subscriber_id)
+                    .is_some_and(|spec| spec.subscribe.iter().any(|p| topic_matches(p, topic)));
+                if !declared {
+                    return false;
+                }
+                self.bus_grants.borrow().iter().any(|g| {
+                    g.subscriber == subscriber_id
+                        && g.publisher == publisher_id
+                        && topic_matches(&g.topic_pattern, topic)
+                })
+            }
+        }
+    }
+
+    pub fn list_bus_grants(&self) -> Vec<crate::plugin_manifest::BusGrant> {
+        self.bus_grants.borrow().clone()
+    }
+
+    pub fn add_bus_grant(&self, grant: crate::plugin_manifest::BusGrant) -> Result<(), String> {
+        let mut grants = self.bus_grants.borrow_mut();
+        if !grants.iter().any(|g| {
+            g.subscriber == grant.subscriber
+                && g.topic_pattern == grant.topic_pattern
+                && g.publisher == grant.publisher
+        }) {
+            grants.push(grant);
+        }
+        if let Some(root) = self.plugins_root.borrow().as_ref() {
+            crate::plugin_manifest::save_bus_grants(root, &grants)?;
+        }
+        Ok(())
+    }
+
+    pub fn revoke_bus_grant(
+        &self,
+        subscriber: &str,
+        topic_pattern: &str,
+        publisher: &str,
+    ) -> Result<usize, String> {
+        {
+            let mut grants = self.bus_grants.borrow_mut();
+            grants.retain(|g| {
+                !(g.subscriber == subscriber
+                    && g.topic_pattern == topic_pattern
+                    && g.publisher == publisher)
+            });
+            if let Some(root) = self.plugins_root.borrow().as_ref() {
+                crate::plugin_manifest::save_bus_grants(root, &grants)?;
+            }
+        }
+        let mut subs = self.bus_subs.borrow_mut();
+        let mut removed = 0usize;
+        let mut i = 0;
+        while i < subs.len() {
+            if subs[i].1 == subscriber
+                && (topic_matches(topic_pattern, &subs[i].2)
+                    || topic_matches(&subs[i].2, topic_pattern))
+            {
+                let (_, _, _, key) = subs.swap_remove(i);
+                let _ = self.lua.remove_registry_value(key);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Deactivates a plugin: invokes Main/PNT `on_deactivate` hooks and releases all PNT, Bus,
@@ -2328,15 +2467,38 @@ impl LuaVm {
         // --- pyro.bus.* (In-Process Pub/Sub, triggers Lazy PNT) ---
         let bus_tbl: Table = pyro_tbl.get("bus")?;
         let pnt_c = self.pnt.clone();
+        let bus_specs_c = self.plugin_bus_specs.clone();
         bus_tbl.set(
             "publish",
-            self.lua.create_function(move |_, (topic, val, opts): (String, LuaValue, Option<Table>)| {
+            self.lua.create_function(move |lua, (topic, val, opts): (String, LuaValue, Option<Table>)| {
+                let publisher_id = current_plugin_id(lua);
+                if (topic.starts_with("pyro.") || topic.starts_with("net."))
+                    && publisher_id != "core"
+                    && publisher_id != "user"
+                {
+                    let reason = format!("reserved bus prefix publish denied: '{topic}'");
+                    pnt_c.borrow_mut().record_strike(
+                        &publisher_id,
+                        crate::pnt::StrikeKind::Error,
+                        &reason,
+                    );
+                    return Ok(());
+                }
+                if publisher_id != "core" && publisher_id != "user" {
+                    if let Some(spec) = bus_specs_c.borrow().get(&publisher_id) {
+                        if !spec.publish.iter().any(|p| topic_matches(p, &topic)) {
+                            eprintln!(
+                                "[pyro-plugin:{publisher_id}] warning: publishing undeclared topic '{topic}'"
+                            );
+                        }
+                    }
+                }
                 let coalesce = opts
                     .as_ref()
                     .and_then(|t| t.get::<bool>("coalesce").ok())
                     .unwrap_or(false);
                 let nv = NetValue::from_lua(val)?;
-                pnt_c.borrow_mut().ensure_pnt().publish_from_ui(topic, nv, coalesce);
+                pnt_c.borrow_mut().ensure_pnt().publish_from_ui(topic, publisher_id, nv, coalesce);
                 Ok(())
             })?,
         )?;
@@ -2439,6 +2601,8 @@ impl LuaVm {
         }
         *self.permission_approvals.borrow_mut() =
             crate::plugin_manifest::load_permission_approvals(&self.lua, plugins_dir);
+        *self.bus_grants.borrow_mut() =
+            crate::plugin_manifest::load_bus_grants(&self.lua, plugins_dir);
 
         let mut seen_names = std::collections::HashSet::<String>::new();
         let tiers = [
@@ -2513,6 +2677,9 @@ impl LuaVm {
                     if !seen_names.insert(manifest.name.clone()) {
                         continue;
                     }
+                    self.plugin_bus_specs
+                        .borrow_mut()
+                        .insert(manifest.name.clone(), manifest.bus.clone());
                     self.register_manifest_stubs(&manifest);
                     let mut entry_path = path.join(&manifest.entry);
                     if !entry_path.exists() && manifest.entry == "init.moon" && path.join("init.lua").exists() {
@@ -4353,6 +4520,185 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert!(vm2.run_command("risky_p:run").unwrap());
         assert!(vm2.take_pending_permission_request().is_none());
         assert!(vm2.lua.globals().get::<bool>("__risky_ran").unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_bus_visibility_grants_revoke_and_publisher_binding() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pyro_bus_grants_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let broker_a = tmp_dir.join("installed").join("broker_a");
+        let broker_b = tmp_dir.join("installed").join("broker_b");
+        let viewer = tmp_dir.join("installed").join("viewer_p");
+        std::fs::create_dir_all(&broker_a).unwrap();
+        std::fs::create_dir_all(&broker_b).unwrap();
+        std::fs::create_dir_all(&viewer).unwrap();
+
+        // broker_a: exports account.* as restricted, secret.* as private; quote.* is undeclared -> default public
+        std::fs::write(
+            broker_a.join("pyro-plugin.moon"),
+            r#"{
+              name: "broker_a"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"broker_a:emit"} }
+              commands: { { id: "broker_a:emit", desc: "Emit" } }
+              bus: {
+                publish: { "quote.*", "account.*", "secret.*" }
+                exports: {
+                  ["account.*"]: "restricted"
+                  ["secret.*"]: "private"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            broker_a.join("init.lua"),
+            r#"
+            pyro.command("broker_a:emit", function()
+                pyro.bus.publish("quote.aapl", 100)
+                pyro.bus.publish("account.balance", 5000)
+                pyro.bus.publish("secret.token", "xyz")
+            end, "Emit")
+            "#,
+        )
+        .unwrap();
+
+        // broker_b: also publishes account.balance as restricted
+        std::fs::write(
+            broker_b.join("pyro-plugin.moon"),
+            r#"{
+              name: "broker_b"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"broker_b:emit"} }
+              commands: { { id: "broker_b:emit", desc: "Emit B" } }
+              bus: {
+                publish: { "account.*" }
+                exports: {
+                  ["account.*"]: "restricted"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            broker_b.join("init.lua"),
+            r#"
+            pyro.command("broker_b:emit", function()
+                pyro.bus.publish("account.balance", 9999)
+            end, "Emit B")
+            "#,
+        )
+        .unwrap();
+
+        // viewer_p: subscribes to quote.*, account.*, secret.* (only account.* is in bus.subscribe)
+        std::fs::write(
+            viewer.join("pyro-plugin.moon"),
+            r#"{
+              name: "viewer_p"
+              version: "1.0.0"
+              entry: "init.lua"
+              activation: { on_command: {"viewer_p:sub"} }
+              commands: { { id: "viewer_p:sub", desc: "Sub" } }
+              bus: {
+                subscribe: { "account.*" }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            viewer.join("init.lua"),
+            r#"
+            _G.__bus_quotes = {}
+            _G.__bus_accounts = {}
+            _G.__bus_secrets = {}
+            pyro.command("viewer_p:sub", function()
+                pyro.bus.subscribe("quote.*", function(_, v) table.insert(_G.__bus_quotes, v) end)
+                pyro.bus.subscribe("account.*", function(_, v) table.insert(_G.__bus_accounts, v) end)
+                pyro.bus.subscribe("secret.*", function(_, v) table.insert(_G.__bus_secrets, v) end)
+            end, "Sub")
+            "#,
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+
+        // Subscribe viewer_p
+        assert!(vm.run_command("viewer_p:sub").unwrap());
+
+        // 1 & 2: Without grant -> quote.aapl (default public) delivered; account.balance (restricted) & secret.token (private) blocked + strikes!
+        assert!(vm.run_command("broker_a:emit").unwrap());
+        vm.dispatch_pnt_events();
+        let quotes: Table = vm.lua.globals().get("__bus_quotes").unwrap();
+        let accounts: Table = vm.lua.globals().get("__bus_accounts").unwrap();
+        let secrets: Table = vm.lua.globals().get("__bus_secrets").unwrap();
+        assert_eq!(quotes.len().unwrap(), 1);
+        assert_eq!(quotes.get::<i64>(1).unwrap(), 100);
+        assert_eq!(accounts.len().unwrap(), 0, "unapproved restricted must not deliver");
+        assert_eq!(secrets.len().unwrap(), 0, "private must not deliver");
+
+        // Flush PNT command queue before reading stats
+        let stats_before = vm.pnt_plugin_stats();
+        let viewer_stats = stats_before
+            .iter()
+            .find(|s| s.plugin_id == "viewer_p")
+            .expect("expected viewer_p strike stats");
+        assert!(viewer_stats.strikes_in_window >= 2);
+        let strikes_before = viewer_stats.strikes_in_window;
+
+        // 3: Grant viewer_p <- account.* bound to broker_a
+        vm.add_bus_grant(crate::plugin_manifest::BusGrant {
+            subscriber: "viewer_p".into(),
+            topic_pattern: "account.*".into(),
+            publisher: "broker_a".into(),
+            granted_at: 1700000000,
+        })
+        .unwrap();
+        assert!(crate::plugin_manifest::bus_grants_path(&tmp_dir).exists());
+
+        assert!(vm.run_command("broker_a:emit").unwrap());
+        vm.dispatch_pnt_events();
+        let accounts: Table = vm.lua.globals().get("__bus_accounts").unwrap();
+        assert_eq!(accounts.len().unwrap(), 1, "granted restricted must deliver");
+        assert_eq!(accounts.get::<i64>(1).unwrap(), 5000);
+
+        // 5: Same topic from different publisher (broker_b) must NOT be auto-granted!
+        assert!(vm.run_command("broker_b:emit").unwrap());
+        vm.dispatch_pnt_events();
+        let accounts: Table = vm.lua.globals().get("__bus_accounts").unwrap();
+        assert_eq!(accounts.len().unwrap(), 1, "broker_b must NOT be auto-granted");
+        let stats_after_b = vm.pnt_plugin_stats();
+        let viewer_after_b = stats_after_b
+            .iter()
+            .find(|s| s.plugin_id == "viewer_p")
+            .unwrap();
+        assert!(viewer_after_b.strikes_in_window > strikes_before);
+
+        // 4: Revoke grant -> immediately unsubscribes active account.* subscription
+        let unsub_count = vm
+            .revoke_bus_grant("viewer_p", "account.*", "broker_a")
+            .unwrap();
+        assert_eq!(unsub_count, 1);
+        assert!(vm.list_bus_grants().is_empty());
+
+        assert!(vm.run_command("broker_a:emit").unwrap());
+        vm.dispatch_pnt_events();
+        let accounts: Table = vm.lua.globals().get("__bus_accounts").unwrap();
+        assert_eq!(accounts.len().unwrap(), 1, "revoked subscription must not receive");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

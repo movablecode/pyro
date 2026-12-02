@@ -262,7 +262,20 @@ pub enum PntCommand {
         plugin_id: String,
         ack: Option<std::sync::mpsc::SyncSender<bool>>,
     },
+    RecordStrike {
+        plugin_id: String,
+        kind: StrikeKind,
+        reason: String,
+    },
     Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiBusEvent {
+    pub topic: String,
+    pub publisher_id: String,
+    pub conn_owner: Option<String>,
+    pub val: NetValue,
 }
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -270,7 +283,7 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 /// Handle to the lazily-spawned Pyro Network Thread (PNT).
 pub struct PntHandle {
     cmd_tx: UnboundedSender<PntCommand>,
-    ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
     wake_pending: Arc<AtomicBool>,
     wake_cb: WakeCallback,
@@ -311,11 +324,26 @@ impl PntHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn publish_from_ui(&self, topic: String, val: NetValue, coalesce: bool) {
-        push_ui_event(&self.ui_queue, &self.wake_pending, &self.wake_cb, topic, val, coalesce);
+    pub fn publish_from_ui(
+        &self,
+        topic: String,
+        publisher_id: String,
+        val: NetValue,
+        coalesce: bool,
+    ) {
+        push_ui_event(
+            &self.ui_queue,
+            &self.wake_pending,
+            &self.wake_cb,
+            topic,
+            publisher_id,
+            None,
+            val,
+            coalesce,
+        );
     }
 
-    pub fn drain_ui_events(&self) -> Vec<(String, NetValue)> {
+    pub fn drain_ui_events(&self) -> Vec<UiBusEvent> {
         self.wake_pending.store(false, Ordering::Release);
         let mut q = self.ui_queue.lock().unwrap();
         q.drain(..).collect()
@@ -445,11 +473,19 @@ impl PntManager {
         }
     }
 
-    pub fn drain_ui_events(&self) -> Vec<(String, NetValue)> {
+    pub fn drain_ui_events(&self) -> Vec<UiBusEvent> {
         match &self.handle {
             Some(h) => h.drain_ui_events(),
             None => Vec::new(),
         }
+    }
+
+    pub fn record_strike(&mut self, plugin_id: &str, kind: StrikeKind, reason: &str) {
+        self.ensure_pnt().send_cmd(PntCommand::RecordStrike {
+            plugin_id: plugin_id.to_string(),
+            kind,
+            reason: reason.to_string(),
+        });
     }
 
     pub fn drain_alerts(&self) -> Vec<PntAlert> {
@@ -461,29 +497,44 @@ impl PntManager {
 }
 
 fn push_ui_event(
-    ui_queue: &Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    ui_queue: &Arc<Mutex<VecDeque<UiBusEvent>>>,
     wake_pending: &Arc<AtomicBool>,
     wake_cb: &WakeCallback,
     topic: String,
+    publisher_id: String,
+    conn_owner: Option<String>,
     val: NetValue,
     coalesce: bool,
 ) {
     {
         let mut q = ui_queue.lock().unwrap();
         if coalesce {
-            if let Some(slot) = q.iter_mut().rfind(|(t, _)| t == &topic) {
-                slot.1 = val;
+            if let Some(slot) = q
+                .iter_mut()
+                .rfind(|ev| ev.topic == topic && ev.publisher_id == publisher_id)
+            {
+                slot.val = val;
             } else {
                 if q.len() >= MAX_UI_QUEUE {
                     q.pop_front();
                 }
-                q.push_back((topic, val));
+                q.push_back(UiBusEvent {
+                    topic,
+                    publisher_id,
+                    conn_owner,
+                    val,
+                });
             }
         } else {
             if q.len() >= MAX_UI_QUEUE {
                 q.pop_front();
             }
-            q.push_back((topic, val));
+            q.push_back(UiBusEvent {
+                topic,
+                publisher_id,
+                conn_owner,
+                val,
+            });
         }
     }
     if wake_pending
@@ -536,7 +587,7 @@ struct PntCtx {
     budget: PntBudgetConfig,
     clock: Arc<dyn PntClock>,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
-    ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
     wake_pending: Arc<AtomicBool>,
     wake_cb: WakeCallback,
 }
@@ -913,7 +964,7 @@ fn try_send_conn_bytes(ctx: &PntCtx, conn_id: u64, data: Vec<u8>) -> bool {
 fn run_pnt_thread(
     mut cmd_rx: UnboundedReceiver<PntCommand>,
     cmd_tx: UnboundedSender<PntCommand>,
-    ui_queue: Arc<Mutex<VecDeque<(String, NetValue)>>>,
+    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
     wake_pending: Arc<AtomicBool>,
     wake_cb: WakeCallback,
@@ -970,17 +1021,35 @@ fn run_pnt_thread(
             let q_c = ui_queue.clone();
             let wp_c = wake_pending.clone();
             let wc_c = wake_cb.clone();
+            let ctx_b = ctx.clone();
             let _ = bus_tbl.set(
                 "publish",
                 lua_rc
                     .create_function(
-                        move |_, (topic, val, opts): (String, LuaValue, Option<LuaTable>)| {
+                        move |lua, (topic, val, opts): (String, LuaValue, Option<LuaTable>)| {
+                            let publisher_id = lua
+                                .globals()
+                                .get::<LuaTable>("pyro")
+                                .ok()
+                                .and_then(|p| p.get::<Option<String>>("_current_plugin").ok().flatten())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "user".to_string());
+                            if (topic.starts_with("pyro.") || topic.starts_with("net."))
+                                && publisher_id != "core"
+                                && publisher_id != "user"
+                            {
+                                eprintln!(
+                                    "[pyro-plugin:{publisher_id}] reserved bus prefix publish denied: '{topic}'"
+                                );
+                                ctx_b.record_strike(&publisher_id, StrikeKind::Error);
+                                return Ok(());
+                            }
                             let coalesce = opts
                                 .as_ref()
                                 .and_then(|t| t.get::<bool>("coalesce").ok())
                                 .unwrap_or(false);
                             let nv = NetValue::from_lua(val)?;
-                            push_ui_event(&q_c, &wp_c, &wc_c, topic, nv, coalesce);
+                            push_ui_event(&q_c, &wp_c, &wc_c, topic, publisher_id, None, nv, coalesce);
                             Ok(())
                         },
                     )
@@ -1091,6 +1160,14 @@ fn run_pnt_thread(
                         let _ = tx.send(resumed);
                     }
                 }
+                PntCommand::RecordStrike {
+                    plugin_id,
+                    kind,
+                    reason,
+                } => {
+                    eprintln!("[pyro-plugin:{plugin_id}] bus policy strike: {reason}");
+                    ctx.record_strike(&plugin_id, kind);
+                }
                 PntCommand::ReleaseAll { plugin_id, ack } => {
                     release_all_for_plugin(
                         &plugin_id,
@@ -1124,9 +1201,13 @@ fn run_pnt_thread(
                             .map_err(|e| e.to_string())?;
                         apply_plugin_permissions(&lua_rc, &plugin_id, &env, origin, &permissions)
                             .map_err(|e| e.to_string())?;
+                        let pyro_tbl = lua_rc.globals().get::<LuaTable>("pyro").ok();
+                        if let Some(ref p) = pyro_tbl {
+                            let _ = p.set("_current_plugin", plugin_id.clone());
+                        }
                         let src = std::fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
                         let chunk_name = format!("@{}", entry_path.display());
-                        let ret_val: LuaValue = if is_moon {
+                        let eval_res: Result<LuaValue, String> = if is_moon {
                             let ms: LuaTable = lua_rc
                                 .load("return require('moonscript.base')")
                                 .eval()
@@ -1140,15 +1221,19 @@ fn run_pnt_thread(
                             })?;
                             func.set_environment(env.clone())
                                 .map_err(|e| e.to_string())?;
-                            func.call(()).map_err(|e| e.to_string())?
+                            func.call(()).map_err(|e| e.to_string())
                         } else {
                             lua_rc
                                 .load(&src)
                                 .set_name(&chunk_name)
                                 .set_environment(env.clone())
                                 .eval()
-                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string())
                         };
+                        if let Some(ref p) = pyro_tbl {
+                            let _ = p.set("_current_plugin", LuaValue::Nil);
+                        }
+                        let ret_val = eval_res?;
                         let hook_fn: Option<LuaFunction> = match ret_val {
                             LuaValue::Table(tbl) => tbl.get::<LuaFunction>("on_deactivate").ok(),
                             _ => None,
@@ -1295,9 +1380,19 @@ fn invoke_pnt_callback<A: IntoLuaMulti>(
     if ctx.is_suspended(plugin_id) {
         return false;
     }
+    let pyro_tbl = ctx.lua.globals().get::<LuaTable>("pyro").ok();
+    let prev_pid = pyro_tbl
+        .as_ref()
+        .and_then(|p| p.get::<LuaValue>("_current_plugin").ok());
+    if let Some(ref p) = pyro_tbl {
+        let _ = p.set("_current_plugin", plugin_id);
+    }
     let t0 = ctx.clock.now_us();
     let res = f.call::<()>(args);
     let dt_us = ctx.clock.now_us().saturating_sub(t0);
+    if let (Some(ref p), Some(prev)) = (&pyro_tbl, prev_pid) {
+        let _ = p.set("_current_plugin", prev);
+    }
 
     {
         let mut map = ctx.ledgers.borrow_mut();
@@ -1398,11 +1493,18 @@ fn call_on_connect(ctx: &PntCtx, conn_id: u64) {
     if let Some((plugin_id, f, cfg)) = target {
         invoke_pnt_callback(ctx, &plugin_id, "on_connect", &f, (conn_id, cfg));
     } else {
+        let conn_owner = ctx
+            .handlers
+            .borrow()
+            .get(&conn_id)
+            .map(|cb| cb.plugin_id.clone());
         push_ui_event(
             &ctx.ui_queue,
             &ctx.wake_pending,
             &ctx.wake_cb,
             format!("net.connected.{conn_id}"),
+            "core".to_string(),
+            conn_owner,
             NetValue::Bool(true),
             false,
         );
@@ -1424,6 +1526,11 @@ fn call_on_receive(ctx: &PntCtx, conn_id: u64, payload: &[u8]) {
     if let Some((plugin_id, f, s, cfg)) = target {
         invoke_pnt_callback(ctx, &plugin_id, "on_receive", &f, (conn_id, s, cfg));
     } else {
+        let conn_owner = ctx
+            .handlers
+            .borrow()
+            .get(&conn_id)
+            .map(|cb| cb.plugin_id.clone());
         let val = match std::str::from_utf8(payload) {
             Ok(txt) => NetValue::Str(txt.to_owned()),
             Err(_) => NetValue::Bytes(payload.to_vec()),
@@ -1433,6 +1540,8 @@ fn call_on_receive(ctx: &PntCtx, conn_id: u64, payload: &[u8]) {
             &ctx.wake_pending,
             &ctx.wake_cb,
             format!("net.data.{conn_id}"),
+            "core".to_string(),
+            conn_owner,
             val,
             false,
         );
@@ -1453,11 +1562,18 @@ fn call_on_close(ctx: &PntCtx, conn_id: u64, reason: &str) {
     if let Some((plugin_id, f, cfg)) = target {
         invoke_pnt_callback(ctx, &plugin_id, "on_close", &f, (conn_id, reason, cfg));
     } else {
+        let conn_owner = ctx
+            .handlers
+            .borrow()
+            .get(&conn_id)
+            .map(|cb| cb.plugin_id.clone());
         push_ui_event(
             &ctx.ui_queue,
             &ctx.wake_pending,
             &ctx.wake_cb,
             format!("net.closed.{conn_id}"),
+            "core".to_string(),
+            conn_owner,
             NetValue::Str(reason.to_owned()),
             false,
         );
