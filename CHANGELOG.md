@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.26
+## [2026-12-02] — v0.5.6 ~ v0.5.27
 
 ### Added & Fixed
+- **$O(N)$ `select_all_matching_query` (`Alt+F3`) Optimization (`v0.5.27`, `src/editor/buffer.rs`):**
+  - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::select_all_matching_query` and verified 10,000-cursor selection in `test_large_buffer_edit_search_undo_perf`.
 - **1st-Party Plugin Auto-Upgrade Test, $O(N)$ `replace_all` & Release LTO Verification (`v0.5.26`, `src/config.rs`, `src/editor/buffer.rs`):**
   - Eliminated $O(N^2)$ prefix `chars().count()` scan in `Buffer::replace_all_with_case` using incremental char-offset tracking.
   - Added `test_ensure_default_plugins_installs_all_three` verifying installation and automatic upgrade of `term_file_selector.moon`, `ssh_terminal.moon`, and `ftp_sftp.moon`.

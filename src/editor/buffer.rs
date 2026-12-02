@@ -388,9 +388,13 @@ impl Buffer {
         let q_chars = query.chars().count();
         let mut list = Vec::new();
         let mut pos_b = 0_usize;
+        let mut prev_b = 0_usize;
+        let mut prev_c = 0_usize;
         while let Some(off) = hay[pos_b..].find(query) {
             let abs_b = pos_b + off;
-            let cs = hay[..abs_b].chars().count();
+            prev_c += hay[prev_b..abs_b].chars().count();
+            prev_b = abs_b;
+            let cs = prev_c;
             let ce = cs + q_chars;
             list.push((ce, Some(cs), list.is_empty()));
             pos_b = abs_b + query.len();
@@ -4635,6 +4639,7 @@ mod tests {
         assert_eq!(replaced, 10_000);
         assert!(buf.undo());
         assert!(buf.redo());
-        assert!(t0.elapsed().as_millis() < 500, "10k-line search/replace/undo/redo took {:?}", t0.elapsed());
+        assert_eq!(buf.select_all_matching_query("pyro_fast"), 10_000);
+        assert!(t0.elapsed().as_millis() < 500, "10k-line search/replace/undo/redo/select_all took {:?}", t0.elapsed());
     }
 }
