@@ -55,7 +55,7 @@ features:
   <div class="pyro-built">
     <h2>How pyro is built</h2>
     <p>
-      <code>pyro</code> is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents (Gemini via Google Antigravity CLI, with Claude used for design and oversight). Every change is verified with <code>137</code> passing unit &amp; integration tests (<code>142</code> total including <code>5</code> ignored release performance benchmarks), 4-target OS CI builds (Windows, Linux, macOS arm64/x86_64), resource-leak regression tests (including 1,000-cycle plugin load/unload and TCP registry-key checks), and <code>0</code> compiler warnings.
+      <code>pyro</code> is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents. Every change is verified with <code>137</code> passing unit &amp; integration tests (<code>142</code> total including <code>5</code> ignored release performance benchmarks), 4-target OS CI builds (Windows, Linux, macOS arm64/x86_64), resource-leak regression tests (including 1,000-cycle plugin load/unload and TCP registry-key checks), and <code>0</code> compiler warnings.
     </p>
   </div>
 

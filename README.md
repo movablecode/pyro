@@ -113,7 +113,7 @@ cargo build --release
 
 ## How pyro is built
 
-`pyro` is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents (Gemini via Google Antigravity CLI, with Claude used for design and oversight).
+`pyro` is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents.
 
 To keep changes reliable without relying on trust alone, every change is verified against:
 - **Automated Test Suite:** `137` passing unit & integration tests (`142` total including `5` `#[ignore]` release performance benchmarks) run via `cargo test --offline`.
