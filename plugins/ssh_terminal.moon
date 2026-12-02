@@ -257,8 +257,9 @@ render = ->
     pyro.tui.print info_x + 1, 13, "[Ctrl+Q] Quick Connect", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 14, "[Ctrl+N] New Host", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 15, "[Ctrl+E] Edit Host", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 16, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 17, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 16, "[Ctrl+K] Clone Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 17, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 18, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif state.mode == "quick"
     pyro.tui.print 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
@@ -363,6 +364,14 @@ on_key = (ev) ->
     state.selected -= 1 if state.selected > 1
   elseif key == "Down"
     state.selected += 1 if state.selected < #state.filtered
+  elseif key == "PageUp"
+    state.selected = math.max(1, state.selected - 10)
+  elseif key == "PageDown"
+    state.selected = math.min(#state.filtered, state.selected + 10) if #state.filtered > 0
+  elseif key == "Home"
+    state.selected = 1 if #state.filtered > 0
+  elseif key == "End"
+    state.selected = #state.filtered if #state.filtered > 0
   elseif key == "Enter"
     cur = state.filtered[state.selected]
     if cur
@@ -386,6 +395,21 @@ on_key = (ev) ->
       state.form_idx = 1
       state.form = {
         name: h.name or ""
+        host: h.host or ""
+        port: tostring(h.port or 22)
+        user: h.user or ""
+        password: h.password or ""
+        identity_file: h.identity_file or ""
+      }
+  elseif ctrl_ch == "k"
+    cur = state.filtered[state.selected]
+    if cur
+      h = cur.host
+      state.mode = "new"
+      state.edit_idx = nil
+      state.form_idx = 1
+      state.form = {
+        name: (h.name or h.host or "") .. " (Copy)"
         host: h.host or ""
         port: tostring(h.port or 22)
         user: h.user or ""

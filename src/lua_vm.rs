@@ -2906,6 +2906,11 @@ mod tests {
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Char", Some("n"), true, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "PageDown", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "Home", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "End", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "Char", Some("k"), true, false, false);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         assert!(!tui.borrow().active);
 
@@ -2969,6 +2974,11 @@ mod tests {
         assert!(vm.run_command("ftp_sftp:open").unwrap());
         assert!(tui.borrow().active);
         vm.dispatch_tui_key(&tui, "Char", Some("n"), true, false, false);
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "PageDown", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "Home", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "End", None, false, false, false);
+        vm.dispatch_tui_key(&tui, "Char", Some("k"), true, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
         assert!(!tui.borrow().active);

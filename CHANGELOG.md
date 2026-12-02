@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.38
+## [2026-12-02] — v0.5.6 ~ v0.5.39
 
 ### Added & Fixed
+- **SSH Destinations Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.39`, `plugins/ssh_terminal.moon`, `src/lua_vm.rs`):**
+  - Added `Ctrl+K` (Clone Host) and `PageUp`/`PageDown`/`Home`/`End` navigation in the SSH Destinations Sub-GUI, verified in `test_pyro_ssh_and_moon_plugin_load`.
 - **Zero-Alloc `collect_project_files` Sort & `file_type()` Optimization (`v0.5.38`, `src/editor/workspace.rs`):**
   - Replaced $O(N \log N)$ `to_lowercase()` heap allocations in `Workspace::collect_project_files` with zero-alloc ASCII case-insensitive byte comparison, and switched `p.is_dir()` to `entry.file_type()` to avoid redundant `stat()` syscalls during `Ctrl+P` / `Ctrl+Shift+F` indexing.
 - **Strict OSC `0`/`2` Terminal Title Parsing & Manual-Rename Lock (`v0.5.37`, `src/terminal.rs`, `src/main.rs`):**
