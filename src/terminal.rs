@@ -858,4 +858,20 @@ mod tests {
         term.write_bytes(b"\x1b]2;ignored-title\x07");
         assert_eq!(term.title, "My Prod");
     }
+
+    #[test]
+    fn test_terminal_scrollback_navigation() {
+        let mut term = TerminalSession::new(1, "sb", 20, 4);
+        for i in 0..10 {
+            term.write_bytes(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(!term.scrollback.is_empty());
+        let max_sb = term.scrollback.len();
+        term.scroll_offset = max_sb;
+        let top_row: String = term.visible_row(0).unwrap().iter().take(6).map(|c| c.ch).collect();
+        assert_eq!(top_row, "line 0");
+        term.scroll_offset = 0;
+        let bot_row: String = term.visible_row(2).unwrap().iter().take(6).map(|c| c.ch).collect();
+        assert_eq!(bot_row, "line 9");
+    }
 }

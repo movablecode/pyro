@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.40
+## [2026-12-02] — v0.5.6 ~ v0.5.41
 
 ### Added & Fixed
+- **PuTTY-Style `Shift+PageUp`/`PageDown`/`Home`/`End` Terminal Scrollback (`v0.5.41`, `src/main.rs`, `src/terminal.rs`):**
+  - Added `Shift+PageUp`/`Shift+PageDown` (page scrollback) and `Shift+Home`/`Shift+End` (jump to top/bottom of scrollback) in active terminal tabs, matching PuTTY and Windows Terminal behavior.
 - **FTP/SFTP Site Manager Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.40`, `plugins/ftp_sftp.moon`, `src/lua_vm.rs`):**
   - Added `Ctrl+K` (Clone Site) and `PageUp`/`PageDown`/`Home`/`End` navigation in the FileZilla-style Site Manager for full parity with SSH Destinations, verified in `test_pyro_sftp_and_ftp_plugin_load`.
 - **SSH Destinations Clone (`Ctrl+K`) & `PageUp`/`PageDown`/`Home`/`End` (`v0.5.39`, `plugins/ssh_terminal.moon`, `src/lua_vm.rs`):**

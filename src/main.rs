@@ -7062,6 +7062,41 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
+                    if shift && !ctrl && !alt {
+                        let handled_sb = match &event.logical_key {
+                            Key::Named(NamedKey::PageUp) => {
+                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                    let step = term.rows.saturating_sub(2).max(1);
+                                    term.scroll_offset = (term.scroll_offset + step).min(term.scrollback.len());
+                                }
+                                true
+                            }
+                            Key::Named(NamedKey::PageDown) => {
+                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                    let step = term.rows.saturating_sub(2).max(1);
+                                    term.scroll_offset = term.scroll_offset.saturating_sub(step);
+                                }
+                                true
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                    term.scroll_offset = term.scrollback.len();
+                                }
+                                true
+                            }
+                            Key::Named(NamedKey::End) => {
+                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                                    term.scroll_offset = 0;
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled_sb {
+                            self.request_redraw();
+                            return;
+                        }
+                    }
                     let mut bytes: Vec<u8> = Vec::new();
                     match &event.logical_key {
                         Key::Named(NamedKey::Enter) => bytes.extend_from_slice(b"\r"),
