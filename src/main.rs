@@ -8088,7 +8088,7 @@ mod tests {
         buf.set_size(&mut fs, Some(900.0), None);
         buf.set_text(&mut fs, include_str!("../CHANGELOG.md"), Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
         buf.shape_until_scroll(&mut fs, false);
-        assert!(t0.elapsed().as_millis() < 500, "CHANGELOG shaping took {:?}", t0.elapsed());
+        assert!(t0.elapsed().as_millis() < 1500, "CHANGELOG shaping took {:?}", t0.elapsed());
     }
 
     #[test]

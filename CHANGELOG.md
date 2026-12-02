@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.30
+## [2026-12-02] — v0.5.6 ~ v0.5.31
 
 ### Added & Fixed
+- **SSH Keepalive & ConnectTimeout Defaults (`v0.5.31`, `src/ssh.rs`):**
+  - Added `ConnectTimeout=10`, `ServerAliveInterval=30`, and `ServerAliveCountMax=3` to `build_ssh_command` so unreachable hosts fail promptly and idle SSH tabs do not drop silently behind NAT/firewalls.
+  - Added `test_build_ssh_command_options` verifying SSH CLI argument generation.
 - **Syntax Cache Theme-Revision Invalidation & 2k-Line Perf Benchmark (`v0.5.30`, `src/syntax.rs`):**
   - Added `theme_rev` tracking to `SyntaxEngine` and `IncrementalHighlightCache` so switching color schemes (`set_color_scheme`) immediately invalidates cached span colors.
   - Added `test_syntax_incremental_highlight_perf_and_theme_invalidation` benchmarking 2,000-line Rust incremental highlighting and verifying automatic theme invalidation.

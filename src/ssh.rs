@@ -182,7 +182,15 @@ fn build_ssh_command(opts: &SshConnectOpts) -> (String, Vec<String>) {
     if let Some(prog) = &opts.program {
         return (prog.clone(), opts.extra_args.clone());
     }
-    let mut args = vec!["-tt".to_string()];
+    let mut args = vec![
+        "-tt".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ];
     if opts.port != 22 && opts.port != 0 {
         args.push("-p".to_string());
         args.push(opts.port.to_string());
@@ -929,5 +937,23 @@ mod tests {
         assert!(saw_closed);
         let text = String::from_utf8_lossy(&collected);
         assert!(text.contains("PTY_OK"), "expected PTY_OK in '{text}'");
+    }
+
+    #[test]
+    fn test_build_ssh_command_options() {
+        let (prog, args) = build_ssh_command(&SshConnectOpts {
+            host: "192.168.45.62".into(),
+            port: 2222,
+            user: Some("smlee".into()),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            ..Default::default()
+        });
+        assert_eq!(prog, "ssh");
+        assert!(args.contains(&"-tt".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-p", "2222"]));
+        assert!(args.windows(2).any(|w| w == ["-i", "~/.ssh/id_ed25519"]));
+        assert!(args.contains(&"ConnectTimeout=10".to_string()));
+        assert!(args.contains(&"ServerAliveInterval=30".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("smlee@192.168.45.62"));
     }
 }
