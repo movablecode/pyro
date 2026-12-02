@@ -3992,6 +3992,21 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "alpha beta gamma");
         assert!(buf.undo());
         assert_eq!(buf.rope.to_string(), "alpha beta\n  gamma");
+
+        // CRLF trailing whitespace + 5k-line perf check
+        buf.set_text("a  \t\r\nb\t \r\nc");
+        assert_eq!(buf.trim_trailing_whitespace(), 2);
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\nc");
+
+        let mut big = String::new();
+        for i in 0..5000 {
+            big.push_str(&format!("line_{:04}   \n", 5000 - i));
+        }
+        buf.set_text(&big);
+        let t0 = std::time::Instant::now();
+        assert_eq!(buf.trim_trailing_whitespace(), 5000);
+        assert!(buf.sort_lines());
+        assert!(t0.elapsed().as_millis() < 500, "5k trim+sort took {:?}", t0.elapsed());
     }
 
     #[test]

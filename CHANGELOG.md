@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.55
+## [2026-12-02] — v0.5.6 ~ v0.5.56
 
 ### Added & Fixed
+- **5k-Line Trim+Sort Benchmark & CRLF Edge-Case Verification (`v0.5.56`, `src/editor/buffer.rs`):**
+  - Added CRLF trailing-whitespace preservation test and 5,000-line `trim_trailing_whitespace` + `sort_lines` performance verification in `test_join_lines_and_trim_trailing_whitespace`.
+  - Verified full 101-test suite and Release LTO build (`cargo build --release --offline`) with 0 warnings.
 - **Zero-Alloc `trim_trailing_whitespace` on Save (`v0.5.55`, `src/editor/buffer.rs`):**
   - Replaced per-line `get_line_text()` `String` allocations in `Buffer::trim_trailing_whitespace` with direct `RopeSlice` trailing-whitespace scanning.
 - **Windows/DOS FTP `LIST` Parser (`parse_dos_dir_line`) (`v0.5.54`, `src/sftp.rs`):**
