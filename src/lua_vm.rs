@@ -1806,17 +1806,30 @@ impl LuaVm {
                 let mut files: Vec<(String, u64)> = Vec::new();
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let meta = entry.metadata().ok();
-                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let ft_dir = entry.file_type().map(|ft| ft.is_dir());
+                    let is_dir = match ft_dir {
+                        Ok(true) => true,
+                        Ok(false) => false,
+                        Err(_) => entry.metadata().map(|m| m.is_dir()).unwrap_or(false),
+                    };
                     if is_dir {
                         dirs.push((name, 0));
                     } else {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         files.push((name, size));
                     }
                 }
-                dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-                files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                let cmp_ci = |a: &(String, u64), b: &(String, u64)| {
+                    if a.0.is_ascii() && b.0.is_ascii() {
+                        a.0.bytes()
+                            .map(|c| c.to_ascii_lowercase())
+                            .cmp(b.0.bytes().map(|c| c.to_ascii_lowercase()))
+                    } else {
+                        a.0.to_lowercase().cmp(&b.0.to_lowercase())
+                    }
+                };
+                dirs.sort_by(cmp_ci);
+                files.sort_by(cmp_ci);
 
                 let entries = lua.create_table()?;
                 let mut idx = 1;

@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.52
+## [2026-12-02] — v0.5.6 ~ v0.5.53
 
 ### Added & Fixed
+- **Zero-Alloc `pyro.fs.list_dir` Sort & `file_type()` Optimization (`v0.5.53`, `src/lua_vm.rs`):**
+  - Avoided `metadata()` syscalls for directories in `pyro.fs.list_dir` and replaced $O(N \log N)$ `to_lowercase()` allocations with zero-alloc ASCII case-insensitive sorting for `ftp_sftp.moon` and `term_file_selector.moon`.
 - **Unified Theme Discovery Helper & Zero-Alloc Sort (`v0.5.52`, `src/theme.rs`):**
   - Consolidated `discover_color_schemes` and `discover_ui_themes` via shared `collect_and_sort_themes` with zero-alloc ASCII case-insensitive sorting.
 - **Zero-Alloc Sidebar `collect_dir` Sort via Shared `cmp_str_ci` (`v0.5.51`, `src/editor/workspace.rs`):**
