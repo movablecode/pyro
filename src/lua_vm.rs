@@ -82,6 +82,7 @@ pub struct LuaVm {
     lazy_plugins: Rc<RefCell<Vec<LazyPluginEntry>>>,
     compiled_plugin_count: Rc<Cell<usize>>,
     plugin_envs: Rc<RefCell<std::collections::HashMap<String, RegistryKey>>>,
+    main_deactivate_hooks: Rc<RefCell<std::collections::HashMap<String, RegistryKey>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -177,6 +178,7 @@ impl LuaVm {
         let lazy_plugins = Rc::new(RefCell::new(Vec::new()));
         let compiled_plugin_count = Rc::new(Cell::new(0));
         let plugin_envs = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let main_deactivate_hooks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let vm = Self {
             lua,
             pnt,
@@ -190,6 +192,7 @@ impl LuaVm {
             lazy_plugins,
             compiled_plugin_count,
             plugin_envs,
+            main_deactivate_hooks,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -411,9 +414,22 @@ impl LuaVm {
         dispatched
     }
 
+    /// Deactivates a plugin: invokes Main/PNT `on_deactivate` hooks and releases all PNT, Bus,
+    /// `package.loaded`, and `_ENV` resources owned by `plugin_id`.
+    #[allow(dead_code)]
+    pub fn deactivate_plugin(&self, plugin_id: &str) {
+        self.release_plugin(plugin_id);
+    }
+
     /// Releases all PNT connections, bus subscriptions, and `_ENV` tables owned by `plugin_id`.
     #[allow(dead_code)]
     pub fn release_plugin(&self, plugin_id: &str) {
+        if let Some(hook_key) = self.main_deactivate_hooks.borrow_mut().remove(plugin_id) {
+            if let Ok(f) = self.lua.registry_value::<Function>(&hook_key) {
+                invoke_lua_callback(plugin_id, "on_deactivate", &f, ());
+            }
+            let _ = self.lua.remove_registry_value(hook_key);
+        }
         {
             let mut subs = self.bus_subs.borrow_mut();
             let mut idx = 0;
@@ -428,6 +444,12 @@ impl LuaVm {
         }
         if let Some(env_key) = self.plugin_envs.borrow_mut().remove(plugin_id) {
             let _ = self.lua.remove_registry_value(env_key);
+        }
+        crate::pnt::clear_scoped_package_loaded(&self.lua, plugin_id);
+        for entry in self.lazy_plugins.borrow_mut().iter_mut() {
+            if entry.manifest.name == plugin_id {
+                entry.activated = false;
+            }
         }
         self.lua.expire_registry_values();
         self.pnt.borrow().release_plugin_sync(plugin_id);
@@ -2474,6 +2496,9 @@ impl LuaVm {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
         let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env);
+        }
         let ms: Table = self
             .lua
             .load("return require('moonscript.base')")
@@ -2485,8 +2510,10 @@ impl LuaVm {
             .map_err(|e| e.to_string())?;
         match fn_opt {
             Some(func) => {
-                func.set_environment(env).map_err(|e| e.to_string())?;
-                func.call::<()>(()).map_err(|e| e.to_string())
+                func.set_environment(env.clone()).map_err(|e| e.to_string())?;
+                let ret: LuaValue = func.call(()).map_err(|e| e.to_string())?;
+                self.capture_main_deactivate_hook(plugin_id, &env, ret);
+                Ok(())
             }
             None => Err(err_opt.unwrap_or_else(|| "Unknown MoonScript compile error".into())),
         }
@@ -2496,12 +2523,33 @@ impl LuaVm {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let chunk_name = format!("@{}", path.display());
         let env = self.get_or_create_plugin_env(plugin_id).map_err(|e| e.to_string())?;
-        self.lua
+        if let Some(parent) = path.parent() {
+            let _ = crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env);
+        }
+        let ret: LuaValue = self
+            .lua
             .load(&src)
             .set_name(&chunk_name)
-            .set_environment(env)
-            .exec()
-            .map_err(|e| e.to_string())
+            .set_environment(env.clone())
+            .eval()
+            .map_err(|e| e.to_string())?;
+        self.capture_main_deactivate_hook(plugin_id, &env, ret);
+        Ok(())
+    }
+
+    fn capture_main_deactivate_hook(&self, plugin_id: &str, env: &Table, ret: LuaValue) {
+        let hook_fn: Option<Function> = match ret {
+            LuaValue::Table(tbl) => tbl.get::<Function>("on_deactivate").ok(),
+            _ => None,
+        }
+        .or_else(|| env.get::<Function>("on_deactivate").ok());
+        if let Some(f) = hook_fn {
+            if let Ok(key) = self.lua.create_registry_value(f) {
+                self.main_deactivate_hooks
+                    .borrow_mut()
+                    .insert(plugin_id.to_string(), key);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -2593,7 +2641,7 @@ impl LuaVm {
     }
 
     fn activate_lazy_plugin_at(&self, idx: usize) -> Result<(), String> {
-        let (plugin_name, dir, entry_path, is_moon) = {
+        let (plugin_name, vm_target, dir, entry_path, is_moon, pnt_entry) = {
             let mut lp = self.lazy_plugins.borrow_mut();
             let Some(entry) = lp.get_mut(idx) else {
                 return Ok(());
@@ -2604,28 +2652,47 @@ impl LuaVm {
             entry.activated = true;
             (
                 entry.manifest.name.clone(),
+                entry.manifest.vm.clone(),
                 entry.dir.clone(),
                 entry.entry_path.clone(),
                 entry.is_moon,
+                entry.manifest.pnt_entry.clone(),
             )
         };
 
-        let sub_str = dir.to_string_lossy().replace('\\', "/");
-        let add_sub = format!(
-            r#"
-            package.moonpath = "{sub_str}/?.moon;" .. (package.moonpath or "")
-            package.path = "{sub_str}/?.lua;" .. package.path
-            "#
-        );
-        let _ = self.lua.load(&add_sub).exec();
-
         let _ = self.set_current_plugin(Some(&plugin_name));
         self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
-        let res = if is_moon {
-            self.exec_moon_file_for_plugin(&plugin_name, &entry_path)
-        } else {
-            self.exec_lua_file_for_plugin(&plugin_name, &entry_path)
-        };
+
+        let mut res = Ok(());
+        if vm_target == "main" || vm_target == "both" {
+            res = if is_moon {
+                self.exec_moon_file_for_plugin(&plugin_name, &entry_path)
+            } else {
+                self.exec_lua_file_for_plugin(&plugin_name, &entry_path)
+            };
+        }
+        if res.is_ok() && (vm_target == "pnt" || vm_target == "both") {
+            let pnt_path = pnt_entry
+                .as_ref()
+                .map(|p| dir.join(p))
+                .unwrap_or_else(|| entry_path.clone());
+            let pnt_is_moon = pnt_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("moon"))
+                .unwrap_or(true);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.pnt.borrow_mut().ensure_pnt().send_cmd(PntCommand::LoadPlugin {
+                plugin_id: plugin_name.clone(),
+                dir: dir.clone(),
+                entry_path: pnt_path,
+                is_moon: pnt_is_moon,
+                ack: Some(tx),
+            });
+            if let Ok(pnt_res) = rx.recv() {
+                res = pnt_res;
+            }
+        }
         let _ = self.set_current_plugin(None);
         res
     }
@@ -3675,6 +3742,174 @@ mod tests {
         assert_eq!(vm.compiled_plugin_count(), 1);
         assert!(tui.borrow().active);
         vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_scoped_require_namespace_isolation() {
+        let tmp_dir = std::env::temp_dir().join("pyro_test_scoped_require");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("local/mod_a/lib")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("local/mod_b/lib")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("local/mod_a/pyro-plugin.moon"),
+            "{ name: 'mod_a', activation: { on_event: {'startup'} } }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("local/mod_a/lib/util.moon"),
+            "{ tag: 'A' }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("local/mod_a/init.moon"),
+            "u = require 'lib.util'\nexport GOT_TAG = u.tag",
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp_dir.join("local/mod_b/pyro-plugin.moon"),
+            "{ name: 'mod_b', activation: { on_event: {'startup'} } }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("local/mod_b/lib/util.moon"),
+            "{ tag: 'B' }",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("local/mod_b/init.moon"),
+            "u = require 'lib.util'\nexport GOT_TAG = u.tag",
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "scoped require load errors: {errs:?}");
+
+        assert_eq!(
+            vm.get_or_create_plugin_env("mod_a")
+                .unwrap()
+                .get::<String>("GOT_TAG")
+                .unwrap(),
+            "A"
+        );
+        assert_eq!(
+            vm.get_or_create_plugin_env("mod_b")
+                .unwrap()
+                .get::<String>("GOT_TAG")
+                .unwrap(),
+            "B"
+        );
+
+        let loaded: Table = vm
+            .lua
+            .globals()
+            .get::<Table>("package")
+            .unwrap()
+            .get("loaded")
+            .unwrap();
+        assert!(!loaded.get::<LuaValue>("mod_a::lib.util").unwrap().is_nil());
+        assert!(!loaded.get::<LuaValue>("mod_b::lib.util").unwrap().is_nil());
+
+        vm.deactivate_plugin("mod_a");
+        assert!(loaded.get::<LuaValue>("mod_a::lib.util").unwrap().is_nil());
+        assert!(!loaded.get::<LuaValue>("mod_b::lib.util").unwrap().is_nil());
+    }
+
+    #[test]
+    fn test_vm_both_lazy_pnt_entry_and_on_deactivate_cleanup() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = std::thread::spawn(move || {
+            let _accepted = listener.accept();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+
+        let tmp_dir = std::env::temp_dir().join("pyro_test_vm_both");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("installed/live")).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("installed/live/pyro-plugin.moon"),
+            r#"{
+              name: "live"
+              version: "0.1.0"
+              entry: "init.moon"
+              pnt_entry: "pnt_worker.moon"
+              vm: "both"
+              activation: { on_command: {"live:open"} }
+              commands: { { id: "live:open", desc: "Open Live App" } }
+              permissions: { net: true }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("installed/live/init.moon"),
+            r#"
+export MAIN_DEACTIVATED = false
+pyro.bus.subscribe "live.ready", (t, v) ->
+  export GOT_READY = v
+pyro.command "open", (-> nil), "Open Live App"
+{
+  on_deactivate: ->
+    export MAIN_DEACTIVATED = true
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("installed/live/pnt_worker.moon"),
+            format!(
+                r#"
+pyro.bus.publish "live.ready", "PNT_UP"
+{{
+  on_deactivate: ->
+    pyro.bus.publish "live.pnt_stopped", true
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let _ = port;
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        assert!(errs.is_empty(), "vm=both load errors: {errs:?}");
+        assert_eq!(vm.compiled_plugin_count(), 0);
+        assert!(!vm.pnt.borrow().is_active());
+
+        assert!(vm.run_command("live:open").unwrap());
+        assert_eq!(vm.compiled_plugin_count(), 1);
+        assert!(vm.pnt.borrow().is_active());
+
+        vm.dispatch_pnt_events();
+        let live_env = vm.get_or_create_plugin_env("live").unwrap();
+        assert_eq!(live_env.get::<String>("GOT_READY").unwrap(), "PNT_UP");
+        assert!(!live_env.get::<bool>("MAIN_DEACTIVATED").unwrap());
+
+        vm.deactivate_plugin("live");
+        assert!(live_env.get::<bool>("MAIN_DEACTIVATED").unwrap());
+        let (bus_end, pnt_end) = vm.audit_pnt_and_bus_counts();
+        assert_eq!(bus_end, 0);
+        assert_eq!(vm.main_plugin_envs_count(), 0);
+        assert_eq!(pnt_end.ledger_plugins, 0);
+        assert_eq!(pnt_end.plugin_envs_count, 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

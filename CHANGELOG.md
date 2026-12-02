@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.75
+## [2026-12-02] — v0.5.6 ~ v0.5.76
 
 ### Added & Fixed
+- **Plugin Packaging Phase 3: Scoped `require`, Dual-VM `vm = "main"|"pnt"|"both"`, and `on_deactivate` Lifecycle (`v0.5.76`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
+  - Isolated per-plugin `require` namespaces (`package.loaded["<plugin>::<mod>"]`, searching `<plugin_dir>` and `lib/` without polluting global `package.path`).
+  - Implemented `vm = "main" | "pnt" | "both"` and lazy `pnt_entry` loading in PNT VM (`PntCommand::LoadPlugin`).
+  - Added `on_deactivate` lifecycle hook invocation on both Main and PNT VMs followed by ledger-based `release_all` cleanup.
 - **PNT Isolation I-2: Per-Plugin `_ENV` & Read-Only `shared_globals` Proxy (`v0.5.75`, `src/pnt/mod.rs`, `src/lua_vm.rs`):**
   - Executed plugin chunks in both Main and PNT LuaJIT VMs inside per-plugin `_ENV` tables (`setmetatable({}, { __index = shared_ro })`) so plugins cannot collide on global variable names.
   - Wrapped `pyro`, `string`, `table`, `math`, `bit`, `jit`, `coroutine`, `os`, `io`, `debug` in read-only proxies blocking overwrites.

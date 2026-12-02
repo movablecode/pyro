@@ -124,6 +124,13 @@ pub enum PntCommand {
         is_moon: bool,
         config: NetValue,
     },
+    LoadPlugin {
+        plugin_id: String,
+        dir: std::path::PathBuf,
+        entry_path: std::path::PathBuf,
+        is_moon: bool,
+        ack: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    },
     Send {
         conn_id: u64,
         data: Vec<u8>,
@@ -350,14 +357,122 @@ fn get_or_create_pnt_env(
     Ok(env)
 }
 
+pub(crate) fn load_scoped_module_in_env(
+    lua: &Lua,
+    plugin_id: &str,
+    plugin_dir: &std::path::Path,
+    mod_name: &str,
+    env: &LuaTable,
+) -> LuaResult<Option<LuaValue>> {
+    let pkg: LuaTable = lua.globals().get("package")?;
+    let loaded: LuaTable = pkg.get("loaded")?;
+    let cache_key = format!("{plugin_id}::{mod_name}");
+    if let Ok(existing) = loaded.get::<LuaValue>(cache_key.as_str()) {
+        if !existing.is_nil() {
+            return Ok(Some(existing));
+        }
+    }
+
+    let rel = mod_name.replace('.', "/");
+    let candidates = [
+        (plugin_dir.join(format!("{rel}.moon")), true),
+        (plugin_dir.join(format!("{rel}/init.moon")), true),
+        (plugin_dir.join(format!("lib/{rel}.moon")), true),
+        (plugin_dir.join(format!("{rel}.lua")), false),
+        (plugin_dir.join(format!("{rel}/init.lua")), false),
+        (plugin_dir.join(format!("lib/{rel}.lua")), false),
+    ];
+
+    for (cand, is_moon) in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        let src = std::fs::read_to_string(&cand)
+            .map_err(|e| LuaError::RuntimeError(format!("Failed to read {}: {e}", cand.display())))?;
+        let chunk_name = format!("@{}", cand.display());
+        let val: LuaValue = if is_moon {
+            let ms: LuaTable = lua.load("return require('moonscript.base')").eval()?;
+            let loadstring: LuaFunction = ms.get("loadstring")?;
+            let (fn_opt, err_opt): (Option<LuaFunction>, Option<String>) =
+                loadstring.call((src, chunk_name))?;
+            let func = fn_opt.ok_or_else(|| {
+                LuaError::RuntimeError(err_opt.unwrap_or_else(|| "MoonScript compile error".into()))
+            })?;
+            func.set_environment(env.clone())?;
+            func.call(())?
+        } else {
+            lua.load(&src)
+                .set_name(&chunk_name)
+                .set_environment(env.clone())
+                .eval()?
+        };
+        let stored = if val.is_nil() {
+            LuaValue::Boolean(true)
+        } else {
+            val
+        };
+        loaded.set(cache_key, stored.clone())?;
+        return Ok(Some(stored));
+    }
+
+    Ok(None)
+}
+
+pub(crate) fn install_scoped_require(
+    lua: &Lua,
+    plugin_id: &str,
+    plugin_dir: &std::path::Path,
+    env: &LuaTable,
+) -> LuaResult<()> {
+    let pid = plugin_id.to_string();
+    let dir = plugin_dir.to_path_buf();
+    let env_c = env.clone();
+    let req_fn = lua.create_function(move |lua, mod_name: String| {
+        if let Some(v) = load_scoped_module_in_env(lua, &pid, &dir, &mod_name, &env_c)? {
+            return Ok(v);
+        }
+        let global_req: LuaFunction = lua.globals().get("require")?;
+        global_req.call::<LuaValue>(mod_name)
+    })?;
+    env.set("require", req_fn)
+}
+
+pub(crate) fn clear_scoped_package_loaded(lua: &Lua, plugin_id: &str) {
+    let prefix = format!("{plugin_id}::");
+    if let Ok(pkg) = lua.globals().get::<LuaTable>("package") {
+        if let Ok(loaded) = pkg.get::<LuaTable>("loaded") {
+            let mut to_remove = Vec::new();
+            for pair in loaded.pairs::<LuaValue, LuaValue>() {
+                if let Ok((LuaValue::String(k), _)) = pair {
+                    if let Ok(ks) = k.to_str() {
+                        if ks.starts_with(&prefix) {
+                            to_remove.push(ks.to_string());
+                        }
+                    }
+                }
+            }
+            for k in to_remove {
+                let _ = loaded.set(k, LuaValue::Nil);
+            }
+        }
+    }
+}
+
 fn release_all_for_plugin(
     plugin_id: &str,
     ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
     writers: &Rc<RefCell<HashMap<u64, UnboundedSender<Vec<u8>>>>>,
     handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
     plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
+    deactivate_hooks: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
     lua: &Lua,
 ) {
+    if let Some(hook_key) = deactivate_hooks.borrow_mut().remove(plugin_id) {
+        if let Ok(f) = lua.registry_value::<LuaFunction>(&hook_key) {
+            invoke_pnt_callback(plugin_id, "on_deactivate", &f, ());
+        }
+        let _ = lua.remove_registry_value(hook_key);
+    }
     let conns: Vec<u64> = {
         let mut map = ledgers.borrow_mut();
         map.remove(plugin_id)
@@ -385,6 +500,7 @@ fn release_all_for_plugin(
     if let Some(env_key) = plugin_envs.borrow_mut().remove(plugin_id) {
         let _ = lua.remove_registry_value(env_key);
     }
+    clear_scoped_package_loaded(lua, plugin_id);
     lua.expire_registry_values();
 }
 
@@ -465,6 +581,8 @@ fn run_pnt_thread(
         Rc::new(RefCell::new(HashMap::new()));
     let plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let deactivate_hooks: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     let local = LocalSet::new();
     local.block_on(&rt, async move {
@@ -507,10 +625,67 @@ fn run_pnt_thread(
                         &writers,
                         &handlers,
                         &plugin_envs,
+                        &deactivate_hooks,
                         &lua_rc,
                     );
                     if let Some(tx) = ack {
                         let _ = tx.send(());
+                    }
+                }
+                PntCommand::LoadPlugin {
+                    plugin_id,
+                    dir,
+                    entry_path,
+                    is_moon,
+                    ack,
+                } => {
+                    let res = (|| -> Result<(), String> {
+                        let env = get_or_create_pnt_env(&lua_rc, &plugin_envs, &plugin_id)
+                            .map_err(|e| e.to_string())?;
+                        install_scoped_require(&lua_rc, &plugin_id, &dir, &env)
+                            .map_err(|e| e.to_string())?;
+                        let src = std::fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
+                        let chunk_name = format!("@{}", entry_path.display());
+                        let ret_val: LuaValue = if is_moon {
+                            let ms: LuaTable = lua_rc
+                                .load("return require('moonscript.base')")
+                                .eval()
+                                .map_err(|e| e.to_string())?;
+                            let loadstring: LuaFunction =
+                                ms.get("loadstring").map_err(|e| e.to_string())?;
+                            let (fn_opt, err_opt): (Option<LuaFunction>, Option<String>) =
+                                loadstring.call((src, chunk_name)).map_err(|e| e.to_string())?;
+                            let func = fn_opt.ok_or_else(|| {
+                                err_opt.unwrap_or_else(|| "MoonScript compile error".into())
+                            })?;
+                            func.set_environment(env.clone())
+                                .map_err(|e| e.to_string())?;
+                            func.call(()).map_err(|e| e.to_string())?
+                        } else {
+                            lua_rc
+                                .load(&src)
+                                .set_name(&chunk_name)
+                                .set_environment(env.clone())
+                                .eval()
+                                .map_err(|e| e.to_string())?
+                        };
+                        let hook_fn: Option<LuaFunction> = match ret_val {
+                            LuaValue::Table(tbl) => tbl.get::<LuaFunction>("on_deactivate").ok(),
+                            _ => None,
+                        }
+                        .or_else(|| env.get::<LuaFunction>("on_deactivate").ok());
+                        if let Some(f) = hook_fn {
+                            if let Ok(key) = lua_rc.create_registry_value(f) {
+                                deactivate_hooks.borrow_mut().insert(plugin_id.clone(), key);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(ref e) = res {
+                        eprintln!("[pyro-plugin:{plugin_id}] PNT LoadPlugin error:\n{e}");
+                    }
+                    if let Some(tx) = ack {
+                        let _ = tx.send(res);
                     }
                 }
                 PntCommand::Send { conn_id, data } => {
