@@ -156,11 +156,11 @@ impl TerminalSession {
         } else if new_rows < self.rows {
             let extra = self.rows - new_rows;
             if self.alt_grid.is_none() {
-                for _ in 0..extra.min(self.cursor_row) {
-                    let top = self.grid.remove(0);
+                let take = extra.min(self.cursor_row);
+                for top in self.grid.drain(..take).collect::<Vec<_>>() {
                     self.push_scrollback(top);
-                    self.cursor_row = self.cursor_row.saturating_sub(1);
                 }
+                self.cursor_row = self.cursor_row.saturating_sub(take);
             }
             self.grid.truncate(new_rows);
         }
@@ -357,7 +357,9 @@ impl TerminalSession {
                         self.parse_state = AnsiParseState::Normal;
                     }
                     b'c' => {
-                        self.grid = vec![vec![TermCell::default(); self.cols]; self.rows];
+                        for row in &mut self.grid {
+                            row.fill(TermCell::default());
+                        }
                         self.cursor_col = 0;
                         self.cursor_row = 0;
                         self.cur_fg = None;
@@ -1046,5 +1048,17 @@ mod tests {
         term.sel_cursor = Some((1, 5));
         let sel = term.selected_text();
         assert!(sel.contains('\n'));
+    }
+
+    #[test]
+    fn test_ris_reset_and_shrink_resize_scrollback() {
+        let mut term = TerminalSession::new(2, "ris", 20, 8);
+        term.write_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5");
+        term.resize(20, 4);
+        assert!(term.scrollback.len() >= 2);
+        term.write_bytes(b"\x1bc");
+        assert_eq!(term.cursor_row, 0);
+        assert_eq!(term.cursor_col, 0);
+        assert!(term.grid.iter().all(|r| r.iter().all(|c| c.ch == ' ')));
     }
 }

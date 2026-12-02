@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.93
+## [2026-12-02] — v0.5.6 ~ v0.5.94
 
 ### Added & Fixed
+- **Terminal & SFTP Refinement Round 13 (`v0.5.94`, `src/terminal.rs`, `src/sftp.rs`):**
+  - Reused existing `grid` row allocations in `ESC c` (RIS reset) via `row.fill(TermCell::default())` instead of reallocating all rows.
+  - Replaced repeated `grid.remove(0)` shifts on shrink `resize` with single `grid.drain(..take)`.
+  - Added clean fast-path in `strip_ansi` when input contains neither `ESC` (`0x1b`) nor `\r`, plus `test_ris_reset_and_shrink_resize_scrollback` and clean UTF-8 `strip_ansi` coverage.
 - **Editor Buffer/Undo Refinement Round 12 (`v0.5.93`, `src/editor/buffer.rs`):**
   - Replaced per-char `rope.char(i)` B-tree lookups in `matching_bracket_pair` with chunked `rope.slice(..).chars()` / `rope.chars_at(pos).prev()` iteration and eliminated the duplicate `rope.char(idx)` lookup.
   - Deferred `cursor_line`/`cursor_col`/`selection_anchor` clamping until after the `undo`/`redo` group loop instead of recalculating line/char bounds on every entry in multi-cursor groups.

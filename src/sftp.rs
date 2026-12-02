@@ -584,8 +584,11 @@ impl SftpPtyClient {
 }
 
 fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
+    if !bytes.contains(&0x1b) && !bytes.contains(&b'\r') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == 0x1b {
@@ -959,6 +962,7 @@ mod tests {
     fn test_strip_ansi_sequences() {
         let raw = "\x1b[32msftp>\x1b[0m \x1b]0;title\x07ok\r\n";
         assert_eq!(strip_ansi(raw), "sftp> ok\n");
+        assert_eq!(strip_ansi("plain utf8 한글 ok\n"), "plain utf8 한글 ok\n");
     }
 
     #[test]
