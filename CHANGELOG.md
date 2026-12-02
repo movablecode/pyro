@@ -2,9 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.58
+## [2026-12-02] — v0.5.6 ~ v0.5.59
 
 ### Added & Fixed
+- **`Find in Files` Match-Column Jump & Selection (`v0.5.59`, `src/main.rs`):**
+  - Selecting a `Find in Files` (`Ctrl+Shift+F`) result now jumps directly to the matched column and selects the matched query on that line (matching Sublime Text).
 - **Unified `Workspace::record_closed_tab` Helper (`v0.5.58`, `src/editor/workspace.rs`):**
   - Deduplicated closed-tab history tracking across `close_tab_at`, `close_other_tabs`, and `close_tabs_to_right` into `Workspace::record_closed_tab`.
 - **Terminal Alt-Screen Resize Synchronization (`v0.5.57`, `src/terminal.rs`):**

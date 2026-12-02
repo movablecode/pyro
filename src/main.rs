@@ -6789,8 +6789,27 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                                 if self.workspace.borrow_mut().open_file(p).is_ok() {
                                                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                                                         buf.clear_extra_cursors();
-                                                        buf.selection_anchor = None;
-                                                        buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                                        let target_line = line_1.saturating_sub(1);
+                                                        let q = raw_query.trim();
+                                                        let mut matched = false;
+                                                        if !q.is_empty() {
+                                                            if let Some(line_txt) = buf.get_line_text(target_line) {
+                                                                let low_l = line_txt.to_ascii_lowercase();
+                                                                let low_q = q.to_ascii_lowercase();
+                                                                if let Some(byte_off) = low_l.find(&low_q) {
+                                                                    let line_start = buf.rope.line_to_char(target_line);
+                                                                    let col_start = low_l[..byte_off].chars().count();
+                                                                    let col_end = col_start + low_q.chars().count();
+                                                                    buf.selection_anchor = Some(line_start + col_start);
+                                                                    buf.set_cursor_clamped(target_line, col_end);
+                                                                    matched = true;
+                                                                }
+                                                            }
+                                                        }
+                                                        if !matched {
+                                                            buf.selection_anchor = None;
+                                                            buf.set_cursor_clamped(target_line, 0);
+                                                        }
                                                     }
                                                     self.preferred_visual_x = None;
                                                     self.ensure_cursor_visible = true;
