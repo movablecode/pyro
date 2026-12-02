@@ -2,9 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.49
+## [2026-12-02] — v0.5.6 ~ v0.5.50
 
 ### Added & Fixed
+- **FTP/SFTP One-Key Reconnect (`r`/`F5`) & Release Verification (`v0.5.50`, `plugins/ftp_sftp.moon`):**
+  - Added automatic reconnect via `r`/`F5`/`Ctrl+R` when an FTP/SFTP transfer tab is disconnected (`connect_remote`), matching SSH tab reconnect ergonomics.
+  - Verified full 101-test suite and Release LTO build (`cargo build --release --offline`) with 0 warnings.
 - **Zero-Alloc ASCII `sort_lines` & Status Bar `Shaping::Basic` (`v0.5.49`, `src/editor/buffer.rs`, `src/main.rs`):**
   - Eliminated $O(N \log N)$ `to_lowercase()` allocations in `Buffer::sort_lines` for ASCII lines (keeping Unicode fallback for non-ASCII).
   - Used `Shaping::Basic` for ASCII status bar text in `render_editor_to_frame`.

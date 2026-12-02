@@ -242,6 +242,48 @@ open_transfer_tab = (entry) ->
 
   load_local sess.local_cwd
 
+  connect_remote = ->
+    return if sess.xfer_id
+    sess.status = "Connecting to #{entry.host}:#{entry.port}..."
+    cid, err = pyro.sftp.connect
+      protocol: proto
+      host: entry.host
+      port: tonumber(entry.port) or (if proto == "ftp" then 21 else 22)
+      user: entry.user or ""
+      password: entry.password or ""
+      identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
+      on_event: (ev) ->
+        if ev.type == "connected"
+          sess.remote_cwd = ev.cwd or "/"
+          sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
+          pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+        elseif ev.type == "dir_listed"
+          sess.remote_cwd = ev.path or sess.remote_cwd
+          sess.remote_entries = { { name: "..", is_dir: true, size: 0 } }
+          for e in *(ev.entries or {})
+            table.insert sess.remote_entries, e
+          sess.remote_sel = 1
+          sess.remote_scroll = 1
+          sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
+        elseif ev.type == "transfer_done"
+          sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
+          load_local sess.local_cwd
+          pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
+        elseif ev.type == "op_ok"
+          sess.status = "OK: #{ev.op} #{ev.detail}"
+          pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
+        elseif ev.type == "error"
+          sess.status = "Error (#{ev.op}): #{ev.message}"
+        elseif ev.type == "closed"
+          sess.xfer_id = nil
+          sess.status = "Disconnected. Press r or F5 to reconnect."
+        draw_tab!
+    if not cid
+      sess.status = "Connect failed: #{tostring err}"
+    else
+      sess.xfer_id = cid
+    draw_tab!
+
   sess.term_id = pyro.term.create
     title: "#{proto}: #{label}"
     cols: 100
@@ -357,6 +399,8 @@ open_transfer_tab = (entry) ->
         if sess.xfer_id
           sess.status = "Refreshing #{sess.remote_cwd}..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+        else
+          connect_remote!
       elseif bytes == "g" or bytes == "G"
         if sess.active_pane == "local"
           sess.prompt_mode = "goto_local"
@@ -391,45 +435,7 @@ open_transfer_tab = (entry) ->
             pyro.sftp.remove sess.xfer_id, rpath, e.is_dir
       draw_tab!
 
-  cid, err = pyro.sftp.connect
-    protocol: proto
-    host: entry.host
-    port: tonumber(entry.port) or (if proto == "ftp" then 21 else 22)
-    user: entry.user or ""
-    password: entry.password or ""
-    identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
-    on_event: (ev) ->
-      if ev.type == "connected"
-        sess.remote_cwd = ev.cwd or "/"
-        sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
-        pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
-      elseif ev.type == "dir_listed"
-        sess.remote_cwd = ev.path or sess.remote_cwd
-        sess.remote_entries = { { name: "..", is_dir: true, size: 0 } }
-        for e in *(ev.entries or {})
-          table.insert sess.remote_entries, e
-        sess.remote_sel = 1
-        sess.remote_scroll = 1
-        sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
-      elseif ev.type == "transfer_done"
-        sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
-        load_local sess.local_cwd
-        pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
-      elseif ev.type == "op_ok"
-        sess.status = "OK: #{ev.op} #{ev.detail}"
-        pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
-      elseif ev.type == "error"
-        sess.status = "Error (#{ev.op}): #{ev.message}"
-      elseif ev.type == "closed"
-        sess.xfer_id = nil
-        sess.status = "Disconnected."
-      draw_tab!
-
-  if not cid
-    sess.status = "Connect failed: #{tostring err}"
-  else
-    sess.xfer_id = cid
-  draw_tab!
+  connect_remote!
 
 -- Site Manager Sub-GUI
 apply_filter = ->
