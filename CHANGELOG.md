@@ -2,9 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-02] — v0.5.6 ~ v0.5.84
+## [2026-12-02] — v0.5.6 ~ v0.5.85
 
 ### Added & Fixed
+- **Editor Buffer Refinement Round 4 (`v0.5.85`, `src/editor/buffer.rs`):**
+  - Replaced per-match O(N) `char_idx_to_render_byte` calls in `find_ranges_in_lines` with once-per-line anchor + local render offset tracking.
+  - Optimized `char_idx_to_render_byte` (SIMD `contains('\r')` chunk skipping) and `display_text` (single-pass chunked `\r` strip with 1 allocation instead of 4 on CRLF).
+  - Replaced `rope.to_string().split_whitespace().count()` in `stats()` with streaming `rope.chars()` word counting (zero heap allocation).
 - **Render & Input Event Refinement Round 3 (`v0.5.84`, `src/main.rs`):**
   - Replaced two-pass un-preallocated `cached_line_starts`/`cached_line_indents` scans with single-pass preallocated `compute_line_starts_and_indents`.
   - Precomputed `chord_prefixes: HashSet<String>` for O(1) zero-allocation chord prefix checks on `KeyboardInput` and added early return on modifier-only keys (`Control`/`Shift`/`Alt`/`Super`) to avoid redundant work and unintended viewport snaps.

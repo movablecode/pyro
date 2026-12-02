@@ -1906,7 +1906,25 @@ mod tests {
             tmp_l.local_addr().unwrap().port()
         };
 
-        // Warmup 1 cycle so one-time mlua internal registry entries are initialized
+        // Warmup 1 full EOF + connect-error cycle so one-time mlua registry entries are initialized
+        let w_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = w_listener.accept() {
+                let _ = s.write_all(b"hi\n");
+            }
+        });
+        h.send_cmd(PntCommand::Connect {
+            conn_id: 998,
+            plugin_id: "tcp_warmup".into(),
+            host: w_addr.ip().to_string(),
+            port: w_addr.port(),
+            framing: FramingMode::Line,
+            script: Some(script.into()),
+            is_moon: false,
+            config: NetValue::Nil,
+        });
+        let _ = w_server.join();
         h.send_cmd(PntCommand::Connect {
             conn_id: 999,
             plugin_id: "tcp_warmup".into(),
@@ -1917,14 +1935,16 @@ mod tests {
             is_moon: false,
             config: NetValue::Nil,
         });
-        while h
-            .drain_ui_events()
-            .iter()
-            .filter(|e| e.topic == "test.tcp_closed")
-            .count()
-            == 0
-        {
-            std::thread::yield_now();
+        let mut w_closed = 0usize;
+        while w_closed < 2 {
+            w_closed += h
+                .drain_ui_events()
+                .iter()
+                .filter(|e| e.topic == "test.tcp_closed")
+                .count();
+            if w_closed < 2 {
+                std::thread::yield_now();
+            }
         }
         let (tx_w, rx_w) = std::sync::mpsc::sync_channel(1);
         h.send_cmd(PntCommand::ReleaseAll {

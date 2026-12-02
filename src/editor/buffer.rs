@@ -435,16 +435,35 @@ impl Buffer {
             let raw_s = self.rope.line(l).to_string();
             let hay_owned = if case_sensitive { String::new() } else { raw_s.to_lowercase() };
             let hay: &str = if case_sensitive { &raw_s } else { &hay_owned };
+            let mut line_render_b: Option<usize> = None;
+            let mut raw_char_it = raw_s.chars();
+            let mut raw_char_pos = 0_usize;
+            let mut raw_render_off = 0_usize;
+            let mut advance_render_off = |target_c: usize| -> usize {
+                while raw_char_pos < target_c {
+                    if let Some(ch) = raw_char_it.next() {
+                        if ch != '\r' {
+                            raw_render_off += ch.len_utf8();
+                        }
+                        raw_char_pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                raw_render_off
+            };
             let mut pos_b = 0_usize;
             let mut prev_b = 0_usize;
             let mut prev_c = 0_usize;
             while let Some(off) = hay[pos_b..].find(needle) {
+                let base_rb = *line_render_b
+                    .get_or_insert_with(|| self.char_idx_to_render_byte(line_char_start));
                 let abs_b = pos_b + off;
                 prev_c += hay[prev_b..abs_b].chars().count();
                 prev_b = abs_b;
-                let cs = line_char_start + prev_c;
-                let ce = cs + q_chars;
-                out.push((self.char_idx_to_render_byte(cs), self.char_idx_to_render_byte(ce)));
+                let rs = base_rb + advance_render_off(prev_c);
+                let re = base_rb + advance_render_off(prev_c + q_chars);
+                out.push((rs, re));
                 if out.len() >= limit {
                     return out;
                 }
@@ -3048,7 +3067,16 @@ impl Buffer {
         let lines = self.rope.len_lines();
         let chars = self.rope.len_chars();
         let bytes = self.rope.len_bytes();
-        let words = self.rope.to_string().split_whitespace().count();
+        let mut words = 0_usize;
+        let mut in_word = false;
+        for ch in self.rope.chars() {
+            if ch.is_whitespace() {
+                in_word = false;
+            } else if !in_word {
+                in_word = true;
+                words += 1;
+            }
+        }
         (lines, words, chars, bytes)
     }
 
@@ -3381,15 +3409,29 @@ impl Buffer {
     pub fn char_idx_to_render_byte(&self, char_idx: usize) -> usize {
         let clamped = char_idx.min(self.rope.len_chars());
         let raw_b = self.rope.char_to_byte(clamped);
-        let cr_before = self.rope.slice(..clamped).bytes().filter(|&b| b == b'\r').count();
+        let cr_before: usize = self
+            .rope
+            .slice(..clamped)
+            .chunks()
+            .map(|c| {
+                if c.contains('\r') {
+                    c.bytes().filter(|&b| b == b'\r').count()
+                } else {
+                    0
+                }
+            })
+            .sum();
         raw_b.saturating_sub(cr_before)
     }
 
     pub fn display_text(&self, preedit: &str) -> (String, usize) {
-        let mut s = self.rope.to_string();
         let idx = self.cursor_char_idx();
         let byte_idx = self.rope.char_to_byte(idx);
-        if !s.contains('\r') {
+        if !self.rope.chunks().any(|c| c.contains('\r')) {
+            let mut s = String::with_capacity(self.rope.len_bytes() + preedit.len());
+            for c in self.rope.chunks() {
+                s.push_str(c);
+            }
             if !preedit.is_empty() {
                 s.insert_str(byte_idx, preedit);
                 (s, byte_idx + preedit.len())
@@ -3397,13 +3439,34 @@ impl Buffer {
                 (s, byte_idx)
             }
         } else {
-            let before = s[..byte_idx].replace('\r', "");
-            let after = s[byte_idx..].replace('\r', "");
-            let cbyte = before.len() + preedit.len();
-            let mut out = String::with_capacity(before.len() + preedit.len() + after.len());
-            out.push_str(&before);
-            out.push_str(preedit);
-            out.push_str(&after);
+            let mut out = String::with_capacity(self.rope.len_bytes() + preedit.len());
+            let mut seen = 0_usize;
+            let mut preedit_inserted = false;
+            let mut cbyte = 0_usize;
+            for chunk in self.rope.chunks() {
+                let end = seen + chunk.len();
+                if !preedit_inserted && byte_idx <= end {
+                    let split = byte_idx - seen;
+                    for b in chunk[..split].split('\r') {
+                        out.push_str(b);
+                    }
+                    out.push_str(preedit);
+                    cbyte = out.len();
+                    for b in chunk[split..].split('\r') {
+                        out.push_str(b);
+                    }
+                    preedit_inserted = true;
+                } else {
+                    for b in chunk.split('\r') {
+                        out.push_str(b);
+                    }
+                }
+                seen = end;
+            }
+            if !preedit_inserted {
+                out.push_str(preedit);
+                cbyte = out.len();
+            }
             (out, cbyte)
         }
     }
@@ -4736,5 +4799,27 @@ mod tests {
                 "10k ops should scale near-linearly vs 1k: 1k={elapsed_1k:?}, 10k={elapsed_10k:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_crlf_display_text_preedit_and_find_ranges_in_lines() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo alpha\r\nbar ALPHA foo\r\nbaz");
+        buf.set_cursor_clamped(1, 4);
+        let (disp, cbyte) = buf.display_text("한글");
+        assert_eq!(disp, "foo alpha\nbar 한글ALPHA foo\nbaz");
+        assert_eq!(cbyte, "foo alpha\nbar 한글".len());
+
+        let ranges = buf.find_ranges_in_lines("alpha", 0, 2, 10, false);
+        assert_eq!(
+            ranges,
+            vec![
+                ("foo ".len(), "foo alpha".len()),
+                ("foo alpha\nbar ".len(), "foo alpha\nbar ALPHA".len()),
+            ]
+        );
+        let (lines, words, _, _) = buf.stats();
+        assert_eq!(lines, 3);
+        assert_eq!(words, 6);
     }
 }
