@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.107
+
+### Fixed
+- **PNT Lua Registry Leak-Test Metric (`src/pnt/mod.rs`):** `count_lua_registry_int_keys` now discounts only the exact `luaL_ref` free-list chain (head `registry[0]` in the pinned vendored LuaJIT) instead of counting every numeric registry key. `luaL_unref` retains released slots as integer-valued chain entries, which made `test_natural_tcp_close_and_connect_error_zero_registry_leak` see phantom `+3` registry keys on macOS-arm64 CI (v0.5.106 Release failure) despite zero real leaks. Live references — including integer-valued ones — are still counted, so genuine leaks still fail the assertion. Added `test_registry_int_keys_metric_tracks_live_refs_not_free_list_slots` proving retained free-list slots are discounted, slot reuse stays exact, and un-expired live references are still detected.
+
+### Notes
+- v0.5.106 TUI interval timers (`pyro.tui.set_interval`/`clear_interval`) carried forward unchanged.
+
 ## [2026-12-03] — v0.5.106
 
 ### Added & Fixed

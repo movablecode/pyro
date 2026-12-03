@@ -209,9 +209,24 @@ pub(crate) fn count_lua_registry_int_keys(lua: &Lua) -> usize {
     lua.load(
         r#"
         local r = debug.getregistry()
+        -- luaL_ref's freelist head is registry[0] (FREELIST_REF in the pinned
+        -- vendored LuaJIT). luaL_unref leaves each released slot holding the
+        -- id of the next free slot (an integer), so a raw numeric-key scan
+        -- would count retained free-list chain slots as if they were live
+        -- references. Walk the exact chain and discount only those slots
+        -- plus the head; every other numeric key -- including live
+        -- integer-valued refs -- still counts as a live ref.
+        local head = 0
+        local chain = {}
+        chain[head] = true
+        local k = r[head]
+        while type(k) == "number" and k ~= 0 and not chain[k] do
+            chain[k] = true
+            k = r[k]
+        end
         local n = 0
-        for k, _ in pairs(r) do
-            if type(k) == "number" then n = n + 1 end
+        for key, _ in pairs(r) do
+            if type(key) == "number" and not chain[key] then n = n + 1 end
         end
         return n
         "#,
@@ -1669,6 +1684,23 @@ async fn read_framed_loop(
 mod tests {
     use super::*;
 
+    // Counts raw numeric registry keys (no free-list discounting); used by
+    // tests to show that released ref slots remain retained in the registry.
+    fn count_lua_registry_int_keys_raw(lua: &Lua) -> usize {
+        lua.load(
+            r#"
+            local r = debug.getregistry()
+            local n = 0
+            for k, _ in pairs(r) do
+                if type(k) == "number" then n = n + 1 end
+            end
+            return n
+            "#,
+        )
+        .eval::<usize>()
+        .unwrap_or(0)
+    }
+
     #[test]
     fn test_pnt_budget_strikes_warn_suspend_resume_with_mock_clock() {
         let clock = MockClock::new();
@@ -2063,5 +2095,61 @@ mod tests {
         let cfg_v: LuaValue = lua.registry_value(&cbs.config).unwrap();
         let out: String = on_conn.call((LuaValue::Nil, cfg_v)).unwrap();
         assert_eq!(out, "moon_env:127.0.0.1");
+    }
+
+    fn int_ref(lua: &Lua, n: mlua::Integer) -> mlua::RegistryKey {
+        // Live ref whose registry slot value is an integer - the exact shape
+        // a chain-blind discounting scheme would mistake for a free-list slot.
+        lua.create_registry_value(mlua::Value::Integer(n)).unwrap()
+    }
+
+    #[test]
+    fn test_registry_int_keys_metric_tracks_live_refs_not_free_list_slots() {
+        // Deterministic guard for the v0.5.106 macOS-arm64 CI failure: the
+        // registry metric must discount ONLY luaL_unref free-list chain slots
+        // while still counting every live ref - including live refs whose
+        // value is an integer - so real leaks still fail the PNT leak tests.
+        let lua = unsafe { Lua::unsafe_new() }; // PNT builds with debug lib enabled
+        let base = count_lua_registry_int_keys(&lua);
+        let base_raw = count_lua_registry_int_keys_raw(&lua);
+
+        // Live refs to *integer* values must count as live (the old metric
+        // counted them for the wrong reason, but a chain-blind discounting
+        // scheme that filtered numeric values would silently miss these).
+        let k1 = int_ref(&lua, 7);
+        let k2 = int_ref(&lua, 8);
+        let k3 = int_ref(&lua, 9);
+        assert_eq!(count_lua_registry_int_keys(&lua), base + 3);
+        assert_eq!(count_lua_registry_int_keys_raw(&lua), base_raw + 3);
+
+        // Dropping + expiring returns the metric to baseline, while the raw
+        // numeric-key count proves the released slots stay retained in the
+        // registry table as integer-valued free-list chain slots. This is
+        // exactly what made the ARM64 leak test see phantom +keys.
+        drop((k1, k2, k3));
+        lua.expire_registry_values();
+        assert_eq!(count_lua_registry_int_keys(&lua), base);
+        assert_eq!(
+            count_lua_registry_int_keys_raw(&lua),
+            base_raw + 3,
+            "released ref slots must remain retained as raw numeric keys"
+        );
+
+        // Slot reuse keeps live accounting exact.
+        let k4 = int_ref(&lua, 11);
+        assert_eq!(count_lua_registry_int_keys(&lua), base + 1);
+        drop(k4);
+        lua.expire_registry_values();
+        assert_eq!(count_lua_registry_int_keys(&lua), base);
+
+        // A genuinely leaked live ref is still detected through the metric.
+        let leaked = int_ref(&lua, 13);
+        let leaked_raw = lua
+            .create_registry_value(lua.create_string("s").unwrap())
+            .unwrap();
+        assert_eq!(count_lua_registry_int_keys(&lua), base + 2);
+        drop((leaked, leaked_raw));
+        // Not expired -> metric must NOT drop back to baseline.
+        assert_eq!(count_lua_registry_int_keys(&lua), base + 2);
     }
 }
