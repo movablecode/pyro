@@ -9556,10 +9556,14 @@ mod tests {
             (shaping, collect_like_editor(&buf))
         }
 
-        // Every visual row of `line`: line-absolute contiguous byte ranges and
-        // strictly increasing glyph x. Before the fix, indented rich lines
-        // produced non-monotonic, run-relative byte ranges here.
-        fn assert_rows_geometry(runs: &[VisualRunInfo], line: usize, label: &str) {
+        // Every visual row of `line`: line-absolute monotonic byte ranges and
+        // strictly increasing glyph x. Before the fix, any line split into
+        // whitespace-delimited words produced chunk-relative byte ranges here.
+        // When wrapping is enabled, line-breaking may trim whitespace at the
+        // break, so wrapped rows may only gap over whitespace; without
+        // wrapping rows must tile the line contiguously.
+        fn assert_rows_geometry(runs: &[VisualRunInfo], line: usize, label: &str, text: &str, allow_trimmed_gaps: bool) {
+            let line_text = text.lines().nth(line).unwrap_or("");
             let rows: Vec<&VisualRunInfo> = runs.iter().filter(|r| r.line_i == line).collect();
             assert!(!rows.is_empty(), "{label}: no visual rows for line {line}");
             let mut expect_start = 0usize;
@@ -9567,7 +9571,14 @@ mod tests {
                 assert!(!r.glyphs.is_empty(), "{label}: empty row on line {line}");
                 assert_eq!(r.glyphs.first().unwrap().0, r.start, "{label}: run.start not line-absolute");
                 assert_eq!(r.glyphs.last().unwrap().1, r.end, "{label}: run.end not line-absolute");
-                assert_eq!(r.start, expect_start, "{label}: visual rows must tile the line contiguously");
+                if allow_trimmed_gaps {
+                    assert!(r.start >= expect_start, "{label}: wrapped rows out of order ({} after {expect_start})", r.start);
+                    for &b in line_text.as_bytes().get(expect_start..r.start.min(line_text.len())).unwrap_or_default() {
+                        assert_eq!(b, b' ', "{label}: gap between wrapped rows must be line-break-trimmed whitespace only");
+                    }
+                } else {
+                    assert_eq!(r.start, expect_start, "{label}: visual rows must tile the line contiguously");
+                }
                 let mut prev: Option<(usize, f32)> = None;
                 for &(gs, ge, gx, gw) in &r.glyphs {
                     assert!(ge >= gs, "{label}: inverted glyph byte range {gs}..{ge}");
@@ -9600,7 +9611,7 @@ mod tests {
         ] {
             let (shaping, runs) = shape_like_editor(&mut fs, text, spans, None);
             assert!(matches!(shaping, Shaping::Advanced), "{label}: editor rich text must shape with Shaping::Advanced (editor_shaping dispatch)");
-            assert_rows_geometry(&runs, line, &format!("{label} rich"));
+            assert_rows_geometry(&runs, line, &format!("{label} rich"), text, false);
 
             let line_text = text.lines().nth(line).unwrap();
             let len = line_text.len();
@@ -9643,7 +9654,7 @@ mod tests {
             // is why the editor never selects Basic.
             let (plain_shaping, plain_runs) = shape_like_editor(&mut fs, text, &[], None);
             assert!(matches!(plain_shaping, Shaping::Advanced), "{label}: plain editor text must not select the broken Shaping::Basic");
-            assert_rows_geometry(&plain_runs, line, &format!("{label} plain"));
+            assert_rows_geometry(&plain_runs, line, &format!("{label} plain"), text, false);
             let x_plain = |b: usize| -> f32 { GpuState::find_visual_cursor(&plain_runs, line, b).unwrap().1 };
             for b in 0..=len {
                 assert!((x(b) - x_plain(b)).abs() <= 1e-3, "{label}: rich vs plain caret mismatch at byte {b}: {} vs {}", x(b), x_plain(b));
@@ -9656,7 +9667,7 @@ mod tests {
         let (_, wrapped) = shape_like_editor(&mut fs, moon, &moon_spans, Some(120.0));
         let widx: Vec<usize> = wrapped.iter().enumerate().filter(|(_, r)| r.line_i == 1).map(|(i, _)| i).collect();
         assert!(widx.len() >= 2, "narrow wrap must split the moon line into multiple visual rows");
-        assert_rows_geometry(&wrapped, 1, "moon wrapped");
+        assert_rows_geometry(&wrapped, 1, "moon wrapped", moon, true);
         let moon_line_len = moon.lines().nth(1).unwrap().len();
         for (k, &i) in widx.iter().enumerate() {
             let is_last = k + 1 == widx.len();
@@ -9678,6 +9689,40 @@ mod tests {
                 assert!(picked <= wrapped[i].end && picked < moon_line_len, "wrapped: mid-row right edge must stay inside the row (got {picked})");
             }
         }
+
+        // Plain .txt geometry (no syntax spans at all). With the cosmic-text
+        // 0.12.1 Basic path every whitespace-delimited word and whitespace run
+        // is shaped chunk-locally (unicode_linebreak word splitting in
+        // ShapeSpan::new_in_buffer -> shape_skip), so even a single-line plain
+        // "hello world foo" yields glyph bytes 0..5,0..1,0..5,0..1,0..3 and
+        // the caret/click geometry below collapses (byte 1 at x=28.9, right
+        // edge picking byte 3). Assert observable geometry only.
+        let txt = "hello world foo\n  indented words here   \n";
+        let (txt_shaping, txt_runs) = shape_like_editor(&mut fs, txt, &[], None);
+        assert!(matches!(txt_shaping, Shaping::Advanced), "plain editor text must not select Shaping::Basic");
+        for (line, len) in [(0usize, 15usize), (1, 24)] {
+            assert_rows_geometry(&txt_runs, line, &format!("txt line{line}"), txt, false);
+            assert_eq!(txt_runs.iter().filter(|r| r.line_i == line).last().unwrap().end, len, "txt line {line}: laid-out end");
+            let x = |b: usize| GpuState::find_visual_cursor(&txt_runs, line, b).unwrap().1;
+            // Right / Shift+Right: every single-byte column step is exactly one
+            // monospace advance (monospace font; spaces included).
+            let col = x(1) - x(0);
+            assert!(col > 0.0);
+            for b in 0..len {
+                assert!(((x(b + 1) - x(b)) - col).abs() <= 1e-3, "txt line {line}: byte {b} column width not one advance ({} -> {})", x(b), x(b + 1));
+            }
+            // EOL: click past the last glyph resolves to the true line end
+            // including trailing spaces on line 1.
+            let idx: Vec<usize> = txt_runs.iter().enumerate().filter(|(_, r)| r.line_i == line).map(|(i, _)| i).collect();
+            let last_i = *idx.last().unwrap();
+            let picked = GpuState::pick_byte_at_x(&txt_runs[last_i], 10_000.0, false);
+            assert_eq!(picked, len, "txt line {line}: right-margin click must resolve to line end");
+        }
+        // Production default is word_wrap = true, so also shape the plain text
+        // through the wrapping path and check rows still tile each line.
+        let (_, txt_wrapped) = shape_like_editor(&mut fs, txt, &[], Some(120.0));
+        assert_rows_geometry(&txt_wrapped, 0, "txt wrapped line0", txt, true);
+        assert_rows_geometry(&txt_wrapped, 1, "txt wrapped line1", txt, true);
 
         let _ = std::fs::remove_dir_all(&syntax_dir);
     }
