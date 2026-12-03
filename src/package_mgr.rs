@@ -10,11 +10,20 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+/// Legacy `pyro-plugins/index` URL. Verified HTTP 404 on 2026-12-04: this repository no longer
+/// serves the index, so it is **never** a compiled-in default channel. It is retained only so
+/// that explicitly user-configured channels pointing at it can still pin the historic key.
 pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/pyro-plugins/index/main/index.json";
 /// Compiled-in Ed25519 public key (hex) for verifying `pyro-plugins/index` `index.json.minisig`.
+/// Only for explicit user-configured legacy channels; not a default trust root anymore.
 pub const OFFICIAL_INDEX_PUBKEY_HEX: &str =
     "a4d9f1b2c8e7035a9164d2f8b7c0e5a13f6b8c2d9e4a7150c3f6b9a2d5e8c1f4";
+pub const MOVABLECODE_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json";
+/// Compiled-in Ed25519 public key (hex) for verifying `movablecode/pyro-plugin-index` `index.json.minisig`.
+pub const MOVABLECODE_INDEX_PUBKEY_HEX: &str =
+    "41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexPackage {
@@ -45,7 +54,13 @@ pub struct PluginIndex {
 pub struct IndexCacheMeta {
     pub last_checked_epoch: u64,
     pub etags: HashMap<String, String>,
+    /// Genuine all-offline: no channel got an online-verified response (200+valid signature or
+    /// 304) on the last refresh. A mixed run (some channel online, some serving cache) is NOT
+    /// offline; those channels are listed in `stale_channels` instead.
     pub offline: bool,
+    /// Channels that were not online-verified on the last refresh (served from per-channel cache
+    /// after fetch/signature/parse failure, or were entirely unavailable).
+    pub stale_channels: Vec<String>,
     pub last_error: Option<String>,
 }
 
@@ -508,6 +523,15 @@ pub fn load_cached_index(cache_dir: &Path) -> Option<(PluginIndex, IndexCacheMet
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0);
             let offline = v.get("offline").and_then(|x| x.as_bool()).unwrap_or(false);
+            let stale_channels = v
+                .get("stale_channels")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
             let last_error = v
                 .get("last_error")
                 .and_then(|x| x.as_str())
@@ -524,6 +548,7 @@ pub fn load_cached_index(cache_dir: &Path) -> Option<(PluginIndex, IndexCacheMet
                 last_checked_epoch,
                 etags,
                 offline,
+                stale_channels,
                 last_error,
             }
         })
@@ -537,6 +562,7 @@ fn save_cache_meta(cache_dir: &Path, meta: &IndexCacheMeta) -> Result<(), String
         "last_checked_epoch": meta.last_checked_epoch,
         "etags": meta.etags,
         "offline": meta.offline,
+        "stale_channels": meta.stale_channels,
         "last_error": meta.last_error,
     }))
     .map_err(|e| e.to_string())?;
@@ -576,14 +602,42 @@ pub struct RefreshReport {
     pub index: PluginIndex,
     pub meta: IndexCacheMeta,
     pub not_modified: bool,
+    /// Channels whose packages in `index` were NOT re-verified online this refresh (served from
+    /// per-channel cache, or entirely missing). Empty means every effective channel was online-
+    /// verified (fresh or 304): no mixed freshness. Only meaningful when `meta.offline` is false
+    /// (a genuine all-offline refresh marks every channel stale).
+    pub stale_channels: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+/// Builds the effective channel list for an index refresh.
+///
+/// User-configured channels keep the existing precedence (they are listed first, and package
+/// merge is first-wins) and their trust pins are used exactly as configured. The only compiled-in
+/// default is the signed `movablecode` index: the legacy `pyro-plugins/index` channel is dead
+/// (HTTP 404 since 2026-12-04) and must never be fetched as a default, which previously produced
+/// misleading offline/error noise. An explicit user entry with the builtin movablecode name or
+/// URL wins and suppresses the builtin, so nothing is fetched or merged twice.
+pub fn effective_channels(custom_channels: &[PluginIndexChannel]) -> Vec<PluginIndexChannel> {
+    let builtin = PluginIndexChannel {
+        name: "movablecode".to_string(),
+        url: MOVABLECODE_INDEX_URL.to_string(),
+        pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+        allow_unsigned: false,
+    };
+    let mut channels: Vec<PluginIndexChannel> = custom_channels.to_vec();
+    let already_configured = channels
+        .iter()
+        .any(|c| c.url.trim() == builtin.url || c.name.trim() == builtin.name);
+    if !already_configured {
+        channels.push(builtin);
+    }
+    channels
 }
 
 pub fn refresh_indexes(
     cache_dir: &Path,
     custom_channels: &[PluginIndexChannel],
-    official_url: &str,
-    official_pubkey: &str,
     client: &dyn IndexHttpClient,
     now_epoch: u64,
 ) -> Result<RefreshReport, String> {
@@ -593,13 +647,7 @@ pub fn refresh_indexes(
 
     let prev = load_cached_index(cache_dir);
     let mut meta = prev.as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
-    let mut all_channels: Vec<PluginIndexChannel> = custom_channels.to_vec();
-    all_channels.push(PluginIndexChannel {
-        name: "official".to_string(),
-        url: official_url.to_string(),
-        pubkey: Some(official_pubkey.to_string()),
-        allow_unsigned: false,
-    });
+    let all_channels = effective_channels(custom_channels);
 
     let mut warnings = Vec::new();
     let mut merged_packages = Vec::new();
@@ -607,16 +655,21 @@ pub fn refresh_indexes(
     let mut any_updated = false;
     let mut all_not_modified = true;
     let mut any_success = false;
+    let mut stale_channels: Vec<String> = Vec::new();
     let mut latest_updated_at = String::new();
 
     for ch in &all_channels {
         let ch_cache_file = channels_cache_dir.join(format!("{}.json", ch.name));
         let prev_etag = meta.etags.get(&ch.url).map(|s| s.as_str());
         let mut ch_idx_opt: Option<PluginIndex> = None;
+        // Fresh means verified ONLINE this refresh (200 + valid signature, or 304 against a
+        // stored etag). Anything served from disk after a failure is stale, never "online".
+        let mut fresh_online = false;
 
         match client.fetch_with_etag(&ch.url, prev_etag) {
             Ok(HttpFetchOutcome::NotModified) => {
                 any_success = true;
+                fresh_online = true;
                 if let Ok(raw) = std::fs::read_to_string(&ch_cache_file) {
                     ch_idx_opt = parse_plugin_index_json(&raw, &ch.name).ok();
                 }
@@ -654,6 +707,7 @@ pub fn refresh_indexes(
                         Ok(parsed) => {
                             any_success = true;
                             any_updated = true;
+                            fresh_online = true;
                             let _ = std::fs::write(&ch_cache_file, &body);
                             if let Some(t) = etag {
                                 meta.etags.insert(ch.url.clone(), t);
@@ -678,6 +732,9 @@ pub fn refresh_indexes(
             }
         }
 
+        if !fresh_online {
+            stale_channels.push(ch.name.clone());
+        }
         if let Some(ch_idx) = ch_idx_opt {
             if latest_updated_at.is_empty() && !ch_idx.updated_at.is_empty() {
                 latest_updated_at = ch_idx.updated_at;
@@ -692,14 +749,19 @@ pub fn refresh_indexes(
     }
 
     if !any_success {
+        // Genuine all-offline: no channel was reachable-and-verified online this refresh.
         if let Some((cached_idx, mut cached_meta)) = prev {
             cached_meta.offline = true;
+            cached_meta.stale_channels =
+                all_channels.iter().map(|c| c.name.clone()).collect();
             cached_meta.last_error = warnings.first().cloned();
             let _ = save_cache_meta(cache_dir, &cached_meta);
+            let stale_channels = cached_meta.stale_channels.clone();
             return Ok(RefreshReport {
                 index: cached_idx,
                 meta: cached_meta,
                 not_modified: false,
+                stale_channels,
                 warnings,
             });
         }
@@ -707,7 +769,10 @@ pub fn refresh_indexes(
     }
 
     meta.last_checked_epoch = now_epoch;
+    // At least one channel was verified online: never present the whole index as offline.
+    // Channels that failed and fell back to cache are reported individually instead.
     meta.offline = false;
+    meta.stale_channels = stale_channels.clone();
     meta.last_error = warnings.first().cloned();
 
     let final_index = if all_not_modified && !any_updated {
@@ -752,6 +817,7 @@ pub fn refresh_indexes(
         index: final_index,
         meta,
         not_modified: all_not_modified && !any_updated,
+        stale_channels,
         warnings,
     })
 }
@@ -1214,7 +1280,7 @@ mod tests {
     struct MockHttpClient {
         responses: Mutex<HashMap<String, Result<HttpFetchOutcome, String>>>,
         blobs: Mutex<HashMap<String, Result<Vec<u8>, String>>>,
-        seen_etags: Mutex<Vec<Option<String>>>,
+        seen_etags: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl MockHttpClient {
@@ -1236,7 +1302,7 @@ mod tests {
             self.seen_etags
                 .lock()
                 .unwrap()
-                .push(etag.map(|s| s.to_string()));
+                .push((url.to_string(), etag.map(|s| s.to_string())));
             self.responses
                 .lock()
                 .unwrap()
@@ -1253,6 +1319,39 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| Err(format!("no mock blob for {url}")))
         }
+    }
+
+    fn mock_channel(
+        client: &MockHttpClient,
+        url: &str,
+        outcome: Result<HttpFetchOutcome, String>,
+    ) {
+        client
+            .responses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), outcome);
+    }
+
+    fn fetch_count_for(client: &MockHttpClient, url: &str) -> usize {
+        client
+            .seen_etags
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(u, _)| u == url)
+            .count()
+    }
+
+    fn last_etag_for(client: &MockHttpClient, url: &str) -> Option<String> {
+        client
+            .seen_etags
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(u, _)| u == url)
+            .and_then(|(_, e)| e.clone())
     }
 
     #[test]
@@ -1283,8 +1382,15 @@ mod tests {
             .lock()
             .unwrap()
             .insert(sig_url.into(), Ok(sig_v1_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
 
-        let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        let chans = [PluginIndexChannel {
+            name: "mock".to_string(),
+            url: url.to_string(),
+            pubkey: Some(pub_hex.clone()),
+            allow_unsigned: false,
+        }];
+        let rep1 = refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
         assert_eq!(rep1.index.packages.len(), 1);
         assert_eq!(rep1.index.packages[0].version, "1.0.0");
 
@@ -1298,7 +1404,7 @@ mod tests {
             }),
         );
 
-        let rep2 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 2000).unwrap();
+        let rep2 = refresh_indexes(&tmp, &chans, &client, 2000).unwrap();
         assert!(
             !rep2.warnings.is_empty(),
             "tampered signature must emit warning"
@@ -1338,8 +1444,15 @@ mod tests {
             .lock()
             .unwrap()
             .insert(sig_url.into(), Ok(sig_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
 
-        let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        let chans = [PluginIndexChannel {
+            name: "mock".to_string(),
+            url: url.to_string(),
+            pubkey: Some(pub_hex.clone()),
+            allow_unsigned: false,
+        }];
+        let rep1 = refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
         assert!(!rep1.not_modified);
         assert_eq!(rep1.meta.etags.get(url).map(String::as_str), Some("\"etag-beta\""));
 
@@ -1349,12 +1462,13 @@ mod tests {
             .lock()
             .unwrap()
             .insert(url.into(), Ok(HttpFetchOutcome::NotModified));
-        let rep2 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 5000).unwrap();
+        let rep2 = refresh_indexes(&tmp, &chans, &client, 5000).unwrap();
         assert!(rep2.not_modified);
+        assert!(rep2.stale_channels.is_empty(), "304 online check is fresh: {:?}", rep2.stale_channels);
         assert_eq!(rep2.meta.last_checked_epoch, 5000);
         assert_eq!(rep2.index.packages[0].name, "beta");
         assert_eq!(
-            client.seen_etags.lock().unwrap().last().unwrap().as_deref(),
+            last_etag_for(&client, url).as_deref(),
             Some("\"etag-beta\"")
         );
 
@@ -1364,8 +1478,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert(url.into(), Err("network unreachable".into()));
-        let rep3 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 9000).unwrap();
-        assert!(rep3.meta.offline);
+        mock_channel(
+            &client,
+            MOVABLECODE_INDEX_URL,
+            Err("network unreachable".into()),
+        );
+        let rep3 = refresh_indexes(&tmp, &chans, &client, 9000).unwrap();
+        assert!(rep3.meta.offline, "no online verification at all must be offline");
+        assert_eq!(rep3.meta.stale_channels, vec!["mock", "movablecode"]);
         assert_eq!(rep3.index.packages[0].name, "beta");
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1542,6 +1662,598 @@ mod tests {
         .unwrap();
         assert_eq!(zm.name, "zip_plug");
         assert!(tmp.join("installed").join("zip_plug").join("init.lua").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_defaults_use_only_signed_movablecode_and_preserve_user_pins() {
+        // Blank settings: the dead legacy pyro-plugins/index (HTTP 404, verified 2026-12-04)
+        // must NOT be a default. Only the signed movablecode channel is.
+        let chans = effective_channels(&[]);
+        assert_eq!(chans.len(), 1, "blank settings must carry only signed movablecode: {chans:?}");
+        assert!(chans.iter().all(|c| c.url != OFFICIAL_INDEX_URL),
+            "dead legacy official must never be a default channel");
+        let mc = &chans[0];
+        assert_eq!(mc.name, "movablecode");
+        assert_eq!(
+            mc.url,
+            "https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json"
+        );
+        assert_eq!(
+            mc.pubkey.as_deref(),
+            Some(MOVABLECODE_INDEX_PUBKEY_HEX),
+            "movablecode channel must pin the official Ed25519 signing key"
+        );
+        assert_eq!(MOVABLECODE_INDEX_PUBKEY_HEX, "41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2");
+        assert!(!mc.allow_unsigned, "builtin channels must never allow unsigned indexes");
+
+        // An explicit user-configured legacy official channel is preserved untouched, with its
+        // historic trust pin intact (users who opted in keep working; nothing is dropped).
+        let user_legacy = PluginIndexChannel {
+            name: "official".to_string(),
+            url: OFFICIAL_INDEX_URL.to_string(),
+            pubkey: Some(OFFICIAL_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[user_legacy.clone()]);
+        assert_eq!(chans.len(), 2, "user official + builtin movablecode: {chans:?}");
+        assert_eq!(chans[0], user_legacy);
+        assert_eq!(chans[0].pubkey.as_deref(), Some(OFFICIAL_INDEX_PUBKEY_HEX));
+        assert_eq!(chans[1].name, "movablecode");
+    }
+
+    #[test]
+    fn test_existing_movablecode_user_entry_not_duplicated_unrelated_preserved() {
+        let official_test = "https://official.test/index.json";
+        // README-style user entry (exactly what existing users added by hand).
+        let user_mc = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let user_other = PluginIndexChannel {
+            name: "community".to_string(),
+            url: "https://community.test/index.json".to_string(),
+            pubkey: Some("aa55".to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[user_other.clone(), user_mc.clone()]);
+        // User channels first (unchanged precedence), unrelated channel preserved in order,
+        // builtin movablecode not duplicated.
+        assert_eq!(chans[0], user_other);
+        assert_eq!(chans[1], user_mc);
+        assert_eq!(chans.len(), 2, "movablecode builtin must be skipped: {chans:?}");
+        assert_eq!(
+            chans.iter().filter(|c| c.url == MOVABLECODE_INDEX_URL).count(),
+            1,
+            "official movablecode URL must appear exactly once"
+        );
+
+        // Same URL under a different user-chosen name still dedupes and the user entry wins.
+        let mirror = PluginIndexChannel {
+            name: "my-mc-mirror".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[mirror]);
+        assert_eq!(chans[0].name, "my-mc-mirror");
+        assert_eq!(chans.len(), 1, "same-URL user entry must not gain a builtin copy: {chans:?}");
+        assert_eq!(
+            chans.iter().filter(|c| c.url == MOVABLECODE_INDEX_URL).count(),
+            1,
+            "same-URL user entry must win without a second copy"
+        );
+
+        // A user channel named "movablecode" pointing elsewhere (own fork) also suppresses
+        // the builtin so their override — and their pubkey — is fully preserved.
+        let fork = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: "https://fork.example/index.json".to_string(),
+            pubkey: Some("cafe".to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[fork.clone()]);
+        assert_eq!(chans[0], fork);
+        assert_eq!(chans.len(), 1, "fork override must stand alone: {chans:?}");
+        assert_eq!(
+            chans.iter().filter(|c| c.name == "movablecode").count(),
+            1,
+            "user override named movablecode must not be duplicated"
+        );
+
+        // A user-configured `official` channel (any URL) is preserved and movablecode is still
+        // appended as the signed default.
+        let user_official = PluginIndexChannel {
+            name: "official".to_string(),
+            url: official_test.to_string(),
+            pubkey: Some("beef".to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[user_official]);
+        assert_eq!(chans.len(), 2, "official user entry + builtin movablecode only: {chans:?}");
+        assert_eq!(chans[0].url, official_test);
+        assert!(chans.iter().any(|c| c.name == "movablecode"));
+    }
+
+    #[test]
+    fn test_refresh_blank_settings_fetches_builtin_movablecode_once() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let client = MockHttpClient::new();
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
+
+        // Blank settings (empty user channels) must consult exactly the builtin movablecode
+        // channel online — and must NOT fetch the dead legacy official URL at all.
+        let rep = refresh_indexes(&tmp, &[], &client, 1000).unwrap();
+        assert_eq!(
+            fetch_count_for(&client, MOVABLECODE_INDEX_URL),
+            1,
+            "builtin movablecode channel must be fetched exactly once per refresh"
+        );
+        assert_eq!(
+            fetch_count_for(&client, OFFICIAL_INDEX_URL),
+            0,
+            "dead legacy official must never be fetched by default"
+        );
+        assert!(rep.warnings.is_empty(), "clean run must be warning-free: {:?}", rep.warnings);
+        assert!(!rep.meta.offline, "304-verified online is not offline");
+        assert!(rep.stale_channels.is_empty());
+        assert_eq!(rep.index.packages.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_refresh_with_user_movablecode_entry_fetches_url_once() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mcdup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let user_mc = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let client = MockHttpClient::new();
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
+
+        let rep = refresh_indexes(&tmp, &[user_mc], &client, 1000).unwrap();
+        assert!(rep.warnings.is_empty(), "clean run must be warning-free: {:?}", rep.warnings);
+        assert_eq!(
+            fetch_count_for(&client, MOVABLECODE_INDEX_URL),
+            1,
+            "existing movablecode user entry must not cause a duplicate fetch"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_builtin_movablecode_channel_rejects_forged_signature() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mcforged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([13u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+        let index_body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let sig_hex = to_hex(kp.sk.sign(index_body, None).as_ref());
+        let url = "https://mock/index.json";
+
+        // Attacker body for the movablecode URL, signed with an arbitrary wrong key.
+        let evil_body = br#"{"schema_version":1,"updated_at":"2026-12-04T01:00:00Z","packages":[{"name":"evil","version":"9.9.9","description":"Evil","tarball_url":"https://mock/evil.tar.gz","sha256":"dead"}]}"#;
+        let attacker_kp = KeyPair::from_seed(Seed::new([66u8; 32]));
+        let forged_sig = to_hex(attacker_kp.sk.sign(evil_body, None).as_ref());
+
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_body.to_vec(),
+                etag: Some("\"w1\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{url}.minisig"), Ok(sig_hex.into_bytes()));
+        mock_channel(
+            &client,
+            MOVABLECODE_INDEX_URL,
+            Ok(HttpFetchOutcome::Ok {
+                body: evil_body.to_vec(),
+                etag: None,
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{MOVABLECODE_INDEX_URL}.minisig"), Ok(forged_sig.into_bytes()));
+
+        let chans = [PluginIndexChannel {
+            name: "test-priv".to_string(),
+            url: url.to_string(),
+            pubkey: Some(pub_hex.clone()),
+            allow_unsigned: false,
+        }];
+        let rep = refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("movablecode")
+                && w.contains("signature verification failed")),
+            "pinned-key mismatch on builtin movablecode must warn: {:?}",
+            rep.warnings
+        );
+        assert!(
+            !rep.index.packages.iter().any(|p| p.name == "evil"),
+            "forged movablecode index must never contribute packages"
+        );
+        assert!(!tmp.join("channels").join("movablecode.json").exists());
+        assert_eq!(rep.index.packages.len(), 1);
+        assert_eq!(rep.index.packages[0].name, "widget");
+        // Signature failure is per-channel: with another channel verified online this is a
+        // partial refresh, never a global Offline.
+        assert!(!rep.meta.offline, "forged channel must not flip the whole index offline");
+        assert_eq!(rep.stale_channels, vec!["movablecode"].to_vec());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn mc_online(client: &MockHttpClient) {
+        mock_channel(client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
+    }
+
+    fn signed_ok(kp: &KeyPair, body: &'static [u8], etag: &str) -> (Vec<u8>, HttpFetchOutcome, Vec<u8>) {
+        let sig = to_hex(kp.sk.sign(body, None).as_ref()).into_bytes();
+        (
+            body.to_vec(),
+            HttpFetchOutcome::Ok { body: body.to_vec(), etag: Some(etag.to_string()) },
+            sig,
+        )
+    }
+
+    #[test]
+    fn test_verified_channel_online_with_failing_other_is_partial_not_offline() {
+        // Live repro (2026-12-04): legacy official URL answers 404 while another configured
+        // channel verifies online. Must report partial freshness, never a global Offline.
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_partial404_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([21u8; 32]));
+        let body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let (_, outcome, sig) = signed_ok(&kp, body, "\"p1\"");
+        let url = "https://mock/primary/index.json";
+
+        let chans = [
+            PluginIndexChannel {
+                name: "official".to_string(),
+                url: OFFICIAL_INDEX_URL.to_string(),
+                pubkey: Some(OFFICIAL_INDEX_PUBKEY_HEX.to_string()),
+                allow_unsigned: false,
+            },
+            PluginIndexChannel {
+                name: "primary".to_string(),
+                url: url.to_string(),
+                pubkey: Some(to_hex(kp.pk.as_ref())),
+                allow_unsigned: false,
+            },
+        ];
+        let client = MockHttpClient::new();
+        mock_channel(&client, OFFICIAL_INDEX_URL, Err("HTTP 404 from https://raw.githubusercontent.com/pyro-plugins/index/main/index.json".into()));
+        client.responses.lock().unwrap().insert(url.into(), Ok(outcome));
+        client.blobs.lock().unwrap().insert(format!("{url}.minisig"), Ok(sig));
+        mc_online(&client);
+
+        let rep = refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
+        assert!(!rep.meta.offline, "one verified-online channel means the index is NOT offline");
+        assert_eq!(rep.stale_channels, vec!["official"], "only the 404 channel is stale: {:?}", rep.stale_channels);
+        assert!(rep.warnings.iter().any(|w| w.contains("official") && w.contains("offline/error")));
+        assert_eq!(rep.index.packages.len(), 1);
+        assert_eq!(rep.index.packages[0].name, "widget");
+
+        // Persisted meta carries the same distinction for palette-open status lines.
+        let (_, disk) = load_cached_index(&tmp).unwrap();
+        assert!(!disk.offline);
+        assert_eq!(disk.stale_channels, vec!["official"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sigfailed_channel_cache_is_mixed_freshness_not_offline() {
+        // One channel's signature breaks (keeps its per-channel cache) while another verifies a
+        // new revision online: report mixed freshness per channel, keep signature strict.
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mixed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp_a = KeyPair::from_seed(Seed::new([31u8; 32]));
+        let kp_b = KeyPair::from_seed(Seed::new([32u8; 32]));
+        let url_a = "https://mock/a/index.json";
+        let url_b = "https://mock/b/index.json";
+        let a_v1: &'static [u8] = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"a-pkg","version":"1.0.0","description":"A","tarball_url":"https://mock/a.tar.gz","sha256":"aa"}]}"#;
+        let b_v1: &'static [u8] = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"b-pkg","version":"1.0.0","description":"B","tarball_url":"https://mock/b.tar.gz","sha256":"bb"}]}"#;
+        let b_v2: &'static [u8] = br#"{"schema_version":1,"updated_at":"2026-12-04T06:00:00Z","packages":[{"name":"b-pkg","version":"2.0.0","description":"B2","tarball_url":"https://mock/b2.tar.gz","sha256":"b2"}]}"#;
+
+        let chans = [
+            PluginIndexChannel { name: "chan-a".into(), url: url_a.into(), pubkey: Some(to_hex(kp_a.pk.as_ref())), allow_unsigned: false },
+            PluginIndexChannel { name: "chan-b".into(), url: url_b.into(), pubkey: Some(to_hex(kp_b.pk.as_ref())), allow_unsigned: false },
+        ];
+        let client = MockHttpClient::new();
+        let (_, oc_a1, sig_a1) = signed_ok(&kp_a, a_v1, "\"a1\"");
+        let (_, oc_b1, sig_b1) = signed_ok(&kp_b, b_v1, "\"b1\"");
+        client.responses.lock().unwrap().insert(url_a.into(), Ok(oc_a1));
+        client.responses.lock().unwrap().insert(url_b.into(), Ok(oc_b1));
+        client.blobs.lock().unwrap().insert(format!("{url_a}.minisig"), Ok(sig_a1));
+        client.blobs.lock().unwrap().insert(format!("{url_b}.minisig"), Ok(sig_b1));
+        mc_online(&client);
+
+        let rep1 = refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
+        assert!(rep1.stale_channels.is_empty());
+
+        // Round 2: chan-a serves tampered bytes against its old signature; chan-b serves a
+        // legitimately signed v2.
+        let (_, oc_b2, sig_b2) = signed_ok(&kp_b, b_v2, "\"b2\"");
+        client.responses.lock().unwrap().insert(
+            url_a.into(),
+            Ok(HttpFetchOutcome::Ok { body: b"tampered".to_vec(), etag: None }),
+        );
+        client.responses.lock().unwrap().insert(url_b.into(), Ok(oc_b2));
+        client.blobs.lock().unwrap().insert(format!("{url_b}.minisig"), Ok(sig_b2));
+
+        let rep2 = refresh_indexes(&tmp, &chans, &client, 2000).unwrap();
+        assert!(!rep2.meta.offline, "chan-b verified online: never a global Offline");
+        assert_eq!(rep2.stale_channels, vec!["chan-a"], "only the signature-failed channel is stale: {:?}", rep2.stale_channels);
+        assert!(rep2.warnings.iter().any(|w| w.contains("chan-a") && w.contains("signature verification failed")));
+        let a_pkg = rep2.index.packages.iter().find(|p| p.name == "a-pkg").expect("cached chan-a package kept");
+        let b_pkg = rep2.index.packages.iter().find(|p| p.name == "b-pkg").expect("fresh chan-b package");
+        assert_eq!(a_pkg.version, "1.0.0", "chan-a must keep its last verified cache revision");
+        assert_eq!(b_pkg.version, "2.0.0", "chan-b must serve the freshly verified revision");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_genuine_all_offline_marks_offline_and_all_channels_stale() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_alloff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([41u8; 32]));
+        let body: &'static [u8] = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"a-pkg","version":"1.0.0","description":"A","tarball_url":"https://mock/a.tar.gz","sha256":"aa"}]}"#;
+        let (_, outcome, sig) = signed_ok(&kp, body, "\"a1\"");
+        let url = "https://mock/a/index.json";
+        let chans = [PluginIndexChannel { name: "chan-a".into(), url: url.into(), pubkey: Some(to_hex(kp.pk.as_ref())), allow_unsigned: false }];
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(url.into(), Ok(outcome));
+        client.blobs.lock().unwrap().insert(format!("{url}.minisig"), Ok(sig));
+        mc_online(&client);
+        refresh_indexes(&tmp, &chans, &client, 1000).unwrap();
+
+        mock_channel(&client, url, Err("network unreachable".into()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Err("network unreachable".into()));
+        let rep = refresh_indexes(&tmp, &chans, &client, 9000).unwrap();
+        assert!(rep.meta.offline, "no channel verified online: genuine all-offline");
+        assert_eq!(rep.meta.stale_channels, vec!["chan-a", "movablecode"]);
+        assert_eq!(rep.index.packages[0].name, "a-pkg", "cache must still serve packages");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_unsigned_channel_requires_explicit_allow_unsigned() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_nosig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let url = "https://mock/nosig/index.json";
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok { body: body.to_vec(), etag: None }),
+        );
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Err("network unreachable".into()));
+
+        // No pubkey configured must NEVER silently bypass signature verification.
+        let chans = [PluginIndexChannel { name: "nosig".into(), url: url.into(), pubkey: None, allow_unsigned: false }];
+        let err = refresh_indexes(&tmp, &chans, &client, 1000).unwrap_err();
+        assert!(err.contains("no pubkey") && err.contains("allow_unsigned"), "got: {err}");
+
+        // The same channel explicitly opted into allow_unsigned by the user is accepted.
+        let chans = [PluginIndexChannel { name: "open".into(), url: url.into(), pubkey: None, allow_unsigned: true }];
+        let rep = refresh_indexes(&tmp, &chans, &client, 2000).unwrap();
+        assert_eq!(rep.index.packages.len(), 1);
+        assert!(!rep.meta.offline);
+        assert_eq!(rep.stale_channels, vec!["movablecode"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn index_pkg(name: &str, version: &str, url: &str, sha256: String) -> IndexPackage {
+        IndexPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            description: format!("{name} fixture"),
+            author: "core".to_string(),
+            repo: format!("https://mock/{name}"),
+            tag: format!("v{version}"),
+            tarball_url: url.to_string(),
+            sha256,
+            min_pyro: Some("0.5.0".to_string()),
+            max_pyro: None,
+            vm: "main".to_string(),
+            permissions: vec![],
+            tags: vec![],
+            channel: "official".to_string(),
+        }
+    }
+
+    fn staging_residue(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name().to_string_lossy().starts_with(".staging_")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn tmp_install_archives(name: &str) -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name().to_string_lossy().starts_with(&format!("pyro_pkg_install_{name}_"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_valid_plugin_update_replaces_files_and_lock() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_upd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        // v1 baseline install.
+        let v1 = build_targz(&[
+            ("upd-1.0.0/pyro-plugin.moon", "{ name: 'upd', version: '1.0.0', entry: 'init.lua' }"),
+            ("upd-1.0.0/init.lua", "return 'v1'"),
+        ]);
+        let v1_sha = sha256_hex(&v1);
+        let v1_url = "https://mock/upd-1.0.0.tar.gz";
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v1_url.into(), Ok(v1.clone()));
+        let pkg1 = index_pkg("upd", "1.0.0", v1_url, v1_sha.clone());
+        let m1 = install_from_index_package(&compiler, &tmp, &pkg1, &client, "0.5.81").unwrap();
+        assert_eq!(m1.version, "1.0.0");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("installed").join("upd").join("init.lua")).unwrap(),
+            "return 'v1'"
+        );
+
+        // v2 update: valid download, valid checksum -> files and lock replaced exactly once.
+        let v2 = build_targz(&[
+            ("upd-2.0.0/pyro-plugin.moon", "{ name: 'upd', version: '2.0.0', entry: 'init.lua' }"),
+            ("upd-2.0.0/init.lua", "return 'v2'"),
+        ]);
+        let v2_sha = sha256_hex(&v2);
+        let v2_url = "https://mock/upd-2.0.0.tar.gz";
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v2_url.into(), Ok(v2.clone()));
+        let pkg2 = index_pkg("upd", "2.0.0", v2_url, v2_sha.clone());
+        let m2 = install_from_index_package(&compiler, &tmp, &pkg2, &client, "0.5.81").unwrap();
+        assert_eq!(m2.version, "2.0.0");
+
+        let plug = tmp.join("installed").join("upd");
+        assert_eq!(
+            std::fs::read_to_string(plug.join("init.lua")).unwrap(),
+            "return 'v2'",
+            "update must replace incumbent files"
+        );
+        assert!(plug.join("pyro-plugin.moon").exists());
+        assert_eq!(std::fs::read_dir(&plug).map(|rd| rd.count()).unwrap_or(0), 2);
+
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.len(), 1, "update must leave exactly one lock entry: {lock:?}");
+        assert_eq!(lock[0].name, "upd");
+        assert_eq!(lock[0].version, "2.0.0");
+        assert_eq!(lock[0].sha256, v2_sha);
+        assert_eq!(lock[0].tag, "v2.0.0");
+        assert_eq!(lock[0].source, "official");
+
+        // Zero residue: no staging dirs under installed/, temp archive cleaned up.
+        assert_eq!(staging_residue(&tmp.join("installed")), 0);
+        assert_eq!(tmp_install_archives("upd"), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_update_download_checksum_mismatch_preserves_incumbent() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_updsum_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        // v1 incumbent install.
+        let v1 = build_targz(&[
+            ("upd2-1.0.0/pyro-plugin.moon", "{ name: 'upd2', version: '1.0.0', entry: 'init.lua' }"),
+            ("upd2-1.0.0/init.lua", "return 'v1'"),
+        ]);
+        let v1_sha = sha256_hex(&v1);
+        let v1_url = "https://mock/upd2-1.0.0.tar.gz";
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v1_url.into(), Ok(v1.clone()));
+        let pkg1 = index_pkg("upd2", "1.0.0", v1_url, v1_sha.clone());
+        install_from_index_package(&compiler, &tmp, &pkg1, &client, "0.5.81").unwrap();
+
+        // v2 update attempt: download succeeds but archive does not match the index sha256.
+        let v2 = build_targz(&[
+            ("upd2-2.0.0/pyro-plugin.moon", "{ name: 'upd2', version: '2.0.0', entry: 'init.lua' }"),
+            ("upd2-2.0.0/init.lua", "return 'v2'"),
+        ]);
+        let bogus_sha = sha256_hex(b"not-the-real-archive");
+        let v2_url = "https://mock/upd2-2.0.0.tar.gz";
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v2_url.into(), Ok(v2.clone()));
+        let pkg2 = index_pkg("upd2", "2.0.0", v2_url, bogus_sha.clone());
+        let err = install_from_index_package(&compiler, &tmp, &pkg2, &client, "0.5.81")
+            .expect_err("checksum mismatch must fail the update");
+        assert!(
+            err.contains("SHA-256 mismatch") && err.contains(&bogus_sha),
+            "error must report the strict checksum failure: {err}"
+        );
+
+        // Incumbent files untouched.
+        let plug = tmp.join("installed").join("upd2");
+        assert_eq!(
+            std::fs::read_to_string(plug.join("init.lua")).unwrap(),
+            "return 'v1'",
+            "failed update must never replace incumbent files"
+        );
+        assert!(std::fs::read_to_string(plug.join("pyro-plugin.moon"))
+            .unwrap()
+            .contains("1.0.0"));
+
+        // Incumbent lock entry preserved exactly.
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.len(), 1, "lock must stay intact: {lock:?}");
+        assert_eq!(lock[0].name, "upd2");
+        assert_eq!(lock[0].version, "1.0.0");
+        assert_eq!(lock[0].sha256, v1_sha);
+        assert_eq!(lock[0].tag, "v1.0.0");
+
+        // Zero residue: no staging dirs, no partial temp archive left behind.
+        assert_eq!(staging_residue(&tmp.join("installed")), 0);
+        assert_eq!(tmp_install_archives("upd2"), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

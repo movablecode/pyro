@@ -3869,8 +3869,6 @@ impl PyroApp {
                 let result = crate::package_mgr::refresh_indexes(
                     &cache_dir,
                     &channels,
-                    crate::package_mgr::OFFICIAL_INDEX_URL,
-                    crate::package_mgr::OFFICIAL_INDEX_PUBKEY_HEX,
                     &client,
                     now,
                 );
@@ -6132,6 +6130,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         if report.meta.offline {
                             let ts = crate::package_mgr::format_epoch_utc(report.meta.last_checked_epoch);
                             self.pnt_status_notice = Some(format!("Offline — cached {ts}"));
+                        } else if !report.stale_channels.is_empty() {
+                            // Mixed freshness: verified online, but some channels only served cache.
+                            self.pnt_status_notice = Some(format!(
+                                "Index partial — stale: {}",
+                                report.stale_channels.join(", ")
+                            ));
                         } else if !updatable.is_empty() {
                             self.pnt_status_notice = Some(format!("{} plugin update(s)", updatable.len()));
                         }
@@ -6154,6 +6158,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     updatable.len()
                                 )
                             };
+                            if !report.meta.offline && !report.stale_channels.is_empty() {
+                                // Never render a mixed run as fully fresh or as "Offline": name
+                                // the channels that fell back to their per-channel cache.
+                                msg = format!(
+                                    "Partial refresh — stale (cache): {}\n\n{}",
+                                    report.stale_channels.join(", "),
+                                    msg
+                                );
+                            }
                             if !report.warnings.is_empty() {
                                 msg.push_str(&format!("\n\nWarnings:\n{}", report.warnings.join("\n")));
                             }

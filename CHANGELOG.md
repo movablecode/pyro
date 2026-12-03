@@ -2,6 +2,20 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.109
+
+### Added
+- **Built-in `movablecode` plugin index channel (`src/package_mgr.rs`):** the signed `movablecode/pyro-plugin-index` catalog (`https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json`, pinned Ed25519 key `41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2`, `allow_unsigned: false`) is now the compiled-in default channel, so plugins such as Tetris install with no `pyro_settings.moon` step. User-configured channels keep first-wins precedence; a hand-added entry with the built-in name or URL is deduplicated (the user entry wins) and unrelated channels are preserved. Forged/unsigned index revisions remain rejected with the verified cache kept. Covered by new regression tests (`effective_channels`, blank/existing-settings refresh, forged-signature rejection).
+
+### Fixed
+- **Plugin index refresh (`src/package_mgr.rs`, `src/main.rs`):** the legacy `official` channel (`pyro-plugins/index`, HTTP 404) is no longer fetched by default; explicitly configured user channels and their trust pins are kept unchanged. Refresh now tracks verification per channel: channels that fall back to cache are reported as `Index partial - stale: <channels>`, and `Offline` appears only when every channel is offline. Signature and checksum checks are unchanged.
+
+### Tests
+- **Package update regression coverage (`src/package_mgr.rs`):** deterministic local-fixture tests prove a valid v1→v2 update replaces incumbent files and the lock entry exactly once with zero staging/temp residue, and that a replacement download failing the index `sha256` fails strictly while preserving incumbent files, lock entry, and installed tree byte-for-byte.
+
+### Notes
+- **Manual upgrade (verified for this release):** download the v0.5.109 release archive, stop `pyro`, replace the `pyro` executable in place, and relaunch — settings, keybindings, `plugins/installed/`, and caches carry over with no migration step. Any existing hand-added `movablecode` `plugin_indexes` entry in `pyro_settings.moon` keeps working unchanged (it now simply supersedes the built-in; no duplicate fetches). Self-update users upgrade via `Package`/release auto-update as usual.
+
 ## [2026-12-04] — v0.5.108
 
 ### Fixed

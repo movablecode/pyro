@@ -35,3 +35,23 @@ Available Command Palette (`Ctrl+Shift+P`) package commands:
 - `Package: Install` / `Package: Update` / `Package: Remove`
 - `Package: Install from Local Archive` (`.tar.gz` / `.zip`)
 - `Package: Refresh Index` / `Package: List` / `Package: Reload Plugins`
+
+## Index Channels
+
+Pyro ships with one compiled-in plugin index channel. It is HTTPS-only and always signature-verified against a pinned Ed25519 key (`allow_unsigned: false`); unsigned or forged index revisions are rejected and the last verified cache is kept:
+
+| Channel | Index | Pinned key |
+| --- | --- | --- |
+| `movablecode` | `https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json` | `41414666…04a2` |
+
+No `pyro_settings.moon` configuration is required to browse or install from it (for example `Package: Install` → `tetris`).
+
+The former `official` channel (`pyro-plugins/index`) is no longer a default because that URL returns HTTP 404. If you list it explicitly in `plugin_indexes`, your entry and its trust pin are kept as-is.
+
+If a channel cannot be verified online during a refresh and Pyro falls back to its cache, the status shows `Index partial - stale: <channels>` instead of reporting the whole index as offline. `Offline` is shown only when no channel could be verified.
+
+You can still add custom channels via `plugin_indexes` in `pyro_settings.moon`. Merge semantics:
+
+- User-configured channels take precedence over the compiled-in defaults (first entry wins on package-name collisions), and unrelated user channels are always preserved.
+- If you previously added the `movablecode` channel (or any channel with the same name or URL) by hand, the built-in entry is skipped — no duplicate fetches, and your entry (including its pubkey) wins.
+- To point `movablecode` at a mirror or fork instead, define a channel named `movablecode` (or with the built-in URL) with your own `url`/`pubkey`; the built-in fallback is then not used.
