@@ -1865,4 +1865,184 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    fn index_pkg(name: &str, version: &str, url: &str, sha256: String) -> IndexPackage {
+        IndexPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            description: format!("{name} fixture"),
+            author: "core".to_string(),
+            repo: format!("https://mock/{name}"),
+            tag: format!("v{version}"),
+            tarball_url: url.to_string(),
+            sha256,
+            min_pyro: Some("0.5.0".to_string()),
+            max_pyro: None,
+            vm: "main".to_string(),
+            permissions: vec![],
+            tags: vec![],
+            channel: "official".to_string(),
+        }
+    }
+
+    fn staging_residue(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name().to_string_lossy().starts_with(".staging_")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn tmp_install_archives(name: &str) -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.file_name().to_string_lossy().starts_with(&format!("pyro_pkg_install_{name}_"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_valid_plugin_update_replaces_files_and_lock() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_upd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        // v1 baseline install.
+        let v1 = build_targz(&[
+            ("upd-1.0.0/pyro-plugin.moon", "{ name: 'upd', version: '1.0.0', entry: 'init.lua' }"),
+            ("upd-1.0.0/init.lua", "return 'v1'"),
+        ]);
+        let v1_sha = sha256_hex(&v1);
+        let v1_url = "https://mock/upd-1.0.0.tar.gz";
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v1_url.into(), Ok(v1.clone()));
+        let pkg1 = index_pkg("upd", "1.0.0", v1_url, v1_sha.clone());
+        let m1 = install_from_index_package(&compiler, &tmp, &pkg1, &client, "0.5.81").unwrap();
+        assert_eq!(m1.version, "1.0.0");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("installed").join("upd").join("init.lua")).unwrap(),
+            "return 'v1'"
+        );
+
+        // v2 update: valid download, valid checksum -> files and lock replaced exactly once.
+        let v2 = build_targz(&[
+            ("upd-2.0.0/pyro-plugin.moon", "{ name: 'upd', version: '2.0.0', entry: 'init.lua' }"),
+            ("upd-2.0.0/init.lua", "return 'v2'"),
+        ]);
+        let v2_sha = sha256_hex(&v2);
+        let v2_url = "https://mock/upd-2.0.0.tar.gz";
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v2_url.into(), Ok(v2.clone()));
+        let pkg2 = index_pkg("upd", "2.0.0", v2_url, v2_sha.clone());
+        let m2 = install_from_index_package(&compiler, &tmp, &pkg2, &client, "0.5.81").unwrap();
+        assert_eq!(m2.version, "2.0.0");
+
+        let plug = tmp.join("installed").join("upd");
+        assert_eq!(
+            std::fs::read_to_string(plug.join("init.lua")).unwrap(),
+            "return 'v2'",
+            "update must replace incumbent files"
+        );
+        assert!(plug.join("pyro-plugin.moon").exists());
+        assert_eq!(std::fs::read_dir(&plug).map(|rd| rd.count()).unwrap_or(0), 2);
+
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.len(), 1, "update must leave exactly one lock entry: {lock:?}");
+        assert_eq!(lock[0].name, "upd");
+        assert_eq!(lock[0].version, "2.0.0");
+        assert_eq!(lock[0].sha256, v2_sha);
+        assert_eq!(lock[0].tag, "v2.0.0");
+        assert_eq!(lock[0].source, "official");
+
+        // Zero residue: no staging dirs under installed/, temp archive cleaned up.
+        assert_eq!(staging_residue(&tmp.join("installed")), 0);
+        assert_eq!(tmp_install_archives("upd"), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_update_download_checksum_mismatch_preserves_incumbent() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_updsum_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        // v1 incumbent install.
+        let v1 = build_targz(&[
+            ("upd2-1.0.0/pyro-plugin.moon", "{ name: 'upd2', version: '1.0.0', entry: 'init.lua' }"),
+            ("upd2-1.0.0/init.lua", "return 'v1'"),
+        ]);
+        let v1_sha = sha256_hex(&v1);
+        let v1_url = "https://mock/upd2-1.0.0.tar.gz";
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v1_url.into(), Ok(v1.clone()));
+        let pkg1 = index_pkg("upd2", "1.0.0", v1_url, v1_sha.clone());
+        install_from_index_package(&compiler, &tmp, &pkg1, &client, "0.5.81").unwrap();
+
+        // v2 update attempt: download succeeds but archive does not match the index sha256.
+        let v2 = build_targz(&[
+            ("upd2-2.0.0/pyro-plugin.moon", "{ name: 'upd2', version: '2.0.0', entry: 'init.lua' }"),
+            ("upd2-2.0.0/init.lua", "return 'v2'"),
+        ]);
+        let bogus_sha = sha256_hex(b"not-the-real-archive");
+        let v2_url = "https://mock/upd2-2.0.0.tar.gz";
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(v2_url.into(), Ok(v2.clone()));
+        let pkg2 = index_pkg("upd2", "2.0.0", v2_url, bogus_sha.clone());
+        let err = install_from_index_package(&compiler, &tmp, &pkg2, &client, "0.5.81")
+            .expect_err("checksum mismatch must fail the update");
+        assert!(
+            err.contains("SHA-256 mismatch") && err.contains(&bogus_sha),
+            "error must report the strict checksum failure: {err}"
+        );
+
+        // Incumbent files untouched.
+        let plug = tmp.join("installed").join("upd2");
+        assert_eq!(
+            std::fs::read_to_string(plug.join("init.lua")).unwrap(),
+            "return 'v1'",
+            "failed update must never replace incumbent files"
+        );
+        assert!(std::fs::read_to_string(plug.join("pyro-plugin.moon"))
+            .unwrap()
+            .contains("1.0.0"));
+
+        // Incumbent lock entry preserved exactly.
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.len(), 1, "lock must stay intact: {lock:?}");
+        assert_eq!(lock[0].name, "upd2");
+        assert_eq!(lock[0].version, "1.0.0");
+        assert_eq!(lock[0].sha256, v1_sha);
+        assert_eq!(lock[0].tag, "v1.0.0");
+
+        // Zero residue: no staging dirs, no partial temp archive left behind.
+        assert_eq!(staging_residue(&tmp.join("installed")), 0);
+        assert_eq!(tmp_install_archives("upd2"), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
