@@ -2883,6 +2883,124 @@ fn modal_box_dims(logical_w: f32, logical_h: f32) -> (f32, f32) {
     (box_w, box_h)
 }
 
+/// Horizontal padding the modal body text buffer subtracts from the dialog box
+/// width when laying out (mirrors `box_w - 32.0` in the draw path).
+const MODAL_BODY_H_PADDING: f32 = 32.0;
+/// Conservative monospace advance for modal body text: Fira Code at the 14px
+/// buffer metrics measures 8.4px per cell; rounded up to cover font-fallback
+/// slacks when deciding whether a tabular body fits without wrapping.
+const MODAL_MONO_CHAR_PX: f32 = 9.0;
+
+/// Usable width (logical px) for a modal body at the given window width.
+#[inline]
+fn modal_body_avail_w(logical_w: f32) -> f32 {
+    let (box_w, _box_h) = modal_box_dims(logical_w, logical_w);
+    (box_w - MODAL_BODY_H_PADDING).max(0.0)
+}
+
+/// One row of the "Package: List Installed Plugins" table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PluginListRow {
+    name: String,
+    version: String,
+    origin: String,
+    state: String,
+    perms: String,
+}
+
+impl PluginListRow {
+    fn cells(&self) -> [&str; 5] {
+        [
+            self.name.as_str(),
+            self.version.as_str(),
+            self.origin.as_str(),
+            self.state.as_str(),
+            self.perms.as_str(),
+        ]
+    }
+}
+
+/// Per-column widths sized to content: max(header len, longest value len) per
+/// column, so the table never carries fixed padding beyond what the data needs.
+fn plugin_table_widths(rows: &[PluginListRow]) -> [usize; 5] {
+    let mut w = ["Name", "Version", "Origin", "State", "Permissions"].map(|h| h.chars().count());
+    for r in rows {
+        for (i, c) in r.cells().iter().enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    w
+}
+
+/// Longest rendered line (in monospace cells) for a content-sized table:
+/// column widths plus the four " | " separators between the five columns.
+fn plugin_table_line_cols(rows: &[PluginListRow]) -> usize {
+    plugin_table_widths(rows).iter().sum::<usize>() + 3 * 4
+}
+
+/// Renders a pipe-delimited table whose columns align under monospace font.
+/// The trailing Permissions column is never padded and the separator line has
+/// no dashes beyond the widest permissions value.
+fn format_plugin_table(rows: &[PluginListRow]) -> String {
+    let w = plugin_table_widths(rows);
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!(
+        "{:<w0$} | {:<w1$} | {:<w2$} | {:<w3$} | {}",
+        "Name",
+        "Version",
+        "Origin",
+        "State",
+        "Permissions",
+        w0 = w[0],
+        w1 = w[1],
+        w2 = w[2],
+        w3 = w[3]
+    ));
+    lines.push(format!(
+        "{}-+-{}-+-{}-+-{}-+-{}",
+        "-".repeat(w[0]),
+        "-".repeat(w[1]),
+        "-".repeat(w[2]),
+        "-".repeat(w[3]),
+        "-".repeat(w[4])
+    ));
+    for r in rows {
+        lines.push(format!(
+            "{:<w0$} | {:<w1$} | {:<w2$} | {:<w3$} | {}",
+            r.name,
+            r.version,
+            r.origin,
+            r.state,
+            r.perms,
+            w0 = w[0],
+            w1 = w[1],
+            w2 = w[2],
+            w3 = w[3]
+        ));
+    }
+    lines.join("\n")
+}
+
+/// True when every table line fits the modal body without the text buffer
+/// wrapping mid-table (uses a conservative monospace cell width).
+fn plugin_table_fits(rows: &[PluginListRow], avail_px: f32) -> bool {
+    (plugin_table_line_cols(rows) as f32) * MODAL_MONO_CHAR_PX <= avail_px
+}
+
+/// Width-safe fallback used when the table cannot fit: one key/value block per
+/// plugin so narrow windows wrap prose, never table columns.
+fn format_plugin_blocks(rows: &[PluginListRow]) -> String {
+    rows.iter()
+        .map(|r| {
+            format!(
+                "{}\n  version: {}\n  origin: {}\n  state: {}\n  permissions: {}",
+                r.name, r.version, r.origin, r.state, r.perms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn line_byte_offsets(s: &str) -> Vec<usize> {
     let mut offsets = vec![0];
     for (i, b) in s.bytes().enumerate() {
@@ -5486,28 +5604,47 @@ impl PyroApp {
                         "No manifested plugins discovered.".to_string(),
                     ));
                 } else {
-                    let mut lines = vec![
-                        "Name                 | Version | Origin    | State  | Permissions".to_string(),
-                        "---------------------+---------+-----------+--------+------------------".to_string(),
-                    ];
-                    for (name, ver, origin, active, perms) in summary {
-                        let org = match origin {
-                            crate::plugin_manifest::PluginOrigin::Builtin => "builtin",
-                            crate::plugin_manifest::PluginOrigin::Installed => "installed",
-                            crate::plugin_manifest::PluginOrigin::Local => "local",
-                        };
-                        let st = if active { "loaded" } else { "idle" };
-                        let mut plist = Vec::new();
-                        if perms.ffi { plist.push("ffi"); }
-                        if perms.process { plist.push("process"); }
-                        if perms.net { plist.push("net"); }
-                        if perms.fs { plist.push("fs"); }
-                        let pstr = if plist.is_empty() { "none".to_string() } else { plist.join(",") };
-                        lines.push(format!("{name:<20} | {ver:<7} | {org:<9} | {st:<6} | {pstr}"));
-                    }
+                    let rows: Vec<PluginListRow> = summary
+                        .into_iter()
+                        .map(|(name, ver, origin, active, perms)| {
+                            let org = match origin {
+                                crate::plugin_manifest::PluginOrigin::Builtin => "builtin",
+                                crate::plugin_manifest::PluginOrigin::Installed => "installed",
+                                crate::plugin_manifest::PluginOrigin::Local => "local",
+                            };
+                            let st = if active { "loaded" } else { "idle" };
+                            let mut plist = Vec::new();
+                            if perms.ffi { plist.push("ffi"); }
+                            if perms.process { plist.push("process"); }
+                            if perms.net { plist.push("net"); }
+                            if perms.fs { plist.push("fs"); }
+                            let pstr = if plist.is_empty() { "none".to_string() } else { plist.join(",") };
+                            PluginListRow {
+                                name,
+                                version: ver,
+                                origin: org.to_string(),
+                                state: st.to_string(),
+                                perms: pstr,
+                            }
+                        })
+                        .collect();
+                    // Pick a body layout that survives the current window width:
+                    // the aligned table when every line fits the modal body,
+                    // otherwise per-plugin key/value blocks that never break
+                    // mid-table.
+                    let logical_w = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| g.width as f32 / g.scale_factor)
+                        .unwrap_or(1100.0);
+                    let body = if plugin_table_fits(&rows, modal_body_avail_w(logical_w)) {
+                        format_plugin_table(&rows)
+                    } else {
+                        format_plugin_blocks(&rows)
+                    };
                     self.modal = Some(ModalDialog::new(
                         "Package: List Installed Plugins",
-                        lines.join("\n"),
+                        body,
                     ));
                 }
                 self.request_redraw();
@@ -8847,6 +8984,140 @@ fn encode_terminal_key_bytes(key: &Key, text: Option<&str>, ctrl: bool, shift: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prow(name: &str, version: &str, origin: &str, state: &str, perms: &str) -> PluginListRow {
+        PluginListRow {
+            name: name.into(),
+            version: version.into(),
+            origin: origin.into(),
+            state: state.into(),
+            perms: perms.into(),
+        }
+    }
+
+    fn col_positions(line: &str, ch: char) -> Vec<usize> {
+        line.chars().enumerate().filter(|(_, c)| *c == ch).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn plugin_table_sizes_columns_to_content_and_aligns() {
+        let rows = vec![prow("tetris", "0.1.0", "installed", "idle", "none")];
+        let table = format_plugin_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        // Name column is 6 (len("tetris")), not the old fixed 20; separator has
+        // no trailing dashes past the widest permissions value.
+        assert_eq!(lines[0], "Name   | Version | Origin    | State | Permissions");
+        assert_eq!(lines[1], "-------+---------+-----------+-------+------------");
+        assert_eq!(lines[2], "tetris | 0.1.0   | installed | idle  | none");
+        // Separator '+' marks sit exactly under the data pipes.
+        assert_eq!(col_positions(lines[0], '|'), col_positions(lines[1], '+'));
+        assert_eq!(col_positions(lines[0], '|'), col_positions(lines[2], '|'));
+        // Longest line equals the minimal needed width (sum of cols + 4 gaps).
+        let need = plugin_table_line_cols(&rows);
+        assert_eq!(lines.iter().map(|l| l.chars().count()).max().unwrap(), need);
+    }
+
+    #[test]
+    fn plugin_table_widens_for_long_plugin_names() {
+        let rows = vec![
+            prow("a", "1.0", "local", "loaded", "ffi,net"),
+            prow("super-long-plugin-name", "10.23.456", "builtin", "idle", "none"),
+        ];
+        let table = format_plugin_table(&rows);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0].chars().next().unwrap(), 'N');
+        assert_eq!(col_positions(&lines[0], '|'), col_positions(&lines[1], '+'));
+        assert_eq!(col_positions(&lines[0], '|'), col_positions(&lines[2], '|'));
+        assert_eq!(col_positions(&lines[0], '|'), col_positions(&lines[3], '|'));
+        // Version/origin/state columns size to the longest values, not fixed pads.
+        assert!(lines[3].starts_with("super-long-plugin-name | 10.23.456 | builtin | idle   | none"));
+    }
+
+    #[test]
+    fn plugin_table_fits_default_modal_and_narrow_falls_back() {
+        let rows = vec![prow("tetris", "0.1.0", "installed", "idle", "none")];
+        // Default 1100px window: 560px box, 528px body; 51-cell table * 9px fits.
+        assert!(plugin_table_fits(&rows, modal_body_avail_w(1100.0)));
+        // Narrow 400px window: 328px body cannot hold 459px without wrapping.
+        assert!(!plugin_table_fits(&rows, modal_body_avail_w(400.0)));
+        // A wide table must NOT be table-laid-out even in a default window.
+        let big: Vec<PluginListRow> = (0..12)
+            .map(|i| prow(&format!("plugin-number-{i}"), "0.1.0", "installed", "loaded", "ffi,process,net,fs"))
+            .collect();
+        assert!(!plugin_table_fits(&big, modal_body_avail_w(1100.0)));
+        // Fallback blocks render every field per plugin with no table pipes.
+        let blocks = format_plugin_blocks(&big[..1]);
+        assert_eq!(blocks, "plugin-number-0\n  version: 0.1.0\n  origin: installed\n  state: loaded\n  permissions: ffi,process,net,fs");
+    }
+
+    /// Shapes the modal body with the same cosmic-text stack, font, metrics and
+    /// width as the modal draw path: the content-sized table must occupy exactly
+    /// one layout line per body line at the default window size, while the old
+    /// fixed-width table body proves itself to have wrapped there.
+    #[test]
+    fn plugin_list_modal_body_does_not_wrap_at_default_window() {
+        fn shaped_line_count(body: &str, width: f32) -> usize {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
+            db.set_monospace_family("JetBrains Mono");
+            let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+            let mut tb = TextBuffer::new(&mut font_system, Metrics::new(14.0, 20.0));
+            tb.set_size(&mut font_system, Some(width), None);
+            tb.set_text(
+                &mut font_system,
+                body,
+                Attrs::new().family(Family::Name("Fira Code")),
+                Shaping::Advanced,
+            );
+            tb.shape_until_scroll(&mut font_system, false);
+            // Count physical layout lines: cosmic-text keeps line_i at the
+            // logical line while wrapped runs advance line_top.
+            let mut tops: Vec<f32> = Vec::new();
+            for run in tb.layout_runs() {
+                if !run.glyphs.is_empty() {
+                    if !tops.iter().any(|t| (t - run.line_top).abs() < 0.01) {
+                        tops.push(run.line_top);
+                    }
+                }
+            }
+            tops.len().max(usize::from(!body.is_empty()))
+        }
+
+        let rows = vec![
+            prow("tetris", "0.1.0", "installed", "idle", "none"),
+            prow("lsp-bridge", "1.2.0", "builtin", "loaded", "ffi,fs"),
+            prow("transparency", "0.3.1", "local", "idle", "net,process"),
+        ];
+        let avail = modal_body_avail_w(1100.0);
+        let body = format_plugin_table(&rows);
+        assert!(plugin_table_fits(&rows, avail));
+        assert_eq!(
+            shaped_line_count(&body, avail),
+            body.lines().count(),
+            "fixed table body wrapped at default window modal width"
+        );
+
+        // Root-cause sanity: the pre-fix fixed-width body (65/71-char lines)
+        // wrapped inside the very same 528px modal body.
+        let old_body = "Name                 | Version | Origin    | State  | Permissions\n---------------------+---------+-----------+--------+------------------\ntetris               | 0.1.0   | installed | idle   | none";
+        assert!(
+            shaped_line_count(old_body, avail) > old_body.lines().count(),
+            "pre-fix body expected to wrap at default window modal width"
+        );
+    }
+
+    #[test]
+    fn modal_body_avail_w_bounded_by_window() {
+        // Normal window: 560px box minus 32px padding.
+        assert_eq!(modal_body_avail_w(1100.0), 528.0);
+        // Narrow window: box shrinks with the window (w - 40).
+        assert_eq!(modal_body_avail_w(400.0), 400.0 - 40.0 - 32.0);
+        // Tiny window clamps to the 240px minimum box.
+        assert_eq!(modal_body_avail_w(100.0), 240.0 - 32.0);
+    }
 
     #[test]
     fn test_goto_file_query_parsing() {
