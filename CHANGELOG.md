@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.108
+
+### Fixed
+- Synchronize both loopback connections before testing PNT plugin isolation. Use a stoppable test listener and bounded readiness checks so a cancelled connection cannot hang release CI.
+
 ## [2026-12-04] — v0.5.107
 
 ### Fixed

@@ -4120,19 +4120,42 @@ mod tests {
 
     #[test]
     fn test_pnt_plugin_isolation_release_all_scoped_to_plugin_id() {
+        use std::io::ErrorKind;
         use std::net::TcpListener;
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        use std::time::Duration;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let server = std::thread::spawn(move || {
+            // Bounded-poll accept loop: this thread must never sit inside a
+            // blocking accept(), because a pending PNT dial can be cancelled
+            // before it reaches the listener (on Linux such half-open sockets
+            // never enter the accept queue). The done channel doubles as the
+            // stop signal, so teardown always joins in bounded time.
+            listener.set_nonblocking(true).expect("nonblocking listener");
             let mut held = Vec::new();
-            for _ in 0..2 {
-                if let Ok((s, _)) = listener.accept() {
-                    held.push(s);
+            while held.len() < 2 {
+                match done_rx.try_recv() {
+                    Ok(()) | Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) => {}
+                }
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        held.push(s);
+                        let _ = accepted_tx.send(());
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
                 }
             }
-            let _ = done_rx.recv();
+            // Bounded wait for the test's release signal; a failed test drops
+            // done_tx and disconnects immediately, so this thread still exits.
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
         });
 
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
@@ -4153,6 +4176,22 @@ mod tests {
             "#
         );
         vm.lua.load(&connect_script).exec().unwrap();
+
+        // Synchronize with the listener before any release_plugin call: both
+        // loopback connections must have completed their handshakes and been
+        // accepted, so a release can never cancel a dial the server thread is
+        // still waiting on. Bounded deadline (not sleeps) decides readiness.
+        for n in 1..=2 {
+            match accepted_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("server did not accept loopback connection {n}/2 within 15s");
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("server thread exited before accepting both connections");
+                }
+            }
+        }
 
         let (bus_before, pnt_before) = vm.audit_pnt_and_bus_counts();
         assert_eq!(bus_before, 2);
