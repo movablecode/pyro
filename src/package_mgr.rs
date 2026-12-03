@@ -15,6 +15,11 @@ pub const OFFICIAL_INDEX_URL: &str =
 /// Compiled-in Ed25519 public key (hex) for verifying `pyro-plugins/index` `index.json.minisig`.
 pub const OFFICIAL_INDEX_PUBKEY_HEX: &str =
     "a4d9f1b2c8e7035a9164d2f8b7c0e5a13f6b8c2d9e4a7150c3f6b9a2d5e8c1f4";
+pub const MOVABLECODE_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json";
+/// Compiled-in Ed25519 public key (hex) for verifying `movablecode/pyro-plugin-index` `index.json.minisig`.
+pub const MOVABLECODE_INDEX_PUBKEY_HEX: &str =
+    "41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexPackage {
@@ -579,6 +584,43 @@ pub struct RefreshReport {
     pub warnings: Vec<String>,
 }
 
+/// Builds the effective channel list for an index refresh.
+///
+/// User-configured channels keep the existing precedence (they are listed first, and package
+/// merge is first-wins). Compiled-in signed defaults are appended afterwards, except when the
+/// user already configured a channel with the same name or the same URL — then the user entry
+/// wins and the built-in is skipped, so nothing is fetched or merged twice.
+pub fn effective_channels(
+    custom_channels: &[PluginIndexChannel],
+    official_url: &str,
+    official_pubkey: &str,
+) -> Vec<PluginIndexChannel> {
+    let defaults = [
+        PluginIndexChannel {
+            name: "official".to_string(),
+            url: official_url.to_string(),
+            pubkey: Some(official_pubkey.to_string()),
+            allow_unsigned: false,
+        },
+        PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        },
+    ];
+    let mut channels: Vec<PluginIndexChannel> = custom_channels.to_vec();
+    for d in defaults {
+        let already_configured = channels
+            .iter()
+            .any(|c| c.url.trim() == d.url || c.name.trim() == d.name);
+        if !already_configured {
+            channels.push(d);
+        }
+    }
+    channels
+}
+
 pub fn refresh_indexes(
     cache_dir: &Path,
     custom_channels: &[PluginIndexChannel],
@@ -593,13 +635,7 @@ pub fn refresh_indexes(
 
     let prev = load_cached_index(cache_dir);
     let mut meta = prev.as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
-    let mut all_channels: Vec<PluginIndexChannel> = custom_channels.to_vec();
-    all_channels.push(PluginIndexChannel {
-        name: "official".to_string(),
-        url: official_url.to_string(),
-        pubkey: Some(official_pubkey.to_string()),
-        allow_unsigned: false,
-    });
+    let all_channels = effective_channels(custom_channels, official_url, official_pubkey);
 
     let mut warnings = Vec::new();
     let mut merged_packages = Vec::new();
@@ -1214,7 +1250,7 @@ mod tests {
     struct MockHttpClient {
         responses: Mutex<HashMap<String, Result<HttpFetchOutcome, String>>>,
         blobs: Mutex<HashMap<String, Result<Vec<u8>, String>>>,
-        seen_etags: Mutex<Vec<Option<String>>>,
+        seen_etags: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl MockHttpClient {
@@ -1236,7 +1272,7 @@ mod tests {
             self.seen_etags
                 .lock()
                 .unwrap()
-                .push(etag.map(|s| s.to_string()));
+                .push((url.to_string(), etag.map(|s| s.to_string())));
             self.responses
                 .lock()
                 .unwrap()
@@ -1253,6 +1289,39 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| Err(format!("no mock blob for {url}")))
         }
+    }
+
+    fn mock_channel(
+        client: &MockHttpClient,
+        url: &str,
+        outcome: Result<HttpFetchOutcome, String>,
+    ) {
+        client
+            .responses
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), outcome);
+    }
+
+    fn fetch_count_for(client: &MockHttpClient, url: &str) -> usize {
+        client
+            .seen_etags
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(u, _)| u == url)
+            .count()
+    }
+
+    fn last_etag_for(client: &MockHttpClient, url: &str) -> Option<String> {
+        client
+            .seen_etags
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(u, _)| u == url)
+            .and_then(|(_, e)| e.clone())
     }
 
     #[test]
@@ -1283,6 +1352,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(sig_url.into(), Ok(sig_v1_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
 
         let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
         assert_eq!(rep1.index.packages.len(), 1);
@@ -1338,6 +1408,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(sig_url.into(), Ok(sig_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
 
         let rep1 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
         assert!(!rep1.not_modified);
@@ -1354,7 +1425,7 @@ mod tests {
         assert_eq!(rep2.meta.last_checked_epoch, 5000);
         assert_eq!(rep2.index.packages[0].name, "beta");
         assert_eq!(
-            client.seen_etags.lock().unwrap().last().unwrap().as_deref(),
+            last_etag_for(&client, url).as_deref(),
             Some("\"etag-beta\"")
         );
 
@@ -1364,6 +1435,11 @@ mod tests {
             .lock()
             .unwrap()
             .insert(url.into(), Err("network unreachable".into()));
+        mock_channel(
+            &client,
+            MOVABLECODE_INDEX_URL,
+            Err("network unreachable".into()),
+        );
         let rep3 = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 9000).unwrap();
         assert!(rep3.meta.offline);
         assert_eq!(rep3.index.packages[0].name, "beta");
@@ -1542,6 +1618,250 @@ mod tests {
         .unwrap();
         assert_eq!(zm.name, "zip_plug");
         assert!(tmp.join("installed").join("zip_plug").join("init.lua").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_blank_settings_get_signed_builtin_defaults_including_movablecode() {
+        let chans = effective_channels(&[], OFFICIAL_INDEX_URL, OFFICIAL_INDEX_PUBKEY_HEX);
+        assert_eq!(chans.len(), 2, "blank settings must carry both builtin defaults");
+        assert_eq!(chans[0].name, "official");
+        let mc = chans
+            .iter()
+            .find(|c| c.name == "movablecode")
+            .expect("builtin movablecode channel must exist with blank settings");
+        assert_eq!(
+            mc.url,
+            "https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json"
+        );
+        assert_eq!(
+            mc.pubkey.as_deref(),
+            Some(MOVABLECODE_INDEX_PUBKEY_HEX),
+            "movablecode channel must pin the official Ed25519 signing key"
+        );
+        assert_eq!(MOVABLECODE_INDEX_PUBKEY_HEX, "41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2");
+        assert!(!mc.allow_unsigned, "builtin channels must never allow unsigned indexes");
+        assert!(!chans[0].allow_unsigned);
+    }
+
+    #[test]
+    fn test_existing_movablecode_user_entry_not_duplicated_unrelated_preserved() {
+        let official_test = "https://official.test/index.json";
+        // README-style user entry (exactly what existing users added by hand).
+        let user_mc = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let user_other = PluginIndexChannel {
+            name: "community".to_string(),
+            url: "https://community.test/index.json".to_string(),
+            pubkey: Some("aa55".to_string()),
+            allow_unsigned: false,
+        };
+        let chans =
+            effective_channels(&[user_other.clone(), user_mc.clone()], official_test, "beef");
+        // User channels first (unchanged precedence), unrelated channel preserved in order,
+        // builtin movablecode not duplicated, builtin official still appended.
+        assert_eq!(chans[0], user_other);
+        assert_eq!(chans[1], user_mc);
+        assert_eq!(chans.len(), 3, "movablecode builtin must be skipped: {chans:?}");
+        assert_eq!(chans[2].name, "official");
+        assert_eq!(chans[2].url, official_test);
+        assert_eq!(
+            chans.iter().filter(|c| c.url == MOVABLECODE_INDEX_URL).count(),
+            1,
+            "official movablecode URL must appear exactly once"
+        );
+
+        // Same URL under a different user-chosen name still dedupes and the user entry wins.
+        let mirror = PluginIndexChannel {
+            name: "my-mc-mirror".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[mirror], official_test, "beef");
+        assert_eq!(chans[0].name, "my-mc-mirror");
+        assert_eq!(
+            chans.iter().filter(|c| c.url == MOVABLECODE_INDEX_URL).count(),
+            1,
+            "same-URL user entry must win without a second copy"
+        );
+
+        // A user channel named "movablecode" pointing elsewhere (own fork) also suppresses
+        // the builtin so their override — and their pubkey — is fully preserved.
+        let fork = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: "https://fork.example/index.json".to_string(),
+            pubkey: Some("cafe".to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[fork.clone()], official_test, "beef");
+        assert_eq!(chans[0], fork);
+        assert_eq!(
+            chans.iter().filter(|c| c.name == "movablecode").count(),
+            1,
+            "user override named movablecode must not be duplicated"
+        );
+
+        // A user-configured `official` channel is likewise not duplicated.
+        let user_official = PluginIndexChannel {
+            name: "official".to_string(),
+            url: official_test.to_string(),
+            pubkey: Some("beef".to_string()),
+            allow_unsigned: false,
+        };
+        let chans = effective_channels(&[user_official], official_test, "beef");
+        assert_eq!(chans.len(), 2, "official user entry + builtin movablecode only: {chans:?}");
+        assert!(chans.iter().any(|c| c.name == "movablecode"));
+    }
+
+    #[test]
+    fn test_refresh_blank_settings_fetches_builtin_movablecode_once() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([11u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+        let index_body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let sig_hex = to_hex(kp.sk.sign(index_body, None).as_ref());
+        let url = "https://mock/index.json";
+
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_body.to_vec(),
+                etag: Some("\"w1\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{url}.minisig"), Ok(sig_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
+
+        // Blank settings (empty user channels) must still consult the builtin movablecode channel.
+        let rep = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        assert_eq!(
+            fetch_count_for(&client, MOVABLECODE_INDEX_URL),
+            1,
+            "builtin movablecode channel must be fetched exactly once per refresh"
+        );
+        assert!(rep.warnings.is_empty(), "clean run must be warning-free: {:?}", rep.warnings);
+        assert_eq!(rep.index.packages.len(), 1);
+        assert_eq!(rep.index.packages[0].name, "widget");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_refresh_with_user_movablecode_entry_fetches_url_once() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mcdup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([12u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+        let index_body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let sig_hex = to_hex(kp.sk.sign(index_body, None).as_ref());
+        let url = "https://mock/index.json";
+
+        let user_mc = PluginIndexChannel {
+            name: "movablecode".to_string(),
+            url: MOVABLECODE_INDEX_URL.to_string(),
+            pubkey: Some(MOVABLECODE_INDEX_PUBKEY_HEX.to_string()),
+            allow_unsigned: false,
+        };
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_body.to_vec(),
+                etag: Some("\"w1\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{url}.minisig"), Ok(sig_hex.into_bytes()));
+        mock_channel(&client, MOVABLECODE_INDEX_URL, Ok(HttpFetchOutcome::NotModified));
+
+        let rep = refresh_indexes(&tmp, &[user_mc], url, &pub_hex, &client, 1000).unwrap();
+        assert!(rep.warnings.is_empty(), "clean run must be warning-free: {:?}", rep.warnings);
+        assert_eq!(
+            fetch_count_for(&client, MOVABLECODE_INDEX_URL),
+            1,
+            "existing movablecode user entry must not cause a duplicate fetch"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_builtin_movablecode_channel_rejects_forged_signature() {
+        let tmp = std::env::temp_dir().join(format!("pyro_pkg_mcforged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let kp = KeyPair::from_seed(Seed::new([13u8; 32]));
+        let pub_hex = to_hex(kp.pk.as_ref());
+        let index_body = br#"{"schema_version":1,"updated_at":"2026-12-04T00:00:00Z","packages":[{"name":"widget","version":"1.0.0","description":"Widget","tarball_url":"https://mock/widget.tar.gz","sha256":"aaaa"}]}"#;
+        let sig_hex = to_hex(kp.sk.sign(index_body, None).as_ref());
+        let url = "https://mock/index.json";
+
+        // Attacker body for the movablecode URL, signed with an arbitrary wrong key.
+        let evil_body = br#"{"schema_version":1,"updated_at":"2026-12-04T01:00:00Z","packages":[{"name":"evil","version":"9.9.9","description":"Evil","tarball_url":"https://mock/evil.tar.gz","sha256":"dead"}]}"#;
+        let attacker_kp = KeyPair::from_seed(Seed::new([66u8; 32]));
+        let forged_sig = to_hex(attacker_kp.sk.sign(evil_body, None).as_ref());
+
+        let client = MockHttpClient::new();
+        client.responses.lock().unwrap().insert(
+            url.into(),
+            Ok(HttpFetchOutcome::Ok {
+                body: index_body.to_vec(),
+                etag: Some("\"w1\"".into()),
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{url}.minisig"), Ok(sig_hex.into_bytes()));
+        mock_channel(
+            &client,
+            MOVABLECODE_INDEX_URL,
+            Ok(HttpFetchOutcome::Ok {
+                body: evil_body.to_vec(),
+                etag: None,
+            }),
+        );
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert(format!("{MOVABLECODE_INDEX_URL}.minisig"), Ok(forged_sig.into_bytes()));
+
+        let rep = refresh_indexes(&tmp, &[], url, &pub_hex, &client, 1000).unwrap();
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("movablecode")
+                && w.contains("signature verification failed")),
+            "pinned-key mismatch on builtin movablecode must warn: {:?}",
+            rep.warnings
+        );
+        assert!(
+            !rep.index.packages.iter().any(|p| p.name == "evil"),
+            "forged movablecode index must never contribute packages"
+        );
+        assert!(!tmp.join("channels").join("movablecode.json").exists());
+        assert_eq!(rep.index.packages.len(), 1);
+        assert_eq!(rep.index.packages[0].name, "widget");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

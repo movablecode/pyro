@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [Unreleased]
+
+### Added
+- **Built-in `movablecode` plugin index channel (`src/package_mgr.rs`):** the signed `movablecode/pyro-plugin-index` catalog (`https://raw.githubusercontent.com/movablecode/pyro-plugin-index/main/index.json`, pinned Ed25519 key `41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2`, `allow_unsigned: false`) is now compiled in alongside `official`, so plugins such as Tetris install with no `pyro_settings.moon` step. User-configured channels keep first-wins precedence; a hand-added entry with the built-in name or URL is deduplicated (the user entry wins) and unrelated channels are preserved. Forged/unsigned index revisions remain rejected with the verified cache kept. Covered by new regression tests (`effective_channels`, blank/existing-settings refresh, forged-signature rejection).
+
 ## [2026-12-04] — v0.5.108
 
 ### Fixed
