@@ -5734,6 +5734,17 @@ impl PyroApp {
         }
     }
 
+    /// Window-scoped, non-busy wake-up scheduling for main-VM TUI interval
+    /// timers (`pyro.tui.set_interval`): block until the next timer deadline,
+    /// or indefinitely when none are pending. Never `ControlFlow::Poll`, and
+    /// never leaves a past `WaitUntil` armed (winit would spin on it).
+    fn arm_tui_timer_wakeup(&self, event_loop: &ActiveEventLoop) {
+        match self.lua_vm.next_tui_timer_due() {
+            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn execute_action(&mut self, action: MenuAction, event_loop: Option<&ActiveEventLoop>) {
         match action {
             MenuAction::NewTab => {
@@ -6159,6 +6170,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
             }
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Fire main-VM TUI interval timers that are due, then redraw only if a
+        // callback actually ran (idle windows stay blocked in `Wait`).
+        let fired = self.lua_vm.dispatch_tui_timers(&self.tui);
+        if fired > 0 {
+            self.flush_lua_effects();
+            self.sync_tui_window(Some(event_loop));
+            self.request_redraw();
+        }
+        // Always re-arm: callbacks may have added/cancelled timers or closed
+        // the TUI, and a stale past deadline would turn the loop busy.
+        self.arm_tui_timer_wakeup(event_loop);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

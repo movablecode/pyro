@@ -2,6 +2,15 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-03] — v0.5.106
+
+### Added & Fixed
+- **TUI Interval Timers (`v0.5.106`, `src/lua_vm.rs`, `src/main.rs`, `docs/plugins/api/tui.md`):**
+  - Added `pyro.tui.set_interval(ms, callback)` and `pyro.tui.clear_interval(id)` so idle-animation plugins (clocks, blinking cursors, falling blocks) tick without busy loops: `ms` is clamped to `16..60000`, scheduling uses the monotonic clock, missed ticks collapse to exactly one catch-up call, and every fired callback auto-redraws the TUI window.
+  - Timer callbacks run on the plugin main Lua VM from the winit `about_to_wait` handler; a callback error is reported once (stderr + `TUI Timer Error` alert modal) and cancels only that timer. Timers are released on TUI close, cleared before a new `pyro.tui.open` session, and dropped when the owning plugin is deactivated or reloaded.
+  - Event loop stays non-busy: `arm_tui_timer_wakeup` re-arms `ControlFlow::WaitUntil(next due)` after every wake (falling back to `ControlFlow::Wait` with no pending timers) so a stale past deadline can never spin the loop, and redraws happen only when a callback actually fired.
+  - Added 5 tests in `src/lua_vm.rs` covering registration clamping/clear, repeat firing and clear-on-close, single-shot error reporting and stop, reentrant `set_interval` safety, and stale-timer clearing on reopen/plugin release.
+
 ## [2026-12-02] — v0.5.6 ~ v0.5.105
 
 ### Added & Fixed

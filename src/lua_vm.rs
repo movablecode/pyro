@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 extern "C-unwind" {
     fn luaopen_lpeg(L: *mut mlua::lua_State) -> std::os::raw::c_int;
@@ -47,6 +48,21 @@ const MOONSCRIPT_MODULES: &[(&str, &str)] = &[
     ("moonscript.util", include_str!("../vendor/moonscript/util.lua")),
     ("moonscript.version", include_str!("../vendor/moonscript/version.lua")),
 ];
+
+/// Minimum interval accepted by `pyro.tui.set_interval` (milliseconds, ~60 FPS cap).
+pub const TUI_TIMER_MIN_INTERVAL_MS: u64 = 16;
+/// Maximum interval accepted by `pyro.tui.set_interval` (milliseconds).
+pub const TUI_TIMER_MAX_INTERVAL_MS: u64 = 60_000;
+
+/// One repeating main-VM TUI interval timer scheduled by the winit event loop.
+/// `due` uses the monotonic clock so wall-clock jumps cannot stall or burst it.
+struct TuiTimer {
+    id: u32,
+    plugin_id: String,
+    interval: Duration,
+    due: Instant,
+    cb: RegistryKey,
+}
 
 struct TermCallbacks {
     on_input: Option<RegistryKey>,
@@ -98,6 +114,8 @@ pub struct LuaVm {
     plugin_permissions: Rc<RefCell<std::collections::HashMap<String, (crate::plugin_manifest::PluginOrigin, crate::plugin_manifest::ManifestPermissions)>>>,
     bus_grants: Rc<RefCell<Vec<crate::plugin_manifest::BusGrant>>>,
     plugin_bus_specs: Rc<RefCell<std::collections::HashMap<String, crate::plugin_manifest::BusSpec>>>,
+    tui_timers: Rc<RefCell<Vec<TuiTimer>>>,
+    tui_timer_next_id: Rc<Cell<u32>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -223,6 +241,8 @@ impl LuaVm {
         let plugin_permissions = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let bus_grants = Rc::new(RefCell::new(Vec::new()));
         let plugin_bus_specs = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let tui_timers = Rc::new(RefCell::new(Vec::new()));
+        let tui_timer_next_id = Rc::new(Cell::new(1));
         let vm = Self {
             lua,
             pnt,
@@ -243,6 +263,8 @@ impl LuaVm {
             plugin_permissions,
             bus_grants,
             plugin_bus_specs,
+            tui_timers,
+            tui_timer_next_id,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -628,6 +650,20 @@ impl LuaVm {
                 if subs[idx].1 == plugin_id {
                     let (_, _, _, key) = subs.swap_remove(idx);
                     let _ = self.lua.remove_registry_value(key);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        {
+            // Release any TUI interval timers registered by this plugin so a
+            // reload/deactivation cannot keep a dead plugin's callback ticking.
+            let mut timers = self.tui_timers.borrow_mut();
+            let mut idx = 0;
+            while idx < timers.len() {
+                if timers[idx].plugin_id == plugin_id {
+                    let t = timers.swap_remove(idx);
+                    let _ = self.lua.remove_registry_value(t.cb);
                 } else {
                     idx += 1;
                 }
@@ -1941,6 +1977,7 @@ impl LuaVm {
         // --- pyro.tui.* ---
         let tui_tbl: Table = pyro_tbl.get("tui")?;
         let tui_c = tui.clone();
+        let timers_c = self.tui_timers.clone();
         tui_tbl.set(
             "open",
             self.lua.create_function(move |lua, (opts, cb): (Option<Table>, Option<mlua::Function>)| {
@@ -1967,6 +2004,12 @@ impl LuaVm {
                         .and_then(|t| t.get::<mlua::Function>("on_key").ok())
                         .and_then(|f| lua.create_registry_value(f).ok()),
                 };
+                // Reopen semantics: a fresh TUI session starts with no stale
+                // timers left over from a previously opened (or closed) one.
+                let stale: Vec<TuiTimer> = timers_c.borrow_mut().drain(..).collect();
+                for t in stale {
+                    let _ = lua.remove_registry_value(t.cb);
+                }
                 tui_c.borrow_mut().open(cols, rows, is_window, title, key);
                 Ok(())
             })?,
@@ -2057,6 +2100,43 @@ impl LuaVm {
             self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
                 tui_c.borrow_mut().draw_line(x, y, len, false, fg, dbl.unwrap_or(false));
                 Ok(())
+            })?,
+        )?;
+        // --- pyro.tui.set_interval / clear_interval (redraw scheduling) ---
+        let timers_c = self.tui_timers.clone();
+        let next_id_c = self.tui_timer_next_id.clone();
+        tui_tbl.set(
+            "set_interval",
+            self.lua.create_function(move |lua, (ms, cb): (u64, mlua::Function)| {
+                let clamped = ms.clamp(TUI_TIMER_MIN_INTERVAL_MS, TUI_TIMER_MAX_INTERVAL_MS);
+                let id = next_id_c.get();
+                next_id_c.set(id.wrapping_add(1).max(1));
+                let key = lua.create_registry_value(cb)?;
+                let plugin_id = current_plugin_id(lua);
+                timers_c.borrow_mut().push(TuiTimer {
+                    id,
+                    plugin_id,
+                    interval: Duration::from_millis(clamped),
+                    due: Instant::now() + Duration::from_millis(clamped),
+                    cb: key,
+                });
+                Ok(id)
+            })?,
+        )?;
+        let timers_c = self.tui_timers.clone();
+        tui_tbl.set(
+            "clear_interval",
+            self.lua.create_function(move |lua, id: u32| {
+                let mut timers = timers_c.borrow_mut();
+                let removed = match timers.iter().position(|t| t.id == id) {
+                    Some(pos) => {
+                        let t = timers.remove(pos);
+                        let _ = lua.remove_registry_value(t.cb);
+                        true
+                    }
+                    None => false,
+                };
+                Ok(removed)
             })?,
         )?;
 
@@ -3528,6 +3608,106 @@ impl LuaVm {
             }
         }
     }
+
+    /// Number of pending main-VM TUI interval timers (event loop / diagnostics).
+    #[allow(dead_code)] // diagnostics + targeted tests
+    pub fn tui_timer_count(&self) -> usize {
+        self.tui_timers.borrow().len()
+    }
+
+    /// Effective (clamped) interval of each pending TUI timer in milliseconds.
+    #[allow(dead_code)] // diagnostics + targeted tests
+    pub fn tui_timer_intervals_ms(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self
+            .tui_timers
+            .borrow()
+            .iter()
+            .map(|t| t.interval.as_millis() as u64)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Earliest monotonic wake-up instant among pending TUI timers. The event
+    /// loop uses this to `ControlFlow::WaitUntil`, so idle apps still sleep.
+    pub fn next_tui_timer_due(&self) -> Option<Instant> {
+        self.tui_timers.borrow().iter().map(|t| t.due).min()
+    }
+
+    /// Fires every due main-VM TUI interval timer and returns how many
+    /// callbacks ran. Contract:
+    /// - If the TUI is not active (closed via key, window close, or plugin
+    ///   code), all timers are released instead of fired — no stale callbacks
+    ///   survive a closed TUI; the next dispatch after close cleans up.
+    /// - Repeating timers reschedule from the fire instant on the monotonic
+    ///   clock; missed ticks coalesce into one, never a catch-up burst.
+    /// - A callback error is reported once (stderr + `pyro.alert`) and that
+    ///   timer is cancelled; other timers keep running.
+    /// - Re-entrant `set_interval`/`clear_interval` from callbacks is safe.
+    pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<TuiState>>) -> usize {
+        let now = Instant::now();
+        let due: Vec<TuiTimer> = {
+            let mut timers = self.tui_timers.borrow_mut();
+            if timers.is_empty() {
+                return 0;
+            }
+            if !tui.borrow().active {
+                for t in timers.drain(..) {
+                    let _ = self.lua.remove_registry_value(t.cb);
+                }
+                self.lua.expire_registry_values();
+                return 0;
+            }
+            let mut due = Vec::new();
+            let mut keep = Vec::new();
+            for t in timers.drain(..) {
+                if t.due <= now {
+                    due.push(t);
+                } else {
+                    keep.push(t);
+                }
+            }
+            timers.extend(keep);
+            due
+        };
+        if due.is_empty() {
+            return 0;
+        }
+        let mut fired = 0usize;
+        for mut t in due {
+            // The TUI may have closed inside an earlier callback this round.
+            if !tui.borrow().active {
+                let _ = self.lua.remove_registry_value(t.cb);
+                continue;
+            }
+            match self.lua.registry_value::<Function>(&t.cb) {
+                Ok(f) => {
+                    fired += 1;
+                    if let Err(e) = f.call::<()>(()) {
+                        eprintln!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id);
+                        if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                            if let Ok(alert) = pyro.get::<Function>("alert") {
+                                let _ = alert.call::<()>((
+                                    "TUI Timer Error",
+                                    format!("[{}] timer callback stopped: {}", t.plugin_id, e),
+                                ));
+                            }
+                        }
+                        // Stop on error: one report, then cancelled.
+                        let _ = self.lua.remove_registry_value(t.cb);
+                    } else {
+                        t.due = Instant::now() + t.interval;
+                        self.tui_timers.borrow_mut().push(t);
+                    }
+                }
+                Err(_) => {
+                    let _ = self.lua.remove_registry_value(t.cb);
+                }
+            }
+        }
+        self.lua.expire_registry_values();
+        fired
+    }
 }
 
 fn clean_display_path(p: &Path) -> String {
@@ -4941,5 +5121,181 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert!(vm.list_bus_grants().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // --- TUI interval timers: pyro.tui.set_interval / clear_interval ---
+
+    #[test]
+    fn test_tui_timer_registration_clamping_and_clear() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                id_small = pyro.tui.set_interval(1, function() end)
+                id_big = pyro.tui.set_interval(100000000, function() end)
+                assert(type(id_small) == "number")
+                assert(type(id_big) == "number")
+                assert(id_small ~= id_big)
+            "#,
+            )
+            .exec()
+            .expect("set_interval must accept (ms, fn)");
+        assert_eq!(vm.tui_timer_count(), 2);
+        // Intervals clamped into [16, 60000] ms.
+        assert_eq!(vm.tui_timer_intervals_ms(), vec![16, 60_000]);
+        assert!(vm.next_tui_timer_due().is_some());
+
+        vm.lua
+            .load(
+                r#"
+                assert(pyro.tui.clear_interval(id_small) == true)
+                assert(pyro.tui.clear_interval(id_small) == false)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(vm.tui_timer_count(), 1);
+
+        vm.lua.load("assert(pyro.tui.clear_interval(id_big) == true)").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 0);
+        assert!(vm.next_tui_timer_due().is_none());
+    }
+
+    #[test]
+    fn test_tui_timer_dispatch_fires_repeats_and_clears_on_close() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                counter = 0
+                pyro.tui.open({ cols = 24, rows = 8 })
+                pyro.tui.set_interval(5000, function() counter = counter + 100 end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        assert!(tui.borrow().active);
+        // Not yet due: dispatch must not fire or consume the timer.
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+        assert_eq!(vm.tui_timer_count(), 1);
+        vm.lua.load("assert(counter == 0)").exec().unwrap();
+
+        // Fast 16 ms timer: fires once per dispatch (missed ticks coalesce).
+        vm.lua.load("pyro.tui.set_interval(16, function() counter = counter + 1 end)").exec().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        vm.lua.load("assert(counter == 1)").exec().unwrap();
+
+        // Repeats on later dispatches without bursting.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        vm.lua.load("assert(counter == 2)").exec().unwrap();
+
+        // Closing the TUI releases every timer instead of firing it.
+        vm.lua.load("pyro.tui.close()").exec().unwrap();
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+        assert_eq!(vm.tui_timer_count(), 0);
+        assert!(vm.next_tui_timer_due().is_none());
+    }
+
+    #[test]
+    fn test_tui_timer_error_reports_once_and_stops() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                pyro.tui.open({ cols = 24, rows = 8 })
+                pyro.tui.set_interval(16, function() error("boom") end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        // Stopped after the single report; exactly one queued alert.
+        assert_eq!(vm.tui_timer_count(), 0);
+        let alerts = vm.drain_pending_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].0, "TUI Timer Error");
+        assert!(alerts[0].1.contains("boom"), "alert body: {}", alerts[0].1);
+        // Nothing left to fire on subsequent dispatches.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+    }
+
+    #[test]
+    fn test_tui_timer_reentrant_set_interval_is_safe() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                inner_added = false
+                pyro.tui.open({ cols = 24, rows = 8 })
+                pyro.tui.set_interval(16, function()
+                    if not inner_added then
+                        inner_added = true
+                        pyro.tui.set_interval(16, function() end)
+                    end
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        // Outer timer re-armed + inner timer registered from inside the callback.
+        assert_eq!(vm.tui_timer_count(), 2);
+    }
+
+    #[test]
+    fn test_tui_timer_reopen_and_plugin_release_clear_stale() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                pyro.tui.open({ cols = 24, rows = 8 })
+                pyro._current_plugin = "tickplug"
+                pyro.tui.set_interval(5000, function() end)
+                pyro._current_plugin = nil
+                assert(pyro.tui.set_interval(5000, function() end) ~= nil)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(vm.tui_timer_count(), 2);
+
+        // Releasing the owning plugin drops only its timers.
+        vm.release_plugin("tickplug");
+        assert_eq!(vm.tui_timer_count(), 1);
+
+        // Reopening the TUI drops all remaining timers.
+        vm.lua.load("pyro.tui.open({ cols = 30, rows = 10 })").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 0);
+        assert!(tui.borrow().active);
     }
 }
