@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.110
+
+### Fixed
+- **Editor caret and selection position (`src/main.rs`):** editor text is now always shaped with `Shaping::Advanced`. With cosmic-text 0.12.1, `Shaping::Basic` restarted glyph byte offsets at every word boundary on lines with spaces, so the caret jumped several columns after a space, one-character selections were too wide, and clicking past the end of a line did not land on the line end. Gutter, status, and terminal buffers are unchanged.
+
+### Tests
+- **Caret geometry regression (`test_rich_span_shaping_caret_geometry`):** drives real JSON/MoonScript highlighting through layout and hit-testing, and checks monotonic glyph offsets, one-column caret moves, selection width, line-end clicks including trailing spaces, and wrapped rows. The test fails with the previous Basic shaping and passes with the fix.
+
 ## [2026-12-04] — v0.5.109
 
 ### Added

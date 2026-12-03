@@ -178,6 +178,18 @@ struct VisualRunInfo {
     glyphs: Vec<(usize, usize, f32, f32)>,
 }
 
+/// Editor shaping dispatch.
+///
+/// cosmic-text 0.12.1's `Shaping::Basic` path (`shape_skip`) emits glyph byte
+/// offsets that restart at every word/chunk boundary instead of line-absolute
+/// ones — for plain text *and* rich spans, on any line containing spaces. That
+/// corrupts caret x, one-character selection and click hit-testing (`Right`
+/// jumps, right-margin clicks resolve to byte 3, etc.), so editor buffers must
+/// use `Shaping::Advanced`. Regression: `test_rich_span_shaping_caret_geometry`.
+fn editor_shaping() -> Shaping {
+    Shaping::Advanced
+}
+
 impl GpuState {
     fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
@@ -922,11 +934,7 @@ impl GpuState {
 
             let default_attrs = Attrs::new().family(editor_family);
             let hl_spans = self.syntax_engine.highlight(body_text, file_path, &mut self.highlight_cache);
-            let shaping = if body_text.is_ascii() {
-                Shaping::Basic
-            } else {
-                Shaping::Advanced
-            };
+            let shaping = editor_shaping();
             if hl_spans.is_empty() {
                 self.editor_buffer.set_text(
                     &mut self.font_system,
@@ -939,6 +947,9 @@ impl GpuState {
                     .into_iter()
                     .map(|(slice, col)| (slice, default_attrs.color(col)))
                     .collect();
+                // Shaping::Advanced here: Basic glyph offsets are word-relative
+                // in cosmic-text 0.12.1 and break caret geometry (see
+                // editor_shaping). Plain branch above uses the same dispatch.
                 self.editor_buffer.set_rich_text(
                     &mut self.font_system,
                     rich,
@@ -9482,5 +9493,192 @@ mod tests {
         );
         assert_eq!(find_url_at_byte(punctuated, punctuated.len() + 10), None);
         assert_eq!(find_url_at_byte("", 0), None);
+    }
+
+    /// Regression: rich (syntax-colored) spans must be shaped so glyph byte
+    /// offsets stay line-absolute and monotonic. With cosmic-text 0.12.1's
+    /// Shaping::Basic, offset spans produced run-relative glyph bytes, so on
+    /// indented lines the caret jumped past the first non-blank, one-character
+    /// selections painted too wide, and clicking the right margin resolved to
+    /// a span boundary (byte 3) instead of the true line end. Asserts the
+    /// actual rendered layout geometry through the same pipeline the editor
+    /// uses: SyntaxEngine::highlight -> editor_shaping dispatch ->
+    /// set_rich_text -> collect_visual_runs mapping -> find_visual_cursor /
+    /// pick_byte_at_x, plus a plain-text control that keeps Shaping::Basic.
+    #[test]
+    fn test_rich_span_shaping_caret_geometry() {
+        fn bundled_font_system() -> FontSystem {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
+            db.set_monospace_family("JetBrains Mono");
+            FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+        }
+
+        // Same glyph mapping as GpuState::collect_visual_runs.
+        fn collect_like_editor(buffer: &TextBuffer) -> Vec<VisualRunInfo> {
+            buffer
+                .layout_runs()
+                .map(|run| VisualRunInfo {
+                    line_i: run.line_i,
+                    start: run.glyphs.first().map(|g| g.start).unwrap_or(0),
+                    end: run.glyphs.last().map(|g| g.end).unwrap_or(0),
+                    last_start: run.glyphs.last().map(|g| g.start).unwrap_or(0),
+                    line_top: run.line_top,
+                    line_height: run.line_height,
+                    glyphs: run.glyphs.iter().map(|g| (g.start, g.end, g.x, g.w)).collect(),
+                })
+                .collect()
+        }
+
+        // Mirrors the editor buffer build in GpuState: highlight spans, then
+        // shape via the production editor_shaping dispatch (Shaping::Advanced;
+        // Shaping::Basic produces word-relative glyph byte offsets in
+        // cosmic-text 0.12.1 and breaks all caret/selection geometry).
+        fn shape_like_editor(
+            fs: &mut FontSystem,
+            text: &str,
+            spans: &[(&str, TextColor)],
+            wrap_w: Option<f32>,
+        ) -> (Shaping, Vec<VisualRunInfo>) {
+            let mut buf = TextBuffer::new(fs, Metrics::new(16.0, 22.0));
+            buf.set_size(fs, wrap_w, None);
+            let attrs = Attrs::new().family(Family::Name("JetBrains Mono"));
+            let shaping = editor_shaping();
+            if spans.is_empty() {
+                buf.set_text(fs, text, attrs, shaping);
+            } else {
+                let rich: Vec<(&str, Attrs)> = spans.iter().map(|(s, c)| (*s, attrs.color(*c))).collect();
+                buf.set_rich_text(fs, rich, attrs, shaping);
+            }
+            buf.shape_until_scroll(fs, false);
+            (shaping, collect_like_editor(&buf))
+        }
+
+        // Every visual row of `line`: line-absolute contiguous byte ranges and
+        // strictly increasing glyph x. Before the fix, indented rich lines
+        // produced non-monotonic, run-relative byte ranges here.
+        fn assert_rows_geometry(runs: &[VisualRunInfo], line: usize, label: &str) {
+            let rows: Vec<&VisualRunInfo> = runs.iter().filter(|r| r.line_i == line).collect();
+            assert!(!rows.is_empty(), "{label}: no visual rows for line {line}");
+            let mut expect_start = 0usize;
+            for r in &rows {
+                assert!(!r.glyphs.is_empty(), "{label}: empty row on line {line}");
+                assert_eq!(r.glyphs.first().unwrap().0, r.start, "{label}: run.start not line-absolute");
+                assert_eq!(r.glyphs.last().unwrap().1, r.end, "{label}: run.end not line-absolute");
+                assert_eq!(r.start, expect_start, "{label}: visual rows must tile the line contiguously");
+                let mut prev: Option<(usize, f32)> = None;
+                for &(gs, ge, gx, gw) in &r.glyphs {
+                    assert!(ge >= gs, "{label}: inverted glyph byte range {gs}..{ge}");
+                    assert!(gw > 0.0, "{label}: zero-width glyph at byte {gs}");
+                    if let Some((pgs, pgx)) = prev {
+                        assert!(gs >= pgs, "{label}: glyph byte offsets not monotonic ({pgs} then {gs})");
+                        assert!(gx > pgx, "{label}: glyph x not increasing at byte {gs}");
+                    }
+                    prev = Some((gs, gx));
+                }
+                expect_start = r.end;
+            }
+        }
+
+        let syntax_dir = std::env::temp_dir().join(format!("pyro-caret-regress-syntax-{}", std::process::id()));
+        let engine = SyntaxEngine::new(&syntax_dir);
+        let mut cache = IncrementalHighlightCache::default();
+        let mut fs = bundled_font_system();
+
+        let json = "{\n  \"font_size\": 18,\n  \"color_scheme\": \"base16-ocean.dark\"\n}\n";
+        let moon = "ui\n    color_scheme: \"base16-ocean.dark\"   \n  font_size: 18\n";
+
+        let json_spans = engine.highlight(json, Some(Path::new("cfg.json")), &mut cache);
+        let moon_spans = engine.highlight(moon, Some(Path::new("init.moon")), &mut cache);
+        assert!(!json_spans.is_empty() && !moon_spans.is_empty(), "syntax highlighting must produce colored spans for the regression text");
+
+        for (label, text, spans, line) in [
+            ("json", json, &json_spans, 1usize),
+            ("moon", moon, &moon_spans, 1usize),
+        ] {
+            let (shaping, runs) = shape_like_editor(&mut fs, text, spans, None);
+            assert!(matches!(shaping, Shaping::Advanced), "{label}: editor rich text must shape with Shaping::Advanced (editor_shaping dispatch)");
+            assert_rows_geometry(&runs, line, &format!("{label} rich"));
+
+            let line_text = text.lines().nth(line).unwrap();
+            let len = line_text.len();
+            let x = |b: usize| -> f32 {
+                GpuState::find_visual_cursor(&runs, line, b)
+                    .unwrap_or_else(|| panic!("{label}: no caret position for byte {b} of line {line}"))
+                    .1
+            };
+
+            // Caret at column 0 sits at x=0; Right from byte 0 must advance by
+            // exactly one character column, not to the first non-blank glyph.
+            assert_eq!(x(0), 0.0, "{label}: caret at line start must be x=0");
+            let d0 = x(1) - x(0);
+            let d1 = x(2) - x(1);
+            assert!(d0 > 0.0, "{label}: zero-width first column");
+            assert!((d0 - d1).abs() <= 1e-3, "{label}: caret after one leading space must advance one column (d0={d0}, d1={d1})");
+
+            // One-character selection width equals a single glyph advance.
+            let one_char_w = x(1) - x(0);
+            let avg_col_w = (x(len) - x(0)) / len as f32;
+            assert!((one_char_w - avg_col_w).abs() <= 1e-3, "{label}: one-char selection {one_char_w} != average column {avg_col_w}");
+
+            // Monotonic caret across every byte of the line.
+            for b in 0..len {
+                assert!(x(b + 1) > x(b) - 1e-6, "{label}: caret x decreased at byte {b}");
+            }
+
+            // Clicking blank space beyond the right edge resolves to the true
+            // end of the line, including trailing whitespace on this line.
+            let idx: Vec<usize> = runs.iter().enumerate().filter(|(_, r)| r.line_i == line).map(|(i, _)| i).collect();
+            let last_i = *idx.last().unwrap();
+            let has_next_same_line = runs.get(last_i + 1).map_or(false, |r| r.line_i == line);
+            assert!(!has_next_same_line, "{label}: no-wrap case expected a single visual row");
+            let picked = GpuState::pick_byte_at_x(&runs[last_i], 10_000.0, false);
+            assert_eq!(picked, len, "{label}: right-margin click must resolve to line end (line {line_text:?})");
+
+            // Plain-text control (syntax-highlight off / .txt): same bytes
+            // through the plain branch must render identical, correct
+            // geometry. With the broken Shaping::Basic this fails too, which
+            // is why the editor never selects Basic.
+            let (plain_shaping, plain_runs) = shape_like_editor(&mut fs, text, &[], None);
+            assert!(matches!(plain_shaping, Shaping::Advanced), "{label}: plain editor text must not select the broken Shaping::Basic");
+            assert_rows_geometry(&plain_runs, line, &format!("{label} plain"));
+            let x_plain = |b: usize| -> f32 { GpuState::find_visual_cursor(&plain_runs, line, b).unwrap().1 };
+            for b in 0..=len {
+                assert!((x(b) - x_plain(b)).abs() <= 1e-3, "{label}: rich vs plain caret mismatch at byte {b}: {} vs {}", x(b), x_plain(b));
+            }
+        }
+
+        // Wrapped rows keep their intended behavior: contiguous byte tiling,
+        // per-row monotonic geometry, and the final row's right edge maps to
+        // the true line end while mid-line rows never claim the line end.
+        let (_, wrapped) = shape_like_editor(&mut fs, moon, &moon_spans, Some(120.0));
+        let widx: Vec<usize> = wrapped.iter().enumerate().filter(|(_, r)| r.line_i == 1).map(|(i, _)| i).collect();
+        assert!(widx.len() >= 2, "narrow wrap must split the moon line into multiple visual rows");
+        assert_rows_geometry(&wrapped, 1, "moon wrapped");
+        let moon_line_len = moon.lines().nth(1).unwrap().len();
+        for (k, &i) in widx.iter().enumerate() {
+            let is_last = k + 1 == widx.len();
+            let has_next = !is_last;
+            let picked = GpuState::pick_byte_at_x(&wrapped[i], 10_000.0, has_next);
+            if is_last {
+                // Line-breaking trims trailing whitespace at the final wrap
+                // point, so the last row ends at its last laid-out glyph
+                // (before the trimmed spaces); clicks still resolve to the
+                // row's end, never a span/byte-offset boundary.
+                assert_eq!(picked, wrapped[i].end, "wrapped: last row right edge must resolve to its laid-out end");
+                assert!(picked <= moon_line_len, "wrapped: pick beyond line end {moon_line_len} (got {picked})");
+                // Caret at the logical end of the wrapped line still maps to
+                // the last laid-out column.
+                let x_end = GpuState::find_visual_cursor(&wrapped, 1, moon_line_len).unwrap().1;
+                let x_layout_end = GpuState::find_visual_cursor(&wrapped, 1, wrapped[i].end).unwrap().1;
+                assert!((x_end - x_layout_end).abs() <= 1e-3, "wrapped: caret at logical end must sit at last column");
+            } else {
+                assert!(picked <= wrapped[i].end && picked < moon_line_len, "wrapped: mid-row right edge must stay inside the row (got {picked})");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&syntax_dir);
     }
 }
