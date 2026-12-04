@@ -2359,6 +2359,21 @@ impl LuaVm {
             })?,
         )?;
         fs_tbl.set(
+            "mtime",
+            self.lua.create_function(move |_, path: String| {
+                // sftp-12: mtime of an existing local file in epoch seconds (remote-edit
+                // save detection); nil for missing files, dirs and unpublishable mtimes.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() => Ok(m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)),
+                    _ => Ok(None),
+                }
+            })?,
+        )?;
+        fs_tbl.set(
             "config_dir",
             self.lua.create_function(|_, ()| {
                 let p = settings_file_path()
@@ -5720,6 +5735,115 @@ mod tests {
                 "#,
             )
             .call(tmp_dir.join("ftp_sftp_filter.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_remote_edit_open_and_upload_back() {
+        // sftp-12: open a remote file in the editor, upload back on save, with a
+        // "changed on server?" check by mtime/size. Prove the pure RemoteEdit
+        // module (scratch-path mapping, change detection, prompt) through mlua,
+        // plus the new pyro.fs.mtime binding the save poller uses.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_remote_edit_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_edit.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        std::fs::write(tmp_dir.join("mt.txt"), "x").unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path, scratch, tmp = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@remote_edit_test"))
+                local K = assert(fn().RemoteEdit, "plugin must export RemoteEdit")
+
+                -- scratch path: deterministic, collision-free flattening, host sanitising
+                assert(K.local_path("/base", "host", "/srv/a.txt") == "/base/remote-edit/host/srv_a.txt", "flat path")
+                assert(K.local_path("/base", "host", "/a/b") == K.local_path("/base", "host", "a/b"), "leading / collapses")
+                assert(K.local_path("/base", "host", "a/b") ~= K.local_path("/base", "host", "a_b"), "a/b vs a_b distinct")
+                assert(K.local_path("/base", "my host!", "/x.log") == "/base/remote-edit/my_host_/x.log", "host sanitized")
+                local deep = "/" .. string.rep("dir_", 200) .. "file.txt"
+                local lp = K.local_path("/base", "h", deep)
+                local flatpart = lp:sub(#"/base/remote-edit/h/" + 1)
+                assert(#flatpart <= 100 and flatpart:sub(-8) == "file.txt", "capped tail keeps the name")
+
+                -- rejections: nil pieces and . / .. are never editable names
+                assert(K.local_path(nil, "h", "/a") == nil, "no base")
+                assert(K.local_path("/b", "h", nil) == nil, "no remote")
+                assert(K.local_path("/b", "h", "/srv/..") == nil, ".. rejected")
+                assert(K.local_path("/b", "h", "/srv/.") == nil, ". rejected")
+                assert(K.local_path("/b", "h", "/srv/") == nil, "dir slash rejected")
+
+                -- record + save detection
+                local r = K.new_record("a.txt", "/srv/a.txt", "/tmp/ed/a.txt", 100, 500)
+                assert(r.server_size == 100 and r.server_mtime == 500 and r.local_size == nil, "record defaults")
+                assert(K.local_changed(r, 100, nil) == false, "never synced -> quiet")
+                K.mark_synced(r, 100, 700)
+                assert(K.local_changed(r, 100, 700) == false, "untouched")
+                assert(K.local_changed(r, 101, 701) == true, "size changed")
+                assert(K.local_changed(r, 100, 701) == true, "same size, mtime moved")
+                assert(K.local_changed(r, 100, nil) == false, "no mtime info, same size")
+                local r2 = K.new_record("b", "/srv/b", "/tmp/b", "55", nil)
+                assert(r2.server_size == 55 and r2.server_mtime == 0, "string size, nil mtime")
+                K.mark_synced(r2, 55, 0)
+                assert(K.local_changed(r2, 55, 900) == false, "unknown local mtime: size decides")
+
+                -- server-change check (mtime authoritative when known, size otherwise)
+                local s = K.new_record("c", "/srv/c", "/tmp/c", 100, 500)
+                assert(K.server_changed(s, 100, 500) == false, "same mtime same size")
+                assert(K.server_changed(s, 100, 600) == true, "mtime advanced")
+                assert(K.server_changed(s, 100, 400) == true, "mtime rewound")
+                assert(K.server_changed(s, 101, 500) == true, "same mtime, size differs")
+                assert(K.server_changed(s, 101, 0) == true, "no server mtime -> size rule")
+                assert(K.server_changed(s, 100, nil) == false, "no server mtime, same size")
+                assert(K.server_changed(nil, 1, 1) == true, "no record = assume changed")
+
+                -- resync adopts the fresh listing row
+                K.resync(s, 200, 800)
+                assert(s.server_size == 200 and s.server_mtime == 800 and s.server_dirty == false, "resync")
+
+                -- prompt + status lines
+                local pt = K.prompt_text("a.txt", 3072)
+                assert(pt:find("a.txt", 1, true) and pt:find("[y/N]", 1, true), "prompt asks y/N")
+                assert(pt:find("now ", 1, true), "prompt shows current size")
+                assert(K.prompt_text("a.txt", nil):find("now ", 1, true) == nil, "no size no clause")
+                assert(K.opened_text("x"):find("save", 1, true), "open hint")
+                assert(K.uploaded_text("x"):find("server", 1, true), "upload hint")
+
+                -- the tab wires the module: e key, fetch-to-open, poller, prompt
+                assert(src:find('bytes == "e" or bytes == "E"', 1, true), "e opens remote edit")
+                assert(src:find('sess.edit_pending = rec', 1, true), "fetch-to-open tracked")
+                assert(src:find('pyro.open_file ed.lpath', 1, true), "completed fetch opens editor")
+                assert(src:find('check_edit_saves', 1, true), "save poller wired")
+                assert(src:find('edit_timer = pyro.timer.every 1500', 1, true), "poller timer")
+                assert(src:find('sess.prompt_mode = "confirm_edit_upload"', 1, true), "server-change prompt")
+                assert(src:find('upload_edit rec, cur', 1, true), "unchanged server uploads directly")
+
+                -- pyro.fs.mtime: seconds for files, nil for missing paths and dirs
+                local m = pyro.fs.mtime(scratch)
+                assert(type(m) == "number" and m > 1600000000, "file mtime, got: " .. tostring(m))
+                assert(pyro.fs.mtime(scratch .. ".nope") == nil, "missing -> nil")
+                assert(pyro.fs.mtime(tmp) == nil, "directory -> nil")
+                return "ok"
+                "#,
+            )
+            .call((
+                tmp_dir.join("ftp_sftp_edit.moon").to_string_lossy().to_string(),
+                tmp_dir.join("mt.txt").to_string_lossy().to_string(),
+                tmp_dir.to_string_lossy().to_string(),
+            ))
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -1049,6 +1049,88 @@ Resume =
     else
       " #{verb} '#{name}' - target already has all #{fmt_size(source_size)}. Re-copy? [y/N Esc:Cancel]"
 
+-- sftp-12: pure helpers for "open a remote file in the editor, upload it back
+-- on save" (unit-tested from Rust via mlua; no pyro.* calls so they run
+-- anywhere). A record (one per opened file) looks like:
+--   { name, remote, lpath,                        -- identity
+--     server_size, server_mtime,                  -- server snapshot at open /
+--                                                 -- last resync
+--     local_size, local_mtime,                    -- sync point of the scratch copy
+--     await_upload, server_dirty }
+RemoteEdit =
+  MAX_FLAT: 100
+
+  -- Deterministic scratch path for a remote file:
+  --   <base>/remote-edit/<site-tag>/<remote path, "_"->"~" then "/"->"_">.
+  -- The double substitution keeps it collision-free ("a/b" vs "a_b"), leading
+  -- slashes collapse off the front, and long trees are capped by keeping the
+  -- tail (the file name always survives).
+  local_path: (base_dir, site_tag, remote_path) ->
+    return nil unless base_dir and remote_path
+    name = remote_path\match "[^/\\]+$"
+    return nil unless name and name != "" and name != "." and name != ".."
+    tag = ((site_tag or "site") .. "")\gsub("[^%w%-%.]", "_")
+    flat = (remote_path .. "")\gsub("_", "~")\gsub("[/\\]", "_")\gsub("^%_+", "")
+    flat = flat\sub(-100) if #flat > 100 -- cap at MAX_FLAT
+    "#{base_dir}/remote-edit/#{tag}/#{flat}"
+
+  new_record: (name, remote, lp, srv_size, srv_mtime) ->
+    {
+      :name, :remote, lpath: lp
+      server_size: tonumber(srv_size) or 0
+      server_mtime: tonumber(srv_mtime) or 0
+      local_size: nil, local_mtime: 0
+      await_upload: false, server_dirty: false
+    }
+
+  -- Record that the local scratch copy is in sync at this size/mtime.
+  mark_synced: (rec, size, mtime) ->
+    return rec unless rec
+    rec.local_size = tonumber(size) or rec.local_size
+    rec.local_mtime = tonumber(mtime) or 0
+    rec
+
+  -- Did the editor change the scratch copy since the last sync point? Size
+  -- decides; with equal sizes a moved mtime (both sides known) decides too.
+  local_changed: (rec, cur_size, cur_mtime) ->
+    return false unless rec and rec.local_size != nil
+    cur = tonumber(cur_size)
+    return false unless cur
+    return true if cur != rec.local_size
+    m = tonumber(cur_mtime) or 0
+    if rec.local_mtime and rec.local_mtime > 0 and m > 0
+      return m != rec.local_mtime
+    false
+
+  -- Has the server copy changed since we opened it? A trustworthy mtime on
+  -- both sides rules (even equal mtimes must agree on size: coarse clocks),
+  -- otherwise fall back to a size comparison.
+  server_changed: (rec, srv_size, srv_mtime) ->
+    return true unless rec
+    mt = tonumber(srv_mtime) or 0
+    if rec.server_mtime and rec.server_mtime > 0 and mt > 0
+      return true if mt != rec.server_mtime
+      return (tonumber(srv_size) or 0) != (rec.server_size or 0)
+    (tonumber(srv_size) or 0) != (rec.server_size or 0)
+
+  -- Adopt a fresh listing row as the tracked server snapshot (used after our
+  -- own upload moved the server mtime, and after a declined upload).
+  resync: (rec, srv_size, srv_mtime) ->
+    return rec unless rec
+    rec.server_size = tonumber(srv_size) or rec.server_size
+    rec.server_mtime = tonumber(srv_mtime) or rec.server_mtime
+    rec.server_dirty = false
+    rec
+
+  prompt_text: (name, srv_size) ->
+    extra = if srv_size then " (now #{fmt_size(srv_size)})" else ""
+    " Server copy of '#{name}' changed since you opened it#{extra}. Upload your edit anyway? [y/N]"
+
+  opened_text: (name) ->
+    "Opened '#{name}' in the editor: save uploads it back (server changes ask first)"
+
+  uploaded_text: (name) -> "Saved '#{name}' back to the server"
+
 -- sftp-09: pure connection keepalive + auto-reconnect policy (unit-tested from
 -- Rust via mlua; no pyro.* calls so they run anywhere). The plugin feeds every
 -- dropped connection into record_failure and follows the returned decision:
@@ -1308,6 +1390,11 @@ open_transfer_tab = (entry) ->
     pending_initial: false -- sftp-10: first listing targets the remembered folder
     default_cwd: "/" -- sftp-10: server default, for the remembered-dir fallback
     user_closed: false -- tab closed by the user: never auto-reconnect
+    edit_files: {} -- sftp-12: local_path -> RemoteEdit record of tracked edits
+    edit_pending: nil -- sftp-12: record whose fetch-to-open is in the queue
+    edit_check: nil -- sftp-12: record awaiting a fresh listing for the server check
+    edit_prompt: nil -- sftp-12: record held behind the confirm_edit_upload prompt
+    edit_timer: nil -- sftp-12: save-poll timer id (pyro.timer.every)
     status: "Connecting to #{proto}://#{entry.host}..."
 
   -- Queue plumbing: every get/put goes through the queue and one pump.
@@ -1488,7 +1575,7 @@ open_transfer_tab = (entry) ->
       return
 
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue /:Filt ^H:Hid "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open e:Edit m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue /:Filt ^H:Hid "
     if sess.overwrite.apply_all
       hdr ..= " [OvrPolicy: #{OverwritePolicy.label sess.overwrite.apply_all} for all] "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
@@ -1596,6 +1683,9 @@ open_transfer_tab = (entry) ->
     elseif sess.prompt_mode == "confirm_resume"
       -- sftp-08: partial copy found on the target; exact prompt set by start_transfer.
       "#{sess.confirm_text or ' Resume partial copy? [y:Resume r:Restart Esc/n:Cancel]'}"
+    elseif sess.prompt_mode == "confirm_edit_upload"
+      -- sftp-12: server copy moved while our editor session was open.
+      " #{sess.confirm_text or ' Server copy changed since you opened it. Upload your edit anyway? [y/N]'}   (Enter/y:Upload  Esc/n:Keep server copy)"
     elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
       " #{sess.confirm_text or 'Confirm transfer? [y/N]'}   (Enter/y:Yes  Esc/n:No)"
     else
@@ -1857,7 +1947,62 @@ open_transfer_tab = (entry) ->
     if sess.recon_timer
       pyro.timer.cancel sess.recon_timer
       sess.recon_timer = nil
+    if sess.edit_timer -- sftp-12: stop polling open remote edits
+      pyro.timer.cancel sess.edit_timer
+      sess.edit_timer = nil
     sess.keep_pending = false
+
+  -- sftp-12: "open remote file in the editor, upload back on save". The `e`
+  -- key queues a download of the remote file into a scratch copy and opens it
+  -- when the transfer lands; a small poller then watches every scratch copy.
+  -- On save it silently re-lists the CURRENT dir (same silent-refresh channel
+  -- as the keepalive, so the pane never navigates away) and consults the fresh
+  -- listing: server unchanged -> upload directly; changed -> [y/N] prompt
+  -- first. Edits whose directory is not currently displayed are skipped until
+  -- the user browses back to them.
+  find_server_entry = (name) ->
+    for en in *sess.remote_all
+      return en if not en.is_dir and en.name == name
+    nil
+
+  upload_edit = (rec, srv_entry) ->
+    return unless rec
+    -- Mark this saved version handled right away: a save during the
+    -- transfer starts a fresh cycle instead of double-uploading.
+    RemoteEdit.mark_synced rec, pyro.fs.size(rec.lpath), pyro.fs.mtime(rec.lpath)
+    if srv_entry
+      RemoteEdit.resync rec, srv_entry.size, srv_entry.mtime
+      rec.server_dirty = true -- our own put will move the server mtime again
+    rec.await_upload = true
+    sess.status = "Uploading edit of #{rec.name}..."
+    enqueue_transfer "upload", rec.name, rec.lpath, rec.remote, tonumber(pyro.fs.size(rec.lpath)) or rec.server_size
+
+  process_edit_check = (rec) ->
+    cur = find_server_entry rec.name
+    if cur and not RemoteEdit.server_changed(rec, cur.size, cur.mtime)
+      upload_edit rec, cur
+    else
+      sess.prompt_mode = "confirm_edit_upload"
+      sess.edit_prompt = rec
+      sess.confirm_text = RemoteEdit.prompt_text rec.name, cur and cur.size
+      draw_tab!
+
+  check_edit_saves = ->
+    return if not sess.xfer_id or sess.user_closed
+    return if sess.prompt_mode or sess.xfer_todo or sess.scan or sess.remote_collect
+    return if sess.keep_pending or sess.edit_pending or sess.edit_check or sess.queue.active_id
+    for lpath, rec in pairs(sess.edit_files)
+      cur = pyro.fs.size lpath
+      if not cur
+        -- editor deleted/renamed the scratch copy: stop tracking it
+        sess.edit_files[lpath] = nil
+      elseif parent_remote(rec.remote) == sess.remote_cwd and RemoteEdit.local_changed rec, cur, pyro.fs.mtime(lpath)
+        sess.edit_check = rec
+        sess.keep_pending = true -- route the listing to the silent-refresh path
+        unless pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+          sess.keep_pending = false -- channel busy: retry on the next tick
+          sess.edit_check = nil
+        return
 
   start_keepalive = ->
     return if sess.keep_timer
@@ -1891,6 +2036,10 @@ open_transfer_tab = (entry) ->
           sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
           start_keepalive! -- sftp-09: keep the control channel warm from here on
+          unless sess.edit_timer
+            -- sftp-12: poll open remote edits for saves (upload-back).
+            sess.edit_timer = pyro.timer.every 1500, ->
+              check_edit_saves!
         elseif ev.type == "dir_listed"
           if sess.remote_collect and sess.remote_collect.feed(ev.path, ev.entries)
             -- A staged scan listing: keep the pane untouched, ask for the next dir.
@@ -1923,12 +2072,41 @@ open_transfer_tab = (entry) ->
               reset_apply_all moved
               st = pane_status "remote"
               sess.status = st or "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
+            -- sftp-12: adopt fresh server snapshots once our own edit upload
+            -- landed (its mtime moved), and answer any pending "changed on
+            -- server?" check from this listing.
+            for _, r in pairs(sess.edit_files)
+              if r.server_dirty and parent_remote(r.remote) == sess.remote_cwd
+                en = find_server_entry r.name
+                RemoteEdit.resync r, en.size, en.mtime if en
+            ec = sess.edit_check
+            if ec and parent_remote(ec.remote) == sess.remote_cwd
+              sess.edit_check = nil
+              process_edit_check ec
         elseif ev.type == "transfer_done"
           ait = sess.queue.active_id
+          ait_item = ait and TransferQueue.find(sess.queue, ait) or nil
           if ait and (ev.op == "get" or ev.op == "put")
             TransferQueue.complete sess.queue, ait, tonumber(ev.bytes) or 0
             pump_queue!
           sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
+          -- sftp-12: an edit-fetch that just landed opens in the editor; a
+          -- finished edit-upload marks its record for a server-snapshot resync
+          -- (the put moved the server mtime under us).
+          if ait_item
+            ed = sess.edit_pending
+            if ed and ait_item.kind == "download" and ait_item.dest == ed.lpath
+              sess.edit_pending = nil
+              sess.edit_files[ed.lpath] = ed
+              RemoteEdit.mark_synced ed, pyro.fs.size(ed.lpath), pyro.fs.mtime(ed.lpath)
+              pyro.open_file ed.lpath
+              sess.status = RemoteEdit.opened_text ed.name
+            elseif ait_item.kind == "upload"
+              for _, r in pairs(sess.edit_files)
+                if r.await_upload and ait_item.dest == r.remote
+                  r.await_upload = false
+                  r.server_dirty = true
+                  sess.status = RemoteEdit.uploaded_text r.name
           load_local sess.local_cwd
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
         elseif ev.type == "op_ok"
@@ -1937,6 +2115,9 @@ open_transfer_tab = (entry) ->
         elseif ev.type == "error"
           cancel_scan! if sess.remote_collect and ev.op == "list_dir"
           sess.keep_pending = false -- a dropped keepalive surfaces as this error
+          sess.edit_check = nil -- sftp-12: the poller retries on the next tick
+          if sess.edit_pending and ev.op == "get"
+            sess.edit_pending = nil -- a failed fetch-to-open is not half-open
           if sess.pending_initial and ev.op == "list_dir"
             -- sftp-10: remembered folder is gone/unreadable: fall back to the
             -- server default exactly once, then report the error as usual.
@@ -1953,6 +2134,8 @@ open_transfer_tab = (entry) ->
           sess.xfer_id = nil
           cancel_scan!
           sess.keep_pending = false
+          sess.edit_pending = nil -- sftp-12: nothing half-open survives a drop;
+          sess.edit_check = nil   -- the poller simply starts over on connect
           if sess.keep_timer
             pyro.timer.cancel sess.keep_timer
             sess.keep_timer = nil -- the channel is gone; ticks would bounce
@@ -2081,6 +2264,22 @@ open_transfer_tab = (entry) ->
         elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
           sess.xfer_todo = nil
           sess.status = "Transfer cancelled."
+        draw_tab!
+        return
+      elseif sess.prompt_mode == "confirm_edit_upload"
+        -- sftp-12: y/Enter uploads the editor save over the (changed) server
+        -- copy; n/Esc keeps the server copy. Either way this saved version is
+        -- considered handled — the poller only asks again on a further change.
+        rec = sess.edit_prompt
+        sess.prompt_mode = nil
+        sess.confirm_text = nil
+        sess.edit_prompt = nil
+        if bytes == "\r" or bytes == "y" or bytes == "Y"
+          upload_edit rec, rec and find_server_entry(rec.name)
+        elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
+          if rec
+            RemoteEdit.mark_synced rec, pyro.fs.size(rec.lpath), pyro.fs.mtime(rec.lpath)
+            sess.status = "Kept the server copy of #{rec.name}; your local edit was not uploaded."
         draw_tab!
         return
       elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
@@ -2354,6 +2553,31 @@ open_transfer_tab = (entry) ->
             lpath = pyro.fs.join sess.local_cwd, e.name
             pyro.open_file lpath
             sess.status = "Opened in editor: #{e.name}"
+      elseif bytes == "e" or bytes == "E"
+        -- sftp-12: open a remote file in the editor; saving it uploads it back
+        -- (behind the "changed on server?" check driven by the edit poller).
+        if sess.active_pane == "remote" and sess.xfer_id
+          e = sess.remote_entries[sess.remote_sel]
+          if sess.edit_pending
+            sess.status = "Still fetching a file to edit..."
+          elseif e and not e.is_dir and e.name != ".."
+            rpath = join_remote sess.remote_cwd, e.name
+            lpath = RemoteEdit.local_path pyro.fs.config_dir!, entry.host, rpath
+            unless lpath
+              sess.status = "Cannot edit a file named '#{e.name}'."
+            else
+              parent_dir = lpath\match "^(.*)[/\\][^/\\]*$"
+              pyro.fs.mkdir parent_dir if parent_dir
+              -- a stale scratch copy must never mix into this download
+              pyro.fs.remove lpath if pyro.fs.size lpath
+              rec = RemoteEdit.new_record e.name, rpath, lpath, e.size, e.mtime
+              sess.edit_pending = rec
+              sess.status = "Fetching #{e.name} to open in the editor..."
+              enqueue_transfer "download", e.name, rpath, lpath, e.size or 0
+          else
+            sess.status = "Press e on a remote file to edit it."
+        else
+          sess.status = "Press e on a remote file to edit it."
       elseif bytes == "m" or bytes == "M"
         if sess.active_pane == "local"
           sess.prompt_mode = "mkdir_local"
@@ -2688,4 +2912,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :Reconnect, :Sites }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites }
