@@ -2,6 +2,36 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-05] — v0.5.115 (M2 stabilization)
+
+Milestone M2: automated testing harness, one audited keybinding table with F1 context help, CI on every push, explicit TUI kinds in the plugin API, and user-manual coverage for the editor, SFTP and SSH (`auto/m2-01a/c`, `m2-02`, `m2-03`, `m2-04a..c`, `m2-05..08`). `m2-01b` was abandoned and is not part of this release.
+
+### Testing harness (`src/harness.rs`, `src/main.rs`, `src/tui.rs`, `src/sftp.rs`, `src/lua_vm.rs`)
+- **Key-input harness:** a winit-independent dispatch entry drives the real editor key path, with an end-to-end typing/undo proof flow.
+- **Popup TUI harness:** a shared popup key-event shaper plus `PopupHarness` (open / keys / close) with parity tests against the live path.
+- **FTP end-to-end:** upload, download, cut-and-resume, forced-drop reconnect and the overwrite prompt run against a scriptable in-process mock server.
+
+### Keybindings & F1 help (`src/keymap.rs`, `docs/manual/keybindings.md`)
+- **Keybinding conflict audit:** one context -> key -> action table (editor, popups, Workarea TUI tabs, SSH site manager, core prompts/dialogs) with duplicate, proof and doc-drift tests; `docs/manual/keybindings.md` is generated from it.
+- **File selector:** `.` no longer doubles as the hidden-files toggle (it always types into the filter, so dot-names can be searched); `Ctrl+H` toggles hidden files, the same key as the SFTP panes.
+- **F1 context help:** the dialog lists the focused context's keys live from the table (Popup TUI > Workarea TUI tab > editor); plugins declare a `context` at `tui.open`/`term.create`, unknown contexts fall back to a context index.
+
+### CI (`.github/workflows/ci.yml`)
+- `cargo test --locked --bin pyro` runs on Linux, macOS and Windows for every push to `main` and `auto/stack` and for PRs to `main`; 30-minute job timeout; failing-test summary is surfaced as annotations.
+
+### TUI kinds API (`src/lua_vm.rs`, `src/tui.rs`, `plugins/*.moon`)
+- **`pyro.tui.open{ kind = "popup" | "workarea" }`:** a missing kind means popup, an unknown kind is an error; workarea shares one creator with the kept `pyro.term.create` entry point (alias parity tested). Internal types renamed to `PopupTui` / `WorkareaTuiCallbacks`; the bundled plugins now pass `kind` explicitly.
+
+### Docs
+- **User manual:** FTP/SFTP client guide (setup/sites, panes and file operations, transfers/queue/log), editor guides (caret/selection/box-select, undo grouping/line ops/auto-pair, encodings/large files/hot exit/external changes), SSH terminal guide (destinations, search bar, paste confirmation, disconnect/reconnect).
+- **Plugin docs:** new "TUI kinds" page (Popup TUI vs Workarea TUI, sizing, resize, focus, keys, timers) linked from the `pyro.tui` / `pyro.term.create` API pages; quickstart popup example corrected.
+
+### Fixes
+- Keybindings doc freshness test tolerates CRLF checkouts (Windows CI).
+
+### Tests
+- 364 passing, 6 ignored (was 337 at v0.5.114): harness flows, keymap audit/drift, F1 help, TUI kind parse matrix, FTP mock end-to-end.
+
 ## [2026-12-04] — v0.5.114 (M1)
 
 Milestone M1: window-state memory, editor hardening and SSH terminal polish (`auto/win-01a/b`, `auto/ed-09`, `auto/ed-11..13`, `auto/ssh-01..03`).
