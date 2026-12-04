@@ -74,6 +74,9 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
+/// ed-17b2b: how close (logical px) to a split divider a press must land
+/// to grab it for drag-resize instead of focusing a pane.
+const SPLIT_DIVIDER_GRAB_PX: u32 = 4;
 const SIDEBAR_ROW_H: f32 = 22.0;
 const SCROLLBAR_W: f32 = 10.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
@@ -4026,6 +4029,9 @@ struct PyroApp {
     /// longer the active tab. Divider rendering here; full per-pane text
     /// rendering, mouse focus and chords are ed-17b2.
     split_views: Option<editor::split::SplitViews>,
+    /// ed-17b2b: index (into SplitLayout::dividers for the current
+    /// container) of the divider held down for drag-resize; None = idle.
+    split_drag_divider: Option<usize>,
     selected_sidebar_idx: Option<usize>,
     last_sidebar_click: Option<(usize, std::time::Instant)>,
     /// ed-16a2: the sidebar owns the keyboard while focused (arrows /
@@ -4202,6 +4208,7 @@ impl PyroApp {
             scrollbar_dragging: false,
             sidebar_scroll_y: 0.0,
             split_views: None,
+            split_drag_divider: None,
             selected_sidebar_idx: None,
             last_sidebar_click: None,
             sidebar_focused: false,
@@ -6048,7 +6055,33 @@ impl PyroApp {
         };
         if !keep {
             self.split_views = None;
+            self.split_drag_divider = None; // ed-17b2b: stale grab dies with the split
         }
+    }
+
+    /// ed-17b2b: pixel rect the split dividers live in, mirroring exactly
+    /// what draw() paints: origin (editor_left, tab bar bottom), size up to
+    /// the scrollbar / content bottom. None without a GPU.
+    fn split_container(&self) -> Option<(f32, f32, u32, u32)> {
+        let gpu = self.gpu.as_ref()?;
+        let c = self.config.borrow();
+        let s = gpu.scale_factor;
+        let logical_w = gpu.width as f32 / s;
+        let logical_h = gpu.height as f32 / s;
+        let sb_w = if c.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+        let line_count = self
+            .workspace
+            .borrow()
+            .active_buffer()
+            .map(|b| b.rope.len_lines())
+            .unwrap_or(1);
+        let editor_left = sb_w + editor_left_offset(c.show_line_numbers, line_count);
+        let top = tab_bar_top(c.show_menu_bar) + TAB_BAR_HEIGHT;
+        let content_bottom =
+            (logical_h - STATUS_BAR_HEIGHT).max(editor_top(c.show_menu_bar) + c.line_height);
+        let w = (logical_w - SCROLLBAR_W - editor_left).max(0.0).max(1.0) as u32;
+        let h = (content_bottom - top).max(0.0).max(1.0) as u32;
+        Some((editor_left, top, w, h))
     }
 
     /// ed-17b1: copy the Buffer's live caret/selection/scroll into the
@@ -7957,6 +7990,23 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let x = position.x as f32;
                 let y = position.y as f32;
                 self.cursor_pos = (x, y);
+                if self.split_drag_divider.is_some() {
+                    // ed-17b2b: drag-resize a split divider: the fraction
+                    // under the pointer follows it (clamped in the model).
+                    let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
+                    if let Some((cx0, cy0, cw, ch)) = self.split_container() {
+                        let px = ((x / s) - cx0).max(0.0) as u32;
+                        let py = ((y / s) - cy0).max(0.0) as u32;
+                        let idx = self.split_drag_divider.unwrap_or(usize::MAX);
+                        if let Some(sv) = self.split_views.as_mut() {
+                            if sv.layout.divider_drag(px, py, cw, ch, idx) {
+                                self.ensure_cursor_visible = false;
+                            }
+                        }
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 if self.modal_dragging {
                     if let (Some(gpu), Some(m)) = (&self.gpu, &mut self.modal) {
                         let s = gpu.scale_factor;
@@ -8151,6 +8201,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.column_drag_anchor = None;
                 self.modal_dragging = false;
                 self.scrollbar_dragging = false;
+                self.split_drag_divider = None;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -8812,6 +8863,55 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         self.request_redraw();
                         return;
+                    }
+                }
+                // ed-17b2b: split view mouse. Inside the split container a
+                // press near a divider grabs it for drag-resize (consumed);
+                // a press on a pane focuses that pane - outgoing view
+                // captured, incoming applied - and the caret placement
+                // below lands inside the newly active pane.
+                if self.split_views.is_some() {
+                    if let Some((cx0, cy0, cw, ch)) = self.split_container() {
+                        let rx = lx - cx0;
+                        let ry = ly - cy0;
+                        if rx >= 0.0 && ry >= 0.0 {
+                            let (px, py) = (rx as u32, ry as u32);
+                            if px < cw && py < ch {
+                                let grab = self
+                                    .split_views
+                                    .as_ref()
+                                    .and_then(|sv| {
+                                        sv.layout.divider_at(px, py, cw, ch, SPLIT_DIVIDER_GRAB_PX)
+                                    });
+                                if let Some(idx) = grab {
+                                    self.split_drag_divider = Some(idx);
+                                    self.request_redraw();
+                                    return;
+                                }
+                                let target = self
+                                    .split_views
+                                    .as_ref()
+                                    .and_then(|sv| sv.layout.pane_at(px, py, cw, ch));
+                                let changed = target
+                                    .is_some_and(|pane| {
+                                        self.split_views.as_ref().is_some_and(|sv| {
+                                            sv.layout.active != pane
+                                        })
+                                    });
+                                if changed {
+                                    self.split_capture_active_view();
+                                    if let (Some(sv), Some(pane)) =
+                                        (self.split_views.as_mut(), target)
+                                    {
+                                        sv.layout.set_active(pane);
+                                    }
+                                    self.split_apply_active_view();
+                                    // Double-click counts never cross panes.
+                                    self.last_editor_click = None;
+                                    self.ensure_cursor_visible = true;
+                                }
+                            }
+                        }
                     }
                 }
                 // Editor click -> move cursor / start drag selection

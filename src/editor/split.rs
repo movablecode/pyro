@@ -228,6 +228,129 @@ impl SplitLayout {
         out
     }
 
+    /// ed-17b2b: divider grab for the mouse. Walks split nodes in exactly
+    /// the order `dividers()` pushes its bars (parent before children), so
+    /// the returned index indexes the vec from `dividers(w, h, t)`. A point
+    /// within `slack` px of a child boundary (either side) grabs it; when
+    /// nested boundaries are both in range (tiny containers) the nearest
+    /// one wins. None when nothing is close enough (or outside w x h).
+    pub fn divider_at(&self, x: u32, y: u32, w: u32, h: u32, slack: u32) -> Option<usize> {
+        // Local coordinates are SIGNED: a point outside a child's half
+        // must never grab that child's dividers (saturating subtraction
+        // would wrap it back inside).
+        fn walk(
+            node: &Node,
+            x: i64,
+            y: i64,
+            w: u32,
+            h: u32,
+            slack: u32,
+            idx: &mut usize,
+            best: &mut Option<(u32, usize)>,
+        ) {
+            if let Node::Split { direction, first_pct, first, second } = node {
+                let mine = *idx;
+                *idx += 1;
+                if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                    let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                    let dist = match *direction {
+                        Direction::LeftRight => (x - fw as i64).unsigned_abs() as u32,
+                        Direction::TopBottom => (y - fh as i64).unsigned_abs() as u32,
+                    };
+                    if dist <= slack && best.map_or(true, |(bd, _)| dist < bd) {
+                        *best = Some((dist, mine));
+                    }
+                }
+                // Child coordinates are child-container local (like pane_at):
+                // an LR split offsets its children on x, a TB split on y.
+                let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                match *direction {
+                    Direction::LeftRight => {
+                        walk(first, x, y, fw, h, slack, idx, best);
+                        walk(second, x - fw as i64, y, w - fw, h, slack, idx, best);
+                    }
+                    Direction::TopBottom => {
+                        walk(first, x, y, w, fh, slack, idx, best);
+                        walk(second, x, y - fh as i64, w, h - fh, slack, idx, best);
+                    }
+                }
+            }
+        }
+        if x >= w || y >= h {
+            return None;
+        }
+        let mut idx = 0;
+        let mut best: Option<(u32, usize)> = None;
+        walk(&self.root, x as i64, y as i64, w, h, slack, &mut idx, &mut best);
+        best.map(|(_, i)| i)
+    }
+
+    /// ed-17b2b: drag-resize. Sets the split at hit `index` (from
+    /// `divider_at`, same container size) so its boundary follows the
+    /// pointer point (x, y): `first_pct` = point / axis, clamped to
+    /// MIN_PCT..=MAX_PCT, so the divider lands under the cursor (within
+    /// pixel rounding). Returns whether the fraction changed.
+    pub fn divider_drag(&mut self, x: u32, y: u32, w: u32, h: u32, index: usize) -> bool {
+        // Descend along the pointer path, but consume divider indices for
+        // skipped subtrees too (indices are pre-order over ALL splits).
+        fn walk<'a>(
+            node: &'a mut Node,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            idx: &mut usize,
+            index: usize,
+        ) -> Option<(&'a mut u32, Direction, u32, u32)> {
+            if let Node::Split { direction, first_pct, first, second } = node {
+                let mine = *idx;
+                *idx += 1;
+                if mine == index {
+                    return Some((first_pct, *direction, w, h));
+                }
+                let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                match *direction {
+                    Direction::LeftRight => {
+                        if x < fw {
+                            walk(first, x, y, fw, h, idx, index)
+                        } else {
+                            *idx += count_splits(first);
+                            walk(second, x - fw, y, w - fw, h, idx, index)
+                        }
+                    }
+                    Direction::TopBottom => {
+                        if y < fh {
+                            walk(first, x, y, w, fh, idx, index)
+                        } else {
+                            *idx += count_splits(first);
+                            walk(second, x, y - fh, w, h - fh, idx, index)
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        let mut idx = 0;
+        match walk(&mut self.root, x, y, w, h, &mut idx, index) {
+            Some((pct, dir, axis_w, axis_h)) => {
+                let (axis, point) =
+                    if dir == Direction::LeftRight { (axis_w, x) } else { (axis_h, y) };
+                if axis < 2 {
+                    return false;
+                }
+                let want =
+                    (point as i64 * 100 / axis as i64).clamp(MIN_PCT as i64, MAX_PCT as i64) as u32;
+                if want != *pct {
+                    *pct = want;
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Pane under a container point; None outside the container. A point
     /// exactly on a divider belongs to the second side.
     pub fn pane_at(&self, x: u32, y: u32, w: u32, h: u32) -> Option<u32> {
@@ -318,6 +441,14 @@ fn fill_rects(node: &Node, r: Rect, out: &mut Vec<Rect>) {
 
 fn leaf_is(node: &Node, pane: u32) -> bool {
     matches!(node, Node::Leaf { pane: p } if *p == pane)
+}
+
+/// Number of split nodes in a subtree (divider-index arithmetic).
+fn count_splits(node: &Node) -> usize {
+    match node {
+        Node::Leaf { .. } => 0,
+        Node::Split { first, second, .. } => 1 + count_splits(first) + count_splits(second),
+    }
 }
 
 fn contains_node(node: &Node, pane: u32) -> bool {
@@ -699,6 +830,87 @@ mod tests {
         assert_eq!(split2(Direction::LeftRight).dividers(2, 50, 4), vec![(0, 0, 1, 50)]);
         assert_eq!(split2(Direction::LeftRight).dividers(1, 50, 4), Vec::new());
         assert_eq!(split2(Direction::LeftRight).dividers(0, 0, 1), Vec::new());
+    }
+
+    #[test]
+    fn divider_at_grabs_the_nearest_boundary_within_slack() {
+        let l = split2(Direction::LeftRight);
+        // Boundary at x=50 in a 100-wide container.
+        assert_eq!(l.divider_at(49, 10, 100, 50, 4), Some(0)); // left side
+        assert_eq!(l.divider_at(52, 10, 100, 50, 4), Some(0)); // right side
+        assert_eq!(l.divider_at(46, 10, 100, 50, 4), Some(0)); // 4px = edge
+        assert_eq!(l.divider_at(45, 10, 100, 50, 4), None); // out of range
+        assert_eq!(l.divider_at(101, 10, 100, 50, 8), None); // outside
+        assert_eq!(SplitLayout::new().divider_at(0, 0, 100, 50, 4), None); // single pane
+        // Nested: outer LR (index 0, x=50) + inner TB in the right half
+        // (index 1, boundary y=25 within the child). Local child coords:
+        // the inner boundary must NOT leak onto the left half.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        assert_eq!(l.divider_at(49, 25, 100, 50, 4), Some(0)); // outer only
+        assert_eq!(l.divider_at(70, 25, 100, 50, 4), Some(1)); // inner
+        assert_eq!(l.divider_at(70, 22, 100, 50, 4), Some(1)); // within slack
+        assert_eq!(l.divider_at(70, 20, 100, 50, 4), None); // 5px away
+        assert_eq!(l.divider_at(2, 25, 100, 50, 4), None); // not the inner one
+        // Both in range: nearest wins (outer at x=50 d=2, inner y=25 d=1).
+        assert_eq!(l.divider_at(52, 26, 100, 50, 4), Some(1));
+        assert_eq!(l.divider_at(51, 21, 100, 50, 4), Some(0));
+        // Deep child offsets are real: split the LEFT half top/bottom.
+        let mut l = split2(Direction::LeftRight);
+        l.split(0, Direction::TopBottom); // inner boundary y=25, x<50
+        assert_eq!(l.divider_at(10, 24, 100, 50, 4), Some(1));
+        assert_eq!(l.divider_at(90, 25, 100, 50, 4), None); // right half has none
+    }
+
+    #[test]
+    fn divider_drag_follows_the_pointer_clamped() {
+        let mut l = split2(Direction::LeftRight);
+        // 100-wide container: pct = point * 100 / 100, so the boundary lands
+        // exactly on the pointer for x in the clamp window.
+        assert!(l.divider_drag(70, 10, 100, 10, 0));
+        assert_eq!(l.rects(100, 10)[0].w, 70);
+        assert!(l.divider_drag(30, 10, 100, 10, 0));
+        assert_eq!(l.rects(100, 10)[0].w, 30);
+        assert!(!l.divider_drag(30, 10, 100, 10, 0)); // no move, no change
+        assert!(l.divider_drag(0, 10, 100, 10, 0)); // clamps at MIN_PCT
+        assert_eq!(l.rects(100, 10)[0].w, 10);
+        assert!(l.divider_drag(99, 10, 100, 10, 0)); // clamps at MAX_PCT
+        assert_eq!(l.rects(100, 10)[0].w, 90);
+        // Monotone across the whole grab range.
+        for x in 10..=90 {
+            l.divider_drag(x, 5, 100, 10, 0);
+            assert_eq!(l.rects(100, 10)[0].w, x as u32, "boundary follows x={x}");
+        }
+        // TopBottom uses the y axis.
+        let mut l = split2(Direction::TopBottom);
+        assert!(l.divider_drag(60, 160, 100, 200, 0));
+        assert_eq!(l.rects(100, 200)[0].h, 160);
+        // Nested: drag the INNER divider only (index from divider_at),
+        // pointer in child-local coords; the outer boundary never moves.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        let idx = l.divider_at(70, 25, 100, 50, 4).unwrap();
+        assert!(l.divider_drag(70, 10, 100, 50, idx));
+        let r = l.rects(100, 50);
+        assert_eq!(r[0].w, 50); // outer untouched
+        assert_eq!(r[1].h, 10); // inner: 20% of 50
+        // Index past the divider list / single pane: no-op.
+        assert!(!l.divider_drag(70, 10, 100, 50, 99));
+        assert!(!SplitLayout::new().divider_drag(0, 0, 100, 50, 0));
+        // Degenerate containers never divide by zero.
+        assert!(!split2(Direction::LeftRight).divider_drag(0, 0, 1, 1, 0));
+    }
+
+    #[test]
+    fn drag_then_hit_test_stay_consistent() {
+        // After a drag, divider_at must still find the divider at its NEW
+        // position (and pane_at must agree with the resized rects).
+        let mut l = split2(Direction::LeftRight);
+        l.divider_drag(80, 10, 100, 10, 0);
+        assert_eq!(l.divider_at(79, 5, 100, 10, 3), Some(0));
+        assert_eq!(l.divider_at(81, 5, 100, 10, 3), Some(0));
+        assert_eq!(l.pane_at(79, 5, 100, 10), Some(0));
+        assert_eq!(l.pane_at(81, 5, 100, 10), Some(1));
     }
 
     #[test]
