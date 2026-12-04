@@ -48,6 +48,14 @@ export default defineConfig({
           ],
         },
         {
+          text: 'FTP / SFTP Client',
+          items: [
+            { text: 'Setup & Sites', link: '/manual/sftp/setup' },
+            { text: 'Panes & File Operations', link: '/manual/sftp/panes' },
+            { text: 'Transfers, Queue & Log', link: '/manual/sftp/transfers' },
+          ],
+        },
+        {
           text: 'Configuration',
           items: [
             { text: 'Settings (pyro_settings.moon)', link: '/manual/configuration/settings' },

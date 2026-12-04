@@ -24,6 +24,8 @@ A FileZilla-inspired dual-pane remote file transfer client using `pyro.sftp.*`, 
 - Site Manager (`ftp_hosts.moon`, with `Ctrl+N`/`E`/`K`/`D` new/edit/clone/delete) supporting both **SFTP** (persistent PTY session with password auto-auth) and **FTP** (pure-Rust TCP PASV).
 - Dual-pane Local/Remote tab with `Tab` pane switch, `Enter` open dir / confirm upload-download on file, `u` upload, `d` download, `g` go to local/remote path, `o` open local file in editor, `m` mkdir, `f` rename, `Del` remove, `r`/`F5` refresh, and `PageUp`/`PageDown`/`Home`/`End`.
 
+Full guides: [Setup & Sites](/manual/sftp/setup) · [Panes & File Operations](/manual/sftp/panes) · [Transfers, Queue & Log](/manual/sftp/transfers).
+
 ## Plugin Tiers & Package Commands
 
 `pyro` discovers plugins across three tiers with priority `local > installed > builtin`:
