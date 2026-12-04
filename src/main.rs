@@ -785,6 +785,10 @@ impl GpuState {
         extra_cursors: &[(usize, usize, Option<(usize, usize)>)],
         bookmarks: &std::collections::BTreeSet<usize>,
         find_highlights: &[(usize, usize)],
+        // ed-17b1: split layout when the editor area is split; 1px divider
+        // bars are drawn at the child boundaries (full per-pane text
+        // rendering is ed-17b2). None = single pane.
+        split_layout: Option<&editor::split::SplitLayout>,
         scroll_y: &mut f32,
         scroll_x: &mut f32,
         ensure_cursor_visible: bool,
@@ -1165,6 +1169,23 @@ impl GpuState {
         let clip_top_y = tbar_top + TAB_BAR_HEIGHT;
 
         if active_terminal.is_none() {
+        // ed-17b1: split view dividers. Until ed-17b2 renders each pane's
+        // text in its own rect, the split is shown by the divider line(s)
+        // between the panes' rects over the shared editor view; focus and
+        // the caret jump make the active pane visible.
+        if let Some(layout) = split_layout {
+            let dw = (logical_w - SCROLLBAR_W - editor_left).max(0.0).max(1.0) as u32;
+            let dh = (content_bottom - clip_top_y).max(0.0).max(1.0) as u32;
+            for (dx, dy, dw_px, dh_px) in layout.dividers(dw, dh, 1) {
+                rects.push(Rect {
+                    x: editor_left + dx as f32,
+                    y: clip_top_y + dy as f32,
+                    w: dw_px as f32,
+                    h: dh_px as f32,
+                    color: self.ui_theme.modal_border,
+                });
+            }
+        }
         // Subtle current-line highlight (when no multi-char selection is active)
         if selection.is_none() {
             if let Some((cy, ch)) = cursor_local_y {
@@ -3997,6 +4018,14 @@ struct PyroApp {
     modal_dragging: bool,
     scrollbar_dragging: bool,
     sidebar_scroll_y: f32,
+    /// ed-17b1: split view (layout + per-pane carets/scroll) over the
+    /// active buffer; None = the usual single editor pane. The Buffer always
+    /// holds the ACTIVE pane's live caret/scroll - switching panes captures
+    /// the outgoing view and applies the incoming one (ed-17a model). Only
+    /// one split view exists at a time; it is dropped when its buffer is no
+    /// longer the active tab. Divider rendering here; full per-pane text
+    /// rendering, mouse focus and chords are ed-17b2.
+    split_views: Option<editor::split::SplitViews>,
     selected_sidebar_idx: Option<usize>,
     last_sidebar_click: Option<(usize, std::time::Instant)>,
     /// ed-16a2: the sidebar owns the keyboard while focused (arrows /
@@ -4172,6 +4201,7 @@ impl PyroApp {
             modal_dragging: false,
             scrollbar_dragging: false,
             sidebar_scroll_y: 0.0,
+            split_views: None,
             selected_sidebar_idx: None,
             last_sidebar_click: None,
             sidebar_focused: false,
@@ -5487,6 +5517,11 @@ impl PyroApp {
             PaletteItem { id: "goto_line".into(), label: "Find: Go to Line... (Ctrl+G)".into() },
             PaletteItem { id: "select_word".into(), label: "Edit: Add Next Occurrence / Select Word (Ctrl+D)".into() },
             PaletteItem { id: "split_selection_into_lines".into(), label: "Edit: Split Selection into Lines (Ctrl+Shift+L)".into() },
+            PaletteItem { id: "split_right".into(), label: "View: Split Right (same file, second pane)".into() },
+            PaletteItem { id: "split_down".into(), label: "View: Split Down (same file, second pane)".into() },
+            PaletteItem { id: "focus_next_pane".into(), label: "View: Focus Next Pane".into() },
+            PaletteItem { id: "focus_prev_pane".into(), label: "View: Focus Previous Pane".into() },
+            PaletteItem { id: "close_pane".into(), label: "View: Close Pane".into() },
             PaletteItem { id: "expand_selection_to_indentation".into(), label: "Selection: Expand to Indentation (Ctrl+Shift+J)".into() },
             PaletteItem { id: "expand_selection".into(), label: "Selection: Expand Selection (Ctrl+Shift+Space)".into() },
             PaletteItem { id: "transpose".into(), label: "Edit: Transpose Characters / Selections (Ctrl+T)".into() },
@@ -5996,6 +6031,53 @@ impl PyroApp {
         }
     }
 
+    /// ed-17b1: a split view belongs to exactly one buffer. Drop it as soon
+    /// as the active tab is (or became) another buffer - stale panes must
+    /// never apply their caret/scroll into someone else's file.
+    fn split_validate(&mut self) {
+        if self.split_views.is_none() {
+            return;
+        }
+        let active_id = self.workspace.borrow().active_buffer().map(|b| b.id as u32);
+        let keep = match (&self.split_views, active_id) {
+            (Some(sv), Some(id)) => {
+                sv.layout.panes().into_iter().all(|p| sv.buffer_of(p) == Some(id))
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if !keep {
+            self.split_views = None;
+        }
+    }
+
+    /// ed-17b1: copy the Buffer's live caret/selection/scroll into the
+    /// active pane's view (leaving or refreshing the pane). No-op without
+    /// a split view.
+    fn split_capture_active_view(&mut self) {
+        if let Some(sv) = self.split_views.as_mut() {
+            let ws = self.workspace.borrow();
+            if let Some(buf) = ws.active_buffer() {
+                if let Some(v) = sv.active_view_mut() {
+                    v.capture(buf);
+                }
+            }
+        }
+    }
+
+    /// ed-17b1: put the active pane's caret/selection/scroll back into the
+    /// Buffer (entering the pane). No-op without a split view.
+    fn split_apply_active_view(&mut self) {
+        if let Some(sv) = self.split_views.as_mut() {
+            let mut ws = self.workspace.borrow_mut();
+            if let Some(buf) = ws.active_buffer_mut() {
+                if let Some(v) = sv.active_view() {
+                    v.apply(buf);
+                }
+            }
+        }
+    }
+
     fn execute_command(&mut self, cmd: &str, event_loop: Option<&ActiveEventLoop>) -> bool {
         // ed-09: large-file previews are view-only: refuse mutating editor
         // commands (save/save_as are not listed; Buffer::save itself refuses
@@ -6184,6 +6266,72 @@ impl PyroApp {
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
                 self.request_redraw();
+            }
+            // ed-17b1: split view commands over the ed-17a model. The Buffer
+            // carries the ACTIVE pane's caret/selection/scroll; every pane
+            // switch captures the outgoing view and applies the incoming one,
+            // so split panes of one file move independently.
+            "split_right" | "split_down" => {
+                self.split_validate();
+                let dir = if cmd == "split_right" {
+                    editor::split::Direction::LeftRight
+                } else {
+                    editor::split::Direction::TopBottom
+                };
+                let buf_id = self.workspace.borrow().active_buffer().map(|b| b.id as u32);
+                if let Some(buf_id) = buf_id {
+                    if self.split_views.is_none() {
+                        self.split_views = Some(editor::split::SplitViews::new(buf_id));
+                    }
+                    // Pane 0 (or the current pane) starts from the live caret.
+                    self.split_capture_active_view();
+                    if let Some(sv) = self.split_views.as_mut() {
+                        let pane = sv.layout.active;
+                        sv.split(pane, dir); // new pane copies the view, focus stays
+                    }
+                    self.split_apply_active_view();
+                    self.request_redraw();
+                }
+            }
+            "focus_next_pane" | "focus_prev_pane" => {
+                self.split_validate();
+                if self.split_views.is_some() {
+                    self.split_capture_active_view();
+                    if let Some(sv) = self.split_views.as_mut() {
+                        if sv.layout.panes().len() > 1 {
+                            if cmd == "focus_next_pane" {
+                                sv.layout.focus_next();
+                            } else {
+                                sv.layout.focus_prev();
+                            }
+                            self.ensure_cursor_visible = true;
+                            self.preferred_visual_x = None;
+                        }
+                    }
+                    self.split_apply_active_view();
+                    self.request_redraw();
+                }
+            }
+            "close_pane" => {
+                self.split_validate();
+                if self.split_views.is_some() {
+                    self.split_capture_active_view();
+                    let pane = self.split_views.as_ref().map(|sv| sv.layout.active);
+                    let mut closed_last = false;
+                    if let (Some(sv), Some(pane)) = (self.split_views.as_mut(), pane) {
+                        closed_last = sv.close(pane).is_none();
+                    }
+                    if closed_last {
+                        // Last pane: single editor again; the Buffer already
+                        // holds the live caret we captured a moment ago.
+                        self.split_views = None;
+                    } else {
+                        self.split_apply_active_view();
+                    }
+                    self.ensure_cursor_visible = true;
+                    self.preferred_visual_x = None;
+                    self.request_redraw();
+                }
             }
             "expand_selection_to_indentation" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
@@ -10155,6 +10303,10 @@ impl PyroApp {
         static EMPTY_BOOKMARKS: std::sync::OnceLock<std::collections::BTreeSet<usize>> =
             std::sync::OnceLock::new();
         let empty_bm = EMPTY_BOOKMARKS.get_or_init(std::collections::BTreeSet::new);
+        // ed-17b1: the split view belongs to one buffer; drop it the moment
+        // the active tab is someone else's (switched/closed), before any of
+        // its state could be applied or drawn.
+        self.split_validate();
         let ws = self.workspace.borrow();
         let tabs = ws.tab_titles();
         let active_buf = ws.active_buffer();
@@ -10261,6 +10413,7 @@ impl PyroApp {
                 &extra_cursors,
                 bookmarks,
                 &find_highlights,
+                self.split_views.as_ref().map(|sv| &sv.layout),
                 &mut cur_scroll_y,
                 &mut cur_scroll_x,
                 ensure_vis,
