@@ -1,6 +1,8 @@
 use ropey::Rope;
 use std::path::PathBuf;
 
+use super::search;
+
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
     pub start: usize,
@@ -381,24 +383,20 @@ impl Buffer {
 
     /// Selects every occurrence of `query` in the buffer as multi-cursors/selections.
     pub fn select_all_matching_query(&mut self, query: &str) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let hay = self.rope.to_string();
-        let q_chars = query.chars().count();
-        let mut list = Vec::new();
-        let mut pos_b = 0_usize;
-        let mut prev_b = 0_usize;
-        let mut prev_c = 0_usize;
-        while let Some(off) = hay[pos_b..].find(query) {
-            let abs_b = pos_b + off;
-            prev_c += hay[prev_b..abs_b].chars().count();
-            prev_b = abs_b;
-            let cs = prev_c;
-            let ce = cs + q_chars;
-            list.push((ce, Some(cs), list.is_empty()));
-            pos_b = abs_b + query.len();
-        }
+        self.select_all_matching_opts(query, &search::SearchOptions::literal(true))
+    }
+
+    /// Like `select_all_matching_query`, honoring full search options.
+    pub fn select_all_matching_opts(&mut self, query: &str, opts: &search::SearchOptions) -> usize {
+        let matches = match search::find_all(&self.rope.to_string(), query, opts) {
+            Ok(m) => m,
+            Err(_) => return 0,
+        };
+        let list: Vec<(usize, Option<usize>, bool)> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.end, Some(m.start), i == 0))
+            .collect();
         let count = list.len();
         if count > 0 {
             self.apply_cursors_list(list);
@@ -415,6 +413,25 @@ impl Buffer {
         limit: usize,
         case_sensitive: bool,
     ) -> Vec<(usize, usize)> {
+        self.find_ranges_in_lines_opts(
+            query,
+            start_line,
+            end_line,
+            limit,
+            &search::SearchOptions::literal(case_sensitive),
+        )
+    }
+
+    /// Like `find_ranges_in_lines`, honoring full search options (regex,
+    /// whole word). An invalid regex pattern highlights nothing.
+    pub fn find_ranges_in_lines_opts(
+        &self,
+        query: &str,
+        start_line: usize,
+        end_line: usize,
+        limit: usize,
+        opts: &search::SearchOptions,
+    ) -> Vec<(usize, usize)> {
         if query.is_empty() || self.rope.len_chars() == 0 {
             return Vec::new();
         }
@@ -423,19 +440,18 @@ impl Buffer {
             return Vec::new();
         }
         let end_l = end_line.min(lc - 1);
-        let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
-        let needle: &str = if case_sensitive { query } else { &needle_owned };
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let q_chars = needle.chars().count();
         let mut out = Vec::new();
         for l in start_line..=end_l {
             let line_char_start = self.rope.line_to_char(l);
             let raw_s = self.rope.line(l).to_string();
-            let hay_owned = if case_sensitive { String::new() } else { raw_s.to_lowercase() };
-            let hay: &str = if case_sensitive { &raw_s } else { &hay_owned };
-            let mut line_render_b: Option<usize> = None;
+            let line_matches = match search::find_all(&raw_s, query, opts) {
+                Ok(m) => m,
+                Err(_) => return out,
+            };
+            if line_matches.is_empty() {
+                continue;
+            }
+            let base_rb = self.char_idx_to_render_byte(line_char_start);
             let mut raw_char_it = raw_s.chars();
             let mut raw_char_pos = 0_usize;
             let mut raw_render_off = 0_usize;
@@ -452,22 +468,13 @@ impl Buffer {
                 }
                 raw_render_off
             };
-            let mut pos_b = 0_usize;
-            let mut prev_b = 0_usize;
-            let mut prev_c = 0_usize;
-            while let Some(off) = hay[pos_b..].find(needle) {
-                let base_rb = *line_render_b
-                    .get_or_insert_with(|| self.char_idx_to_render_byte(line_char_start));
-                let abs_b = pos_b + off;
-                prev_c += hay[prev_b..abs_b].chars().count();
-                prev_b = abs_b;
-                let rs = base_rb + advance_render_off(prev_c);
-                let re = base_rb + advance_render_off(prev_c + q_chars);
+            for m in line_matches {
+                let rs = base_rb + advance_render_off(m.start);
+                let re = base_rb + advance_render_off(m.end);
                 out.push((rs, re));
                 if out.len() >= limit {
                     return out;
                 }
-                pos_b = abs_b + needle.len();
             }
         }
         out
@@ -2034,39 +2041,8 @@ impl Buffer {
         self.find_match_with_case(query, forward, from_start_of_sel, false)
     }
 
-    fn find_all_char_ranges(&self, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
-        let needle: &str = if case_sensitive { query } else { &needle_owned };
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let hay: String = if case_sensitive {
-            self.rope.to_string()
-        } else {
-            self.rope.to_string().to_lowercase()
-        };
-        let mut matches: Vec<(usize, usize)> = Vec::new();
-        let mut search_byte = 0_usize;
-        let mut prev_byte = 0_usize;
-        let mut prev_chars = 0_usize;
-        let needle_chars = needle.chars().count();
-        let total_chars = self.rope.len_chars();
-        while let Some(pos) = hay[search_byte..].find(needle) {
-            let abs_start = search_byte + pos;
-            let abs_end = abs_start + needle.len();
-            prev_chars += hay[prev_byte..abs_start].chars().count();
-            prev_byte = abs_start;
-            let c_start = prev_chars.min(total_chars);
-            let c_end = (c_start + needle_chars).min(total_chars);
-            matches.push((c_start, c_end));
-            search_byte = abs_end;
-        }
-        matches
-    }
-
+    /// Search + move the selection, with full options (regex, whole word,
+    /// case) and a wrap notice. Back-compat wrapper returning (index, total).
     pub fn find_match_with_case(
         &mut self,
         query: &str,
@@ -2074,27 +2050,42 @@ impl Buffer {
         from_start_of_sel: bool,
         case_sensitive: bool,
     ) -> (usize, usize) {
-        let matches = self.find_all_char_ranges(query, case_sensitive);
-        if matches.is_empty() {
-            return (0, 0);
-        }
-        let total = matches.len();
-        let chosen_idx = if forward {
+        self.find_match_result(query, forward, from_start_of_sel, &search::SearchOptions::literal(case_sensitive))
+            .match_pos()
+    }
+
+    /// Search + move the selection; returns the outcome including whether the
+    /// search wrapped around the buffer edges (ed-04).
+    pub fn find_match_result(
+        &mut self,
+        query: &str,
+        forward: bool,
+        from_start_of_sel: bool,
+        opts: &search::SearchOptions,
+    ) -> search::FindOutcome {
+        let matches = match search::find_all(&self.rope.to_string(), query, opts) {
+            Ok(m) => m,
+            Err(msg) => return search::FindOutcome::InvalidRegex(msg),
+        };
+        let picked = if forward {
             let anchor = if from_start_of_sel {
                 self.selected_range().map_or(self.cursor_char_idx(), |(s, _)| s)
             } else {
                 self.selected_range().map_or(self.cursor_char_idx(), |(_, e)| e)
             };
-            matches.iter().position(|&(s, _)| s >= anchor).unwrap_or(0)
+            search::pick_forward(&matches, anchor)
         } else {
             let anchor = self.selected_range().map_or(self.cursor_char_idx(), |(s, _)| s);
-            matches.iter().rposition(|&(s, _)| s < anchor).unwrap_or(total - 1)
+            search::pick_backward(&matches, anchor)
         };
-        let (cs, ce) = matches[chosen_idx];
+        let Some((idx, wrapped)) = picked else {
+            return search::FindOutcome::NotFound;
+        };
+        let m = matches[idx];
         self.last_edit_kind = LastEditKind::None;
-        self.selection_anchor = Some(cs);
-        self.set_cursor_from_char_idx(ce);
-        (chosen_idx + 1, total)
+        self.selection_anchor = Some(m.start);
+        self.set_cursor_from_char_idx(m.end);
+        search::FindOutcome::Found { index: idx + 1, total: matches.len(), wrapped }
     }
 
     #[cfg(test)]
@@ -2102,28 +2093,47 @@ impl Buffer {
         self.replace_current_with_case(query, replacement, false)
     }
 
+    #[allow(dead_code)] // used by tests; main.rs drives the opts API with full options
     pub fn replace_current_with_case(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> bool {
+        self.replace_current_opts(query, replacement, &search::SearchOptions::literal(case_sensitive))
+            .is_some()
+    }
+
+    /// Replace the match under the current selection (if any), else jump to
+    /// the first match; after replacing, advance onto the next match so
+    /// repeated Enter walks the file (one step per press). Returns the find
+    /// outcome after the operation, or `None` when nothing could match.
+    pub fn replace_current_opts(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        opts: &search::SearchOptions,
+    ) -> Option<search::FindOutcome> {
         if query.is_empty() {
-            return false;
+            return None;
         }
-        let matches_sel = self.selected_text().map_or(false, |s| {
-            if case_sensitive {
-                s == query
-            } else {
-                s.to_lowercase() == query.to_lowercase()
-            }
-        });
-        if matches_sel {
-            if replacement.is_empty() {
+        let plan = search::replacement_plan(&self.rope.to_string(), query, replacement, opts).ok()?;
+        if plan.is_empty() {
+            return None;
+        }
+        let sel = self.selected_range();
+        let at_sel = plan.iter().position(|(m, _)| sel == Some((m.start, m.end)));
+        match at_sel {
+            Some(i) => {
+                let m = plan[i].0;
+                let rep = plan[i].1.clone();
+                self.selection_anchor = Some(m.start);
+                self.set_cursor_from_char_idx(m.end);
                 self.delete_selection();
-            } else {
-                self.insert_str(replacement);
+                if !rep.is_empty() {
+                    self.insert_str(&rep);
+                }
+                Some(self.find_match_result(query, true, false, opts))
             }
-            self.find_match_with_case(query, true, false, case_sensitive);
-            true
-        } else {
-            let (_, total) = self.find_match_with_case(query, true, true, case_sensitive);
-            total > 0
+            None => {
+                let found = self.find_match_result(query, true, true, opts);
+                matches!(found, search::FindOutcome::Found { .. }).then_some(found)
+            }
         }
     }
 
@@ -2132,47 +2142,47 @@ impl Buffer {
         self.replace_all_with_case(query, replacement, false)
     }
 
+    #[allow(dead_code)] // used by tests; main.rs drives the opts API with full options
     pub fn replace_all_with_case(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
-        let matches = self.find_all_char_ranges(query, case_sensitive);
-        if matches.is_empty() {
-            return 0;
+        self.replace_all_opts(query, replacement, &search::SearchOptions::literal(case_sensitive))
+            .unwrap_or(0)
+    }
+
+    /// Replace every match; returns the number replaced (ed-04: the UI shows
+    /// the count) or an error message for an invalid regex.
+    pub fn replace_all_opts(&mut self, query: &str, replacement: &str, opts: &search::SearchOptions) -> Result<usize, String> {
+        let plan = search::replacement_plan(&self.rope.to_string(), query, replacement, opts)?;
+        if plan.is_empty() {
+            return Ok(0);
         }
-        let count = matches.len();
+        let count = plan.len();
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
         self.selection_anchor = None;
-        for &(cs, ce) in matches.iter().rev() {
-            let removed = if case_sensitive {
-                query.to_string()
-            } else {
-                self.rope.slice(cs..ce).to_string()
-            };
-            self.rope.remove(cs..ce);
-            if !replacement.is_empty() {
-                self.rope.insert(cs, replacement);
+        for (m, rep) in plan.iter().rev() {
+            let removed = self.rope.slice(m.start..m.end).to_string();
+            self.rope.remove(m.start..m.end);
+            if !rep.is_empty() {
+                self.rope.insert(m.start, rep);
             }
             self.push_undo_entry(
-                cs,
+                m.start,
                 removed,
-                if replacement.is_empty() {
-                    String::new()
-                } else {
-                    replacement.to_string()
-                },
+                rep.clone(),
                 before_cursor,
                 before_anchor,
                 gid,
             );
         }
-        let first_end = matches[0].0 + replacement.chars().count();
+        let first_end = plan[0].0.start + plan[0].1.chars().count();
         self.set_cursor_from_char_idx(first_end);
         if let Some(last) = self.undo_stack.last_mut() {
             last.after_cursor = (self.cursor_line, self.cursor_col);
             last.after_anchor = self.selection_anchor;
         }
         self.update_dirty_from_undo();
-        count
+        Ok(count)
     }
 
     pub fn move_lines_vertical(&mut self, up: bool) {
@@ -5589,5 +5599,121 @@ mod tests {
         assert_eq!(b.rope.to_string(), "z");
         assert!(b.undo()); // and the fresh typing is one undoable step
         assert_eq!(b.rope.to_string(), "");
+    }
+
+    // ---- ed-04: find/replace — regex, case, whole word, counts, wrap notice ----
+
+    #[test]
+    fn test_find_wraps_and_notices() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("alpha beta gamma");
+        let opts = search::SearchOptions::default();
+        let out = buf.find_match_result("beta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: false });
+        // Nothing ahead of the current match -> wrap back to it, with notice.
+        let out = buf.find_match_result("beta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+        assert_eq!(out.notice(), "wrapped");
+        // Backward from index 0 wraps to the last match.
+        buf.set_cursor_clamped(0, 0);
+        let out = buf.find_match_result("beta", false, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+        // No matches at all: NotFound, no position.
+        let out = buf.find_match_result("zeta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::NotFound);
+        assert_eq!(out.match_pos(), (0, 0));
+    }
+
+    #[test]
+    fn test_find_case_and_whole_word_options() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("Cat cat CAT concatenate");
+        let mut ww = search::SearchOptions::default();
+        ww.whole_word = true;
+        // Case-insensitive whole word: Cat/cat/CAT count, 'concatenate' does not.
+        assert_eq!(buf.find_match_result("cat", true, true, &ww).match_pos(), (1, 3));
+        let mut cs = search::SearchOptions::default();
+        cs.case_sensitive = true;
+        cs.whole_word = true;
+        assert_eq!(buf.find_match_result("cat", true, true, &cs).match_pos(), (1, 1));
+        assert_eq!(buf.selected_text().as_deref(), Some("cat"));
+    }
+
+    #[test]
+    fn test_find_regex_via_buffer() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("id=42 id=7 x");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let out = buf.find_match_result(r"\d+", true, true, &o);
+        assert_eq!(out.match_pos(), (1, 2));
+        assert_eq!(buf.selected_text().as_deref(), Some("42"));
+        // Invalid patterns report instead of matching.
+        let out = buf.find_match_result("(", true, true, &o);
+        assert!(matches!(out, search::FindOutcome::InvalidRegex(_)));
+        assert!(out.notice().starts_with("invalid regex:"));
+    }
+
+    #[test]
+    fn test_replace_all_regex_expands_captures_and_counts() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("john smith\njane doe");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let n = buf.replace_all_opts(r"(\w+) (\w+)", "$2 $1", &o).unwrap();
+        assert_eq!(n, 2); // the count the UI shows (ed-04)
+        assert_eq!(buf.rope.to_string(), "smith john\ndoe jane");
+        assert!(buf.undo()); // one undo group restores everything
+        assert_eq!(buf.rope.to_string(), "john smith\njane doe");
+    }
+
+    #[test]
+    fn test_replace_all_literal_keeps_dollar_and_reports_zero_when_absent() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("x + x = y");
+        let n = buf.replace_all_opts("x", "$1z", &search::SearchOptions::default()).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(buf.rope.to_string(), "$1z + $1z = y"); // literal: no capture expansion
+        assert_eq!(buf.replace_all_opts("q", "", &search::SearchOptions::default()).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_replace_current_regex_walks_one_step_per_press() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a X b X c");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        // First press with no selection jumps to the first match only.
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out.match_pos(), (1, 2));
+        assert_eq!(buf.rope.to_string(), "a X b X c");
+        assert_eq!(buf.selected_text().as_deref(), Some("X"));
+        // Second press replaces it and lands on the next match (single step).
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out.match_pos(), (1, 1));
+        assert_eq!(buf.rope.to_string(), "a Y b X c");
+        assert_eq!(buf.selected_text().as_deref(), Some("X"));
+        // Third press replaces the last one; nothing left to find.
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out, search::FindOutcome::NotFound);
+        assert_eq!(buf.rope.to_string(), "a Y b Y c");
+        // Replacing on the LAST match while earlier ones remain wraps ahead.
+        let mut buf2 = Buffer::new(2);
+        buf2.set_text("X a X");
+        buf2.find_match_result("X", false, false, &o); // land on the last X
+        let out = buf2.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(buf2.rope.to_string(), "X a Y");
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+    }
+
+    #[test]
+    fn test_find_ranges_in_lines_regex_option() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("id=1\nid=22\nother");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let rs = buf.find_ranges_in_lines_opts(r"\d+", 0, 2, 100, &o);
+        assert_eq!(rs, vec![(3, 4), (8, 10)]);
+        assert!(buf.find_ranges_in_lines_opts("[", 0, 2, 100, &o).is_empty()); // bad regex: no highlight
     }
 }

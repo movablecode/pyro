@@ -1,0 +1,349 @@
+//! Pure find/replace search layer (ed-04): no rope, no I/O, no UI state.
+//!
+//! All ranges are CHAR indices (not byte indices) into the text so callers
+//! can map them straight onto rope positions. Matching is deterministic:
+//! literal matching is a plain scan; regex matching uses the bundled regex
+//! crate. Zero-length regex matches are skipped so "find next" always
+//! advances.
+
+use regex::RegexBuilder;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+impl SearchOptions {
+    /// Literal search with just the case toggle (legacy call sites).
+    pub fn literal(case_sensitive: bool) -> Self {
+        Self { case_sensitive, whole_word: false, regex: false }
+    }
+}
+
+/// One match: `[start, end)` in char indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Result of a buffer search; `index` is 1-based like the old UI tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindOutcome {
+    Found { index: usize, total: usize, wrapped: bool },
+    NotFound,
+    InvalidRegex(String),
+}
+
+impl FindOutcome {
+    /// Back-compatible (index, total) pair for callers that ignore notices.
+    pub fn match_pos(&self) -> (usize, usize) {
+        match self {
+            FindOutcome::Found { index, total, .. } => (*index, *total),
+            _ => (0, 0),
+        }
+    }
+
+    /// Short user-facing notice: wrap warning / regex error, empty otherwise.
+    /// (The `(i/total)` counter itself is rendered from `match_pos`.)
+    pub fn notice(&self) -> String {
+        match self {
+            FindOutcome::Found { wrapped: true, .. } => "wrapped".to_string(),
+            FindOutcome::InvalidRegex(msg) => format!("invalid regex: {msg}"),
+            _ => String::new(),
+        }
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// 1:1 case folding (first lowercase mapping), keeps char-index alignment.
+fn fold_char(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<regex::Regex, String> {
+    // Whole-word wraps in a non-capturing group so $1.. still refer to the user's captures.
+    let full = if opts.whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
+    RegexBuilder::new(&full)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// All non-overlapping matches of `query` in `text`, in order.
+/// Err(human message) when `opts.regex` and the pattern is invalid.
+pub fn find_all(text: &str, query: &str, opts: &SearchOptions) -> Result<Vec<MatchRange>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    if opts.regex {
+        let re = build_regex(query, opts)?;
+        let mut out = Vec::new();
+        let mut prev_byte = 0_usize;
+        let mut base_chars = 0_usize;
+        for m in re.find_iter(text) {
+            if m.start() == m.end() {
+                continue; // empty match: never useful for find/replace-all
+            }
+            base_chars += text[prev_byte..m.start()].chars().count();
+            prev_byte = m.start();
+            let start = base_chars;
+            let end = start + m.as_str().chars().count();
+            out.push(MatchRange { start, end });
+        }
+        return Ok(out);
+    }
+    let raw: Vec<char> = text.chars().collect();
+    let q_raw: Vec<char> = query.chars().collect();
+    let (hay, needle): (Vec<char>, Vec<char>) = if opts.case_sensitive {
+        (raw, q_raw)
+    } else {
+        (raw.iter().map(|&c| fold_char(c)).collect(), q_raw.iter().map(|&c| fold_char(c)).collect())
+    };
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return Ok(out);
+    }
+    let mut i = 0_usize;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle[..] {
+            let end = i + needle.len();
+            // Folding preserves alphanumeric-ness in practice; word checks
+            // on the folded text match the checks on the original.
+            let left_ok = i == 0 || !is_word_char(hay[i - 1]);
+            let right_ok = end == hay.len() || !is_word_char(hay[end]);
+            if !opts.whole_word || (left_ok && right_ok) {
+                out.push(MatchRange { start: i, end });
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Matches paired with their replacement text. Regex replacements expand
+/// `$0..$9`/`${name}` captures (regex-crate syntax); literal replacements
+/// are inserted verbatim (`$` stays `$`).
+pub fn replacement_plan(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+) -> Result<Vec<(MatchRange, String)>, String> {
+    let matches = find_all(text, query, opts)?;
+    if !opts.regex {
+        return Ok(matches.into_iter().map(|m| (m, replacement.to_string())).collect());
+    }
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let re = build_regex(query, opts)?;
+    let mut out = Vec::new();
+    let mut prev_byte = 0_usize;
+    let mut base_chars = 0_usize;
+    for caps in re.captures_iter(text) {
+        let m = match caps.get(0) {
+            Some(m) if m.start() != m.end() => m,
+            _ => continue,
+        };
+        base_chars += text[prev_byte..m.start()].chars().count();
+        prev_byte = m.start();
+        let start = base_chars;
+        let end = start + m.as_str().chars().count();
+        let mut rep = String::new();
+        caps.expand(replacement, &mut rep);
+        out.push((MatchRange { start, end }, rep));
+    }
+    Ok(out)
+}
+
+/// Next forward match from char `anchor`. Returns (index, wrapped).
+pub fn pick_forward(matches: &[MatchRange], anchor: usize) -> Option<(usize, bool)> {
+    match matches.iter().position(|m| m.start >= anchor) {
+        Some(i) => Some((i, false)),
+        None if matches.is_empty() => None,
+        None => Some((0, true)),
+    }
+}
+
+/// Next backward match from char `anchor`. Returns (index, wrapped).
+pub fn pick_backward(matches: &[MatchRange], anchor: usize) -> Option<(usize, bool)> {
+    match matches.iter().rposition(|m| m.start < anchor) {
+        Some(i) => Some((i, false)),
+        None if matches.is_empty() => None,
+        None => Some((matches.len() - 1, true)),
+    }
+}
+
+/// "Replaced 3 occurrences" style feedback for replace-all (ed-04: show count).
+pub fn replace_status(count: usize) -> String {
+    match count {
+        0 => "Nothing replaced".to_string(),
+        1 => "Replaced 1 occurrence".to_string(),
+        n => format!("Replaced {n} occurrences"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(f: fn(&mut SearchOptions)) -> SearchOptions {
+        let mut o = SearchOptions::default();
+        f(&mut o);
+        o
+    }
+    fn ci(o: &mut SearchOptions) {
+        o.case_sensitive = false; // default is already false; kept for readability
+    }
+
+    fn starts(text: &str, query: &str, o: &SearchOptions) -> Vec<usize> {
+        find_all(text, query, o).unwrap().into_iter().map(|m| m.start).collect()
+    }
+
+    #[test]
+    fn literal_case_sensitivity() {
+        let cs = opts(|o| o.case_sensitive = true);
+        let oi = opts(ci);
+        assert_eq!(starts("Cat cat CAT", "cat", &cs), vec![4]);
+        assert_eq!(starts("Cat cat CAT", "cat", &oi), vec![0, 4, 8]);
+        assert_eq!(find_all("abc", "abc", &oi).unwrap()[0], MatchRange { start: 0, end: 3 });
+    }
+
+    #[test]
+    fn literal_whole_word_boundaries() {
+        let mut o = SearchOptions::default();
+        o.whole_word = true;
+        assert_eq!(starts("the cat concatenated cat.", "cat", &o), vec![4, 21]);
+        assert_eq!(starts("category Catamaran", "cat", &o), Vec::<usize>::new());
+        assert_eq!(starts("_cat cat", "cat", &o), vec![5]); // underscore is a word char
+        assert_eq!(starts("cat, cat", "cat", &o), vec![0, 5]); // punctuation edges count
+        // A CJK neighbor counts as a word char, so "한cat" is not a whole-word "cat".
+        assert_eq!(starts("한cat cat", "cat", &o), vec![5]);
+    }
+
+    #[test]
+    fn literal_returns_char_not_byte_ranges() {
+        let o = SearchOptions::default();
+        // "한" is 3 bytes but 1 char.
+        let ms = find_all("한 cat", "cat", &o).unwrap();
+        assert_eq!(ms, vec![MatchRange { start: 2, end: 5 }]);
+    }
+
+    #[test]
+    fn literal_matches_do_not_overlap() {
+        let o = SearchOptions::default();
+        assert_eq!(starts("aaaa", "aa", &o), vec![0, 2]);
+    }
+
+    #[test]
+    fn empty_query_never_matches_and_never_errors() {
+        let mut o = SearchOptions::default();
+        assert!(find_all("abc", "", &o).unwrap().is_empty());
+        o.regex = true;
+        assert!(find_all("abc", "", &o).unwrap().is_empty());
+    }
+
+    #[test]
+    fn regex_basic_classes_and_alternation() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        assert_eq!(starts("a1 bb 22 c", r"\d+", &o), vec![1, 6]);
+        assert_eq!(starts("foo bar baz", "bar|baz", &o), vec![4, 8]);
+        assert_eq!(starts("tack tick tok", "t[aeiou]ck", &o), vec![0, 5]);
+        // '.' does not cross the newline.
+        assert_eq!(starts("ab\ncd", "b.c", &o), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn regex_respects_case_toggle() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        o.case_sensitive = true;
+        assert_eq!(starts("Ab aB AB", "[Aa]b", &o), vec![0]);
+        o.case_sensitive = false;
+        assert_eq!(starts("Cat CAT cat", "[a-z]+", &o), vec![0, 4, 8]);
+        o.case_sensitive = true;
+        assert_eq!(starts("Cat cat", "CAT", &o), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn regex_whole_word_wraps_without_breaking_captures() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        o.whole_word = true;
+        assert_eq!(starts("cat catenary (cat)", r"(\w)(at)", &o), vec![0, 14]);
+        let plan = replacement_plan("cat catenary", r"(\w)(at)", "[$2$1]", &o).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].1, "[atc]"); // $1/$2 still bind to the user's group
+    }
+
+    #[test]
+    fn regex_invalid_pattern_reports_readable_error() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        let err = find_all("abc", "a(", &o).unwrap_err();
+        assert!(err.contains("a(") || err.to_lowercase().contains("unclosed") || err.to_lowercase().contains("group"), "err: {err}");
+        assert!(replacement_plan("abc", "*", "x", &o).is_err());
+    }
+
+    #[test]
+    fn regex_zero_length_matches_are_skipped() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        assert_eq!(starts("abc", "x*", &o), Vec::<usize>::new());
+        assert_eq!(starts("abxc", "x*", &o), vec![2]);
+    }
+
+    #[test]
+    fn replacement_plan_expands_regex_captures_but_not_literal_dollars() {
+        let mut o = SearchOptions::default();
+        o.regex = true;
+        let plan = replacement_plan("john smith", r"(\w+) (\w+)", "$2 $1", &o).unwrap();
+        assert_eq!(plan[0].1, "smith john");
+        let lit = replacement_plan("a.b", r"\.", r"[$0$1]", &o).unwrap();
+        assert_eq!(lit[0].1, "[.]"); // $0 = whole match; unset $1 expands to empty
+        let plain = replacement_plan("cost 5", "cost", "$9 dollars", &SearchOptions::default()).unwrap();
+        assert_eq!(plain[0].1, "$9 dollars"); // literal mode: no expansion
+    }
+
+    #[test]
+    fn pick_forward_picks_and_wraps() {
+        let ms = find_all("one two one", "one", &SearchOptions::default()).unwrap();
+        assert_eq!(pick_forward(&ms, 0), Some((0, false)));
+        assert_eq!(pick_forward(&ms, 1), Some((1, false))); // skips to the 2nd "one"
+        assert_eq!(pick_forward(&ms, 8), Some((1, false))); // lands on the 2nd "one"
+        assert_eq!(pick_forward(&ms, 11), Some((0, true))); // end -> wrap
+        assert_eq!(pick_forward(&[], 0), None);
+    }
+
+    #[test]
+    fn pick_backward_picks_and_wraps() {
+        let ms = find_all("one two one", "one", &SearchOptions::default()).unwrap();
+        assert_eq!(pick_backward(&ms, 11), Some((1, false)));
+        assert_eq!(pick_backward(&ms, 4), Some((0, false))); // strictly before the anchor
+        assert_eq!(pick_backward(&ms, 0), Some((1, true))); // nothing before -> wrap to last
+        assert_eq!(pick_backward(&[], 3), None);
+    }
+
+    #[test]
+    fn notices_and_status_text() {
+        let found = FindOutcome::Found { index: 3, total: 9, wrapped: true };
+        assert_eq!(found.notice(), "wrapped");
+        assert_eq!(found.match_pos(), (3, 9));
+        let plain = FindOutcome::Found { index: 1, total: 9, wrapped: false };
+        assert_eq!(plain.notice(), "");
+        assert_eq!(FindOutcome::NotFound.match_pos(), (0, 0));
+        assert_eq!(FindOutcome::InvalidRegex("oops".into()).notice(), "invalid regex: oops");
+        assert_eq!(replace_status(0), "Nothing replaced");
+        assert_eq!(replace_status(1), "Replaced 1 occurrence");
+        assert_eq!(replace_status(12), "Replaced 12 occurrences");
+    }
+}

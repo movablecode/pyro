@@ -19,6 +19,7 @@ winit = "0.30"
 softbuffer = "0.4"
 cosmic-text = "0.12"
 ropey = "1.6"
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf"] }
 rfd = "0.15"
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }

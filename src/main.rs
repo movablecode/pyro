@@ -1650,14 +1650,27 @@ impl GpuState {
             }
             let find_cursor = if !is_replace || !sbar.focus_replace { "|" } else { "" };
             let case_tag = if sbar.case_sensitive { "[Aa]" } else { "[aa]" };
+            let opt_tags = format!(
+                "{}{}",
+                if sbar.whole_word { " [W]" } else { "" },
+                if sbar.regex { " [*]" } else { "" }
+            );
+            let note = if sbar.status_note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", sbar.status_note)
+            };
             let label = match sbar.mode {
                 SearchMode::Find | SearchMode::Replace => {
                     if sbar.query.is_empty() {
-                        format!("{case_tag} Find: {find_cursor}")
+                        format!("{case_tag}{opt_tags} Find: {find_cursor}  (Alt+C/W/R)")
                     } else if sbar.match_pos.1 == 0 {
-                        format!("{case_tag} Find: {}{}  (0/0)", sbar.query, find_cursor)
+                        format!("{case_tag}{opt_tags} Find: {}{}  (0/0){note}", sbar.query, find_cursor)
                     } else {
-                        format!("{case_tag} Find: {}{}  ({}/{})", sbar.query, find_cursor, sbar.match_pos.0, sbar.match_pos.1)
+                        format!(
+                            "{case_tag}{opt_tags} Find: {}{}  ({}/{}){note}",
+                            sbar.query, find_cursor, sbar.match_pos.0, sbar.match_pos.1
+                        )
                     }
                 }
                 SearchMode::GotoLine => format!("Go to Line: {}|", sbar.query),
@@ -3495,6 +3508,9 @@ struct SearchBar {
     replace_query: String,
     focus_replace: bool,
     case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    status_note: String,
     match_pos: (usize, usize),
 }
 
@@ -4922,6 +4938,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace: false,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos,
                 });
                 self.preferred_visual_x = None;
@@ -4954,6 +4973,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos,
                 });
                 self.preferred_visual_x = None;
@@ -4966,6 +4988,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace: false,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos: (0, 0),
                 });
                 self.preferred_visual_x = None;
@@ -7615,8 +7640,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     }
                                 } else if alt {
                                     if let Key::Character(c) = &event.logical_key {
-                                        if c.eq_ignore_ascii_case("c") {
-                                            sb.case_sensitive = !sb.case_sensitive;
+                                        let toggle = match c.to_ascii_lowercase().as_str() {
+                                            "c" => Some(&mut sb.case_sensitive),
+                                            "w" => Some(&mut sb.whole_word),
+                                            "r" => Some(&mut sb.regex),
+                                            _ => None,
+                                        };
+                                        if let Some(flag) = toggle {
+                                            *flag = !*flag;
                                             if !sb.query.is_empty() {
                                                 run_find = Some((sb.query.clone(), true, true));
                                             }
@@ -7646,41 +7677,57 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
-                    let case_sens = self.search_bar.as_ref().map_or(false, |sb| sb.case_sensitive);
+                    let search_opts = self.search_bar.as_ref().map_or_else(
+                        editor::search::SearchOptions::default,
+                        |sb| editor::search::SearchOptions {
+                            case_sensitive: sb.case_sensitive,
+                            whole_word: sb.whole_word,
+                            regex: sb.regex,
+                        },
+                    );
                     if let Some((q, rep, all)) = run_replace {
                         self.last_search_query = q.clone();
                         self.workspace.borrow_mut().promote_active_preview();
-                        let pos = if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        let (pos, note) = if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                             if all {
-                                buf.replace_all_with_case(&q, &rep, case_sens);
-                                (0, 0)
+                                let note = match buf.replace_all_opts(&q, &rep, &search_opts) {
+                                    Ok(n) => editor::search::replace_status(n),
+                                    Err(e) => format!("invalid regex: {e}"),
+                                };
+                                ((0, 0), note)
+                            } else if let Some(out) = buf.replace_current_opts(&q, &rep, &search_opts) {
+                                (out.match_pos(), out.notice())
                             } else {
-                                buf.replace_current_with_case(&q, &rep, case_sens);
-                                buf.find_match_with_case(&q, true, true, case_sens)
+                                ((0, 0), String::new())
                             }
                         } else {
-                            (0, 0)
+                            ((0, 0), String::new())
                         };
                         if let Some(sb) = &mut self.search_bar {
                             sb.match_pos = pos;
+                            sb.status_note = note;
                         }
                     }
                     if let Some((q, forward, from_start)) = run_find {
                         self.last_search_query = q.clone();
-                        let pos = self
+                        let (pos, note) = self
                             .workspace
                             .borrow_mut()
                             .active_buffer_mut()
-                            .map(|b| b.find_match_with_case(&q, forward, from_start, case_sens))
-                            .unwrap_or((0, 0));
+                            .map(|b| {
+                                let out = b.find_match_result(&q, forward, from_start, &search_opts);
+                                (out.match_pos(), out.notice())
+                            })
+                            .unwrap_or(((0, 0), String::new()));
                         if let Some(sb) = &mut self.search_bar {
                             sb.match_pos = pos;
+                            sb.status_note = note;
                         }
                     }
                     if let Some(q) = find_all_query {
                         self.last_search_query = q.clone();
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.select_all_matching_query(&q);
+                            buf.select_all_matching_opts(&q, &search_opts);
                         }
                     }
                     if let Some(line_0) = goto_target {
@@ -8631,7 +8678,19 @@ impl PyroApp {
                 let start_l = est_top.saturating_sub(2);
                 let end_l = est_top + est_vis;
                 ws.active_buffer()
-                    .map(|b| b.find_ranges_in_lines(&sb.query, start_l, end_l, 256, sb.case_sensitive))
+                    .map(|b| {
+                        b.find_ranges_in_lines_opts(
+                            &sb.query,
+                            start_l,
+                            end_l,
+                            256,
+                            &editor::search::SearchOptions {
+                                case_sensitive: sb.case_sensitive,
+                                whole_word: sb.whole_word,
+                                regex: sb.regex,
+                            },
+                        )
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
