@@ -1306,10 +1306,55 @@ impl Buffer {
         idx
     }
 
+    /// Collapse every selection to its left edge (ed-02): an unshifted word-left
+    /// finishes the selection instead of jumping back into the word from its right
+    /// edge. Same contract as `move_left`.
+    fn collapse_selections_left(&self, list: &mut [(usize, Option<usize>, bool)]) -> bool {
+        let mut hit = false;
+        for item in list.iter_mut() {
+            if let Some(anc) = item.1 {
+                if anc != item.0 {
+                    item.0 = anc.min(item.0);
+                    item.1 = None;
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
+    fn collapse_selections_right(&self, list: &mut [(usize, Option<usize>, bool)]) -> bool {
+        let mut hit = false;
+        for item in list.iter_mut() {
+            if let Some(anc) = item.1 {
+                if anc != item.0 {
+                    item.0 = anc.max(item.0);
+                    item.1 = None;
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
     pub fn move_word_left(&mut self, extend: bool) {
         if !self.extra_cursors.is_empty() {
+            let mut list = self.all_cursors_sorted();
+            if !extend && self.collapse_selections_left(&mut list) {
+                self.last_edit_kind = LastEditKind::None;
+                self.apply_cursors_list(list);
+                return;
+            }
             self.move_cursors_multi(extend, |b, idx| b.word_left_idx(idx));
             return;
+        }
+        if !extend {
+            if let Some((start, _)) = self.selected_range() {
+                self.last_edit_kind = LastEditKind::None;
+                self.selection_anchor = None;
+                self.set_cursor_from_char_idx(start);
+                return;
+            }
         }
         self.prepare_move(extend);
         let target = self.word_left_idx(self.cursor_char_idx());
@@ -1318,8 +1363,22 @@ impl Buffer {
 
     pub fn move_word_right(&mut self, extend: bool) {
         if !self.extra_cursors.is_empty() {
+            let mut list = self.all_cursors_sorted();
+            if !extend && self.collapse_selections_right(&mut list) {
+                self.last_edit_kind = LastEditKind::None;
+                self.apply_cursors_list(list);
+                return;
+            }
             self.move_cursors_multi(extend, |b, idx| b.word_right_idx(idx));
             return;
+        }
+        if !extend {
+            if let Some((_, end)) = self.selected_range() {
+                self.last_edit_kind = LastEditKind::None;
+                self.selection_anchor = None;
+                self.set_cursor_from_char_idx(end);
+                return;
+            }
         }
         self.prepare_move(extend);
         let target = self.word_right_idx(self.cursor_char_idx());
@@ -5137,5 +5196,254 @@ mod tests {
         b.move_up(false);
         // Non-sticky: the column clamped on the blank CRLF line is not restored
         assert_eq!(caret(&b), (0, 0));
+    }
+
+    // ---- ed-02: selection basics ---------------------------------------------
+    // Audited layer: the Buffer selection primitives behind Shift+arrows/Home/End/
+    // PgUp/PgDn, Ctrl+Shift+Left/Right (word), double/triple click, and Ctrl+L.
+    // Key/chord wiring is proven in main.rs (test_selection_key_chord_wiring) and
+    // the click counting in test_next_click_count_cycles_word_then_line.
+
+    #[test]
+    fn test_selection_shift_arrows_home_end() {
+        let mut b = Buffer::new(1);
+        b.set_text("one two\nfour\nfive six");
+        // Shift+Right grows the selection and keeps the anchor pinned
+        b.set_cursor_clamped(0, 0);
+        for _ in 0..3 {
+            b.move_right(true);
+        }
+        assert_eq!(b.selection_anchor, Some(0));
+        assert_eq!(b.selected_text().as_deref(), Some("one"));
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("one ")); // spaces are selectable
+        b.move_end(true); // Shift+End -> real line end, never the newline
+        assert_eq!(b.selected_text().as_deref(), Some("one two"));
+        // Shift+Left shrinks from the caret side; the anchor never moves
+        for _ in 0..2 {
+            b.move_left(true);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("one t"));
+        assert_eq!(b.selection_anchor, Some(0));
+        // Shift+Home selects back to the line start and stops there
+        b.set_cursor_clamped(0, 3);
+        b.move_home(true);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.selection_anchor, Some(3));
+        assert_eq!(b.selected_range(), Some((0, 3)));
+        assert_eq!(b.selected_text().as_deref(), Some("one"));
+        for _ in 0..3 {
+            b.move_left(true);
+        }
+        assert_eq!(b.selected_range(), Some((0, 3))); // buffer start: no flip
+        // An unshifted Left collapses to the near edge and clears the selection
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.selected_range(), None);
+        b.set_cursor_clamped(0, 1);
+        b.move_right(true);
+        b.move_home(true);
+        assert_eq!(b.selected_range(), Some((0, 1)));
+        b.move_right(false); // ... and Right collapses to the far edge
+        assert_eq!(caret(&b), (0, 1));
+        assert_eq!(b.selected_range(), None);
+        // Shift+Down/Up extend across lines, clamping the column to short lines
+        b.set_cursor_clamped(1, 2);
+        b.move_down(true);
+        assert_eq!(caret(&b), (2, 2));
+        assert_eq!(b.selected_text().as_deref(), Some("ur\nfi"));
+        b.move_up(true);
+        assert_eq!(b.selected_range(), None); // caret is back on the anchor
+        b.move_up(true);
+        assert_eq!(caret(&b), (0, 2));
+        assert_eq!(b.selected_text().as_deref(), Some("e two\nfo"));
+    }
+
+    #[test]
+    fn test_selection_shift_page_up_down() {
+        let mut b = Buffer::new(1);
+        b.set_text("0123456789\nab\ncd\nef");
+        b.set_cursor_clamped(0, 8);
+        b.move_page_down(true, 1);
+        assert_eq!(caret(&b), (1, 2)); // column clamped to the short line
+        assert_eq!(b.selected_text().as_deref(), Some("89\nab"));
+        b.move_page_up(true, 999);
+        assert_eq!(caret(&b), (0, 2)); // non-sticky clamp (documented in ed-01)
+        assert_eq!(b.selected_text().as_deref(), Some("234567"));
+        // A whole page-down selects a 25-line page; both directions clamp safely
+        let mut b = Buffer::new(1);
+        let text: String = (0..60).map(|i| format!("line{}\n", i)).collect();
+        b.set_text(&text);
+        b.move_page_down(true, 25);
+        assert_eq!(caret(&b), (25, 0));
+        assert_eq!(b.selected_range(), Some((0, b.rope.line_to_char(25))));
+        b.move_page_up(true, 25);
+        assert_eq!(b.selected_range(), None);
+        b.move_page_down(true, 999);
+        assert_eq!(caret(&b), (60, 0)); // rope's final empty row after the last \n
+        assert_eq!(b.selected_range(), Some((0, b.rope.len_chars())));
+        b.move_page_up(true, 999);
+        assert_eq!(b.selected_range(), None);
+    }
+
+    #[test]
+    fn test_selection_by_word_ctrl_shift() {
+        let mut b = Buffer::new(1);
+        b.set_text("foo_bar baz-qux\n  \u{6f22}\u{5b57}ok");
+        b.set_cursor_clamped(0, 0);
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar")); // '_' is a word char
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz")); // gap skipped
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-")); // punct run
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-qux"));
+        b.move_word_right(true);
+        assert_eq!(
+            b.selected_text().as_deref(),
+            Some("foo_bar baz-qux\n  \u{6f22}\u{5b57}ok")
+        ); // CJK is word material; anchor never moves
+        assert_eq!(b.selection_anchor, Some(0));
+        b.move_word_right(true);
+        assert_eq!(b.cursor_char_idx(), b.rope.len_chars()); // clamped at the end
+        // Word-left shrinks the same selection from the caret side
+        b.move_word_left(true);
+        assert_eq!(b.selection_anchor, Some(0));
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-qux\n  "));
+        // Unshifted Ctrl+arrows finish the selection instead of re-entering it
+        b.move_word_right(false);
+        assert_eq!(b.selected_range(), None);
+        assert_eq!(b.cursor_char_idx(), 18);
+        let mut b = Buffer::new(1);
+        b.set_text("one two three");
+        b.set_cursor_clamped(0, 14);
+        b.move_word_left(true);
+        assert_eq!(b.selected_text().as_deref(), Some("three"));
+        b.move_word_left(false); // collapse to the left edge of the selection
+        assert_eq!(b.selected_range(), None);
+        assert_eq!(b.cursor_char_idx(), 8);
+        // A bare caret anchors before it extends backwards by word
+        b.set_cursor_clamped(0, 12); // between the two "e"s of "three"
+        b.move_word_left(true);
+        assert_eq!(b.selected_text().as_deref(), Some("thre"));
+        // Word-right runs to the end of the word, across the anchor: the anchor is
+        // the caret's original spot, never the far edge of the selection
+        b.move_word_right(true);
+        assert_eq!(b.selection_anchor, Some(12));
+        assert_eq!(b.cursor_char_idx(), 13);
+        assert_eq!(b.selected_text().as_deref(), Some("e"));
+        // Two words back keeps the anchor pinned at the original caret
+        b.set_cursor_clamped(0, 13);
+        b.move_word_left(true);
+        b.move_word_left(true);
+        assert_eq!(b.cursor_char_idx(), 4);
+        assert_eq!(b.selection_anchor, Some(13));
+        assert_eq!(b.selected_text().as_deref(), Some("two three"));
+    }
+
+    #[test]
+    fn test_selection_multi_cursor_word_move_collapse_and_extend() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha one\nbeta two\ngamma three");
+        b.set_cursor_clamped(0, 6); // start of "one"
+        b.add_cursor_at_line_byte(1, 5); // start of "two"
+        assert_eq!(b.cursor_count(), 2);
+        for _ in 0..2 {
+            b.move_word_right(true);
+        }
+        // Each caret grew its own selection by whole words
+        assert_eq!(b.selected_range(), Some((6, 14)));
+        assert_eq!(b.rope.slice(6..14).to_string(), "one\nbeta");
+        assert_eq!(b.extra_cursors.len(), 1);
+        let (ec, ea) = b.extra_cursors[0];
+        assert_eq!(ea.map(|a| (a.min(ec), a.max(ec))), Some((15, 24)));
+        assert_eq!(b.rope.slice(15..24).to_string(), "two\ngamma");
+        // Unshifted Ctrl+Right collapses every selection to its far edge
+        b.move_word_right(false);
+        assert_eq!(b.selected_range(), None);
+        assert!(b.extra_cursors.iter().all(|&(_, a)| a.is_none()));
+        let mut ends: Vec<usize> = vec![b.cursor_char_idx()];
+        ends.extend(b.extra_cursors.iter().map(|&(c, _)| c));
+        ends.sort_unstable();
+        assert_eq!(ends, vec![14, 24]);
+        // Extending again anchors every caret
+        b.move_word_right(true);
+        assert_eq!(b.selected_range(), Some((14, 18)));
+        assert_eq!(b.selected_text().as_deref(), Some(" two\n three")); // per-caret
+        assert!(b.extra_cursors.iter().all(|&(_, a)| a.is_some()));
+    }
+
+    #[test]
+    fn test_selection_double_click_word_and_triple_click_line() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha beta;gamma\ndelta");
+        // Double-click inside a word selects the whole word (caret is on 't')
+        b.set_cursor_clamped(0, 8);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("beta"));
+        // ... and a punctuation run when the caret lands on one
+        b.set_cursor_clamped(0, 10);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some(";"));
+        // At the very end of the buffer the last word is still selectable
+        b.move_doc_end(false);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("delta"));
+        // Repeated double-clicks are idempotent (the mouse cycles the click count)
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("delta"));
+        // Empty buffer: safe no-op
+        let mut empty = Buffer::new(1);
+        empty.select_word_at_cursor();
+        empty.select_line_at_cursor();
+        assert_eq!(empty.selected_range(), None);
+
+        // Triple-click selects the whole line including its newline terminator
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo three\nfour");
+        b.set_cursor_clamped(1, 4);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("two three\n"));
+        b.set_cursor_clamped(2, 2);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("four")); // last line, no newline
+        // With a trailing newline the caret can sit on the phantom empty row
+        b.set_text("a\nb\n");
+        b.set_cursor_clamped(1, 0);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("b\n"));
+        b.move_doc_end(false);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_range(), None);
+    }
+
+    #[test]
+    fn test_selection_ctrl_l_expands_whole_lines() {
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo\nthree\n");
+        b.set_cursor_clamped(1, 1);
+        b.select_line_extend(); // bare caret -> the whole current line
+        assert_eq!(b.selected_text().as_deref(), Some("two\n"));
+        b.select_line_extend(); // again -> one more line
+        assert_eq!(b.selected_text().as_deref(), Some("two\nthree\n"));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("two\nthree\n")); // idempotent at EOF
+        // A partial selection first grows to complete lines
+        b.set_text("aaa\nbbb\nccc\n");
+        b.set_cursor_clamped(0, 1);
+        b.move_right(true);
+        b.move_down(true);
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("aa\nbbb"));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("aaa\nbbb\n"));
+        // A backward selection is normalized to whole lines too
+        b.set_cursor_clamped(2, 1);
+        b.move_up(true);
+        b.move_up(true);
+        assert_eq!(b.selected_range(), Some((1, 9)));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("aaa\nbbb\nccc\n"));
     }
 }

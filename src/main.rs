@@ -7299,7 +7299,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     && pr == r
                                     && pc.abs_diff(c) <= 1 =>
                             {
-                                (cnt % 3) + 1
+                                next_click_count(Some(cnt), true)
                             }
                             _ => 1,
                         };
@@ -7354,21 +7354,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let col_box = extend && self.modifiers.alt_key();
                     let add_cursor = self.modifiers.control_key() && !extend;
                     let now = std::time::Instant::now();
-                    let click_count = if !extend && !add_cursor {
-                        if let Some((prev_t, prev_l, prev_b, prev_cnt)) = self.last_editor_click {
-                            if now.duration_since(prev_t).as_millis() <= 400
+                    let click_count = match self.last_editor_click {
+                        Some((prev_t, prev_l, prev_b, prev_cnt))
+                            if !extend
+                                && !add_cursor
+                                && now.duration_since(prev_t).as_millis() <= CLICK_REPEAT_WINDOW_MS
                                 && prev_l == line
-                                && prev_b == byte_in_line
-                            {
-                                (prev_cnt % 3) + 1
-                            } else {
-                                1
-                            }
-                        } else {
-                            1
+                                && prev_b == byte_in_line =>
+                        {
+                            next_click_count(Some(prev_cnt), true)
                         }
-                    } else {
-                        1
+                        _ => 1,
                     };
                     self.last_editor_click = Some((now, line, byte_in_line, click_count));
                     {
@@ -8771,6 +8767,19 @@ fn resolve_font_family(name: &str) -> Family<'_> {
     }
 }
 
+/// Double/triple-click window for editor clicks, in milliseconds (ed-02).
+const CLICK_REPEAT_WINDOW_MS: u128 = 400;
+
+/// Click-to-select counting: 1 -> 2 (select word) -> 3 (select line), then back to
+/// a fresh single click. A different spot, a click that lands after the repeat
+/// window, or a modifier click restarts the count at 1.
+fn next_click_count(prev_count: Option<u8>, same_spot: bool) -> u8 {
+    match prev_count {
+        Some(c) if same_spot && c >= 1 => (c % 3) + 1,
+        _ => 1,
+    }
+}
+
 fn format_key_chord(ctrl: bool, shift: bool, alt: bool, key: &Key) -> Option<String> {
     let mut is_fn_key = false;
     let key_name = match key {
@@ -9452,6 +9461,71 @@ mod tests {
         assert_eq!(
             format_key_chord(false, false, false, &Key::Character("a".into())),
             None
+        );
+    }
+
+    #[test]
+    fn test_next_click_count_cycles_word_then_line() {
+        // ed-02: click 2 selects the word, click 3 the line, click 4 starts over
+        assert_eq!(next_click_count(None, true), 1);
+        assert_eq!(next_click_count(Some(1), true), 2);
+        assert_eq!(next_click_count(Some(2), true), 3);
+        assert_eq!(next_click_count(Some(3), true), 1);
+        // A different spot, a slow click, or a modifier click restarts at 1
+        for prev in [1u8, 2, 3] {
+            assert_eq!(next_click_count(Some(prev), false), 1);
+        }
+        assert_eq!(next_click_count(Some(0), true), 1);
+    }
+
+    #[test]
+    fn test_selection_key_chord_wiring() {
+        // ed-02 wiring contract. (1) Plain Shift+navigation is NOT a key-map
+        // command: it must fall through to the movement handlers, which pass shift
+        // as `extend`. If format_key_chord ever starts emitting shift-only chords,
+        // Shift+arrows/Home/End/PgUp/PgDn would silently stop selecting.
+        let shift_none = |k: NamedKey| {
+            assert_eq!(format_key_chord(false, true, false, &Key::Named(k)), None)
+        };
+        shift_none(NamedKey::ArrowLeft);
+        shift_none(NamedKey::ArrowRight);
+        shift_none(NamedKey::ArrowUp);
+        shift_none(NamedKey::ArrowDown);
+        shift_none(NamedKey::Home);
+        shift_none(NamedKey::End);
+        shift_none(NamedKey::PageUp);
+        shift_none(NamedKey::PageDown);
+        let kb = config::default_keybindings_map();
+        // (2) Ctrl+Shift+Left/Right are unbound so the editor owns word selection
+        assert_eq!(kb.get("ctrl+shift+left"), None);
+        assert_eq!(kb.get("ctrl+shift+right"), None);
+        // (3) Ctrl+Shift+Home/End select to the buffer edges; Ctrl+L expands to lines
+        for (chord, want) in [
+            ("ctrl+home", "doc_start"),
+            ("ctrl+shift+home", "doc_start_select"),
+            ("ctrl+end", "doc_end"),
+            ("ctrl+shift+end", "doc_end_select"),
+            ("ctrl+l", "select_line"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            // the shipped default keybindings.toml agrees with the built-in map
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        // and those map keys are exactly what the chord builder produces
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Named(NamedKey::Home)).as_deref(),
+            Some("ctrl+shift+home")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Named(NamedKey::End)).as_deref(),
+            Some("ctrl+end")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("l".into())).as_deref(),
+            Some("ctrl+l")
         );
     }
 
