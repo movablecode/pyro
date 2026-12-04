@@ -37,6 +37,7 @@ ui =
   selected: 1
   scroll: 1
   filter: ""
+  quick: "" -- sftp-10: quick-connect input buffer (Ctrl+O)
   status_msg: ""
   form_idx: 1
   form:
@@ -61,7 +62,7 @@ save_hosts = ->
   lines = { "-- pyro FTP / SFTP Sites", "{" }
   for h in *ui.hosts
     port_num = tonumber(h.port) or (if h.protocol == "ftp" then 21 else 22)
-    table.insert lines, "  { name: #{quote_moon_str h.name}, protocol: #{quote_moon_str h.protocol}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, password: #{quote_moon_str h.password}, identity_file: #{quote_moon_str h.identity_file} }"
+    table.insert lines, "  { name: #{quote_moon_str h.name}, protocol: #{quote_moon_str h.protocol}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, password: #{quote_moon_str h.password}, identity_file: #{quote_moon_str h.identity_file}, last_dir: #{quote_moon_str h.last_dir} }"
   table.insert lines, "}"
   pyro.fs.write_text hosts_file_path!, table.concat(lines, "\n") .. "\n"
 
@@ -90,6 +91,7 @@ load_hosts = ->
           user: tostring(item.user or "")
           password: tostring(item.password or "")
           identity_file: tostring(item.identity_file or "")
+          last_dir: tostring(item.last_dir or "") -- sftp-10: remembered folder
         }
   else
     ui.status_msg = "Runtime error: #{tostring res}" unless ok
@@ -1058,11 +1060,145 @@ Reconnect =
     n = decision and decision.attempt or 0
     "Disconnected after #{n} reconnect attempt(s). Press r or F5 to reconnect."
 
+-- sftp-10: pure Site Manager helpers (unit-tested from Rust via mlua).
+-- Quick-connect string parsing, per-site last-used-directory tracking, and
+-- the list ops behind Ctrl+K / Ctrl+D. No pyro.* calls here on purpose.
+-- "base", else "base (2)", "base (3)", ... never colliding with a saved name.
+-- (Top-level helper so Sites.duplicate can call it: moonscript locals the
+-- module table, so a module cannot self-reference inside its own literal.)
+sites_unique_name = (hosts, base) ->
+  taken = (want) ->
+    for _, h in ipairs hosts or {}
+      return true if tostring(h.name) == want
+    false
+  name = base
+  n = 1
+  while taken(name)
+    n += 1
+    name = "#{base} (#{n})"
+  name
+
+Sites =
+  -- Parse a quick-connect address:
+  --   [proto://][user@]host[:port][/remote/dir]  (proto: sftp|ftp, default sftp)
+  -- Bracketed IPv6 hosts work too ("sftp://bob@[::1]:2222/tmp").
+  -- Returns entry {protocol, user, host, port, name, last_dir}, or nil + reason.
+  parse_quick: (text) ->
+    return nil, "nothing to connect to" unless text and tostring(text)\match "%S"
+    s = tostring(text)\match "^%s*(.-)%s*$"
+    return nil, "no whitespace allowed" if s\find "%s"
+    proto = "sftp"
+    if p = s\match "^(%a[%w%+%.%-]*)://"
+      proto = p\lower!
+      s = s\match "://(.*)$"
+    unless proto == "sftp" or proto == "ftp"
+      return nil, "unknown protocol '#{proto}' (use sftp or ftp)"
+    authority, rem = s, ""
+    if slash = s\find "/"
+      authority = s\sub(1, slash - 1)
+      rem = (s\sub(slash + 1)\gsub "/+$", "")
+    user = ""
+    if at = authority\find "@"
+      user = authority\sub(1, at - 1)
+      authority = authority\sub(at + 1)
+      return nil, "missing user before @" if user == ""
+    host = authority
+    port_str = nil
+    bracketed = false
+    if host\sub(1, 1) == "["
+      bracketed = true
+      close = host\find "]"
+      return nil, "unbalanced [ in host" unless close
+      rest = host\sub(close + 1)
+      if rest != ""
+        return nil, "expected :port after ]" unless rest\sub(1, 1) == ":"
+        port_str = rest\sub(2)
+      host = host\sub(2, close - 1)
+      return nil, "empty host" if host == ""
+    else
+      c1 = host\find ":"
+      if c1
+        return nil, "IPv6 host must be bracketed, e.g. [::1]:22" if host\find(":", c1 + 1)
+        port_str = host\sub(c1 + 1)
+        host = host\sub(1, c1 - 1)
+    return nil, "host is required" if host == ""
+    -- bare (non-IPv6) hosts are plain names/IPs: keep typos out early
+    unless bracketed or host\sub(1, 1) == ":"
+      return nil, "invalid host '#{host}'" unless host\match "^[%w%-%._%-]+$"
+    port = if proto == "ftp" then 21 else 22
+    unless port_str == nil or port_str == "" -- empty "host:" keeps the default port
+      return nil, "port must be digits: '#{port_str}'" unless port_str\match "^%d+$"
+      port = tonumber(port_str)
+      return nil, "port out of range 1..65535" unless port >= 1 and port <= 65535
+    {
+      protocol: proto
+      user: user
+      host: host
+      port: port
+      name: host
+      last_dir: rem != "" and "/#{rem}" or ""
+    }
+
+  -- Where a tab should land first: the remembered folder, else server default.
+  start_dir: (site) ->
+    if site and site.last_dir and site.last_dir != "" then site.last_dir else ""
+
+  -- Record a freshly-listed directory on the site; true only when it changed.
+  -- An empty dir never erases a remembered path.
+  remember_dir: (site, dir) ->
+    return false unless site
+    d = if dir and dir != "" then dir else ""
+    return false if d == "" or d == site.last_dir
+    site.last_dir = d
+    true
+
+  -- Index of a saved site matching (protocol, host, port, user), or nil.
+  find_site: (hosts, entry) ->
+    return nil unless hosts and entry
+    for idx, h in ipairs hosts
+      if tostring(h.host) == tostring(entry.host)
+        if (tonumber(h.port) or 0) == (tonumber(entry.port) or 0)
+          if tostring(h.user or "") == tostring(entry.user or "")
+            if (h.protocol or "sftp")\lower! == (entry.protocol or "sftp")\lower!
+              return idx
+    nil
+
+  -- "base", else "base (2)", "base (3)", ... clash-free.
+  unique_name: sites_unique_name
+
+  -- Deep-copy site idx with a clash-free name, inserted right after it.
+  duplicate: (hosts, idx) ->
+    return nil, "no such site" unless hosts and hosts[idx]
+    src = hosts[idx]
+    copy = {
+      name: sites_unique_name(hosts, tostring(src.name or src.host))
+      protocol: src.protocol or "sftp"
+      host: src.host
+      port: tonumber(src.port) or (if (src.protocol or "sftp")\lower! == "ftp" then 21 else 22)
+      user: src.user or ""
+      password: src.password or ""
+      identity_file: src.identity_file or ""
+      last_dir: src.last_dir or ""
+    }
+    table.insert hosts, idx + 1, copy
+    copy
+
+  remove: (hosts, idx) ->
+    return nil, "no such site" unless hosts and tonumber(idx) and hosts[idx]
+    table.remove(hosts, idx)
+
 -- Dual-pane Tab Session Runner
 open_transfer_tab = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
   label = if entry.name and entry.name ~= "" then entry.name else entry.host
   proto = entry.protocol or "sftp"
+  -- sftp-10: a quick-connect entry is ephemeral; only a site that lives in
+  -- ui.hosts gets its remembered folder written back to the config file.
+  persist_site = false
+  for h in *ui.hosts
+    if h == entry
+      persist_site = true
+      break
 
   sess =
     term_id: nil
@@ -1105,6 +1241,8 @@ open_transfer_tab = (entry) ->
     keep_timer: nil -- repeating keepalive tick (pyro.timer.every)
     keep_pending: false -- a keepalive list_dir is in flight (refresh silently)
     was_connected: false -- auto-reconnect only arms after a real connection
+    pending_initial: false -- sftp-10: first listing targets the remembered folder
+    default_cwd: "/" -- sftp-10: server default, for the remembered-dir fallback
     user_closed: false -- tab closed by the user: never auto-reconnect
     status: "Connecting to #{proto}://#{entry.host}..."
 
@@ -1644,7 +1782,14 @@ open_transfer_tab = (entry) ->
       identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
       on_event: (ev) ->
         if ev.type == "connected"
-          sess.remote_cwd = ev.cwd or "/"
+          -- sftp-10: land in the site's remembered folder when we have one;
+          -- the plain server default stays as the fallback (see "error").
+          default_cwd = ev.cwd or "/"
+          sess.default_cwd = default_cwd
+          remembered = Sites.start_dir entry
+          target = if remembered != "" then remembered else default_cwd
+          sess.pending_initial = target != default_cwd
+          sess.remote_cwd = target
           Reconnect.reset sess.recon
           sess.was_connected = true
           sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
@@ -1661,6 +1806,11 @@ open_transfer_tab = (entry) ->
             sess.keep_pending = false
             moved = (ev.path or sess.remote_cwd) ~= sess.remote_cwd
             sess.remote_cwd = ev.path or sess.remote_cwd
+            -- sftp-10: every directory we actually list becomes the site's
+            -- next initial folder (self-heals a remembered dir that vanished).
+            if Sites.remember_dir entry, sess.remote_cwd
+              save_hosts! if persist_site
+            sess.pending_initial = false
             list = { { name: "..", is_dir: true, size: 0 } }
             for e in *(ev.entries or {})
               table.insert list, e
@@ -1689,6 +1839,13 @@ open_transfer_tab = (entry) ->
         elseif ev.type == "error"
           cancel_scan! if sess.remote_collect and ev.op == "list_dir"
           sess.keep_pending = false -- a dropped keepalive surfaces as this error
+          if sess.pending_initial and ev.op == "list_dir"
+            -- sftp-10: remembered folder is gone/unreadable: fall back to the
+            -- server default exactly once, then report the error as usual.
+            sess.pending_initial = false
+            sess.remote_cwd = sess.default_cwd or "/"
+            sess.status = "Remembered folder unavailable, opening #{sess.remote_cwd}..."
+            pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
           sess.status = "Error (#{ev.op}): #{ev.message}"
           ait = sess.queue.active_id
           if ait and (ev.op == "get" or ev.op == "put")
@@ -2086,7 +2243,7 @@ render_ui = ->
   list_w = math.floor cols * 0.58
   info_x = list_w + 1
   info_w = cols - info_x - 1
-  title = if ui.mode == "form" then " FTP / SFTP Site Form " else " FTP / SFTP Site Manager (Ctrl+Alt+F) "
+  title = if ui.mode == "form" then " FTP / SFTP Site Form " elseif ui.mode == "quick" then " FTP / SFTP Quick Connect " else " FTP / SFTP Site Manager (Ctrl+Alt+F) "
 
   pyro.tui.clear C.LGRAY, C.BLUE
   pyro.tui.box 0, 0, cols, rows, title, C.LCYAN, C.BLUE, true
@@ -2126,6 +2283,8 @@ render_ui = ->
       pyro.tui.print info_x + 1, 8, "User : #{pad_right(h.user ~= '' and h.user or 'anonymous', info_w - 9)}", C.LGRAY, C.BLUE
       pw_disp = if h.password ~= "" then string.rep("*", math.min(#h.password, 12)) else "(none)"
       pyro.tui.print info_x + 1, 9, "Pass : #{pad_right(pw_disp, info_w - 9)}", C.LGRAY, C.BLUE
+      last_disp = if h.last_dir and h.last_dir != "" then h.last_dir else "(server default)"
+      pyro.tui.print info_x + 1, 10, "Last : #{pad_right(last_disp, info_w - 9)}", C.LGRAY, C.BLUE -- sftp-10
     else
       pyro.tui.print info_x + 1, 4, "No sites match.", C.DGRAY, C.BLUE
 
@@ -2135,7 +2294,8 @@ render_ui = ->
     pyro.tui.print info_x + 1, 15, "[Ctrl+E] Edit Site", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 16, "[Ctrl+K] Clone Site", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 17, "[Ctrl+D] Delete Site", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 18, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 18, "[Ctrl+O] Quick Connect", C.LGRAY, C.BLUE -- sftp-10
+    pyro.tui.print info_x + 1, 19, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif ui.mode == "form"
     fields = {
@@ -2158,6 +2318,14 @@ render_ui = ->
       pyro.tui.print 4, 5 + (i - 1) * 2, "#{pad_right(f.label, 19)}: #{pad_right(disp .. suffix, cols - 28)}", fg, bg
     pyro.tui.print 4, 20, "[Tab/Down] Next   [Enter] Save Site   [Esc] Cancel", C.LCYAN, C.BLUE
 
+  elseif ui.mode == "quick"
+    -- sftp-10: one-line quick connect, FileZilla-style.
+    pyro.tui.print 4, 3, "Quick Connect:", C.WHITE, C.BLUE
+    pyro.tui.print 4, 5, "Format: [proto://][user@]host[:port][/remote/dir]", C.DGRAY, C.BLUE
+    pyro.tui.print 4, 6, "Examples: bob@files.example.org:2222  ftp://mirror.example.net", C.DGRAY, C.BLUE
+    pyro.tui.print 4, 8, "Address : #{pad_right(ui.quick .. "_", cols - 16)}", C.YELLOW, C.BLUE
+    pyro.tui.print 4, 10, "[Enter] Connect   [Esc] Cancel   (sftp default; ftp:// for FTP)", C.LCYAN, C.BLUE
+
   pyro.tui.hline 1, rows - 3, cols - 2, C.LCYAN, false
   msg = if ui.status_msg ~= "" then ui.status_msg else "Config: #{hosts_file_path!}"
   pyro.tui.print 2, rows - 2, pad_right(msg, cols - 4), C.YELLOW, C.BLUE
@@ -2169,6 +2337,29 @@ close_ui = ->
 on_key = (ev) ->
   return unless ui.open
   key = ev.key
+
+  if ui.mode == "quick" -- sftp-10: quick-connect input
+    if key == "Escape"
+      ui.mode = "list"
+    elseif key == "Enter"
+      entry, err = Sites.parse_quick ui.quick
+      if entry
+        -- Reuse the saved site when it exists: that is what carries the
+        -- remembered folder (and gets it persisted again). A path in the
+        -- address itself wins over the stored folder for this session.
+        idx = Sites.find_site ui.hosts, entry
+        site = if idx then ui.hosts[idx] else entry
+        site.last_dir = entry.last_dir if entry.last_dir != ""
+        close_ui!
+        open_transfer_tab site
+        return
+      ui.status_msg = "Quick connect: #{err}"
+    elseif key == "Backspace"
+      ui.quick = ui.quick\sub(1, #ui.quick - 1)
+    elseif ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
+      ui.quick ..= ev.text
+    render_ui!
+    return
 
   if ui.mode == "form"
     field_keys = { "name", "protocol", "host", "port", "user", "password", "identity_file" }
@@ -2191,6 +2382,7 @@ on_key = (ev) ->
           user: ui.form.user\match "^%s*(.-)%s*$"
           password: ui.form.password or ""
           identity_file: ui.form.identity_file\match "^%s*(.-)%s*$"
+          last_dir: if ui.edit_idx and ui.hosts[ui.edit_idx] then ui.hosts[ui.edit_idx].last_dir or "" else "" -- sftp-10: survive edits
         if ui.edit_idx and ui.hosts[ui.edit_idx]
           ui.hosts[ui.edit_idx] = entry
         else
@@ -2257,26 +2449,28 @@ on_key = (ev) ->
   elseif ctrl_ch == "k"
     cur = ui.filtered[ui.selected]
     if cur
-      h = cur.host
-      ui.mode = "form"
-      ui.edit_idx = nil
-      ui.form_idx = 1
-      ui.form = {
-        name: (h.name or h.host or "") .. " (Copy)"
-        protocol: h.protocol or "sftp"
-        host: h.host or ""
-        port: tostring(h.port or 22)
-        user: h.user or ""
-        password: h.password or ""
-        identity_file: h.identity_file or ""
-      }
+      copy, err = Sites.duplicate ui.hosts, cur.idx
+      if copy
+        save_hosts!
+        apply_filter!
+        for i, item in ipairs ui.filtered -- select the clone
+          if item.host == copy
+            ui.selected = i
+            break
+        ui.status_msg = "Duplicated as '#{copy.name}'"
+      else
+        ui.status_msg = "Duplicate failed: #{err}"
   elseif ctrl_ch == "d"
     cur = ui.filtered[ui.selected]
     if cur
-      removed = table.remove ui.hosts, cur.idx
+      removed = Sites.remove ui.hosts, cur.idx
       save_hosts!
       apply_filter!
       ui.status_msg = "Removed '#{removed.name}'" if removed
+  elseif ctrl_ch == "o" -- sftp-10: quick connect
+    ui.mode = "quick"
+    ui.quick = ""
+    ui.status_msg = ""
   elseif key == "Backspace"
     if #ui.filter > 0
       ui.filter = ui.filter\sub(1, #ui.filter - 1)
@@ -2309,4 +2503,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume, :Reconnect }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume, :Reconnect, :Sites }

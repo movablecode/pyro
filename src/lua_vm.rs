@@ -5493,6 +5493,116 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_site_quick_connect_and_last_dir() {
+        // sftp-10: the Site Manager's pure layer (Sites) — quick-connect string
+        // parsing, per-site last-used-directory tracking, site lookup, and the
+        // duplicate/remove ops behind Ctrl+K / Ctrl+D. Proven through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_site_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_site.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@site_test"))
+                local S = assert(fn().Sites, "plugin must export Sites")
+
+                -- quick connect: bare host defaults to sftp:22, no user, no dir
+                local e = assert(S.parse_quick("example.com"))
+                assert(e.protocol == "sftp" and e.host == "example.com", "bare host")
+                assert(e.port == 22 and e.user == "" and e.last_dir == "", "sftp:22 defaults")
+                assert(e.name == "example.com", "name defaults to host")
+                assert(S.parse_quick("  user@example.com  ").user == "user", "trims + user@")
+                assert(S.parse_quick("bob@files.example.org:2222").port == 2222, "explicit port")
+                local f = assert(S.parse_quick("ftp://files.example.org"))
+                assert(f.protocol == "ftp" and f.port == 21, "ftp:// defaults to 21")
+                local q = assert(S.parse_quick("SFTP://bob@srv:2222/srv/data/"))
+                assert(q.protocol == "sftp", "protocol case folded")
+                assert(q.user == "bob" and q.host == "srv" and q.port == 2222, "full authority")
+                assert(q.last_dir == "/srv/data", "path becomes the initial remote dir")
+                assert(S.parse_quick("ftp://host:").port == 21, "trailing colon keeps default")
+                local ip6 = assert(S.parse_quick("sftp://bob@[::1]:2222/tmp"))
+                assert(ip6.host == "::1" and ip6.port == 2222 and ip6.last_dir == "/tmp", "bracketed ipv6")
+                assert(assert(S.parse_quick("[::1]")).host == "::1", "bare bracketed ipv6")
+
+                -- malformed addresses are rejected with a reason, never crash
+                for _, bad in ipairs({ "", "   ", "a b", "user@", "@host", ":2222", "host:0",
+                  "host:65536", "host:22x", "http://host", "fe80::1", "bob@[::1", "[::1]x", "[]",
+                  "host]]", "user@host@x" }) do
+                  local ok, err = S.parse_quick(bad)
+                  assert(ok == nil and type(err) == "string" and #err > 0, "must reject: " .. bad)
+                end
+                assert(S.parse_quick(nil) == nil, "nil never parses")
+
+                -- remembered folder: set, deduped, and empty never erases it
+                assert(S.start_dir({}) == "" and S.start_dir(nil) == "", "no remembered dir")
+                local site = {}
+                assert(S.remember_dir(site, "/srv/data") == true, "first remember")
+                assert(S.start_dir(site) == "/srv/data", "start_dir reads it back")
+                assert(S.remember_dir(site, "/srv/data") == false, "same dir is no change")
+                assert(S.remember_dir(site, "") == false, "empty ignored")
+                assert(S.remember_dir(site, nil) == false, "nil ignored")
+                assert(site.last_dir == "/srv/data", "remembered dir survived")
+                assert(S.remember_dir(nil, "/x") == false, "nil site never crashes")
+
+                -- find_site matches a saved site by proto/host/port/user
+                local hosts = {
+                  { name = "A", protocol = "sftp", host = "h1", port = 22, user = "u" },
+                  { name = "B", protocol = "ftp", host = "h2", port = 21, user = "" },
+                }
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h1", port = 22, user = "u" }) == 1, "match")
+                assert(S.find_site(hosts, { protocol = "ftp", host = "h2", port = 21, user = "" }) == 2, "ftp match")
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h1", port = 2222, user = "u" }) == nil, "port differs")
+                assert(S.find_site(hosts, { protocol = "ftp", host = "h2", port = 21, user = "u" }) == nil, "user differs")
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h2", port = 21, user = "" }) == nil, "proto differs")
+                assert(S.find_site(nil, hosts[1]) == nil, "nil host list")
+
+                -- duplicate: clash-free name, inserted after the source, secrets
+                -- and the remembered folder carried over
+                local hs = { { name = "srv", protocol = "sftp", host = "a", port = 22, user = "u",
+                  password = "pw", last_dir = "/d1" }, { name = "srv (2)", host = "z" } }
+                assert(S.unique_name(hs, "srv") == "srv (3)", "collision chain skips taken names")
+                assert(S.unique_name({}, "x") == "x", "free name kept")
+                local dup = assert(S.duplicate(hs, 1))
+                assert(#hs == 3 and hs[2] == dup, "clone inserted right after the source")
+                assert(dup.name == "srv (3)", "clone name skips both taken names")
+                assert(dup.password == "pw" and dup.last_dir == "/d1", "secrets + remembered dir carried")
+
+                -- remove: takes out exactly one entry; bogus index reports why
+                local gone = assert(S.remove(hs, 2))
+                assert(gone == dup and #hs == 2, "clone removed")
+                local ok_b, err_b = S.remove(hs, 9)
+                assert(ok_b == nil and err_b, "remove bogus idx")
+                local ok_d, err_d = S.duplicate(hs, 9)
+                assert(ok_d == nil and err_d, "duplicate bogus idx")
+
+                -- the GUI keys wired to this layer are present in the plugin
+                assert(src:find("[Ctrl+O] Quick Connect", 1, true), "quick connect shortcut listed")
+                assert(src:find("Sites.duplicate ui.hosts, cur.idx", 1, true), "Ctrl+K routes through Sites")
+                assert(src:find("Sites.remove ui.hosts, cur.idx", 1, true), "Ctrl+D routes through Sites")
+                assert(src:find("last_dir: #{quote_moon_str h.last_dir}", 1, true), "last_dir persisted in the hosts file")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_site.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
