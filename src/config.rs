@@ -649,6 +649,238 @@ pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
     std::fs::write(session_file_path(), session_file_text(session))
 }
 
+// ---------------------------------------------------------------------------
+// win-01a: main-window geometry persistence.
+//
+// The geometry lives in its own generated file next to the executable (same
+// file family as pyro_session.lua / pyro_settings.moon). It is a strict,
+// pyro-written single-table format parsed in plain Rust (no Lua round-trip),
+// so the exact bytes a restart consumes are unit-testable pure logic.
+// ---------------------------------------------------------------------------
+
+/// Debounce for move/resize persistence: nothing is written while the OS is
+/// still emitting events; one save lands after this much quiet time.
+pub const WINDOW_GEOMETRY_DEBOUNCE_MS: u128 = 500;
+
+/// Physical-pixel geometry of the monitor a window last lived on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorGeometry {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub scale: f64,
+}
+
+/// Main-window placement. `x`/`y` are the OUTER (frame) top-left in physical
+/// pixels, `w`/`h` the inner (client) size in physical pixels. While the
+/// window is maximized the NORMAL rect is kept (`maximized` carries the
+/// state) so un-maximizing later restores the size the window had before it
+/// was maximized. `x == 0 && y == 0` doubles as "position unknown" (Wayland
+/// reports no positions) and skips position restore.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub maximized: bool,
+    pub monitor: Option<MonitorGeometry>,
+}
+
+pub fn window_file_path() -> PathBuf {
+    exe_dir_file("pyro_window.moon")
+}
+
+/// The exact text written to `pyro_window.moon` (pure; `parse_window_geometry`
+/// is its inverse on any value this function produces).
+pub fn window_geometry_text(g: &WindowGeometry) -> String {
+    let mut out =
+        String::from("-- pyro window geometry (auto-generated; delete to reset)\n{\n");
+    out.push_str(&format!(
+        "  x: {}\n  y: {}\n  w: {}\n  h: {}\n  maximized: {}\n",
+        g.x, g.y, g.w, g.h, g.maximized
+    ));
+    if let Some(m) = &g.monitor {
+        out.push_str("  monitor: {\n");
+        out.push_str(&format!(
+            "    name: {}\n    x: {}\n    y: {}\n    w: {}\n    h: {}\n    scale: {}\n  }}\n",
+            lua_quote(&m.name),
+            m.x,
+            m.y,
+            m.w,
+            m.h,
+            m.scale
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Inverse of `lua_quote`'s escaping (`\\` `\"` `\n` `\r` `\t`, `\ddd` for
+/// control bytes); anything else inside an escape is a parse error.
+fn unquote_lua_string(s: &str) -> Option<String> {
+    let s = s.trim();
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next()? {
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            d @ ('0'..='9') => {
+                let d2 = it.next()?;
+                let d3 = it.next()?;
+                let v: u32 = format!("{d}{d2}{d3}").parse().ok()?;
+                out.push(char::from_u32(v)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn parse_f64(v: &str) -> Option<f64> {
+    let v: f64 = v.trim().parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+/// Parse a file produced by `window_geometry_text`. Anything malformed —
+/// missing/invalid keys, a zero-size window, a corrupted non-positive
+/// monitor scale — yields `None` so startup falls back to defaults rather
+/// than trusting a half-readable placement.
+pub fn parse_window_geometry(text: &str) -> Option<WindowGeometry> {
+    let (mut x, mut y, mut w, mut h, mut maximized) =
+        (None, None, None, None, None);
+    let (mut mname, mut mx, mut my, mut mw, mut mh, mut mscale) =
+        (None, None, None, None, None, None);
+    let mut in_monitor = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        if line == "{" {
+            continue;
+        }
+        if line == "monitor: {" {
+            in_monitor = true;
+            continue;
+        }
+        if line == "}" {
+            in_monitor = false;
+            continue;
+        }
+        // Split on the FIRST colon only: quoted values may contain colons.
+        let (key, val) = line.split_once(':')?;
+        let (key, val) = (key.trim(), val.trim());
+        if in_monitor {
+            match key {
+                "name" => mname = Some(unquote_lua_string(val)?),
+                "x" => mx = Some(val.parse().ok()?),
+                "y" => my = Some(val.parse().ok()?),
+                "w" => mw = Some(val.parse().ok()?),
+                "h" => mh = Some(val.parse().ok()?),
+                "scale" => mscale = Some(parse_f64(val)?),
+                _ => {}
+            }
+        } else {
+            match key {
+                "x" => x = Some(val.parse().ok()?),
+                "y" => y = Some(val.parse().ok()?),
+                "w" => w = Some(val.parse().ok()?),
+                "h" => h = Some(val.parse().ok()?),
+                "maximized" => {
+                    maximized = Some(match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return None,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    let (x, y, w, h, maximized) = (x?, y?, w?, h?, maximized?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let monitor = if mname.is_some() || mx.is_some() {
+        Some(MonitorGeometry {
+            name: mname?,
+            x: mx?,
+            y: my?,
+            w: mw?,
+            h: mh?,
+            scale: mscale?,
+        })
+    } else {
+        None
+    };
+    Some(WindowGeometry { x, y, w, h, maximized, monitor })
+}
+
+pub fn save_window_geometry(g: &WindowGeometry) -> std::io::Result<()> {
+    std::fs::write(window_file_path(), window_geometry_text(g))
+}
+
+pub fn load_window_geometry() -> Option<WindowGeometry> {
+    std::fs::read_to_string(window_file_path())
+        .ok()
+        .and_then(|t| parse_window_geometry(&t))
+}
+
+/// Pure debounce decision for the geometry tick: persist only when a live
+/// snapshot exists, differs from the last file on disk, and `elapsed_ms`
+/// (time since the most recent move/resize event) has settled for at least
+/// `WINDOW_GEOMETRY_DEBOUNCE_MS`. Close/blur paths bypass this and save.
+pub fn window_geometry_save_due(
+    candidate: Option<&WindowGeometry>,
+    last_saved: Option<&WindowGeometry>,
+    elapsed_ms: Option<u128>,
+) -> bool {
+    let Some(c) = candidate else {
+        return false;
+    };
+    if last_saved == Some(c) {
+        return false;
+    }
+    matches!(elapsed_ms, Some(ms) if ms >= WINDOW_GEOMETRY_DEBOUNCE_MS)
+}
+
+/// Fold a live window snapshot into the previously known geometry. While the
+/// window is maximized the previous NORMAL rect is kept — its current frame
+/// is the maximized one, and the moment it is un-maximized a Resized event
+/// arrives and records the real normal rect again. `outer_pos == None` means
+/// the platform reports no position (Wayland): the previous x/y survives.
+pub fn merge_window_geometry(
+    prev: Option<&WindowGeometry>,
+    outer_pos: Option<(i32, i32)>,
+    inner: (u32, u32),
+    maximized: bool,
+    monitor: Option<MonitorGeometry>,
+) -> WindowGeometry {
+    let (x, y, w, h) = if maximized {
+        match prev {
+            Some(p) => (p.x, p.y, p.w, p.h),
+            None => (outer_pos.unwrap_or((0, 0)).0, outer_pos.unwrap_or((0, 0)).1, inner.0, inner.1),
+        }
+    } else {
+        let (x, y) = outer_pos.or_else(|| prev.map(|p| (p.x, p.y))).unwrap_or((0, 0));
+        (x, y, inner.0, inner.1)
+    };
+    WindowGeometry { x, y, w, h, maximized, monitor }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +970,124 @@ mod tests {
         );
         assert!(dir.join("installed").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn win_geom_full() -> WindowGeometry {
+        WindowGeometry {
+            x: -1234,
+            y: 60,
+            w: 1546,
+            h: 872,
+            maximized: false,
+            monitor: Some(MonitorGeometry {
+                name: "SyncMaster 27\" (DP-1) \\ \u{1}5\t한글".into(),
+                x: 0,
+                y: -1080,
+                w: 3840,
+                h: 2160,
+                scale: 1.25,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_window_geometry_text_roundtrips_hostile_names() {
+        // The file a restart parses must reproduce every field byte-exactly,
+        // including quotes, backslashes, escapes a following digit could
+        // swallow (\0015), tabs, unicode, negative coords, fractional scale.
+        let g = win_geom_full();
+        let text = window_geometry_text(&g);
+        assert_eq!(parse_window_geometry(&text), Some(g.clone()));
+
+        let g2 = WindowGeometry {
+            maximized: true,
+            monitor: Some(MonitorGeometry {
+                name: "\\\\.\\DISPLAY2".into(),
+                x: 1920,
+                y: 0,
+                w: 1920,
+                h: 1200,
+                scale: 1.0,
+            }),
+            ..g
+        };
+        assert_eq!(parse_window_geometry(&window_geometry_text(&g2)), Some(g2));
+
+        // Odd-but-valid scales keep full f64 roundtrip precision.
+        let g3 = WindowGeometry {
+            monitor: Some(MonitorGeometry { scale: 1.7976931348623157e-3, ..g.monitor.clone().unwrap() }),
+            ..g
+        };
+        assert_eq!(parse_window_geometry(&window_geometry_text(&g3)), Some(g3));
+
+        // Monitor is optional (headless/undetectable): text without the block
+        // parses back with monitor == None.
+        let g4 = WindowGeometry { monitor: None, maximized: true, ..g };
+        assert_eq!(parse_window_geometry(&window_geometry_text(&g4)), Some(g4));
+    }
+
+    #[test]
+    fn test_parse_window_geometry_rejects_malformed() {
+        let good = window_geometry_text(&win_geom_full());
+        assert!(parse_window_geometry("").is_none(), "empty file");
+        assert!(parse_window_geometry("garbage").is_none());
+        assert!(parse_window_geometry("{\n  x: 1\n  y: 2\n  w: 10\n  h: 10\n}\n").is_none(), "no maximized");
+        assert!(parse_window_geometry("{\n  x: 1\n  y: 2\n  w: 0\n  h: 10\n  maximized: false\n}\n").is_none(), "zero width");
+        assert!(parse_window_geometry("{\n  x: 1\n  y: 2\n  w: 10\n  h: 10\n  maximized: maybe\n}\n").is_none(), "bad bool");
+        assert!(parse_window_geometry("{\n  x: a\n  y: 2\n  w: 10\n  h: 10\n  maximized: false\n}\n").is_none(), "bad int");
+        assert!(parse_window_geometry(&good.replace("scale: 1.25", "scale: -2")).is_none(), "non-positive scale");
+        assert!(parse_window_geometry(&good.replace("scale: 1.25", "scale: abc")).is_none(), "bad scale");
+        assert!(parse_window_geometry(&good.replace("    name: \"", "    name: '")).is_none(), "unquoted name");
+        // Unknown keys are tolerated (forward compat); CRLF line endings parse.
+        let crlf = good.replace('\n', "\r\n");
+        assert!(parse_window_geometry(&crlf).is_some());
+        let with_extra = good.replace("  x:", "  future_key: 7\n  x:");
+        assert!(parse_window_geometry(&with_extra).is_some());
+    }
+
+    #[test]
+    fn test_window_geometry_save_due_debounce() {
+        let g = win_geom_full();
+        let changed = WindowGeometry { w: 900, ..win_geom_full() };
+        // Nothing live, or identical to what is on disk: never write.
+        assert!(!window_geometry_save_due(None, None, Some(10_000)));
+        assert!(!window_geometry_save_due(Some(&g), Some(&g), Some(10_000)));
+        // Changed while the user is still dragging: stay quiet until settled.
+        assert!(!window_geometry_save_due(Some(&changed), Some(&g), None));
+        assert!(!window_geometry_save_due(Some(&changed), Some(&g), Some(499)));
+        // Settled for the debounce window: one write lands.
+        assert!(window_geometry_save_due(Some(&changed), Some(&g), Some(500)));
+        assert!(window_geometry_save_due(Some(&changed), Some(&g), Some(1_000_000)));
+        // After that write, quiet again until the next real change.
+        assert!(!window_geometry_save_due(Some(&changed), Some(&changed), Some(10_000)));
+    }
+
+    #[test]
+    fn test_merge_window_geometry_keeps_normal_rect_while_maximized() {
+        let mon = Some(MonitorGeometry { name: "HDMI-0".into(), x: 0, y: 0, w: 1920, h: 1080, scale: 1.0 });
+        let normal = WindowGeometry { x: 100, y: 80, w: 1200, h: 800, maximized: false, monitor: mon.clone() };
+
+        // Normal snapshot: takes live outer pos + inner size.
+        let m = merge_window_geometry(Some(&normal), Some((30, 40)), (1400, 900), false, mon.clone());
+        assert_eq!((m.x, m.y, m.w, m.h, m.maximized), (30, 40, 1400, 900, false));
+
+        // Maximized: keeps the previous NORMAL rect, flips only the flag/monitor.
+        let m = merge_window_geometry(Some(&normal), Some((0, 0)), (1920, 1080), true, mon.clone());
+        assert_eq!((m.x, m.y, m.w, m.h, m.maximized), (100, 80, 1200, 800, true));
+
+        // Un-maximize: live rect returns (the maximized frame is gone).
+        let maxed = merge_window_geometry(Some(&normal), None, (1920, 1080), true, mon.clone());
+        let m = merge_window_geometry(Some(&maxed), Some((55, 66)), (1200, 800), false, mon.clone());
+        assert_eq!((m.x, m.y, m.w, m.h, m.maximized), (55, 66, 1200, 800, false));
+
+        // Wayland (no outer position ever): previous x/y survives snapshots.
+        let m = merge_window_geometry(Some(&normal), None, (1000, 700), false, mon.clone());
+        assert_eq!((m.x, m.y, m.w, m.h), (100, 80, 1000, 700));
+
+        // First-ever snapshot with no history: falls back to live values, (0,0) when positionless.
+        let m = merge_window_geometry(None, Some((12, 34)), (1100, 720), true, mon.clone());
+        assert_eq!((m.x, m.y, m.w, m.h, m.maximized), (12, 34, 1100, 720, true));
+        let m = merge_window_geometry(None, None, (1100, 720), false, None);
+        assert_eq!((m.x, m.y, m.w, m.h, m.monitor), (0, 0, 1100, 720, None));
     }
 }

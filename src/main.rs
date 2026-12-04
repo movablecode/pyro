@@ -33,9 +33,10 @@ enum UserEvent {
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
 use config::{
     default_keybindings_map, ensure_default_plugins, ensure_keybindings_file, ensure_settings_file,
-    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, plugins_dir_path,
-    save_project_file, save_session_file, save_settings_file, session_file_path,
-    settings_file_path, syntax_dir_path, themes_dir_path, PyroConfig,
+    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, load_window_geometry,
+    merge_window_geometry, plugins_dir_path, save_project_file, save_session_file, save_settings_file,
+    save_window_geometry, session_file_path, settings_file_path, syntax_dir_path, themes_dir_path,
+    window_geometry_save_due, MonitorGeometry, PyroConfig, WindowGeometry,
 };
 use cosmic_text::{
     fontdb, Attrs, Buffer as TextBuffer, Color as TextColor, Family, FontSystem, Metrics, Shaping,
@@ -3542,6 +3543,14 @@ struct PyroApp {
     /// written and when that write happened (throttle for periodic persists).
     hot_exit_saved_stamp: Cell<u64>,
     hot_exit_last_save: RefCell<Option<std::time::Instant>>,
+    /// win-01a: latest window snapshot (normal rect survives maximized),
+    /// the geometry last written to `pyro_window.moon`, when the last
+    /// move/resize landed (debounce), and the last outer position reported
+    /// by the WM (Wayland never reports one; X11 sends Moved events).
+    win_geom_pending: RefCell<Option<WindowGeometry>>,
+    win_geom_saved: RefCell<Option<WindowGeometry>>,
+    win_geom_last_event: RefCell<Option<std::time::Instant>>,
+    win_geom_last_pos: RefCell<Option<(i32, i32)>>,
     lua_vm: LuaVm,
     config: Rc<RefCell<PyroConfig>>,
     reload_syntax_flag: Rc<Cell<bool>>,
@@ -3698,6 +3707,10 @@ impl PyroApp {
             workspace,
             hot_exit_saved_stamp: Cell::new(0),
             hot_exit_last_save: RefCell::new(None),
+            win_geom_pending: RefCell::new(None),
+            win_geom_saved: RefCell::new(None),
+            win_geom_last_event: RefCell::new(None),
+            win_geom_last_pos: RefCell::new(None),
             lua_vm,
             config,
             reload_syntax_flag,
@@ -3769,6 +3782,77 @@ impl PyroApp {
             .map(|t| t.elapsed().as_millis());
         if hot_exit_due(stamp, self.hot_exit_saved_stamp.get(), elapsed) {
             self.save_session();
+        }
+    }
+
+    /// win-01a: live window snapshot folded into the pending geometry.
+    /// Tiny sizes (minimized/iconified) are skipped so an iconified exit
+    /// never clobbers the saved placement.
+    fn window_snapshot(&self) -> Option<WindowGeometry> {
+        let win = self.window.as_ref()?;
+        let inner = win.inner_size();
+        if inner.width < 50 || inner.height < 50 {
+            return None;
+        }
+        let outer = win
+            .outer_position()
+            .ok()
+            .map(|p| (p.x, p.y))
+            .or(*self.win_geom_last_pos.borrow());
+        Some(merge_window_geometry(
+            self.win_geom_pending.borrow().as_ref(),
+            outer,
+            (inner.width, inner.height),
+            win.is_maximized(),
+            win.current_monitor().map(|m| MonitorGeometry {
+                name: m.name().unwrap_or_default(),
+                x: m.position().x,
+                y: m.position().y,
+                w: m.size().width,
+                h: m.size().height,
+                scale: m.scale_factor(),
+            }),
+        ))
+    }
+
+    /// win-01a: a move/resize/scale event just arrived — refresh the pending
+    /// snapshot and (re)arm the debounce timer. The extra redraw keeps the
+    /// tick running so the write lands even if the WM falls silent mid-drag.
+    fn note_window_geometry_changed(&self) {
+        if let Some(g) = self.window_snapshot() {
+            *self.win_geom_pending.borrow_mut() = Some(g);
+            *self.win_geom_last_event.borrow_mut() = Some(std::time::Instant::now());
+            self.request_redraw();
+        }
+    }
+
+    /// win-01a: debounced geometry persist, run on every main-window redraw
+    /// next to the hot-exit tick. Writes once the move/resize stream has been
+    /// quiet for WINDOW_GEOMETRY_DEBOUNCE_MS; idle windows cost nothing.
+    fn window_geometry_tick(&self) {
+        let elapsed = self.win_geom_last_event.borrow().map(|t| t.elapsed().as_millis());
+        let due = window_geometry_save_due(
+            self.win_geom_pending.borrow().as_ref(),
+            self.win_geom_saved.borrow().as_ref(),
+            elapsed,
+        );
+        if due {
+            self.save_window_geometry_now();
+        } else if self.win_geom_pending.borrow().is_some()
+            && self.win_geom_saved.borrow().as_ref()
+                != self.win_geom_pending.borrow().as_ref()
+        {
+            // Still inside the quiet window: keep frames coming until it ends.
+            self.request_redraw();
+        }
+    }
+
+    /// win-01a: persist immediately (startup seed, focus-lost, quit paths).
+    fn save_window_geometry_now(&self) {
+        if let Some(g) = self.window_snapshot() {
+            if save_window_geometry(&g).is_ok() {
+                *self.win_geom_saved.borrow_mut() = Some(g);
+            }
         }
     }
 
@@ -4013,6 +4097,9 @@ impl PyroApp {
     }
 
     fn request_quit(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        // win-01a: persist placement on every quit path (the dirty-tabs modal
+        // returns here once resolved); cheap and cancel-safe.
+        self.save_window_geometry_now();
         let dirty_first = {
             let ws = self.workspace.borrow();
             ws.tabs.iter().enumerate().find_map(|(i, t)| {
@@ -4404,6 +4491,7 @@ impl PyroApp {
     ) -> Result<(), String> {
         let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
         self.save_session();
+        self.save_window_geometry_now();
 
         #[cfg(target_os = "windows")]
         {
@@ -6491,8 +6579,26 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 .unwrap_or_else(|| "pyro".to_string());
             let mut attrs = Window::default_attributes()
                 .with_title(title)
-                .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0))
                 .with_visible(false);
+            // win-01a: restore the saved placement (physical px); no file or a
+            // malformed one keeps the historical 1100x720 default.
+            let saved_geom = load_window_geometry();
+            attrs = match &saved_geom {
+                Some(g) => {
+                    let mut a = attrs.with_inner_size(winit::dpi::Size::Physical(
+                        winit::dpi::PhysicalSize::new(g.w, g.h),
+                    ));
+                    // (0,0) doubles as "position unknown" (Wayland reports no
+                    // positions): let the WM place the window as usual.
+                    if !(g.x == 0 && g.y == 0) {
+                        a = a.with_position(winit::dpi::Position::Physical(
+                            winit::dpi::PhysicalPosition::new(g.x, g.y),
+                        ));
+                    }
+                    a
+                }
+                None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0)),
+            };
             if let Some(icon) = load_window_icon(32) {
                 attrs = attrs.with_window_icon(Some(icon));
             }
@@ -6513,6 +6619,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             }
             window.set_visible(true);
             window.set_ime_allowed(true);
+            if let Some(g) = saved_geom {
+                if g.maximized {
+                    window.set_maximized(true);
+                }
+                // Seed both slots so the debounce tick never rewrites the
+                // file we just read, and maximized snapshots keep the
+                // restored normal rect.
+                *self.win_geom_pending.borrow_mut() = Some(g.clone());
+                *self.win_geom_saved.borrow_mut() = Some(g);
+            }
             let mut gpu = GpuState::new(window.clone());
             gpu.apply_config(&self.config.borrow());
             window.request_redraw();
@@ -6582,6 +6698,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_quit(Some(event_loop));
             }
             WindowEvent::Focused(false) => {
+                // win-01a: same cheap crash-resilience hedge as save_session.
+                self.save_window_geometry_now();
                 self.save_session();
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -6592,6 +6710,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     gpu.scale_factor = scale_factor as f32;
                     gpu.resize(gpu.width, gpu.height);
                 }
+                self.note_window_geometry_changed();
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -8699,13 +8818,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 self.request_redraw();
             }
+            WindowEvent::Moved(pos) => {
+                // win-01a: X11 reports the outer-frame position here; the WM
+                // never sends one on Wayland, so this stays None there.
+                *self.win_geom_last_pos.borrow_mut() = Some((pos.x, pos.y));
+                self.note_window_geometry_changed();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.note_window_geometry_changed();
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                self.window_geometry_tick();
                 self.hot_exit_tick();
                 if self.render_current_frame() {
                     event_loop.exit();
