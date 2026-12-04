@@ -1,4 +1,5 @@
 pub mod buffer;
+pub mod autocomplete;
 pub mod encoding;
 pub mod filetree;
 pub mod find_files;
