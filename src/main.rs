@@ -1608,6 +1608,11 @@ impl GpuState {
                     Some(h) => format!("{h}{}|", pal.query),
                     None => format!("Replace with: {}|", pal.query),
                 },
+                // ed-16b2: same header-as-prompt trick as ReplaceWith.
+                PaletteMode::TreeName => match &pal.header {
+                    Some(h) => format!("{h}{}|", pal.query),
+                    None => format!("Name: {}|", pal.query),
+                },
                 PaletteMode::BusGrants => format!("Revoke Bus Grant: {}|", pal.query),
                 PaletteMode::PackageInstall => format!("Install Plugin: {}|", pal.query),
                 PaletteMode::PackageUpdate => format!("Update Plugin: {}|", pal.query),
@@ -1758,13 +1763,16 @@ impl GpuState {
             let is_reload_prompt = m_dlg.reload_prompt.is_some();
             let is_paste_prompt = m_dlg.paste_prompt.is_some();
             let is_replace_prompt = m_dlg.replace_prompt.is_some();
+            // ed-16b2: sidebar Delete reuses the two-button [Delete][Cancel]
+            // layout of the other destructive confirms.
+            let is_tree_delete_prompt = m_dlg.tree_delete_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1786,7 +1794,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && !is_replace_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && !is_replace_prompt && !is_tree_delete_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1897,7 +1905,7 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt {
                 let (lbl_ok, lbl_cancel) = if is_perm_prompt {
                     ("Allow", "Deny")
                 } else if is_reload_prompt {
@@ -1906,6 +1914,8 @@ impl GpuState {
                     ("Paste", "Cancel")
                 } else if is_replace_prompt {
                     ("Replace", "Cancel")
+                } else if is_tree_delete_prompt {
+                    ("Delete", "Cancel")
                 } else {
                     ("Update Now", "Later")
                 };
@@ -1932,32 +1942,43 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 64.0) * s, (by + box_h - 36.0) * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 92.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
             }
         } else if let Some(cm) = context_menu {
-            let cw = 156.0_f32;
+            // ed-16b2: multi-item sidebar row menu (content decision lives in
+            // sidebar_context_entries; the click handler maps rows by index).
+            let cw = 168.0_f32;
             let ch = DROPDOWN_ITEM_HEIGHT;
+            let mh = cm.entries.len().max(1) as f32 * ch;
             let cx = cm.x.min((logical_w - cw - 4.0).max(0.0));
-            let cy = cm.y.min((logical_h - ch - 4.0).max(0.0));
+            let cy = cm.y.min((logical_h - mh - 4.0).max(0.0));
             let orects = vec![
-                Rect { x: cx - 1.0, y: cy - 1.0, w: cw + 2.0, h: ch + 2.0, color: [0.14, 0.30, 0.50, 1.0] },
-                Rect { x: cx, y: cy, w: cw, h: ch, color: [0.016, 0.020, 0.028, 0.98] },
+                Rect { x: cx - 1.0, y: cy - 1.0, w: cw + 2.0, h: mh + 2.0, color: [0.14, 0.30, 0.50, 1.0] },
+                Rect { x: cx, y: cy, w: cw, h: mh, color: [0.016, 0.020, 0.028, 0.98] },
             ];
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if self.dropdown_buffers.is_empty() {
+            while self.dropdown_buffers.len() < cm.entries.len().max(1) {
                 let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
                 buf.set_size(&mut self.font_system, Some(cw - 16.0), Some(ch));
                 self.dropdown_buffers.push(buf);
             }
-            self.dropdown_buffers[0].set_size(&mut self.font_system, Some(cw - 16.0), Some(ch));
-            self.dropdown_buffers[0].set_text(&mut self.font_system, "Remove Folder", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
-            self.dropdown_buffers[0].shape_until_scroll(&mut self.font_system, false);
-            overlay_draws.push((
-                0,
-                (cx + 10.0) * s,
-                (cy + 3.0) * s,
-                TextColor::rgb(235, 240, 248),
-                ClipBounds { left: (cx * s) as i32, top: (cy * s) as i32, right: ((cx + cw) * s) as i32, bottom: ((cy + ch) * s) as i32 },
-            ));
+            for (i, label) in cm.entries.iter().enumerate() {
+                let ry = cy + i as f32 * ch;
+                self.dropdown_buffers[i].set_size(&mut self.font_system, Some(cw - 16.0), Some(ch));
+                self.dropdown_buffers[i].set_text(&mut self.font_system, label, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                self.dropdown_buffers[i].shape_until_scroll(&mut self.font_system, false);
+                overlay_draws.push((
+                    i,
+                    (cx + 10.0) * s,
+                    (ry + 3.0) * s,
+                    TextColor::rgb(235, 240, 248),
+                    ClipBounds {
+                        left: (cx * s) as i32,
+                        top: (ry * s) as i32,
+                        right: ((cx + cw) * s) as i32,
+                        bottom: ((ry + ch) * s) as i32,
+                    },
+                ));
+            }
         } else if tab_fm.is_some() || editor_fm.is_some() {
             let (fx, fy, cw, entries, hover_idx) = if let Some(tfm) = tab_fm {
                 (tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, hover_tab_fm)
@@ -2901,6 +2922,9 @@ struct ModalDialog {
     /// ed-15b2: a planned Replace in Files awaiting its [y/N] answer; the
     /// plan is boxed so no dialog pays for it unless one is open.
     replace_prompt: Option<Box<ReplacePrompt>>,
+    /// ed-16b2: a counted sidebar Delete awaiting its [y/N] answer — the
+    /// plan (count + total size + target path) is what the body shows.
+    tree_delete_prompt: Option<Box<editor::treeops::DeletePlan>>,
     progress: Option<f32>,
     /// m2-05: the F1 context help dialog. Unlike the prompts above it has no
     /// answer to deliver - and while it is open it owns the keyboard even
@@ -2923,6 +2947,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -2945,6 +2970,20 @@ impl ModalDialog {
         Self {
             replace_prompt: Some(Box::new(ReplacePrompt { plan, opts, replacement })),
             ..Self::new("Replace in Files", body)
+        }
+    }
+
+    /// ed-16b2: the destructive-op confirm for a sidebar Delete. The body is
+    /// the plan's own confirm text (count + total size + target path), the
+    /// same [y/N] shape as Replace in Files; answering No writes nothing.
+    fn tree_delete_confirm(plan: editor::treeops::DeletePlan) -> Self {
+        let body = format!(
+            "{}\n\nEnter/Delete removes the files from disk. Esc/Cancel changes nothing.",
+            plan.confirm_text()
+        );
+        Self {
+            tree_delete_prompt: Some(Box::new(plan)),
+            ..Self::new("Delete", body)
         }
     }
 
@@ -2972,6 +3011,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -2996,6 +3036,7 @@ impl ModalDialog {
             reload_prompt: Some(buffer_id),
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3018,6 +3059,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: Some((term_id, text.to_string())),
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3056,6 +3098,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3077,6 +3120,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3096,6 +3140,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             replace_prompt: None,
+            tree_delete_prompt: None,
             progress: Some(0.0),
             help_dialog: false,
         }
@@ -3425,10 +3470,14 @@ fn hit_test_modal_body(buf: &TextBuffer, body: &str, body_x: f32, body_y: f32, l
     last_byte
 }
 
+/// ed-16b2: floating menu opened by right-clicking a sidebar row. `entries`
+/// comes from the pure `sidebar_context_entries` decision; `target` is the
+/// row's path every action works on.
 struct SidebarContextMenu {
     x: f32,
     y: f32,
-    folder_path: PathBuf,
+    target: PathBuf,
+    entries: Vec<&'static str>,
 }
 
 enum FloatingMenuEntry {
@@ -3617,6 +3666,9 @@ enum PaletteMode {
     /// ed-15b2: second step of the Replace in Files flow — type the
     /// replacement text; Enter plans the replace and opens the confirm modal.
     ReplaceWith,
+    /// ed-16b2: plain name prompt for sidebar tree ops (New File / New
+    /// Folder / Rename); the header carries the question, Enter applies.
+    TreeName,
     BusGrants,
     PackageInstall,
     PackageUpdate,
@@ -3680,7 +3732,7 @@ impl CommandPalette {
     fn refilter(&mut self) {
         let raw_q = self.query.trim();
         // ReplaceWith carries its prompt in `header`; keep it while filtering.
-        if self.mode != PaletteMode::ReplaceWith {
+        if self.mode != PaletteMode::ReplaceWith && self.mode != PaletteMode::TreeName {
             self.header = None;
         }
         if self.mode == PaletteMode::FindInFiles || self.mode == PaletteMode::ReplaceInFiles {
@@ -3819,6 +3871,66 @@ fn replace_summary_body(summary: &editor::find_files::ApplySummary, reloaded: us
     body
 }
 
+/// ed-16b2: the sidebar row operations wired to the ed-16b1 model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeOp {
+    NewFile,
+    NewFolder,
+    Rename,
+}
+
+/// ed-16b2: the operation waiting for a name in the palette prompt (the
+/// palette itself only knows how to collect text; this says what to do with
+/// it). `target` is the folder a new entry lands in, or the entry to rename.
+struct TreePrompt {
+    op: TreeOp,
+    target: std::path::PathBuf,
+}
+
+/// ed-16b2: which items the sidebar context menu carries for a row — pure so
+/// a test pins the content matrix. Directories own the New entries (a file
+/// row has no folder to create in), every row renames and deletes, and only
+/// project ROOT folders offer Remove Folder (they leave the project that way,
+/// never from disk — the model refuses to plan-delete them anyway).
+fn sidebar_context_entries(is_dir: bool, is_root: bool) -> Vec<&'static str> {
+    let mut entries = Vec::new();
+    if is_dir {
+        entries.push("New File");
+        entries.push("New Folder");
+    }
+    entries.push("Rename...");
+    entries.push("Delete...");
+    // Remove Folder is a project-level workspace action; a file row can
+    // never be one, even if a caller ever passes a weird (file, root) pair.
+    if is_dir && is_root {
+        entries.push("Remove Folder");
+    }
+    entries
+}
+
+/// ed-16b2: the name-prompt header. Rename quotes the old name so the prompt
+/// still makes sense while its prefilled text is being edited.
+fn tree_prompt_header(op: TreeOp, old_name: Option<&str>) -> String {
+    match op {
+        TreeOp::NewFile => "New file name: ".to_string(),
+        TreeOp::NewFolder => "New folder name: ".to_string(),
+        TreeOp::Rename => match old_name {
+            Some(old) => format!("Rename {old:?} to: "),
+            None => "Rename to: ".to_string(),
+        },
+    }
+}
+
+/// ed-16b2: dialog title for a failed tree op (model errors surface verbatim
+/// in the body: "x already exists.", "Project folders are removed with ...")
+fn tree_op_title(op: TreeOp) -> &'static str {
+    match op {
+        TreeOp::NewFile => "New File",
+        TreeOp::NewFolder => "New Folder",
+        TreeOp::Rename => "Rename",
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchMode {
     Find,
@@ -3911,6 +4023,8 @@ struct PyroApp {
     /// submits; consumed by the replace-with palette's Enter handler.
     pending_replace_query: String,
     context_menu: Option<SidebarContextMenu>,
+    /// ed-16b2: sidebar op waiting for a name in the TreeName palette.
+    pending_tree_prompt: Option<TreePrompt>,
     tab_fm: Option<TabFloatingMenu>,
     hover_tab_fm: Option<usize>,
     editor_fm: Option<EditorFloatingMenu>,
@@ -4077,6 +4191,7 @@ impl PyroApp {
             last_search_query: String::new(),
             pending_replace_query: String::new(),
             context_menu: None,
+            pending_tree_prompt: None,
             tab_fm: None,
             hover_tab_fm: None,
             editor_fm: None,
@@ -5681,6 +5796,113 @@ impl PyroApp {
             drop(ws);
         }
         self.modal = Some(ModalDialog::new("Replace in Files", replace_summary_body(&s, reloaded)));
+        self.request_redraw();
+    }
+
+    // ---- ed-16b2: sidebar file-tree operations UI ----
+
+    /// Open the single-line name prompt (New File / New Folder / Rename).
+    /// The palette only collects text; `pending_tree_prompt` remembers what
+    /// Enter should do with it. Rename prefills the old name with the cursor
+    /// already after it, matching every other "edit this name" prompt.
+    fn open_tree_name_prompt(&mut self, op: TreeOp, target: PathBuf) {
+        let old_name = target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned());
+        let mut pal = CommandPalette::new(Vec::new(), PaletteMode::TreeName);
+        pal.filtered.clear();
+        // The header doubles as the prompt (see input_line), like ReplaceWith.
+        pal.header = Some(tree_prompt_header(op, old_name.as_deref()));
+        if op == TreeOp::Rename {
+            pal.query = old_name.unwrap_or_default();
+        }
+        self.pending_tree_prompt = Some(TreePrompt { op, target });
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    /// Enter on the name prompt: run the ed-16b1 model, which validates the
+    /// name, refuses collisions and unwritable targets, and keeps workspace
+    /// state (buffers, expansion, recents) in sync. Errors become a dialog;
+    /// successes are silent — the sidebar row appears/changes in place.
+    fn apply_tree_name_prompt(&mut self, raw_name: &str) {
+        let Some(TreePrompt { op, target }) = self.pending_tree_prompt.take() else {
+            return;
+        };
+        let name = raw_name.trim();
+        let result = match op {
+            TreeOp::NewFile => self
+                .workspace
+                .borrow_mut()
+                .create_tree_entry(&target, name, false),
+            TreeOp::NewFolder => self
+                .workspace
+                .borrow_mut()
+                .create_tree_entry(&target, name, true),
+            TreeOp::Rename => self
+                .workspace
+                .borrow_mut()
+                .rename_tree_entry(&target, name),
+        };
+        match result {
+            Ok(_) => self.save_session(),
+            Err(err) => {
+                self.modal = Some(ModalDialog::new(tree_op_title(op), err));
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// One context-menu row was clicked. Delete never reaches disk directly:
+    /// it plans first (count + size + path) and only a confirmed modal may
+    /// apply. Remove Folder keeps the ed-16 project-workspace meaning: the
+    /// folder leaves the project, never the disk.
+    fn sidebar_context_action(&mut self, action: &'static str, target: &PathBuf) {
+        match action {
+            "New File" => self.open_tree_name_prompt(TreeOp::NewFile, target.clone()),
+            "New Folder" => self.open_tree_name_prompt(TreeOp::NewFolder, target.clone()),
+            "Rename..." => self.open_tree_name_prompt(TreeOp::Rename, target.clone()),
+            "Delete..." => {
+                let roots = self.workspace.borrow().project.folders.clone();
+                match editor::treeops::plan_delete(&roots, target) {
+                    Ok(plan) => {
+                        self.modal = Some(ModalDialog::tree_delete_confirm(plan));
+                        self.request_redraw();
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::new("Delete", err));
+                        self.request_redraw();
+                    }
+                }
+            }
+            "Remove Folder" => {
+                self.workspace.borrow_mut().remove_folder(target);
+                self.save_session();
+                self.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    /// ed-16b2: accept (or drop) the counted delete. Mirrors
+    /// resolve_replace_modal: the modal closes either way, applying on Yes
+    /// only, and the plan is discarded untouched on No.
+    fn resolve_tree_delete_modal(&mut self, accept: bool) {
+        let Some(plan) = self.modal.as_mut().and_then(|m| m.tree_delete_prompt.take()) else {
+            self.modal = None;
+            self.modal_dragging = false;
+            self.request_redraw();
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if accept {
+            if let Err(err) = self.workspace.borrow_mut().delete_tree_entry(&plan) {
+                self.modal = Some(ModalDialog::new("Delete", err));
+            } else {
+                self.save_session();
+            }
+        }
         self.request_redraw();
     }
 
@@ -7831,15 +8053,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.hover_tab_fm = None;
                         self.editor_fm = None;
                         self.hover_editor_fm = None;
-                        if it.is_dir && it.depth == 0 {
-                            self.context_menu = Some(SidebarContextMenu {
-                                x: lx,
-                                y: ly,
-                                folder_path: it.path,
-                            });
-                        } else {
-                            self.context_menu = None;
-                        }
+                        // ed-16b2: every sidebar row has a context menu now;
+                        // its content depends on the row type (dirs get New
+                        // File / New Folder, roots additionally Remove Folder).
+                        self.context_menu = Some(SidebarContextMenu {
+                            x: lx,
+                            y: ly,
+                            entries: sidebar_context_entries(it.is_dir, it.is_dir && it.depth == 0),
+                            target: it.path,
+                        });
                         self.request_redraw();
                         return;
                     }
@@ -8073,11 +8295,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     return;
                 }
                 if let Some(cm) = self.context_menu.take() {
-                    let cw = 156.0_f32;
+                    // ed-16b2: row hit-test mirrors the paint branch's clamp
+                    // exactly, then dispatches the label to the ed-16b1 model.
+                    let cw = 168.0_f32;
                     let ch = DROPDOWN_ITEM_HEIGHT;
-                    if lx >= cm.x && lx <= cm.x + cw && ly >= cm.y && ly <= cm.y + ch {
-                        self.workspace.borrow_mut().remove_folder(&cm.folder_path);
-                        self.save_session();
+                    let mh = cm.entries.len().max(1) as f32 * ch;
+                    let (lw, lh) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| (g.width as f32 / s, g.height as f32 / s))
+                        .unwrap_or((1200.0, 800.0));
+                    let cx = cm.x.min((lw - cw - 4.0).max(0.0));
+                    let cy = cm.y.min((lh - mh - 4.0).max(0.0));
+                    if lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + mh {
+                        if let Some(&action) = cm.entries.get(((ly - cy) / ch).floor() as usize) {
+                            self.sidebar_context_action(action, &cm.target);
+                        }
                     }
                     self.request_redraw();
                     return;
@@ -8163,6 +8396,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.resolve_replace_modal(true);
                             } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                                 self.resolve_replace_modal(false);
+                            }
+                            return;
+                        }
+                        if self.modal.as_ref().is_some_and(|m| m.tree_delete_prompt.is_some()) {
+                            // ed-16b2: [Delete] [Cancel], same slots as Replace/Cancel.
+                            let yes_x = bx + box_w - 202.0;
+                            let cancel_x = bx + box_w - 88.0;
+                            if lx >= yes_x && lx <= yes_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_tree_delete_modal(true);
+                            } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_tree_delete_modal(false);
                             }
                             return;
                         }
@@ -8843,6 +9087,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     match &event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             self.palette = None;
+                            self.pending_tree_prompt = None; // ed-16b2: drop an unanswered name prompt
                             if let Some((prev_cs, prev_ui)) = self.previous_theme_backup.take() {
                                 {
                                     let mut cfg = self.config.borrow_mut();
@@ -8930,6 +9175,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.open_replace_confirm(&raw_query);
                                 return;
                             }
+                            if mode == PaletteMode::TreeName {
+                                // ed-16b2: Enter answers the name prompt.
+                                self.apply_tree_name_prompt(&raw_query);
+                                return;
+                            }
                             if mode == PaletteMode::Files {
                                 let (file_q, line_opt) = parse_goto_file_query(&raw_query);
                                 if file_q.is_empty() {
@@ -8976,6 +9226,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     // ed-15b2: handled above on Enter; a row
                                     // choice here carries no further action.
                                     PaletteMode::ReplaceInFiles | PaletteMode::ReplaceWith => {}
+                                    // ed-16b2: the name prompt has no rows;
+                                    // Enter is handled above.
+                                    PaletteMode::TreeName => {}
                                     PaletteMode::FindInFiles => {
                                         if let Some((path_s, line_s)) = cmd_id.rsplit_once('|') {
                                             if let Ok(line_1) = line_s.parse::<usize>() {
@@ -9244,6 +9497,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                                 "y" => self.resolve_replace_modal(true),
                                 "n" => self.resolve_replace_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.tree_delete_prompt.is_some()) {
+                        // ed-16b2: sidebar Delete [y/N]; default answer No.
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_tree_delete_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_tree_delete_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_tree_delete_modal(true),
+                                "n" => self.resolve_tree_delete_modal(false),
                                 _ => {}
                             },
                             _ => {}
@@ -11737,5 +12004,40 @@ mod tests {
         assert_rows_geometry(&txt_wrapped, 1, "txt wrapped line1", txt, true);
 
         let _ = std::fs::remove_dir_all(&syntax_dir);
+    }
+
+    // --- ed-16b2: sidebar context-menu content + name-prompt chrome ---
+
+    #[test]
+    fn test_sidebar_context_entries_matrix() {
+        // A file row renames/deletes only: there is no folder to create in.
+        assert_eq!(sidebar_context_entries(false, false), vec!["Rename...", "Delete..."]);
+        // A plain folder owns the two New entries before Rename/Delete.
+        assert_eq!(
+            sidebar_context_entries(true, false),
+            vec!["New File", "New Folder", "Rename...", "Delete..."]
+        );
+        // A project ROOT folder additionally leaves the project (Remove),
+        // and the model still refuses to plan-delete it from disk.
+        assert_eq!(
+            sidebar_context_entries(true, true),
+            vec!["New File", "New Folder", "Rename...", "Delete...", "Remove Folder"]
+        );
+        // Remove Folder is a workspace action, so it never shows on files
+        // even if callers ever pass a weird (file, root) pair.
+        assert!(!sidebar_context_entries(false, true).contains(&"Remove Folder"));
+    }
+
+    #[test]
+    fn test_tree_prompt_header_and_titles() {
+        assert_eq!(tree_prompt_header(TreeOp::NewFile, None), "New file name: ");
+        assert_eq!(tree_prompt_header(TreeOp::NewFolder, None), "New folder name: ");
+        // Rename quotes the old name so the prompt reads while prefilled text
+        // is being edited.
+        assert_eq!(tree_prompt_header(TreeOp::Rename, Some("old.rs")), r#"Rename "old.rs" to: "#);
+        assert_eq!(tree_prompt_header(TreeOp::Rename, None), "Rename to: ");
+        assert_eq!(tree_op_title(TreeOp::NewFile), "New File");
+        assert_eq!(tree_op_title(TreeOp::NewFolder), "New Folder");
+        assert_eq!(tree_op_title(TreeOp::Rename), "Rename");
     }
 }
