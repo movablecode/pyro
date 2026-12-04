@@ -251,6 +251,276 @@ fn scan_file(
     }
 }
 
+// ---------------------------------------------------------------------------
+// ed-15b1: replace-in-files engine — plan (scan) then apply (write), with
+// the counted confirmation text the UI must show before anything is written.
+// Same matcher semantics as the find engine (case/word/regex, one compile).
+// ---------------------------------------------------------------------------
+
+/// One file a replace operation would change. `count` was computed against
+/// the file's content AT PLAN TIME; `apply_replacements` re-checks before
+/// writing so a file edited in between is never clobbered.
+#[derive(Debug, Clone)]
+pub struct ReplaceFilePlan {
+    pub path: PathBuf,
+    /// Repo-relative display path with '/' separators.
+    pub rel_path: String,
+    /// Occurrences that would be replaced in this file.
+    pub count: usize,
+    /// File size before the replace (feeds the confirm prompt's total size).
+    pub original_bytes: u64,
+}
+
+/// What a replace WOULD do — the pre-write scan. The UI shows
+/// [`ReplacePlan::confirm_text`] (count + total size + target path, the
+/// mandatory destructive-op confirm) and only calls
+/// [`apply_replacements`] on an explicit yes.
+#[derive(Debug, Clone, Default)]
+pub struct ReplacePlan {
+    pub files: Vec<ReplaceFilePlan>,
+    pub files_scanned: usize,
+    pub files_skipped_large: usize,
+    /// Binary AND invalid-UTF-8 files (a lossy round-trip would corrupt
+    /// them), counted together.
+    pub files_skipped_binary: usize,
+    pub files_errored: usize,
+    /// Set (and nothing scanned) when `match_opts.regex` had a bad pattern.
+    pub invalid_regex: Option<String>,
+}
+
+impl ReplacePlan {
+    pub fn total_replacements(&self) -> usize {
+        self.files.iter().map(|f| f.count).sum()
+    }
+    /// Combined size of every file the replace would touch.
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.original_bytes).sum()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Affected-file list for the confirm dialog body: most replacements
+    /// first (ties alphabetical), `... and N more files` past `max_files`.
+    pub fn file_list_text(&self, max_files: usize) -> String {
+        let mut order: Vec<&ReplaceFilePlan> = self.files.iter().collect();
+        order.sort_by(|a, b| b.count.cmp(&a.count).then(a.rel_path.cmp(&b.rel_path)));
+        let shown = order.len().min(max_files);
+        let mut lines: Vec<String> = order[..shown]
+            .iter()
+            .map(|f| format!("{} ({} occurrence{})", f.rel_path, f.count, if f.count == 1 { "" } else { "s" }))
+            .collect();
+        if order.len() > shown {
+            lines.push(format!("... and {} more files", order.len() - shown));
+        }
+        lines.join("\n")
+    }
+
+    /// The [y/N] question: count + total size + target path. Nothing is
+    /// ever written without it (hard rule for destructive file operations);
+    /// default answer is No, Esc cancels.
+    pub fn confirm_text(&self, target: &str) -> String {
+        let n = self.total_replacements();
+        let f = self.files.len();
+        format!(
+            "Replace {n} occurrence{} in {f} file{} ({}) under {target}? [y/N]",
+            if n == 1 { "" } else { "s" },
+            if f == 1 { "" } else { "s" },
+            fmt_bytes(self.total_bytes()),
+        )
+    }
+}
+
+/// Byte count in the bulk-transfer prompt style: units switch at the 1024
+/// boundaries, space between value and unit (`512 B`, `1.5 MB`).
+pub fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64;
+    let mut u = 0usize;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+/// Split one `split_inclusive('\n')` chunk into (content, line ending) with
+/// exactly [`str::lines`] semantics: CRLF/LF are hidden from the matcher
+/// but preserved byte-exactly on write-back.
+pub fn split_eol(chunk: &str) -> (&str, &str) {
+    if let Some(rest) = chunk.strip_suffix("\r\n") {
+        (rest, "\r\n")
+    } else if let Some(rest) = chunk.strip_suffix('\n') {
+        (rest, "\n")
+    } else {
+        (chunk, "")
+    }
+}
+
+/// Replace every match in `text` (one file's content). Lines without a
+/// match are copied through byte-exactly (CRLF endings and a missing final
+/// newline survive); returns the new text and the replacement count.
+pub fn replace_in_text(matcher: &LineMatcher, replacement: &str, text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut total = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let (content, eol) = split_eol(chunk);
+        match matcher.replace_in_line(content, replacement) {
+            Some((new, n)) => {
+                out.push_str(&new);
+                total += n;
+            }
+            None => out.push_str(content),
+        }
+        out.push_str(eol);
+    }
+    (out, total)
+}
+
+fn plan_one_file(
+    path: &Path,
+    rel: &str,
+    matcher: &LineMatcher,
+    opts: &FindOptions,
+    replacement: &str,
+    out: &mut ReplacePlan,
+) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        out.files_errored += 1;
+        return;
+    };
+    if meta.len() > opts.max_file_size {
+        out.files_skipped_large += 1;
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        out.files_errored += 1;
+        return;
+    };
+    if looks_binary(&bytes) {
+        out.files_skipped_binary += 1;
+        return;
+    }
+    // Apply writes the text back: invalid UTF-8 would be corrupted by a
+    // lossy round-trip, so those files are skipped like binaries.
+    let Ok(text) = String::from_utf8(bytes) else {
+        out.files_skipped_binary += 1;
+        return;
+    };
+    out.files_scanned += 1;
+    let (_new, count) = replace_in_text(matcher, replacement, &text);
+    if count > 0 {
+        out.files.push(ReplaceFilePlan {
+            path: path.to_path_buf(),
+            rel_path: rel.to_string(),
+            count,
+            original_bytes: meta.len(),
+        });
+    }
+}
+
+/// Plan replacements over an explicit `(rel_path, path)` list. Like
+/// [`search_files`] the ignore rules and `max_depth` do not apply (the
+/// caller already filtered); the size cap does. `max_results` does NOT:
+/// the confirm prompt must show the true count.
+pub fn plan_replacements_in_files(
+    files: &[(String, PathBuf)],
+    opts: &FindOptions,
+    replacement: &str,
+) -> ReplacePlan {
+    let mut out = ReplacePlan::default();
+    let matcher = match LineMatcher::new(&opts.query, opts.match_opts) {
+        Ok(m) => m,
+        Err(err) => {
+            out.invalid_regex = Some(err);
+            return out;
+        }
+    };
+    if opts.query.is_empty() {
+        return out;
+    }
+    for (rel, path) in files {
+        plan_one_file(path, rel, &matcher, opts, replacement, &mut out);
+    }
+    out
+}
+
+/// Plan a replace over a whole folder: same walk, ignore rules and size
+/// cap as [`find_in_files`]. A bad regex is reported without walking.
+pub fn plan_replacements(root: &Path, opts: &FindOptions, replacement: &str) -> ReplacePlan {
+    if let Err(err) = LineMatcher::new(&opts.query, opts.match_opts) {
+        let mut out = ReplacePlan::default();
+        out.invalid_regex = Some(err);
+        return out;
+    }
+    if opts.query.is_empty() {
+        return ReplacePlan::default();
+    }
+    let files = collect_files(root, opts);
+    plan_replacements_in_files(&files, opts, replacement)
+}
+
+/// Outcome of [`apply_replacements`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplySummary {
+    pub files_changed: usize,
+    pub replacements: usize,
+    /// Planned files that no longer match (edited after planning) or were
+    /// not valid UTF-8 anymore: left untouched.
+    pub files_skipped: usize,
+    pub files_errored: usize,
+}
+
+impl ApplySummary {
+    pub fn status_text(&self) -> String {
+        match self.files_changed {
+            0 => "Nothing replaced".to_string(),
+            1 => format!("Replaced {} occurrence{} in 1 file", self.replacements, if self.replacements == 1 { "" } else { "s" }),
+            n => format!("Replaced {} occurrence{} in {} files", self.replacements, if self.replacements == 1 { "" } else { "s" }, n),
+        }
+    }
+}
+
+/// Write the plan: every planned file is RE-READ and re-replaced, so a
+/// file edited between plan and apply is never clobbered blindly — files
+/// that no longer match are skipped, and nothing is written on count 0.
+pub fn apply_replacements(plan: &ReplacePlan, opts: &FindOptions, replacement: &str) -> ApplySummary {
+    let mut s = ApplySummary::default();
+    let matcher = match LineMatcher::new(&opts.query, opts.match_opts) {
+        Ok(m) => m,
+        Err(_) => {
+            s.files_errored = plan.files.len();
+            return s;
+        }
+    };
+    for f in &plan.files {
+        let Ok(bytes) = std::fs::read(&f.path) else {
+            s.files_errored += 1;
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            s.files_skipped += 1;
+            continue;
+        };
+        let (new, count) = replace_in_text(&matcher, replacement, &text);
+        if count == 0 {
+            s.files_skipped += 1;
+            continue;
+        }
+        match std::fs::write(&f.path, new.as_bytes()) {
+            Ok(()) => {
+                s.files_changed += 1;
+                s.replacements += count;
+            }
+            Err(_) => s.files_errored += 1,
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +703,169 @@ mod tests {
         assert!(empty.hits.is_empty());
         assert_eq!(empty.files_scanned, 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- ed-15b1: replace-in-files engine ----
+
+    #[test]
+    fn replace_in_text_literal_ci_preserves_untouched_bytes() {
+        let d = tmp_dir("repl_literal");
+        let m = LineMatcher::new("foo", SearchOptions::literal(false)).unwrap();
+        // Multiple matches per line, CRLF endings, missing final newline.
+        let (out, n) = replace_in_text(&m, "X", "foo foo a\r\nbar\r\nFOO no");
+        assert_eq!(out, "X X a\r\nbar\r\nX no");
+        assert_eq!(n, 3);
+        // Nothing matched: text comes back unchanged.
+        let (same, n) = replace_in_text(&m, "X", "quiet\nlines\r\n");
+        assert_eq!(same, "quiet\nlines\r\n");
+        assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn replace_respects_word_and_case_flags() {
+        let d = tmp_dir("repl_flags");
+        let ww = LineMatcher::new(
+            "rand",
+            SearchOptions { whole_word: true, ..SearchOptions::literal(false) },
+        )
+        .unwrap();
+        let (out, n) = replace_in_text(&ww, "R", "rand randy RAND rand\n");
+        assert_eq!(out, "R randy R R\n"); // "randy" untouched
+        assert_eq!(n, 3);
+        let cs = LineMatcher::new("rand", SearchOptions::literal(true)).unwrap();
+        let (out, n) = replace_in_text(&cs, "R", "rand RAND rand\n");
+        assert_eq!(out, "R RAND R\n");
+        assert_eq!(n, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn replace_regex_expands_captures_literal_dollars_verbatim() {
+        let d = tmp_dir("repl_regex");
+        let rx = LineMatcher::new(
+            r"(\w+) (\w+)",
+            SearchOptions { regex: true, ..SearchOptions::default() },
+        )
+        .unwrap();
+        let (out, n) = replace_in_text(&rx, "$2 $1", "john smith\n");
+        assert_eq!(out, "smith john\n");
+        assert_eq!(n, 1);
+        // Literal mode never expands $ (same rule as search::replacement_plan).
+        let lit = LineMatcher::new("cost", SearchOptions::literal(false)).unwrap();
+        let (out, _) = replace_in_text(&lit, "$9 dollars", "cost 5\n");
+        assert_eq!(out, "$9 dollars 5\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_counts_skips_and_totals() {
+        let d = tmp_dir("repl_plan");
+        write(&d.join("a.txt"), "needle x\nneedle y needle z\n");
+        write(&d.join("b/c.txt"), "NEEDLE\n");
+        write(&d.join("quiet.txt"), "nothing here\n");
+        write(&d.join("node_modules/x.js"), "needle\n");
+        std::fs::write(d.join("blob.bin"), b"needle\x00\x01").unwrap();
+        std::fs::write(d.join("latin1.txt"), b"caf\xe9 needle\xff").unwrap(); // invalid UTF-8
+        write(&d.join("big.txt"), &"needle ".repeat(200)); // > 1000 bytes
+        let o = FindOptions {
+            folder_excludes: vec!["node_modules".into()],
+            max_file_size: 1000,
+            ..FindOptions::literal("needle")
+        };
+        let p = plan_replacements(&d, &o, "X");
+        assert_eq!(p.files.len(), 2); // a.txt + b/c.txt (CI), quiet skipped
+        assert_eq!(p.files[0].rel_path, "a.txt");
+        assert_eq!(p.files[0].count, 3);
+        assert_eq!(p.total_replacements(), 4);
+        assert_eq!(p.files_skipped_binary, 2); // NUL sniff + invalid UTF-8
+        assert_eq!(p.files_skipped_large, 1);
+        assert!(!p.is_empty());
+        assert!(p.total_bytes() > 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_confirm_and_list_text() {
+        let d = tmp_dir("repl_confirm");
+        write(&d.join("a.txt"), "needle a\nneedle b needle c\n");
+        write(&d.join("sub/b.txt"), "needle d\n");
+        let p = plan_replacements(&d, &FindOptions::literal("needle"), "X");
+        let c = p.confirm_text("/home/u/proj");
+        assert!(c.starts_with("Replace 4 occurrences in 2 files ("), "{c}");
+        assert!(c.ends_with(") under /home/u/proj? [y/N]"), "{c}");
+        assert!(c.contains("B)"), "total size shown: {c}");
+        let list = p.file_list_text(1);
+        assert!(list.starts_with("a.txt (3 occurrences)"), "{list}");
+        assert!(list.ends_with("... and 1 more files"), "{list}");
+        assert_eq!(p.file_list_text(10), "a.txt (3 occurrences)\nsub/b.txt (1 occurrence)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apply_writes_and_reports() {
+        let d = tmp_dir("repl_apply");
+        write(&d.join("a.txt"), "foo one\nfoo two\r\nkeep\r\n");
+        write(&d.join("b.txt"), "FOO x\n");
+        write(&d.join("c.txt"), "no match\n");
+        let o = FindOptions::literal("foo");
+        let p = plan_replacements(&d, &o, "bar");
+        assert_eq!(p.files.len(), 2);
+        let s = apply_replacements(&p, &o, "bar");
+        assert_eq!((s.files_changed, s.replacements, s.files_skipped, s.files_errored), (2, 3, 0, 0));
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "bar one\nbar two\r\nkeep\r\n");
+        assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "bar x\n");
+        assert_eq!(std::fs::read_to_string(d.join("c.txt")).unwrap(), "no match\n");
+        assert_eq!(s.status_text(), "Replaced 3 occurrences in 2 files");
+        assert_eq!(ApplySummary::default().status_text(), "Nothing replaced");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apply_skips_files_edited_after_planning() {
+        let d = tmp_dir("repl_stale");
+        write(&d.join("a.txt"), "needle here\n");
+        write(&d.join("b.txt"), "needle there\n");
+        let o = FindOptions::literal("needle");
+        let p = plan_replacements(&d, &o, "X");
+        assert_eq!(p.files.len(), 2);
+        // Somebody fixes a.txt before the user answers the prompt.
+        write(&d.join("a.txt"), "already fixed\n");
+        // ...and deletes b.txt outright.
+        std::fs::remove_file(d.join("b.txt")).unwrap();
+        let s = apply_replacements(&p, &o, "X");
+        assert_eq!((s.files_changed, s.replacements, s.files_skipped, s.files_errored), (0, 0, 1, 1));
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "already fixed\n");
+        assert!(!d.join("b.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_empty_query_and_invalid_regex() {
+        let d = tmp_dir("repl_guard");
+        write(&d.join("a.txt"), "x\n");
+        let empty = plan_replacements(&d, &FindOptions::literal(""), "X");
+        assert!(empty.is_empty());
+        assert_eq!(empty.files_scanned, 0);
+        let bad = FindOptions {
+            query: "([".into(),
+            match_opts: SearchOptions { regex: true, ..SearchOptions::default() },
+            ..FindOptions::default()
+        };
+        let p = plan_replacements(&d, &bad, "X");
+        assert!(p.invalid_regex.is_some());
+        assert_eq!(p.files_scanned, 0);
+        let s = apply_replacements(&p, &bad, "X");
+        assert_eq!(s.files_changed, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fmt_bytes_units_switch_at_1024() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MB");
     }
 }

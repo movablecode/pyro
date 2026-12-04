@@ -152,6 +152,49 @@ impl LineMatcher {
         }
         out
     }
+
+    /// Replace every match in one line with `replacement` (ed-15b replace
+    /// engine). Same matcher semantics as `find_in_line`. Regex mode expands
+    /// `$0..$9`/`${name}` captures in the replacement (regex-crate syntax);
+    /// literal replacements are inserted verbatim (`$` stays `$`) — matching
+    /// `search::replacement_plan` exactly. `None` = nothing matched.
+    pub fn replace_in_line(&self, text: &str, replacement: &str) -> Option<(String, usize)> {
+        if let Some(re) = &self.rx {
+            let mut out = String::new();
+            let mut prev = 0_usize;
+            let mut n = 0_usize;
+            for caps in re.captures_iter(text) {
+                match caps.get(0) {
+                    Some(m) if m.start() != m.end() => {
+                        out.push_str(&text[prev..m.start()]);
+                        caps.expand(replacement, &mut out);
+                        prev = m.end();
+                        n += 1;
+                    }
+                    _ => continue, // empty match: same skip rule as find_in_line
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+            out.push_str(&text[prev..]);
+            return Some((out, n));
+        }
+        let matches = self.find_in_line(text);
+        if matches.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut prev = 0_usize;
+        for m in &matches {
+            out.extend(chars[prev..m.start].iter());
+            out.push_str(replacement);
+            prev = m.end;
+        }
+        out.extend(chars[prev..].iter());
+        Some((out, matches.len()))
+    }
 }
 
 /// All non-overlapping matches of `query` in `text`, in order.
