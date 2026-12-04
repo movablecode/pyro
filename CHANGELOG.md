@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.112
+
+### Fixed
+- **Windows release build:** `test_bundled_ftp_sftp_pane_sort_and_columns` derived the plugin directory with a `/`-only pattern, so on Windows (`\` paths) it passed `nil` to `pyro.fs.list_dir` and failed the v0.5.111 Windows job. The test now splits on `/` or `\`, and only asserts POSIX permission digits on Unix (Windows reports an empty `perms`, which hides the column). v0.5.111 never published; v0.5.112 ships the same SFTP features.
+
 ## [2026-12-04] — v0.5.111
 
 ### Added

@@ -5140,8 +5140,8 @@ mod tests {
             .lua
             .load(
                 r#"
-                local moon_path = ...
-                local dir_path = moon_path:match("^(.*)/")
+                local moon_path, is_unix = ...
+                local dir_path = assert(moon_path:match("^(.*)[/\\]"), "dir of " .. moon_path)
                 local ms = require("moonscript.base")
                 local fn = assert(ms.loadstring(pyro.fs.read_text(moon_path), "@psort_test"))
                 local mod = fn()
@@ -5208,11 +5208,16 @@ mod tests {
                 for _, e in ipairs(res.entries or {}) do
                   if e.name == "probe.txt" then found = e end
                 end
-                assert(found and found.mtime and found.mtime > 0 and found.perms and #found.perms >= 3, "list_dir fields: " .. tostring(found and found.perms))
+                assert(found and found.mtime and found.mtime > 0 and found.perms, "list_dir fields: " .. tostring(found and found.perms))
+                -- perms are POSIX mode bits; Windows reports "" (column hidden)
+                if is_unix then assert(#found.perms >= 3, "unix perms: " .. found.perms) end
                 return true
                 "#,
             )
-            .call(tmp.join("builtin").join("ftp_sftp").join("init.moon").to_string_lossy().to_string())
+            .call((
+                tmp.join("builtin").join("ftp_sftp").join("init.moon").to_string_lossy().to_string(),
+                cfg!(unix),
+            ))
             .unwrap();
         assert!(pass);
 
