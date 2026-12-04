@@ -72,7 +72,8 @@ pub struct SidebarItem {
 }
 
 /// ed-14: In-memory most-recently-opened file list (MRU, most-recent first).
-/// Powers Ctrl+P recency ranking only; persistence is ed-18's job.
+/// Powers Ctrl+P recency ranking; ed-18 persists it through the session file
+/// (rebuild via [`RecentFiles::from_saved`], which prunes missing entries).
 #[derive(Debug, Default, Clone)]
 pub struct RecentFiles {
     paths: Vec<PathBuf>,
@@ -107,6 +108,28 @@ impl RecentFiles {
     /// MRU order, separator-normalized (for palette ranking).
     pub fn snapshot(&self) -> Vec<String> {
         self.paths.iter().map(|p| path_key(p)).collect()
+    }
+
+    /// ed-18: rebuild the MRU from a saved session list. Front stays most
+    /// recent; separator-style duplicates collapse, empty entries are skipped,
+    /// entries `exists` rejects (deleted while the editor was closed) are
+    /// pruned, and the list is capped at [`RECENT_FILES_CAP`].
+    pub fn from_saved(paths: &[String], mut exists: impl FnMut(&Path) -> bool) -> Self {
+        let mut rf = RecentFiles::default();
+        for raw in paths {
+            if raw.is_empty() || rf.rank(Path::new(raw)).is_some() {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            if !exists(&p) {
+                continue;
+            }
+            rf.paths.push(p);
+            if rf.paths.len() >= RECENT_FILES_CAP {
+                break;
+            }
+        }
+        rf
     }
 
     /// ed-16b1: a rename on disk moves every remembered path at/under `old`
@@ -624,6 +647,7 @@ impl Workspace {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            recent_files: self.recent_files.snapshot(),
             tabs,
         }
     }
@@ -645,6 +669,9 @@ impl Workspace {
         if let Some(pf) = session.project_file {
             self.project_file = Some(PathBuf::from(pf));
         }
+        // ed-18: rebuild the persisted recent-files MRU, pruning entries that
+        // vanished from disk while the editor was closed.
+        self.recent_files = RecentFiles::from_saved(&session.recent_files, |p| p.exists());
         if session.tabs.is_empty() {
             return;
         }
@@ -1162,6 +1189,58 @@ mod tests {
         // Normalized snapshot for the palette, and lookup across styles.
         assert_eq!(rf.snapshot(), vec!["crate/src/main.rs"]);
         assert_eq!(rf.rank(Path::new("crate/src/main.rs")), Some(0));
+    }
+
+    #[test]
+    fn ed18_from_saved_prunes_missing_dedupes_and_caps() {
+        // Fake filesystem: only the /keep/* subtree exists.
+        let exists = |p: &Path| p.to_string_lossy().starts_with("/keep/");
+        let saved = vec![
+            "/keep/a.rs".to_string(),
+            String::new(),           // empty entries are skipped
+            "/gone/b.rs".to_string(), // pruned: missing on disk
+            "\\keep\\a.rs".to_string(), // separator-style duplicate of the front entry
+            "/keep/c.rs".to_string(),
+        ];
+        let rf = RecentFiles::from_saved(&saved, exists);
+        assert_eq!(rf.snapshot(), vec!["/keep/a.rs", "/keep/c.rs"]);
+        assert_eq!(rf.rank(Path::new("/keep/c.rs")), Some(1));
+        // A longer saved file still lands capped at the front, oldest dropped.
+        let many: Vec<String> =
+            (0..RECENT_FILES_CAP + 5).map(|i| format!("/keep/f{i}.rs")).collect();
+        let rf = RecentFiles::from_saved(&many, exists);
+        assert_eq!(rf.len(), RECENT_FILES_CAP);
+        assert_eq!(rf.rank(Path::new("/keep/f0.rs")), Some(0));
+        assert_eq!(rf.rank(Path::new(&format!("/keep/f{}.rs", RECENT_FILES_CAP + 4))), None);
+    }
+
+    #[test]
+    fn ed18_recent_files_survive_session_roundtrip_and_prune_missing() {
+        let tmp = std::env::temp_dir()
+            .join(format!("pyro_test_recent_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.rs");
+        let b = tmp.join("b.rs");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let mut ws = Workspace::new(None);
+        ws.recent_files.touch(&a);
+        ws.recent_files.touch(&b);
+        let session = ws.to_session(&tmp);
+        assert_eq!(session.recent_files.len(), 2);
+        assert!(session.recent_files[0].ends_with("b.rs"), "MRU order persisted");
+        assert!(session.recent_files[1].ends_with("a.rs"));
+
+        // b is deleted while the editor is closed; restore prunes it.
+        std::fs::remove_file(&b).unwrap();
+        let mut ws2 = Workspace::new(None);
+        ws2.restore_session(session);
+        assert_eq!(ws2.recent_files.len(), 1);
+        assert_eq!(ws2.recent_files.rank(&a), Some(0));
+        assert_eq!(ws2.recent_files.rank(&b), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

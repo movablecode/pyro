@@ -5478,6 +5478,7 @@ impl PyroApp {
             PaletteItem { id: "close_tabs_to_right".into(), label: "Tab: Close Tabs to the Right".into() },
             PaletteItem { id: "copy_file_path".into(), label: "File: Copy File Path".into() },
             PaletteItem { id: "open".into(), label: "File: Open... (Ctrl+O)".into() },
+            PaletteItem { id: "open_recent".into(), label: "File: Open Recent... (persisted MRU)".into() },
             PaletteItem { id: "save".into(), label: "File: Save (Ctrl+S)".into() },
             PaletteItem { id: "save_as".into(), label: "File: Save As... (Ctrl+Shift+S)".into() },
             PaletteItem { id: "quit".into(), label: "File: Quit".into() },
@@ -5604,6 +5605,23 @@ impl PyroApp {
                 .collect();
             (items, ws.recent_files.snapshot())
         };
+        self.palette = Some(CommandPalette::new(items, PaletteMode::Files).with_recent(recent));
+        self.request_redraw();
+    }
+
+    /// ed-18: "File: Open Recent..." — the persisted MRU list. Entries deleted
+    /// since the last start are pruned on restore and filtered here too, so
+    /// the list only ever offers files that still exist.
+    fn open_recent_files(&mut self) {
+        let recent = self.workspace.borrow().recent_files.snapshot();
+        let items: Vec<PaletteItem> = recent
+            .iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .map(|p| PaletteItem { id: p.clone(), label: p.clone() })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
         self.palette = Some(CommandPalette::new(items, PaletteMode::Files).with_recent(recent));
         self.request_redraw();
     }
@@ -6517,6 +6535,7 @@ impl PyroApp {
                 self.request_redraw();
             }
             "add_folder" => self.execute_action(MenuAction::AddFolderToProject, event_loop),
+            "open_recent" => self.open_recent_files(),
             "open_project" => self.execute_action(MenuAction::OpenProject, event_loop),
             "save_project" => self.execute_action(MenuAction::SaveProjectAs, event_loop),
             "reload_syntax" => {

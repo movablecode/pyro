@@ -481,6 +481,9 @@ pub struct SessionState {
     pub last_dir: Option<String>,
     pub project_file: Option<String>,
     pub folders: Vec<String>,
+    /// ed-18: persisted recent-files MRU (most-recent first, capped).
+    /// Rebuilt through RecentFiles::from_saved, which prunes missing entries.
+    pub recent_files: Vec<String>,
     pub tabs: Vec<SessionTab>,
 }
 
@@ -646,6 +649,11 @@ pub fn session_file_text(session: &SessionState) -> String {
     }
     out.push_str("    folders = {\n");
     for f in &session.folders {
+        let _ = writeln!(out, "        {},", lua_quote(f));
+    }
+    out.push_str("    },\n");
+    out.push_str("    recent_files = {\n");
+    for f in &session.recent_files {
         let _ = writeln!(out, "        {},", lua_quote(f));
     }
     out.push_str("    },\n");
@@ -1186,6 +1194,7 @@ mod tests {
             last_dir: None,
             project_file: None,
             folders: vec![],
+            recent_files: vec![],
             tabs: vec![SessionTab {
                 path: Some("we\"ird.txt".into()),
                 dirty: true,
