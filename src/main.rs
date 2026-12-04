@@ -1737,13 +1737,14 @@ impl GpuState {
             let is_update_prompt = m_dlg.update_prompt_tag.is_some();
             let is_perm_prompt = m_dlg.permission_prompt.is_some();
             let is_reload_prompt = m_dlg.reload_prompt.is_some();
+            let is_paste_prompt = m_dlg.paste_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1765,7 +1766,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1876,11 +1877,13 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
                 let (lbl_ok, lbl_cancel) = if is_perm_prompt {
                     ("Allow", "Deny")
                 } else if is_reload_prompt {
                     ("Reload", "Keep Mine")
+                } else if is_paste_prompt {
+                    ("Paste", "Cancel")
                 } else {
                     ("Update Now", "Later")
                 };
@@ -2863,6 +2866,9 @@ struct ModalDialog {
     permission_prompt: Option<crate::lua_vm::PendingPermissionRequest>,
     /// ed-12: buffer id whose file changed on disk while the buffer is dirty.
     reload_prompt: Option<usize>,
+    /// ssh-02: (terminal id, clipboard text) awaiting a multi-line paste
+    /// confirmation before it is sent to the shell.
+    paste_prompt: Option<(usize, String)>,
     progress: Option<f32>,
 }
 
@@ -2879,6 +2885,7 @@ impl ModalDialog {
             update_prompt_tag: None,
             permission_prompt: None,
             reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2899,6 +2906,7 @@ impl ModalDialog {
             update_prompt_tag: None,
             permission_prompt: None,
             reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2920,6 +2928,27 @@ impl ModalDialog {
             update_prompt_tag: None,
             permission_prompt: None,
             reload_prompt: Some(buffer_id),
+            paste_prompt: None,
+            progress: None,
+        }
+    }
+
+    /// ssh-02: A multi-line clipboard clip is about to be pasted into a
+    /// terminal. Embedded newlines run like Enter keypresses, so the whole
+    /// clip is only sent after an explicit [y/N] decision.
+    fn confirm_paste(term_id: usize, text: &str) -> Self {
+        Self {
+            title: "Paste into Terminal".to_string(),
+            body: terminal::paste_confirm_text(text),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: Some((term_id, text.to_string())),
             progress: None,
         }
     }
@@ -2955,6 +2984,7 @@ impl ModalDialog {
             update_prompt_tag: None,
             permission_prompt: Some(req),
             reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2973,6 +3003,7 @@ impl ModalDialog {
             update_prompt_tag: Some(tag.to_string()),
             permission_prompt: None,
             reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2989,6 +3020,7 @@ impl ModalDialog {
             update_prompt_tag: None,
             permission_prompt: None,
             reload_prompt: None,
+            paste_prompt: None,
             progress: Some(0.0),
         }
     }
@@ -4773,6 +4805,63 @@ impl PyroApp {
             return true;
         }
         sweep.reloaded > 0
+    }
+
+    /// ssh-02: Route one terminal paste. A single line goes out immediately
+    /// (PuTTY-style right-click convenience); a multi-line clip arms the
+    /// confirm modal instead, because every embedded newline executes like
+    /// an Enter keypress once it reaches the shell.
+    fn request_terminal_paste(&mut self, tid: usize, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if terminal::paste_needs_confirm(&text) {
+            self.modal = Some(ModalDialog::confirm_paste(tid, &text));
+            self.request_redraw();
+            return;
+        }
+        self.send_terminal_paste(tid, &text);
+    }
+
+    /// ssh-02: Send `text` to terminal `tid` the way a real terminal sends
+    /// pastes: newlines as CR, wrapped in bracketed-paste markers when the
+    /// application enabled mode 2004. Also snaps the view back to live.
+    fn send_terminal_paste(&mut self, tid: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .workspace
+            .borrow_mut()
+            .terminal_by_id_mut(tid)
+            .map(|t| {
+                t.scroll_offset = 0;
+                t.clear_selection();
+                t.bracketed_paste
+            })
+            .unwrap_or(false);
+        self.lua_vm
+            .emit_term_input(tid, &terminal::paste_send_bytes(text, bracketed));
+        self.request_redraw();
+    }
+
+    /// ssh-02: Close the multi-line paste prompt. Paste sends the stored
+    /// clip exactly once; Cancel drops it unsent.
+    fn resolve_paste_modal(&mut self, accept: bool) {
+        let Some((tid, text)) = self
+            .modal
+            .as_ref()
+            .and_then(|m| m.paste_prompt.clone())
+        else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if accept {
+            self.send_terminal_paste(tid, &text);
+        } else {
+            self.request_redraw();
+        }
     }
 
     /// ed-12: Close the changed-on-disk prompt. Reload discards the user's
@@ -7283,17 +7372,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 // Right-click inside terminal -> PuTTY-style instant paste
+                // (ssh-02: single line only; a multi-line clip goes through
+                // the confirm modal first, and newlines are always sent as
+                // CR, bracket-wrapped when the app asked for mode 2004).
                 let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
                 if let Some(tid) = active_tid {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         if let Ok(text) = cb.get_text() {
-                            if !text.is_empty() {
-                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
-                                    term.scroll_offset = 0;
-                                }
-                                self.lua_vm.emit_term_input(tid, text.as_bytes());
-                                self.request_redraw();
-                            }
+                            self.request_terminal_paste(tid, text);
                         }
                     }
                     return;
@@ -7590,6 +7676,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.resolve_reload_modal(true);
                             } else if lx >= keep_x && lx <= keep_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                                 self.resolve_reload_modal(false);
+                            }
+                            return;
+                        }
+                        if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
+                            // ssh-02: [Paste] [Cancel], same slots as Reload/Keep Mine.
+                            let paste_x = bx + box_w - 202.0;
+                            let cancel_x = bx + box_w - 88.0;
+                            if lx >= paste_x && lx <= paste_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_paste_modal(true);
+                            } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_paste_modal(false);
                             }
                             return;
                         }
@@ -8624,6 +8721,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         return;
                     }
+                    if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
+                        // ssh-02: multi-line terminal paste confirm.
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_paste_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_paste_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_paste_modal(true),
+                                "n" => self.resolve_paste_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
                     if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
                         return;
                     }
@@ -8831,13 +8942,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if c.eq_ignore_ascii_case("v") {
                                 if let Ok(mut cb) = arboard::Clipboard::new() {
                                     if let Ok(text) = cb.get_text() {
-                                        if !text.is_empty() {
-                                            if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
-                                                term.scroll_offset = 0;
-                                            }
-                                            self.lua_vm.emit_term_input(tid, text.as_bytes());
-                                            self.request_redraw();
-                                        }
+                                        self.request_terminal_paste(tid, text);
                                     }
                                 }
                                 return;
