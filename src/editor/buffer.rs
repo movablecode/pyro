@@ -768,6 +768,9 @@ impl Buffer {
         if s.is_empty() {
             return;
         }
+        // ed-03: every paste is one undo step; even a single-character paste
+        // must never merge into the group of just-typed characters.
+        self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
             let lines: Vec<&str> = s
                 .split('\n')
@@ -787,6 +790,8 @@ impl Buffer {
         if s.is_empty() {
             return;
         }
+        // ed-03: paste = one undo step (see paste_str).
+        self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
             self.paste_str(s);
             return;
@@ -3449,6 +3454,9 @@ impl Buffer {
     }
 
     pub fn set_cursor_clamped(&mut self, line_idx: usize, col: usize) {
+        // ed-03: repositioning the caret (mouse click, goto, search jump) ends
+        // the current typing undo-group, exactly like a keyboard move does.
+        self.last_edit_kind = LastEditKind::None;
         self.extra_cursors.clear();
         self.selection_anchor = None;
         let max_line = self.rope.len_lines().saturating_sub(1);
@@ -5445,5 +5453,141 @@ mod tests {
         assert_eq!(b.selected_range(), Some((1, 9)));
         b.select_line_extend();
         assert_eq!(b.selected_text().as_deref(), Some("aaa\nbbb\nccc\n"));
+    }
+
+    // ---- ed-03: undo/redo grouping ----
+
+    fn type_word(buf: &mut Buffer, word: &str) {
+        for ch in word.chars() {
+            buf.insert_typing_str(&ch.to_string());
+        }
+    }
+
+    #[test]
+    fn test_undo_typed_word_is_one_step() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "hello");
+        b.insert_typing_str(" ");
+        type_word(&mut b, "world");
+        assert_eq!(b.rope.to_string(), "hello world");
+        assert!(b.undo()); // the whole "world" word goes in one step
+        assert_eq!(b.rope.to_string(), "hello ");
+        assert!(b.undo()); // the space
+        assert_eq!(b.rope.to_string(), "hello");
+        assert!(b.undo()); // the whole "hello" word
+        assert_eq!(b.rope.to_string(), "");
+        assert!(!b.undo());
+    }
+
+    #[test]
+    fn test_undo_word_typing_splits_on_caret_reposition() {
+        // Mouse-click / goto placement must break the typing group (ed-03 fix).
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "foo");
+        b.set_cursor_clamped(0, 0);
+        type_word(&mut b, "bar");
+        assert_eq!(b.rope.to_string(), "barfoo");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "foo"); // only the second word is undone
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+    }
+
+    #[test]
+    fn test_undo_word_typing_splits_on_keyboard_move() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "foo");
+        b.move_doc_start(false);
+        type_word(&mut b, "baz");
+        assert_eq!(b.rope.to_string(), "bazfoo");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "foo");
+    }
+
+    #[test]
+    fn test_paste_is_single_undo_step() {
+        let mut b = Buffer::new(1);
+        b.insert_str("ab");
+        b.paste_str("one two three");
+        assert_eq!(b.rope.to_string(), "abone two three");
+        assert!(b.undo()); // the whole paste is one step
+        assert_eq!(b.rope.to_string(), "ab");
+        b.paste_str("x");
+        b.paste_str("y");
+        assert_eq!(b.rope.to_string(), "abxy");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "abx"); // each paste is its own step
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "ab");
+    }
+
+    #[test]
+    fn test_paste_single_char_not_merged_into_typing_group() {
+        // ed-03 fix: paste_str("c") right after typing "ab" must be its own step.
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "ab");
+        b.paste_str("c");
+        assert_eq!(b.rope.to_string(), "abc");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "ab"); // the pasted char undoes alone
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), ""); // the typed word as one step
+    }
+
+    #[test]
+    fn test_undo_restores_selection_and_caret() {
+        let mut b = Buffer::new(1);
+        b.set_text("hello world");
+        b.set_cursor_clamped(0, 6);
+        for _ in 0..5 {
+            b.move_right(true);
+        }
+        b.insert_typing_str("x"); // replaces the selection with one char
+        assert_eq!(b.rope.to_string(), "hello x");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "hello world");
+        // the pre-edit selection and caret come back exactly as they were
+        assert_eq!(b.selected_range(), Some((6, 11)));
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 11));
+        assert_eq!(b.selection_anchor, Some(6));
+    }
+
+    #[test]
+    fn test_redo_restores_caret_after_word_group() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "hi");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        assert!(b.redo());
+        assert_eq!(b.rope.to_string(), "hi");
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 2)); // caret after the word
+        assert_eq!(b.selection_anchor, None);
+    }
+
+    #[test]
+    fn test_backspace_run_undoes_as_one_step() {
+        let mut b = Buffer::new(1);
+        b.insert_str("hello");
+        for _ in 0..4 {
+            b.backspace();
+        }
+        assert_eq!(b.rope.to_string(), "h");
+        assert!(b.undo()); // all four backspaces come back together...
+        assert_eq!(b.rope.to_string(), "hello");
+        // ...as one group, and the caret lands where it was before them
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 5));
+    }
+
+    #[test]
+    fn test_typing_after_undo_clears_redo_and_starts_fresh_group() {
+        let mut b = Buffer::new(1);
+        b.insert_str("abc");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        type_word(&mut b, "z");
+        assert!(!b.redo()); // the abandoned redo branch is gone
+        assert_eq!(b.rope.to_string(), "z");
+        assert!(b.undo()); // and the fresh typing is one undoable step
+        assert_eq!(b.rope.to_string(), "");
     }
 }
