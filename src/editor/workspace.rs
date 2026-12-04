@@ -1,5 +1,6 @@
 use crate::config::{ProjectConfig, SessionState, SessionTab};
 use crate::editor::buffer::{Buffer, ReloadChoice};
+use crate::editor::filetree;
 use crate::terminal::TerminalSession;
 use ropey::Rope;
 use std::collections::HashSet;
@@ -203,6 +204,24 @@ impl Workspace {
             self.expanded_dirs.insert(path.to_path_buf());
         }
         self.refresh_sidebar();
+    }
+
+    /// ed-16a1: expand collapsed ancestors so `path` becomes a VISIBLE
+    /// sidebar row and return that row's index — the selection/scroll
+    /// target the sidebar UI (ed-16a2) highlights. `None` without touching
+    /// anything when the path is not under any project folder; `None` with
+    /// the expansions applied when an exclude rule or the tree depth cap
+    /// keeps the path out of the visible rows. Re-revealing a visible path
+    /// is cheap and never rebuilds the tree.
+    pub fn reveal_file(&mut self, path: &Path) -> Option<usize> {
+        let dirs = filetree::reveal_dirs(&self.project.folders, path);
+        if dirs.is_empty() {
+            return None;
+        }
+        if filetree::expand_into(&mut self.expanded_dirs, &dirs) {
+            self.refresh_sidebar();
+        }
+        self.sidebar_items.iter().position(|it| it.path == path)
     }
 
     pub fn refresh_sidebar(&mut self) {
@@ -1233,5 +1252,117 @@ mod tests {
         let b = ws.buffers.iter().find(|b| b.id == b_id).unwrap();
         assert_eq!(b.rope.to_string(), "unsaved work in the background tab, longer\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- ed-16a1: sidebar file-tree model ----
+
+    fn ed16_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pyro_ws_ed16_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn ed16_sidebar_tree_sorts_dirs_first_ci_and_applies_excludes() {
+        let root = ed16_root("order");
+        std::fs::create_dir_all(root.join("Beta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("m.rs"), "m").unwrap();
+        std::fs::write(root.join("Bee.rs"), "b").unwrap();
+        std::fs::write(root.join("tool.exe"), "x").unwrap();
+
+        let ws = Workspace::new(Some(root.clone()));
+        let root_name = root.file_name().unwrap().to_string_lossy().into_owned();
+        let rows: Vec<(String, bool, usize)> = ws
+            .sidebar_items
+            .iter()
+            .map(|i| (i.name.clone(), i.is_dir, i.depth))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (root_name, true, 0),
+                ("alpha".into(), true, 1),
+                ("Beta".into(), true, 1),
+                ("Bee.rs".into(), false, 1),
+                ("m.rs".into(), false, 1),
+            ],
+            "root row, then dirs-first case-insensitive, then files; excludes honored"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16_toggle_sidebar_dir_collapses_and_expands_subtree() {
+        let root = ed16_root("toggle");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha/a1.txt"), "1").unwrap();
+        std::fs::write(root.join("alpha/a2.txt"), "2").unwrap();
+        std::fs::write(root.join("z.txt"), "z").unwrap();
+
+        let mut ws = Workspace::new(Some(root.clone()));
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "a1.txt"), "collapsed by default");
+        ws.toggle_sidebar_dir(&root.join("alpha"));
+        let rows: Vec<String> = ws.sidebar_items.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(rows, vec![root.file_name().unwrap().to_str().unwrap(), "alpha", "a1.txt", "a2.txt", "z.txt"]);
+        assert_eq!(ws.sidebar_items[2].depth, 2, "children sit below their parent");
+        ws.toggle_sidebar_dir(&root.join("alpha"));
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "a1.txt"), "collapse drops the subtree rows");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16_reveal_file_expands_collapsed_ancestors_and_returns_row() {
+        let root = ed16_root("reveal");
+        std::fs::create_dir_all(root.join("src/editor")).unwrap();
+        std::fs::write(root.join("src/editor/deep.rs"), "d").unwrap();
+        std::fs::write(root.join("top.rs"), "t").unwrap();
+        let deep = root.join("src/editor/deep.rs");
+
+        let mut ws = Workspace::new(Some(root.clone()));
+        assert!(!ws.sidebar_items.iter().any(|i| i.path == deep));
+        let idx = ws.reveal_file(&deep).expect("deep file revealed");
+        let item = &ws.sidebar_items[idx];
+        assert!(!item.is_dir && item.path == deep && item.depth == 3);
+        // Every ancestor row sits above it, root -> leaf, in tree order.
+        for (d, name) in [(1usize, "src"), (2, "editor")] {
+            let ai = ws.sidebar_items.iter().position(|i| i.name == name).unwrap();
+            assert!(ai < idx && ws.sidebar_items[ai].depth == d);
+        }
+        // Already visible: same row again, idempotent.
+        assert_eq!(ws.reveal_file(&deep), Some(idx));
+
+        // Collapse the ROOT, then reveal: everything comes back expanded.
+        ws.toggle_sidebar_dir(&root);
+        assert_eq!(ws.sidebar_items.len(), 1, "only the root row remains");
+        let idx = ws.reveal_file(&deep).expect("reveal re-expands the root too");
+        assert!(ws.sidebar_items[idx].path == deep);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16_reveal_file_never_touches_outside_excluded_or_too_deep_paths() {
+        let root = ed16_root("reveal_no");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/i.js"), "i").unwrap();
+        let deep7 = root.join("a1/a2/a3/a4/a5/a6/a7.txt");
+        std::fs::create_dir_all(deep7.parent().unwrap()).unwrap();
+        std::fs::write(&deep7, "7").unwrap();
+        std::fs::write(root.join("top.rs"), "t").unwrap();
+
+        let mut ws = Workspace::new(Some(root.clone()));
+        // Not under any project folder: no-op, tree untouched.
+        let before = ws.sidebar_items.len();
+        assert_eq!(ws.reveal_file(std::path::Path::new("/definitely/elsewhere/x.rs")), None);
+        assert_eq!(ws.sidebar_items.len(), before);
+        // Excluded by the project rules: expansions may apply, but the row never exists.
+        assert_eq!(ws.reveal_file(&root.join("node_modules/pkg/i.js")), None);
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "node_modules"));
+        // Past the tree's depth cap (rows reach depth 6): same contract.
+        assert_eq!(ws.reveal_file(&deep7), None);
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "a7.txt"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
