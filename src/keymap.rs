@@ -10,9 +10,9 @@
 //! Popup TUI / Workarea TUI consumes the keystroke before the editor map sees
 //! it, and different views never see each other's keys.
 //!
-//! Plugin rows carry a `proof`: a substring that must still exist in the
-//! source file that handles the key, so a documented key can never drift away
-//! from the code. See the tests below.
+//! Every plugin/overlay row carries a `proof`: a substring that must still
+//! exist in the source file that handles the key, so a documented key can
+//! never drift away from the code. See the tests below.
 //!
 //! m2-05 (F1 context help) is meant to read this same table.
 
@@ -274,6 +274,56 @@ pub fn keybinding_table() -> Vec<KeyContext> {
         ]),
     ));
 
+    let ssh_sites = "`plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)";
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.list",
+        "SSH Site Manager (host list)",
+        "Popup TUI",
+        ssh_sites,
+        rows(vec![
+            ("Esc", "Close the site manager", "close_ui!"),
+            ("Up / Down", "Move the host cursor", "state.selected -= 1 if state.selected > 1"),
+            ("PageUp / PageDown", "Jump the cursor by 10", "state.selected = math.max(1, state.selected - 10)"),
+            ("Home / End", "First / last host", "state.selected = 1 if #state.filtered > 0"),
+            ("Enter", "Connect the selected host in a terminal tab", "connect_host cur.host"),
+            ("Ctrl+Q", "Quick connect (address bar)", "ctrl_ch == \"q\""),
+            ("Ctrl+N", "New host (opens the form)", "ctrl_ch == \"n\""),
+            ("Ctrl+E", "Edit the selected host", "ctrl_ch == \"e\""),
+            ("Ctrl+K", "Clone the selected host (\"(Copy)\")", "ctrl_ch == \"k\""),
+            ("Ctrl+D", "Delete the selected host", "ctrl_ch == \"d\""),
+            ("Any text", "Filter the host list as you type", "state.filter ..= ev.text"),
+            ("Backspace", "Delete one filter character", "state.filter = state.filter\\sub(1, #state.filter - 1)"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.quick",
+        "SSH Site Manager (quick connect)",
+        "Popup TUI",
+        ssh_sites,
+        rows(vec![
+            ("Enter", "Connect the typed target user@host[:port]", "parse_quick_target state.quick_input"),
+            ("Esc", "Back to the host list", "state.mode = \"list\""),
+            ("Backspace", "Delete one character", "state.quick_input\\sub(1, #state.quick_input - 1) if #state.quick_input > 0"),
+            ("Any text", "Type the target", "state.quick_input ..= ev.text"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.form",
+        "SSH Site Manager (host form)",
+        "Popup TUI",
+        ssh_sites,
+        rows(vec![
+            ("Tab / Down", "Next field", "key == \"Tab\" or key == \"Down\""),
+            ("Up", "Previous field", "state.form_idx = if state.form_idx <= 1 then #field_keys else state.form_idx - 1"),
+            ("Enter", "Save the host (host is required)", "state.status_msg = \"Saved '#{entry.name}' to ssh_hosts.moon\""),
+            ("Esc", "Discard the form", "state.edit_idx = nil"),
+            ("Backspace", "Delete one character in the field", "state.form[cur_k] = v\\sub(1, #v - 1) if #v > 0"),
+            ("Any text", "Type into the current field", "state.form[cur_k] = (state.form[cur_k] or \"\") .. ev.text"),
+        ]),
+    ));
+
     table.push(KeyContext::new(
         "popup.term_file_selector",
         "Terminal File Selector",
@@ -290,6 +340,98 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("Tab", "Next drive (when several exist)", "when \"Tab\""),
             ("Ctrl+H", "Show / hide dotfiles", "ev.text\\lower! == \"h\""),
             ("Any text", "Filter the listing as you type", "state.filter ..= ev.text"),
+        ]),
+    ));
+
+    // Core prompt overlays and confirmation dialogs, handled in `src/main.rs`
+    // (m2-02-keymap-followup). These never reach the editor keymap: while the
+    // overlay owns the keyboard its handler returns before the keymap runs.
+    table.push(KeyContext::new(
+        "overlay.search_bar",
+        "Find / Replace / Go to Line Bar",
+        "Prompt Overlay",
+        "`src/main.rs` (`KeyboardInput` while `self.search_bar` is set; opened with `Ctrl+F` find, `Ctrl+H` replace, `Ctrl+G` go to line)",
+        rows(vec![
+            ("Esc", "Close the bar", "close_bar = true;"),
+            ("Enter", "Find next; in replace mode: replace current; in go-to-line: jump and close", "Key::Named(NamedKey::Enter) => match sb.mode {"),
+            ("Shift+Enter", "Find previous", "run_find = Some((sb.query.clone(), !shift, false));"),
+            ("Alt+Enter", "Select all matches (find field) / replace all (replace field)", "find_all_query = Some(sb.query.clone());"),
+            ("Tab", "(replace mode) Switch between the find and replace fields", "sb.focus_replace = !sb.focus_replace;"),
+            ("F3 / Shift+F3", "Next / previous match", "Key::Named(NamedKey::F3) => {"),
+            ("Any text", "Type the query (live search; digits only in go-to-line)", "sb.query.push_str(text);"),
+            ("Backspace", "Delete one character (keeps searching live)", "sb.query.pop();"),
+            ("Ctrl+Backspace", "Clear the field", "sb.query.clear();"),
+            ("Ctrl+U", "Clear the focused field", "sb.replace_query.clear();"),
+            ("Ctrl+V", "Paste into the field (go-to-line: digits only)", "sb.query.push_str(&clean);"),
+            ("Ctrl+F", "Switch to find mode", "sb.mode = SearchMode::Find;"),
+            ("Ctrl+H", "Switch to replace mode", "sb.mode = SearchMode::Replace;"),
+            ("Ctrl+G", "Switch to go-to-line mode", "sb.mode = SearchMode::GotoLine;"),
+            ("Alt+C / Alt+W / Alt+R", "Toggle case / whole word / regex", "\"c\" => Some(&mut sb.case_sensitive),"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "overlay.palette",
+        "Command Palette & Go-To Lists",
+        "Prompt Overlay",
+        "`src/main.rs` (`KeyboardInput` while `self.palette` is set; `Ctrl+Shift+P` commands, `Ctrl+P` files, `Ctrl+R` symbols; the theme / bus-grant / package lists share these keys)",
+        rows(vec![
+            ("Esc", "Close the palette (restores a previewed theme)", "self.palette = None;"),
+            ("Up / Down", "Move the selection (wraps)", "pal.selected = (pal.selected + 1) % max_vis;"),
+            ("Tab / Shift+Tab", "Next / previous entry", "Key::Named(NamedKey::Tab) => {"),
+            ("Home / End", "First / last visible entry", "pal.selected = max_vis.saturating_sub(1);"),
+            ("Enter", "Run the selected entry", "let chosen = pal.filtered.get(pal.selected).map(|i| i.id.clone());"),
+            ("Any text", "Filter the list live", "pal.query.push_str(text);"),
+            ("Space", "Type a space", "pal.query.push(' ');"),
+            ("Backspace", "Delete one character", "pal.query.pop();"),
+            ("Ctrl+Backspace", "Clear the query", "pal.query.clear();"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "overlay.palette.goto_anything",
+        "Go To Anything (file list)",
+        "Prompt Overlay",
+        "`src/main.rs` (`KeyboardInput` while the palette mode is `Files`; `Ctrl+P` / command `goto_anything`)",
+        rows(vec![
+            ("Enter", "Open the selected file (honors a typed :line)", "parse_goto_file_query(&raw_query)"),
+            ("@", "Type @ to switch to the current file's symbol list", "pal.query.starts_with('@')"),
+            ("file.ext:42", "Name a file plus line; Enter opens at that line", "parse_goto_file_query(&raw_query)"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "dialog.close",
+        "Unsaved-Changes Close Dialog",
+        "Dialog",
+        "`src/main.rs` (`KeyboardInput` while a close confirmation is shown; the mouse buttons match the keys)",
+        rows(vec![
+            ("Enter / Y / S", "Save, then close", "\"y\" | \"s\" => self.resolve_close_modal(CloseChoice::Save, event_loop),"),
+            ("N / D", "Close without saving", "\"n\" | \"d\" => self.resolve_close_modal(CloseChoice::DontSave, event_loop),"),
+            ("Esc / C", "Cancel - keep the tab open", "\"c\" => self.resolve_close_modal(CloseChoice::Cancel, event_loop),"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "dialog.permission",
+        "Plugin Permission Dialog",
+        "Dialog",
+        "`src/main.rs` (`KeyboardInput` while a plugin permission request is pending)",
+        rows(vec![
+            ("Enter / Y / A", "Allow the requested capability (persisted)", "\"y\" | \"a\" => self.resolve_permission_modal(true, Some(event_loop)),"),
+            ("N / D", "Deny it", "\"n\" | \"d\" => self.resolve_permission_modal(false, Some(event_loop)),"),
+            ("Esc", "Deny (same as No)", "Key::Named(NamedKey::Escape) => self.resolve_permission_modal(false, Some(event_loop)),"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "dialog.reload",
+        "File Changed on Disk Dialog",
+        "Dialog",
+        "`src/main.rs` (`KeyboardInput` while the ed-12 reload prompt is shown; the paste confirm uses the same y/n pair)",
+        rows(vec![
+            ("Enter / Y", "Reload from disk (discards my edits)", "\"y\" => self.resolve_reload_modal(true),"),
+            ("N / Esc", "Keep my version", "\"n\" => self.resolve_reload_modal(false),"),
         ]),
     ));
 
@@ -438,9 +580,13 @@ pub fn render_doc(table: &[KeyContext]) -> String {
     s.push_str("  whenever the filter was empty - one key, two actions, and a filter could never\n");
     s.push_str("  start with a dot. It now uses `Ctrl+H` (the key the SFTP panes already use) and\n");
     s.push_str("  `.` always types into the filter.\n");
-    s.push_str("- Not covered yet (next rows for this table): the SSH plugin's site manager\n");
-    s.push_str("  Popup TUI, and the core prompt overlays handled in `src/main.rs` (find/replace\n");
-    s.push_str("  bar, command palette, goto anything / symbol, close and permission dialogs).\n");
+    s.push_str("- The core prompt overlays (find/replace/go-to-line bar, palette) and the\n");
+    s.push_str("  confirmation dialogs are handled in `src/main.rs`, not in a plugin; their\n");
+    s.push_str("  rows are proven against that file by the same source-proof test.\n");
+    s.push_str("- One palette handler serves several lists (commands, files, symbols, themes,\n");
+    s.push_str("  bus grants, packages); they share the palette keys above - only Enter differs.\n");
+    s.push_str("- Not covered yet: the app update-prompt dialog and the plain info dialogs\n");
+    s.push_str("  (closed by Esc / Enter / Space).\n");
     s.push_str("- Every plugin row is proven against the source that handles it by\n");
     s.push_str("  `keymap::tests`, so deleting or renaming a handler without updating this page\n");
     s.push_str("  fails `cargo test --bin pyro keymap`. Rows are the input for the F1 context\n");
@@ -489,6 +635,27 @@ mod tests {
         // The same key in two contexts is NOT a conflict.
         let ok = vec![ctx_with("a", vec![("ctrl+g", "x")]), ctx_with("b", vec![("ctrl+g", "y")])];
         assert!(duplicate_bindings(&ok).is_empty());
+    }
+
+    #[test]
+    fn test_core_overlays_and_ssh_site_manager_are_covered() {
+        // m2-02-keymap-followup: F1 context help (m2-05) looks contexts up by
+        // id, so the SSH site manager and the core prompt overlays must stay
+        // in the table.
+        let ids: Vec<&str> = keybinding_table().iter().map(|c| c.id).collect();
+        for want in [
+            "popup.ssh_terminal.list",
+            "popup.ssh_terminal.quick",
+            "popup.ssh_terminal.form",
+            "overlay.search_bar",
+            "overlay.palette",
+            "overlay.palette.goto_anything",
+            "dialog.close",
+            "dialog.permission",
+            "dialog.reload",
+        ] {
+            assert!(ids.contains(&want), "context `{want}` missing from the table");
+        }
     }
 
     #[test]
@@ -550,8 +717,13 @@ mod tests {
                 .split('`')
                 .nth(1)
                 .unwrap_or_else(|| panic!("{}: source must name a file", ctx.id));
-            if !file.ends_with(".moon") {
+            if ctx.id == "editor" {
                 continue; // editor context: pinned by the map test above
+            }
+            // Plugin rows prove against .moon, core overlay/dialog rows against
+            // the Rust file that owns the keyboard (src/main.rs).
+            if !file.ends_with(".moon") && !file.ends_with(".rs") {
+                continue;
             }
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
             let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));

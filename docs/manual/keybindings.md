@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 12 contexts.
+Audit result: **0** same-context conflict(s) across 21 contexts.
 
 No context binds the same key twice.
 
@@ -28,7 +28,16 @@ No context binds the same key twice.
 - [FTP/SFTP Overwrite Prompt](#workarea.ftp_sftp.overwrite) - Workarea TUI, 5 keys
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
 - [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 2 keys
+- [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
+- [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
+- [SSH Site Manager (host form)](#popup.ssh_terminal.form) - Popup TUI, 6 keys
 - [Terminal File Selector](#popup.term_file_selector) - Popup TUI, 10 keys
+- [Find / Replace / Go to Line Bar](#overlay.search_bar) - Prompt Overlay, 15 keys
+- [Command Palette & Go-To Lists](#overlay.palette) - Prompt Overlay, 9 keys
+- [Go To Anything (file list)](#overlay.palette.goto_anything) - Prompt Overlay, 3 keys
+- [Unsaved-Changes Close Dialog](#dialog.close) - Dialog, 3 keys
+- [Plugin Permission Dialog](#dialog.permission) - Dialog, 3 keys
+- [File Changed on Disk Dialog](#dialog.reload) - Dialog, 2 keys
 
 ## Editor and global commands
 
@@ -293,6 +302,55 @@ No context binds the same key twice.
 | Any key | Send the keystroke to the remote shell untouched |
 | R / Enter | (only after a drop) reconnect the session |
 
+## SSH Site Manager (host list)
+
+- Context id: `popup.ssh_terminal.list`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)
+
+| Key | Action |
+| --- | --- |
+| Esc | Close the site manager |
+| Up / Down | Move the host cursor |
+| PageUp / PageDown | Jump the cursor by 10 |
+| Home / End | First / last host |
+| Enter | Connect the selected host in a terminal tab |
+| Ctrl+Q | Quick connect (address bar) |
+| Ctrl+N | New host (opens the form) |
+| Ctrl+E | Edit the selected host |
+| Ctrl+K | Clone the selected host ("(Copy)") |
+| Ctrl+D | Delete the selected host |
+| Any text | Filter the host list as you type |
+| Backspace | Delete one filter character |
+
+## SSH Site Manager (quick connect)
+
+- Context id: `popup.ssh_terminal.quick`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)
+
+| Key | Action |
+| --- | --- |
+| Enter | Connect the typed target user@host[:port] |
+| Esc | Back to the host list |
+| Backspace | Delete one character |
+| Any text | Type the target |
+
+## SSH Site Manager (host form)
+
+- Context id: `popup.ssh_terminal.form`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)
+
+| Key | Action |
+| --- | --- |
+| Tab / Down | Next field |
+| Up | Previous field |
+| Enter | Save the host (host is required) |
+| Esc | Discard the form |
+| Backspace | Delete one character in the field |
+| Any text | Type into the current field |
+
 ## Terminal File Selector
 
 - Context id: `popup.term_file_selector`
@@ -312,6 +370,95 @@ No context binds the same key twice.
 | Ctrl+H | Show / hide dotfiles |
 | Any text | Filter the listing as you type |
 
+## Find / Replace / Go to Line Bar
+
+- Context id: `overlay.search_bar`
+- Kind: Prompt Overlay
+- Handled in: `src/main.rs` (`KeyboardInput` while `self.search_bar` is set; opened with `Ctrl+F` find, `Ctrl+H` replace, `Ctrl+G` go to line)
+
+| Key | Action |
+| --- | --- |
+| Esc | Close the bar |
+| Enter | Find next; in replace mode: replace current; in go-to-line: jump and close |
+| Shift+Enter | Find previous |
+| Alt+Enter | Select all matches (find field) / replace all (replace field) |
+| Tab | (replace mode) Switch between the find and replace fields |
+| F3 / Shift+F3 | Next / previous match |
+| Any text | Type the query (live search; digits only in go-to-line) |
+| Backspace | Delete one character (keeps searching live) |
+| Ctrl+Backspace | Clear the field |
+| Ctrl+U | Clear the focused field |
+| Ctrl+V | Paste into the field (go-to-line: digits only) |
+| Ctrl+F | Switch to find mode |
+| Ctrl+H | Switch to replace mode |
+| Ctrl+G | Switch to go-to-line mode |
+| Alt+C / Alt+W / Alt+R | Toggle case / whole word / regex |
+
+## Command Palette & Go-To Lists
+
+- Context id: `overlay.palette`
+- Kind: Prompt Overlay
+- Handled in: `src/main.rs` (`KeyboardInput` while `self.palette` is set; `Ctrl+Shift+P` commands, `Ctrl+P` files, `Ctrl+R` symbols; the theme / bus-grant / package lists share these keys)
+
+| Key | Action |
+| --- | --- |
+| Esc | Close the palette (restores a previewed theme) |
+| Up / Down | Move the selection (wraps) |
+| Tab / Shift+Tab | Next / previous entry |
+| Home / End | First / last visible entry |
+| Enter | Run the selected entry |
+| Any text | Filter the list live |
+| Space | Type a space |
+| Backspace | Delete one character |
+| Ctrl+Backspace | Clear the query |
+
+## Go To Anything (file list)
+
+- Context id: `overlay.palette.goto_anything`
+- Kind: Prompt Overlay
+- Handled in: `src/main.rs` (`KeyboardInput` while the palette mode is `Files`; `Ctrl+P` / command `goto_anything`)
+
+| Key | Action |
+| --- | --- |
+| Enter | Open the selected file (honors a typed :line) |
+| @ | Type @ to switch to the current file's symbol list |
+| file.ext:42 | Name a file plus line; Enter opens at that line |
+
+## Unsaved-Changes Close Dialog
+
+- Context id: `dialog.close`
+- Kind: Dialog
+- Handled in: `src/main.rs` (`KeyboardInput` while a close confirmation is shown; the mouse buttons match the keys)
+
+| Key | Action |
+| --- | --- |
+| Enter / Y / S | Save, then close |
+| N / D | Close without saving |
+| Esc / C | Cancel - keep the tab open |
+
+## Plugin Permission Dialog
+
+- Context id: `dialog.permission`
+- Kind: Dialog
+- Handled in: `src/main.rs` (`KeyboardInput` while a plugin permission request is pending)
+
+| Key | Action |
+| --- | --- |
+| Enter / Y / A | Allow the requested capability (persisted) |
+| N / D | Deny it |
+| Esc | Deny (same as No) |
+
+## File Changed on Disk Dialog
+
+- Context id: `dialog.reload`
+- Kind: Dialog
+- Handled in: `src/main.rs` (`KeyboardInput` while the ed-12 reload prompt is shown; the paste confirm uses the same y/n pair)
+
+| Key | Action |
+| --- | --- |
+| Enter / Y | Reload from disk (discards my edits) |
+| N / Esc | Keep my version |
+
 ## Notes
 
 - The editor context is the `pyro_keybindings.moon` map; a user entry replaces
@@ -327,9 +474,13 @@ No context binds the same key twice.
   whenever the filter was empty - one key, two actions, and a filter could never
   start with a dot. It now uses `Ctrl+H` (the key the SFTP panes already use) and
   `.` always types into the filter.
-- Not covered yet (next rows for this table): the SSH plugin's site manager
-  Popup TUI, and the core prompt overlays handled in `src/main.rs` (find/replace
-  bar, command palette, goto anything / symbol, close and permission dialogs).
+- The core prompt overlays (find/replace/go-to-line bar, palette) and the
+  confirmation dialogs are handled in `src/main.rs`, not in a plugin; their
+  rows are proven against that file by the same source-proof test.
+- One palette handler serves several lists (commands, files, symbols, themes,
+  bus grants, packages); they share the palette keys above - only Enter differs.
+- Not covered yet: the app update-prompt dialog and the plain info dialogs
+  (closed by Esc / Enter / Space).
 - Every plugin row is proven against the source that handles it by
   `keymap::tests`, so deleting or renaming a handler without updating this page
   fails `cargo test --bin pyro keymap`. Rows are the input for the F1 context
