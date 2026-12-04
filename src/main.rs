@@ -3517,10 +3517,31 @@ struct SearchBar {
     match_pos: (usize, usize),
 }
 
+/// ed-10 hot exit: minimum gap between throttled session snapshots.
+const HOT_EXIT_DEBOUNCE_MS: u128 = 2000;
+
+/// Pure decision for the hot-exit persistence tick (unit-tested): persist
+/// when the workspace `session_stamp` differs from the last persisted one
+/// AND no save has happened yet (`elapsed_ms == None`) or the debounce
+/// window has elapsed since the previous save.
+fn hot_exit_due(current: u64, saved: u64, elapsed_ms: Option<u128>) -> bool {
+    if current == saved {
+        return false;
+    }
+    match elapsed_ms {
+        None => true,
+        Some(ms) => ms >= HOT_EXIT_DEBOUNCE_MS,
+    }
+}
+
 struct PyroApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     workspace: Rc<RefCell<Workspace>>,
+    /// ed-10 hot exit: `Workspace::session_stamp` of the last session file
+    /// written and when that write happened (throttle for periodic persists).
+    hot_exit_saved_stamp: Cell<u64>,
+    hot_exit_last_save: RefCell<Option<std::time::Instant>>,
     lua_vm: LuaVm,
     config: Rc<RefCell<PyroConfig>>,
     reload_syntax_flag: Rc<Cell<bool>>,
@@ -3675,6 +3696,8 @@ impl PyroApp {
             window: None,
             gpu: None,
             workspace,
+            hot_exit_saved_stamp: Cell::new(0),
+            hot_exit_last_save: RefCell::new(None),
             lua_vm,
             config,
             reload_syntax_flag,
@@ -3726,6 +3749,27 @@ impl PyroApp {
     fn save_session(&self) {
         let session = self.workspace.borrow().to_session(&self.last_dir);
         let _ = save_session_file(&session);
+        // ed-10: record what this call persisted so the hot-exit tick never
+        // rewrites a snapshot an explicit save (focus-lost, save, quit, ...)
+        // just wrote.
+        let stamp = self.workspace.borrow().session_stamp();
+        self.hot_exit_saved_stamp.set(stamp);
+        *self.hot_exit_last_save.borrow_mut() = Some(std::time::Instant::now());
+    }
+
+    /// ed-10: hot-exit persistence tick, run on every main-window redraw.
+    /// Keeps the on-disk session at most ~HOT_EXIT_DEBOUNCE_MS behind typing,
+    /// so a crash or kill still restores unsaved buffers and open tabs.
+    /// Idle workspaces cost nothing: the stamp matches and no file is written.
+    fn hot_exit_tick(&self) {
+        let stamp = self.workspace.borrow().session_stamp();
+        let elapsed = self
+            .hot_exit_last_save
+            .borrow()
+            .map(|t| t.elapsed().as_millis());
+        if hot_exit_due(stamp, self.hot_exit_saved_stamp.get(), elapsed) {
+            self.save_session();
+        }
     }
 
     fn apply_active_themes(&mut self) {
@@ -8613,6 +8657,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                self.hot_exit_tick();
                 if self.render_current_frame() {
                     event_loop.exit();
                 }
@@ -9141,6 +9186,24 @@ mod tests {
             state: state.into(),
             perms: perms.into(),
         }
+    }
+
+    // --- ed-10 hot exit: throttled session persistence decision ---
+
+    #[test]
+    fn test_hot_exit_due_first_and_debounce() {
+        // Content newer than the last persisted snapshot with no save yet => persist now.
+        assert!(hot_exit_due(5, 0, None));
+        // Snapshot current => never persist, however old the last save is (idle = no writes).
+        assert!(!hot_exit_due(5, 5, None));
+        assert!(!hot_exit_due(5, 5, Some(10_000)));
+        // Stamped but still inside the debounce window => wait.
+        assert!(!hot_exit_due(7, 5, Some(0)));
+        assert!(!hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS - 1)));
+        // Window elapsed => persist once; the save refreshes `saved` so this
+        // flips back to false until the next change.
+        assert!(hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS)));
+        assert!(hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS * 3)));
     }
 
     fn col_positions(line: &str, ch: char) -> Vec<usize> {

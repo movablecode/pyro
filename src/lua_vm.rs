@@ -3912,6 +3912,77 @@ mod tests {
     }
 
     #[test]
+    fn test_session_serialize_parse_roundtrip() {
+        // ed-10: the EXACT text a running editor writes (config::session_file_text)
+        // must re-parse through load_session into an equal SessionState — this is
+        // the bytes a restart restores unsaved buffers from.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let nasty = "say \"hi\"\t\\nope\\\r\nsecond \u{1} line\n한글 \u{1F389} end";
+        let state = crate::config::SessionState {
+            active_tab: 1,
+            last_dir: Some("/tmp".into()),
+            project_file: Some("/tmp/proj \\ \"x\".pyro-project".into()),
+            folders: vec!["/tmp/a".into(), "/tmp/b b".into()],
+            tabs: vec![
+                crate::config::SessionTab {
+                    path: Some("/tmp/n\u{e9}st\tname.txt".into()),
+                    dirty: true,
+                    cursor_line: 3,
+                    cursor_col: 7,
+                    content: Some(nasty.to_string()),
+                },
+                crate::config::SessionTab {
+                    path: Some("/tmp/clean.txt".into()),
+                    dirty: false,
+                    cursor_line: 0,
+                    cursor_col: 0,
+                    content: None,
+                },
+                crate::config::SessionTab {
+                    path: None,
+                    dirty: true,
+                    cursor_line: 0,
+                    cursor_col: 4,
+                    content: Some("untitled".into()),
+                },
+            ],
+        };
+        let text = crate::config::session_file_text(&state);
+        // A content string must never smuggle raw newlines/quotes into the file.
+        assert!(!text.contains("say \"hi\""), "content must stay escaped");
+        assert!(!text.contains("\u{1}"), "control bytes must be escaped");
+        let back = vm.load_session(&text).expect("session file must re-parse");
+        assert_eq!(back.active_tab, 1);
+        assert_eq!(back.last_dir.as_deref(), Some("/tmp"));
+        assert_eq!(
+            back.project_file.as_deref(),
+            Some("/tmp/proj \\ \"x\".pyro-project")
+        );
+        assert_eq!(back.folders, state.folders);
+        assert_eq!(back.tabs.len(), 3);
+        assert_eq!(back.tabs[0].path.as_deref(), Some("/tmp/n\u{e9}st\tname.txt"));
+        assert!(back.tabs[0].dirty);
+        assert_eq!((back.tabs[0].cursor_line, back.tabs[0].cursor_col), (3, 7));
+        assert_eq!(back.tabs[0].content.as_deref().unwrap(), nasty);
+        assert_eq!(back.tabs[1].content, None);
+        assert!(!back.tabs[1].dirty);
+        assert_eq!(back.tabs[2].path, None);
+        assert_eq!(back.tabs[2].content.as_deref(), Some("untitled"));
+
+        // Empty session (everything closed) must round-trip to an empty state.
+        let empty = crate::config::SessionState::default();
+        let back_empty = vm
+            .load_session(&crate::config::session_file_text(&empty))
+            .expect("empty session must parse");
+        assert!(back_empty.tabs.is_empty() && back_empty.folders.is_empty());
+    }
+
+    #[test]
     fn test_pyro_buffer_and_view_lua_api() {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
