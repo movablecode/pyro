@@ -4900,4 +4900,242 @@ mod tests {
         assert!(rep.undo());
         assert_eq!(rep.rope.to_string(), "Foo foo FOO");
     }
+
+    // ---- ed-01: caret movement audit -----------------------------------------
+    // Audited layer: logical (char-column) caret movement in Buffer. Soft-wrap /
+    // visual-row movement lives in main.rs (see test_visual_vertical_move_*).
+
+    fn caret(buf: &Buffer) -> (usize, usize) {
+        (buf.cursor_line, buf.cursor_col)
+    }
+
+    #[test]
+    fn test_caret_move_line_start_end_across_boundaries() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha\nbeta\ngamma");
+        // Left at column 0 of line 1 -> end of line 0
+        b.set_cursor_clamped(1, 0);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 5));
+        // Right at end of line 0 -> start of line 1 (no phantom column past EOL)
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+        // Home/End stay inside the logical line
+        b.set_cursor_clamped(2, 3);
+        b.move_home(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 5));
+        // No-ops at the document edges
+        b.move_doc_start(false);
+        for _ in 0..3 {
+            b.move_left(false);
+            b.move_up(false);
+        }
+        b.move_home(false);
+        assert_eq!(caret(&b), (0, 0));
+        b.move_doc_end(false);
+        for _ in 0..3 {
+            b.move_right(false);
+            b.move_down(false);
+        }
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 5));
+        // Shift-move across the line boundary selects across it
+        b.set_cursor_clamped(0, 2);
+        for _ in 0..6 {
+            b.move_right(true);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("pha\nbe"));
+    }
+
+    #[test]
+    fn test_caret_move_empty_buffer_and_empty_lines() {
+        // Empty buffer: every movement is a safe no-op
+        let mut b = Buffer::new(1);
+        b.move_left(false);
+        b.move_right(false);
+        b.move_up(false);
+        b.move_down(false);
+        b.move_home(false);
+        b.move_end(false);
+        b.move_word_left(false);
+        b.move_word_right(false);
+        b.move_doc_end(false);
+        b.move_page_up(false, 10);
+        b.move_page_down(false, 10);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.cursor_char_idx(), 0);
+
+        let mut b = Buffer::new(1);
+        b.set_text("a\n\nbb\n\n\nc");
+        // Down into a blank line clamps the column to 0 and the clamp persists on
+        // further moves (no sticky-column restore yet: separate nicety, logged).
+        b.set_cursor_clamped(0, 1);
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (3, 0));
+        b.move_up(false);
+        assert_eq!(caret(&b), (2, 0));
+        // Home/End on a blank line stay put (Right/Left cross the boundary by design)
+        b.set_cursor_clamped(3, 0);
+        for _ in 0..2 {
+            b.move_home(false);
+            b.move_end(false);
+        }
+        assert_eq!(caret(&b), (3, 0));
+        // Page moves clamp line and column
+        b.set_cursor_clamped(0, 1);
+        b.move_page_down(false, 99);
+        assert_eq!(caret(&b), (5, 1));
+        b.move_page_up(false, 99);
+        assert_eq!(caret(&b), (0, 1));
+    }
+
+    #[test]
+    fn test_caret_move_trailing_newline_and_missing_newline() {
+        // Trailing newline: the rope's final (empty) line is a real caret row
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo\n");
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_up(false);
+        // Non-sticky: up from col 0 stays at col 0 on the previous line
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_right(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_left(false);
+        assert_eq!(caret(&b), (1, 3));
+        // No trailing newline: doc end is the real last column, not a phantom line
+        b.set_text("one\ntwo");
+        b.move_doc_start(false);
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 3));
+    }
+
+    #[test]
+    fn test_caret_move_tabs() {
+        let mut b = Buffer::new(1);
+        b.set_text("\tx\n\t\ty\n");
+        // A tab is one logical caret column; End clamps to the char length
+        b.set_cursor_clamped(1, 9);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_home(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_right(false); // over the first tab
+        assert_eq!(caret(&b), (1, 1));
+        // Word-right skips the run of tabs to the end of "y"
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (1, 2));
+        // Left at column 0 of line 1 lands after the last char of line 0
+        b.set_cursor_clamped(1, 0);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 2));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+    }
+
+    #[test]
+    fn test_caret_move_cjk_and_emoji_columns() {
+        let mut b = Buffer::new(1);
+        b.set_text("한글🚀x y");
+        // Logical columns count Unicode scalar values (한=1, 글=1, 🚀=1)
+        b.move_doc_start(false);
+        assert_eq!(caret(&b), (0, 0));
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (0, 6));
+        b.move_doc_start(false);
+        let mut idxs = Vec::new();
+        for _ in 0..6 {
+            idxs.push(b.cursor_char_idx());
+            b.move_right(false);
+        }
+        assert_eq!(idxs, vec![0, 1, 2, 3, 4, 5]);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 5));
+        // Selecting two CJK chars yields exactly those chars
+        b.move_doc_start(false);
+        b.move_right(true);
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("한글"));
+        // Word motion treats Hangul/CJK as word chars and the emoji as punctuation
+        b.move_doc_start(false);
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 2));
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 3)); // past 🚀
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 4)); // past x
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 6)); // past the space to end of y
+        // Delete/backspace never split a codepoint
+        b.move_doc_start(false);
+        b.move_right(false);
+        b.move_right(false);
+        b.backspace(); // removes 글 whole
+        assert_eq!(b.rope.to_string(), "한🚀x y");
+        b.delete_forward(); // removes 🚀 whole
+        assert_eq!(b.rope.to_string(), "한x y");
+    }
+
+    #[test]
+    fn test_line_byte_to_line_col_snaps_multibyte_and_past_end() {
+        let mut b = Buffer::new(1);
+        b.set_text("한글x\nab");
+        assert_eq!(b.line_byte_to_line_col(0, 0), (0, 0));
+        assert_eq!(b.line_byte_to_line_col(0, 1), (0, 0)); // inside 한 -> snap back
+        assert_eq!(b.line_byte_to_line_col(0, 3), (0, 1));
+        assert_eq!(b.line_byte_to_line_col(0, 6), (0, 2));
+        assert_eq!(b.line_byte_to_line_col(0, 7), (0, 3));
+        assert_eq!(b.line_byte_to_line_col(0, 99), (0, 3)); // past EOL clamps
+        assert_eq!(b.line_byte_to_line_col(1, 2), (1, 2)); // last line, no newline
+        assert_eq!(b.line_byte_to_line_col(1, 99), (1, 2));
+        assert_eq!(b.line_byte_to_line_col(9, 4), (1, 2)); // line clamp on 2-line rope
+    }
+
+    #[test]
+    fn test_caret_move_and_words_over_crlf() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha\r\n\r\nbeta");
+        // End ignores the trailing \r; Right jumps the whole CRLF to the next line
+        b.set_cursor_clamped(0, 0);
+        b.move_end(false);
+        assert_eq!(caret(&b), (0, 5));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_right(false);
+        assert_eq!(caret(&b), (2, 0));
+        // Word-left from the end of "beta" -> start of "beta"; again -> skips the
+        // blank CRLF lines to the start of "alpha"
+        b.set_cursor_clamped(2, 4);
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (0, 0));
+        // Up/down over the blank CRLF line clamp columns safely
+        b.set_cursor_clamped(0, 5);
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.set_cursor_clamped(2, 4);
+        b.move_up(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_up(false);
+        // Non-sticky: the column clamped on the blank CRLF line is not restored
+        assert_eq!(caret(&b), (0, 0));
+    }
 }
