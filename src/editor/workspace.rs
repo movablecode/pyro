@@ -1,6 +1,7 @@
 use crate::config::{ProjectConfig, SessionState, SessionTab};
 use crate::editor::buffer::{Buffer, ReloadChoice};
 use crate::editor::filetree;
+use crate::editor::treeops;
 use crate::terminal::TerminalSession;
 use ropey::Rope;
 use std::collections::HashSet;
@@ -106,6 +107,21 @@ impl RecentFiles {
     /// MRU order, separator-normalized (for palette ranking).
     pub fn snapshot(&self) -> Vec<String> {
         self.paths.iter().map(|p| path_key(p)).collect()
+    }
+
+    /// ed-16b1: a rename on disk moves every remembered path at/under `old`
+    /// to the new location, in place (MRU order untouched).
+    pub fn remap(&mut self, old: &Path, new: &Path) {
+        for p in &mut self.paths {
+            if let Some(np) = treeops::remap_path(old, new, p) {
+                *p = np;
+            }
+        }
+    }
+
+    /// ed-16b1: forget entries at/under `dir` once it is deleted.
+    pub fn remove_under(&mut self, dir: &Path) {
+        self.paths.retain(|p| !treeops::is_under(dir, p));
     }
 
     pub fn len(&self) -> usize {
@@ -222,6 +238,118 @@ impl Workspace {
             self.refresh_sidebar();
         }
         self.sidebar_items.iter().position(|it| it.path == path)
+    }
+
+    // ---- ed-16b1: file-tree operations (new / rename / delete) ----
+
+    /// Folder a new file/folder created from sidebar row `selected` lands
+    /// in: a selected folder takes it directly, a selected file goes
+    /// beside it, and no selection at all means the first project folder.
+    /// A stale row (its folder vanished from disk) also falls back to the
+    /// root rather than writing into nothing. `None` = no project folder.
+    pub fn tree_target_dir(&self, selected: Option<&Path>) -> Option<PathBuf> {
+        let root = self.project.folders.first().cloned();
+        let Some(sel) = selected else { return root };
+        let dir = if sel.is_dir() {
+            sel.to_path_buf()
+        } else {
+            sel.parent()?.to_path_buf()
+        };
+        if self
+            .project
+            .folders
+            .iter()
+            .any(|r| treeops::is_under(r, &dir))
+        {
+            Some(dir)
+        } else {
+            root
+        }
+    }
+
+    /// Create an empty file or folder in the tree and expand its parent so
+    /// the new row is actually visible. Errors (with a user-readable
+    /// reason) without touching disk when the name is unusable or taken.
+    pub fn create_tree_entry(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        as_dir: bool,
+    ) -> Result<PathBuf, String> {
+        let created = if as_dir {
+            treeops::create_dir(dir, name)?
+        } else {
+            treeops::create_file(dir, name)?
+        };
+        self.expanded_dirs.insert(dir.to_path_buf());
+        self.refresh_sidebar();
+        Ok(created)
+    }
+
+    /// Rename a tree entry and carry the workspace across: buffer paths
+    /// (including every file inside a renamed folder), expansion state,
+    /// the recent list, and reopen-closed history all follow the new path.
+    pub fn rename_tree_entry(&mut self, path: &Path, new_name: &str) -> Result<PathBuf, String> {
+        let target = treeops::rename(path, new_name)?;
+        if target == path {
+            return Ok(target); // same name: nothing moved
+        }
+        for buf in &mut self.buffers {
+            if let Some(old) = buf.path.clone() {
+                if let Some(np) = treeops::remap_path(path, &target, &old) {
+                    buf.path = Some(np);
+                }
+            }
+        }
+        let expanded: Vec<PathBuf> = std::mem::take(&mut self.expanded_dirs)
+            .into_iter()
+            .map(|d| treeops::remap_path(path, &target, &d).unwrap_or(d))
+            .collect();
+        self.expanded_dirs = expanded.into_iter().collect();
+        self.recent_files.remap(path, &target);
+        for p in &mut self.closed_tabs {
+            if let Some(np) = treeops::remap_path(path, &target, p) {
+                *p = np;
+            }
+        }
+        self.refresh_sidebar();
+        Ok(target)
+    }
+
+    /// Delete a planned entry — the caller MUST have shown the confirm
+    /// prompt first. A clean buffer over a deleted file closes; a dirty one
+    /// stays open with its disk link cleared, so saving recreates the file
+    /// instead of losing the work (and the ed-12 sweep never nags about it).
+    pub fn delete_tree_entry(&mut self, plan: &treeops::DeletePlan) -> Result<(), String> {
+        treeops::apply_delete(plan)?;
+        let target = plan.target.as_path();
+        let under = |p: Option<&PathBuf>| p.is_some_and(|p| treeops::is_under(target, p));
+        let to_close: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.buffer_id().is_some_and(|bid| {
+                    self.buffers
+                        .iter()
+                        .any(|b| b.id == bid && !b.dirty && under(b.path.as_ref()))
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for i in to_close.into_iter().rev() {
+            self.close_tab_at(i);
+        }
+        for buf in &mut self.buffers {
+            if under(buf.path.as_ref()) {
+                buf.disk_stamp = None;
+            }
+        }
+        self.expanded_dirs.retain(|d| !treeops::is_under(target, d));
+        self.recent_files.remove_under(target);
+        self.closed_tabs.retain(|p| !treeops::is_under(target, p));
+        self.refresh_sidebar();
+        Ok(())
     }
 
     pub fn refresh_sidebar(&mut self) {
@@ -1363,6 +1491,207 @@ mod tests {
         // Past the tree's depth cap (rows reach depth 6): same contract.
         assert_eq!(ws.reveal_file(&deep7), None);
         assert!(!ws.sidebar_items.iter().any(|i| i.name == "a7.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- ed-16b1: file-tree operations ----
+
+    fn ed16b_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pyro_ws_ed16b_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn ed16b_tree_target_dir_follows_the_selection() {
+        let root = ed16b_root("target");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        let ws = Workspace::new(Some(root.clone()));
+        // No selection / a selected folder / a selected file's own folder.
+        assert_eq!(ws.tree_target_dir(None), Some(root.clone()));
+        assert_eq!(
+            ws.tree_target_dir(Some(&root.join("src"))),
+            Some(root.join("src"))
+        );
+        assert_eq!(
+            ws.tree_target_dir(Some(&root.join("src/a.rs"))),
+            Some(root.join("src"))
+        );
+        // A stale row outside the project never writes there.
+        assert_eq!(
+            ws.tree_target_dir(std::path::Path::new("/definitely/elsewhere/x.rs").into()),
+            Some(root.clone())
+        );
+        // No project folder open: nothing to create into.
+        let empty = Workspace::new(None);
+        assert_eq!(empty.tree_target_dir(None), None);
+        assert_eq!(empty.tree_target_dir(Some(&root)), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16b_create_file_and_folder_appear_in_the_tree() {
+        let root = ed16b_root("create");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut ws = Workspace::new(Some(root.clone()));
+        // `src` starts collapsed: creating inside it expands the folder so
+        // the new row is visible instead of silently invisible.
+        let f = ws
+            .create_tree_entry(&root.join("src"), "b.rs", false)
+            .unwrap();
+        assert!(f.is_file());
+        assert!(ws.sidebar_items.iter().any(|i| i.path == f), "row visible");
+        assert!(ws.expanded_dirs.contains(&root.join("src")));
+        let d = ws.create_tree_entry(&root, "assets", true).unwrap();
+        assert!(d.is_dir());
+        assert!(ws
+            .sidebar_items
+            .iter()
+            .find(|i| i.path == d)
+            .is_some_and(|i| i.is_dir));
+        // Refused creates say why and write nothing.
+        assert_eq!(
+            ws.create_tree_entry(&root, "assets", true).unwrap_err(),
+            "assets already exists."
+        );
+        assert_eq!(
+            ws.create_tree_entry(&root, "a/b", false).unwrap_err(),
+            "A name cannot contain / or \\."
+        );
+        assert_eq!(
+            ws.create_tree_entry(&root, "   ", true).unwrap_err(),
+            "Enter a name."
+        );
+        assert_eq!(
+            ws.sidebar_items.iter().filter(|i| i.path == d).count(),
+            1,
+            "a refused create never added a row"
+        );
+        assert!(!root.join("a/b").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16b_rename_carries_buffers_expansion_and_the_recent_list() {
+        let root = ed16b_root("rename");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let a = root.join("src/a.rs");
+        let keep = root.join("src/keep.rs");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&keep, "k").unwrap();
+        let mut ws = Workspace::new(Some(root.clone()));
+        let bid = ws.open_file(a.clone()).unwrap();
+        ws.toggle_sidebar_dir(&root.join("src")); // expand to see children
+
+        let target = ws.rename_tree_entry(&root.join("src"), "code").unwrap();
+        assert_eq!(target, root.join("code"));
+        assert!(root.join("code/a.rs").is_file() && root.join("code/keep.rs").is_file());
+        assert!(!root.join("src").exists(), "the old name is gone");
+        assert_eq!(
+            ws.buffers
+                .iter()
+                .find(|b| b.id == bid)
+                .unwrap()
+                .path
+                .as_deref(),
+            Some(root.join("code/a.rs").as_path()),
+            "the open tab follows the file into the renamed folder"
+        );
+        assert!(ws.sidebar_items.iter().any(|i| i.name == "code"));
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "src"));
+        assert!(ws.expanded_dirs.contains(&root.join("code")));
+        assert!(ws
+            .sidebar_items
+            .iter()
+            .any(|i| i.path == root.join("code/keep.rs")));
+        // MRU moved with the file (rank 0 = most recent).
+        assert_eq!(ws.recent_files.rank(&root.join("code/a.rs")), Some(0));
+        assert_eq!(ws.recent_files.rank(&a), None);
+        // A collision is refused before any fs call; the same name is a no-op.
+        assert_eq!(
+            ws.rename_tree_entry(&root.join("code/keep.rs"), "a.rs")
+                .unwrap_err(),
+            "a.rs already exists."
+        );
+        assert!(root.join("code/keep.rs").is_file());
+        let moved_a = root.join("code/a.rs");
+        assert_eq!(
+            ws.rename_tree_entry(&moved_a, "a.rs").unwrap(),
+            moved_a,
+            "renaming to its own name changes nothing"
+        );
+        assert!(moved_a.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ed16b_delete_closes_clean_tabs_and_shields_dirty_work() {
+        let root = ed16b_root("delete");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let clean = root.join("src/a.rs");
+        let dirty = root.join("src/dirty.rs");
+        std::fs::write(&clean, "a").unwrap();
+        std::fs::write(&dirty, "on disk").unwrap();
+        let mut ws = Workspace::new(Some(root.clone()));
+        ws.open_file(clean.clone()).unwrap();
+        let dirty_id = ws.open_file(dirty.clone()).unwrap();
+        ws.active_buffer_mut().unwrap().set_text("unsaved work\n");
+        let tabs_before = ws.tabs.len();
+
+        // A project folder is never deleted from disk.
+        let folders = ws.project.folders.clone();
+        assert!(treeops::plan_delete(&folders, &root).is_err());
+
+        // The prompt counts what the folder really holds before it goes.
+        let plan = treeops::plan_delete(&folders, &root.join("src")).unwrap();
+        assert_eq!((plan.files, plan.dirs, plan.bytes), (2, 0, 8));
+        assert!(
+            plan.confirm_text()
+                .starts_with("Delete 2 files in 0 folders (8 B) at "),
+            "{}",
+            plan.confirm_text()
+        );
+
+        ws.delete_tree_entry(&plan).unwrap();
+        assert!(!root.join("src").exists());
+        assert_eq!(ws.tabs.len(), tabs_before - 1, "only the clean tab closed");
+        let buf = ws
+            .buffers
+            .iter()
+            .find(|b| b.id == dirty_id)
+            .expect("unsaved work survives a folder delete");
+        assert!(buf.dirty);
+        assert_eq!(buf.path.as_deref(), Some(dirty.as_path()));
+        assert_eq!(buf.rope.to_string(), "unsaved work\n");
+        assert_eq!(buf.disk_stamp, None, "its disk link is cleared");
+        // Having deleted it ourselves, the ed-12 sweep must stay quiet.
+        let sweep = ws.check_external_changes();
+        assert_eq!(sweep.prompt_buffer, None);
+        assert_eq!(sweep.reloaded, 0);
+        // State under the deleted folder is forgotten, the rest is intact.
+        assert_eq!(ws.recent_files.rank(&clean), None);
+        assert_eq!(ws.recent_files.rank(&dirty), None);
+        assert!(!ws
+            .expanded_dirs
+            .iter()
+            .any(|d| treeops::is_under(&root.join("src"), d)));
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "src"));
+
+        // A single-file delete also prunes reopen-closed history.
+        let note = root.join("note.md");
+        std::fs::write(&note, "n").unwrap();
+        ws.open_file(note.clone()).unwrap();
+        let plan2 = treeops::plan_delete(&[], &note).unwrap();
+        assert_eq!((plan2.files, plan2.bytes), (1, 1));
+        ws.delete_tree_entry(&plan2).unwrap();
+        assert!(!note.exists());
+        assert!(
+            !ws.closed_tabs.contains(&note),
+            "reopen-closed never offers a deleted file"
+        );
+        assert!(!ws.sidebar_items.iter().any(|i| i.name == "note.md"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
