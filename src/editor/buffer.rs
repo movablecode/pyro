@@ -1962,7 +1962,6 @@ impl Buffer {
 
         let mut all_commented = true;
         let mut any_non_empty = false;
-        let mut min_indent = usize::MAX;
         for &line_idx in &lines {
             let line_str = self.get_line_text(line_idx).unwrap_or_default();
             if line_str.trim().is_empty() {
@@ -1970,14 +1969,12 @@ impl Buffer {
             }
             any_non_empty = true;
             let indent_chars = line_str.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-            min_indent = min_indent.min(indent_chars);
             let trimmed: String = line_str.chars().skip(indent_chars).collect();
             if !trimmed.starts_with(prefix) {
                 all_commented = false;
             }
         }
         if !any_non_empty {
-            min_indent = 0;
             all_commented = false;
         }
 
@@ -2011,7 +2008,11 @@ impl Buffer {
                 }
                 self.push_undo_entry(pos, removed, String::new(), before_cursor, before_anchor, gid);
             } else {
-                let pos = line_start + min_indent.min(self.line_len_chars(line_idx));
+                // Comment at each line's own first non-space, matching Sublime/VS Code:
+                // deeper lines keep their marker under their own content instead of
+                // getting one dropped mid-indent at the block's minimum indent.
+                let indent_chars = line_str.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let pos = line_start + indent_chars.min(self.line_len_chars(line_idx));
                 let ins = format!("{prefix} ");
                 let ins_chars = ins.chars().count();
                 self.rope.insert(pos, &ins);
@@ -5715,5 +5716,155 @@ mod tests {
         let rs = buf.find_ranges_in_lines_opts(r"\d+", 0, 2, 100, &o);
         assert_eq!(rs, vec![(3, 4), (8, 10)]);
         assert!(buf.find_ranges_in_lines_opts("[", 0, 2, 100, &o).is_empty()); // bad regex: no highlight
+    }
+
+    // ---- ed-05 line ops ----
+
+    #[test]
+    fn test_comment_prefix_per_language() {
+        let mut buf = Buffer::new(1);
+        let cases = [
+            ("script.py", "#"),
+            ("run.SH", "#"), // extensions match case-insensitively
+            ("config.toml", "#"),
+            ("ci.yaml", "#"),
+            ("init.lua", "--"),
+            ("app.moon", "--"),
+            ("query.sql", "--"),
+            ("main.rs", "//"),
+            ("app.js", "//"),
+            ("notes.txt", "//"),
+            ("Makefile", "//"), // no extension -> default
+        ];
+        for (name, want) in cases {
+            buf.path = Some(PathBuf::from(name));
+            assert_eq!(buf.comment_prefix(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_toggle_comment_py_block_skips_blank_and_roundtrips() {
+        let mut buf = Buffer::new(1);
+        buf.path = Some(PathBuf::from("t.py"));
+        buf.set_text("    alpha\n\n        beta");
+        buf.move_to_line_byte(0, 4, false);
+        buf.extra_cursors.push((buf.rope.line_to_char(2) + 8, None));
+        buf.toggle_comment();
+        // each line comments under its own indent; the blank line stays untouched
+        assert_eq!(buf.rope.to_string(), "    # alpha\n\n        # beta");
+        buf.toggle_comment();
+        assert_eq!(buf.rope.to_string(), "    alpha\n\n        beta");
+        // one undo restores the whole toggle (one group)
+        buf.toggle_comment();
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "    alpha\n\n        beta");
+    }
+
+    #[test]
+    fn test_duplicate_line_last_line_and_selection_copy() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aaa\nbbb"); // no trailing newline
+        buf.set_cursor_clamped(1, 1);
+        buf.duplicate_line();
+        assert_eq!(buf.rope.to_string(), "aaa\nbbb\nbbb");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (2, 1));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "aaa\nbbb");
+
+        // a selection duplicates just the selected span; caret selection holds the copy
+        buf.set_text("hello world");
+        buf.move_to_line_byte(0, 6, false);
+        buf.move_to_line_byte(0, 11, true);
+        buf.duplicate_line();
+        assert_eq!(buf.rope.to_string(), "hello worldworld");
+        assert_eq!(buf.selected_text().as_deref(), Some("world"));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "hello world");
+    }
+
+    #[test]
+    fn test_delete_line_partial_selection_and_last_line() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc\nd");
+        // selection ending at column 0 of line 2 must spare line 2
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 0, true);
+        buf.delete_line();
+        assert_eq!(buf.rope.to_string(), "c\nd");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "a\nb\nc\nd");
+
+        // deleting the last line (no line below) eats the *preceding* newline
+        buf.set_text("a\nb");
+        buf.set_cursor_clamped(1, 0);
+        buf.delete_line();
+        assert_eq!(buf.rope.to_string(), "a");
+    }
+
+    #[test]
+    fn test_move_lines_vertical_clamps_at_boundaries() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo");
+        buf.set_cursor_clamped(0, 0);
+        buf.move_lines_vertical(true); // already first
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+        assert_eq!(buf.cursor_line, 0);
+        buf.set_cursor_clamped(1, 0);
+        buf.move_lines_vertical(false); // already last
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+        assert_eq!(buf.cursor_line, 1);
+        // a full-buffer selection cannot move either way
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(1, 3, true);
+        buf.move_lines_vertical(false);
+        buf.move_lines_vertical(true);
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+    }
+
+    #[test]
+    fn test_tab_indents_multiline_selection() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        // no selection: Tab inserts tab_size spaces at the caret
+        buf.set_cursor_clamped(0, 1);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "a    \nb\nc");
+
+        // selection across lines: every touched line is indented, selection survives
+        buf.set_text("a\nb\nc");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 1, true);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "    a\n    b\n    c");
+        assert!(buf.selected_range().is_some());
+        buf.unindent(4);
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+
+        // selection ending at column 0 of the next line spares that line
+        buf.set_text("a\nb\nc");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 0, true);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn test_join_lines_selection_and_last_line_noop() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo\nthree\nfour");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 5, true); // select lines 0..=2
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "one two three\nfour");
+        // caret sits where the joined content begins (start of "two")
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 4));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "one\ntwo\nthree\nfour");
+
+        // caret on the last line: nothing to join
+        buf.set_text("a\nb");
+        buf.set_cursor_clamped(1, 0);
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "a\nb");
     }
 }

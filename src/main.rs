@@ -9589,6 +9589,50 @@ mod tests {
     }
 
     #[test]
+    fn test_line_ops_key_chord_wiring() {
+        // ed-05 wiring contract: every line op has a default chord, the shipped
+        // keybindings file agrees, and the chord builder produces those exact keys.
+        let kb = config::default_keybindings_map();
+        for (chord, want) in [
+            ("ctrl+shift+d", "duplicate_line"),
+            ("ctrl+shift+k", "delete_line"),
+            ("ctrl+j", "join_lines"),
+            ("ctrl+/", "toggle_comment"),
+            ("ctrl+]", "indent_lines"),
+            ("ctrl+[", "unindent_lines"),
+            ("ctrl+shift+up", "move_line_up"),
+            ("ctrl+shift+down", "move_line_down"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Character("d".into())).as_deref(),
+            Some("ctrl+shift+d")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("/".into())).as_deref(),
+            Some("ctrl+/")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("]".into())).as_deref(),
+            Some("ctrl+]")
+        );
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Named(NamedKey::ArrowUp)).as_deref(),
+            Some("ctrl+shift+up")
+        );
+        // Alt+Up/Down stay out of the key map so the editor's hardcoded move-line
+        // handler owns them; Alt+Shift+Up is multi-cursor (ed-06), not line movement.
+        assert_eq!(kb.get("alt+up"), None);
+        assert_eq!(kb.get("alt+down"), None);
+        assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+    }
+
+    #[test]
     fn test_fuzzy_score_ranking() {
         let s1 = fuzzy_score("ebuf", "src/editor/buffer.rs");
         let s2 = fuzzy_score("ebuf", "src/very_long_unrelated_file_name_b_u_f.rs");
