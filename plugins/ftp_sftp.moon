@@ -1395,6 +1395,139 @@ Sites =
     return nil, "no such site" unless hosts and tonumber(idx) and hosts[idx]
     table.remove(hosts, idx)
 
+-- sftp-14: pure directory-comparison helpers behind the pane comparison
+-- highlight (unit-tested from Rust via mlua; no pyro.* calls so they run
+-- anywhere). One pane's rows are looked up in the OTHER pane by name:
+--   missing  the opposite pane has no row with that name
+--   type     a directory on one side, a plain file on the other
+--   size     same kind, different byte size (contents certainly differ)
+--   newer    same size, this side modified after its counterpart
+--   older    same size, this side modified before its counterpart
+--   match    present, same kind, same size (and mtime when both sides have one)
+--   skip     ".."/"." or an empty row: never compared
+-- A listing without mtime data (some servers) falls back to size alone, so a
+-- missing timestamp never invents a newer/older difference.
+Compare = {}
+
+-- Statuses a real row can get, in report order ("skip" excluded).
+Compare.STATUSES = { "match", "newer", "older", "size", "type", "missing" }
+
+-- Index key for a name; opts.case_insensitive folds case (a Windows local pane
+-- cannot tell "Readme" from "README"). nil becomes "" so lookups never error.
+Compare.key = (name, opts) ->
+  s = if name == nil then "" else tostring(name)
+  if opts and opts.case_insensitive
+    return s\lower!
+  s
+
+-- name => entry lookup for one listing. "."/".." never enter the index and a
+-- duplicate name keeps its first occurrence.
+Compare.index = (entries, opts) ->
+  idx = {}
+  if entries
+    for e in *entries
+      if e and e.name and e.name ~= ".." and e.name ~= "."
+        k = Compare.key e.name, opts
+        if idx[k] == nil
+          idx[k] = e
+  idx
+
+-- status(entry, other_index, opts) -> "skip" | "missing" | "type" | "size" |
+-- "newer" | "older" | "match" (see the header). A nil index (opposite pane
+-- never listed / not connected yet) means "missing" for every real row.
+Compare.status = (entry, other_index, opts) ->
+  return "skip" unless entry and entry.name
+  return "skip" if entry.name == ".." or entry.name == "."
+  return "missing" unless other_index
+  other = other_index[Compare.key entry.name, opts]
+  return "missing" unless other
+  a_dir = not not entry.is_dir
+  return "type" if a_dir != (not not other.is_dir)
+  return "match" if a_dir -- directories carry no comparable size/mtime here
+  a_size = tonumber(entry.size) or 0
+  b_size = tonumber(other.size) or 0
+  return "size" if a_size != b_size
+  a_mt = tonumber(entry.mtime) or 0
+  b_mt = tonumber(other.mtime) or 0
+  return "match" if a_mt == 0 or b_mt == 0 -- nothing comparable to go on
+  if a_mt > b_mt
+    return "newer"
+  if a_mt < b_mt
+    return "older"
+  "match"
+
+-- One-character row marker for a status; " " keeps the row untouched.
+Compare.markers = {
+  match: " "
+  newer: ">"
+  older: "<"
+  size: "~"
+  type: "?"
+  missing: "!"
+  skip: " "
+}
+
+Compare.marker = (status) ->
+  m = Compare.markers[status]
+  return m if m
+  " "
+
+-- Row colour per status. The pane still lets the cursor/selection colours win.
+Compare.colors = {
+  match: "\x1b[90m"       -- identical: dimmed, nothing to transfer
+  newer: "\x1b[1;33m"     -- same size, newer here
+  older: "\x1b[36m"       -- same size, older here
+  size: "\x1b[1;35m"      -- size differs
+  type: "\x1b[1;35m"      -- dir vs file
+  missing: "\x1b[1;32m"   -- absent from the other pane
+  skip: "\x1b[37m"
+}
+
+Compare.color = (status) ->
+  c = Compare.colors[status]
+  return c if c
+  "\x1b[37m"
+
+-- Key legend for the header bar while comparison is on.
+Compare.legend = -> "!=only here ~=size >newer <older ?type"
+
+-- Overwrite a rendered row's leading padding with its status marker. Width is
+-- preserved exactly, because the marker takes the row's existing first column.
+Compare.mark_line = (text, status) ->
+  return text unless text
+  m = Compare.marker status
+  return text if m == " "
+  m .. tostring(text)\sub(2)
+
+-- Counts over one direction: { total, match, newer, older, size, type, missing }.
+Compare.stats = (entries, other_index, opts) ->
+  st = { total: 0, match: 0, newer: 0, older: 0, size: 0, type: 0, missing: 0 }
+  if entries
+    for e in *entries
+      s = Compare.status e, other_index, opts
+      unless s == "skip"
+        st.total += 1
+        st[s] += 1
+  st
+
+-- "Compare: same 3  size 2  newer 1  only local 1  only remote 0" (zero
+-- categories except `same` drop out). `a`/`b` are the per-direction stats.
+Compare.summary = (a, b, opts) ->
+  opts = opts or {}
+  la = opts.a_label or "local"
+  lb = opts.b_label or "remote"
+  unless a and (a.total or 0) > 0
+    return "Compare: nothing to compare"
+  parts = { "same #{a.match or 0}" }
+  for k in *{ "newer", "older", "size", "type" }
+    n = a[k] or 0
+    if n > 0
+      table.insert parts, "#{k} #{n}"
+  table.insert parts, "only #{la} #{a.missing or 0}"
+  if b
+    table.insert parts, "only #{lb} #{b.missing or 0}"
+  "Compare: " .. table.concat(parts, "  ")
+
 -- Dual-pane Tab Session Runner
 open_transfer_tab = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
@@ -1451,6 +1584,9 @@ open_transfer_tab = (entry) ->
     queue_sel: 1
     queue_scroll: 1
     tlog: TransferLog.new! -- sftp-13: timestamped transfer event log
+    compare_on: false -- sftp-14: highlight how the two dirs differ
+    cmp_index: nil -- sftp-14: cached pane name=>entry indexes (see cmp_index())
+    cmp_stats: nil -- sftp-14: cached comparison counts for the pane footers
     log_view: false
     log_sel: 1
     log_scroll: 1
@@ -1539,6 +1675,34 @@ open_transfer_tab = (entry) ->
     total = if pane == "local" then #sess.local_all else #sess.remote_all
     pattern = if pane == "local" then sess.filter_local else sess.filter_remote
     PaneFilter.status_text { :pattern, show_hidden: sess.show_hidden, :shown, :total }
+
+  -- sftp-14: name=>entry index of a pane's FULL listing. A twin that is filtered
+  -- out of the view (sftp-11) is still the same file, so comparison never uses
+  -- the filtered list. Cached per listing table: a refresh replaces the table,
+  -- which rebuilds the index by itself.
+  cmp_index = (pane) ->
+    list = if pane == "local" then sess.local_all else sess.remote_all
+    sess.cmp_index = sess.cmp_index or {}
+    c = sess.cmp_index[pane]
+    unless c and c.list == list
+      c = { :list, index: Compare.index list }
+      sess.cmp_index[pane] = c
+    c.index
+
+  -- Comparison counts for the visible rows of both panes, cached until either
+  -- full listing or either displayed view changes (all four are table refs).
+  cmp_stats = ->
+    la, ll = sess.local_all, sess.local_entries
+    ra, rl = sess.remote_all, sess.remote_entries
+    c = sess.cmp_stats
+    if c and c.lall == la and c.llist == ll and c.rall == ra and c.rlist == rl
+      return c
+    stats = Compare.stats ll, cmp_index "remote"
+    rstats = Compare.stats rl, cmp_index "local"
+    sess.cmp_stats = {
+      lall: la, llist: ll, rall: ra, rlist: rl, :stats, :rstats
+      text: Compare.summary stats, rstats
+    }
 
   load_local = (dir) ->
     res = pyro.fs.list_dir dir
@@ -1693,7 +1857,10 @@ open_transfer_tab = (entry) ->
       return
 
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open e:Edit m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue l:Log /:Filt ^H:Hid "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open e:Edit m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue l:Log /:Filt ^H:Hid =:Cmp "
+    if sess.compare_on
+      -- sftp-14: keep the marker legend visible while comparing.
+      hdr ..= " [#{Compare.legend!}] "
     if sess.overwrite.apply_all
       hdr ..= " [OvrPolicy: #{OverwritePolicy.label sess.overwrite.apply_all} for all] "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
@@ -1726,6 +1893,13 @@ open_transfer_tab = (entry) ->
     blank_r = string.rep(" ", math.max(cols - half, 0))
     l_opts = { has_mod: psort.any(sess.local_entries, "mtime"), has_perms: psort.any(sess.local_entries, "perms") }
     r_opts = { has_mod: psort.any(sess.remote_entries, "mtime"), has_perms: psort.any(sess.remote_entries, "perms") }
+    -- sftp-14: rows are compared against the OPPOSITE pane's full listing, so a
+    -- filtered-out twin still counts as "the file is already there".
+    l_ref = nil -- sftp-14: opposite-pane lookup for local rows
+    r_ref = nil -- sftp-14: opposite-pane lookup for remote rows
+    if sess.compare_on
+      l_ref = cmp_index "remote" -- lookup for local rows
+      r_ref = cmp_index "local"  -- lookup for remote rows
     for i = 0, list_h - 1
       li = sess.local_scroll + i
       ri = sess.remote_scroll + i
@@ -1742,10 +1916,19 @@ open_transfer_tab = (entry) ->
       else
         blank_r
 
+      -- sftp-14: status of each row against the other dir; the marker replaces the
+      -- row's leading space, so the columns never shift.
+      l_st = if l_ref and le then Compare.status(le, l_ref)
+      r_st = if r_ref and re then Compare.status(re, r_ref)
+      l_txt = Compare.mark_line(l_txt, l_st) if l_st
+      r_txt = Compare.mark_line(r_txt, r_st) if r_st
+
       l_col = if li == sess.local_sel
         if sess.active_pane == "local" then "\x1b[30;46m" else "\x1b[37;44m"
       elseif le and SelectionModel.has sess.local_model, li
         "\x1b[30;43m"
+      elseif l_st and l_st != "skip"
+        Compare.color l_st
       elseif le and le.is_dir
         "\x1b[33m"
       else
@@ -1755,6 +1938,8 @@ open_transfer_tab = (entry) ->
         if sess.active_pane == "remote" then "\x1b[30;46m" else "\x1b[37;44m"
       elseif re and SelectionModel.has sess.remote_model, ri
         "\x1b[30;43m"
+      elseif r_st and r_st != "skip"
+        Compare.color r_st
       elseif re and re.is_dir
         "\x1b[33m"
       else
@@ -1762,9 +1947,18 @@ open_transfer_tab = (entry) ->
 
       table.insert buf, "#{l_col}#{l_txt}\x1b[0m|#{r_col}#{r_txt}\x1b[0m\r\n"
 
-    -- Per-pane footer: selection count + total selected size.
-    l_foot = pad_right SelectionModel.footer(sess.local_model, sess.local_entries), half - 1
-    r_foot = pad_right SelectionModel.footer(sess.remote_model, sess.remote_entries), cols - half
+    -- Per-pane footer: selection count + total selected size. While comparing
+    -- (sftp-14) an empty selection reports how this pane differs from the other.
+    cstats = if sess.compare_on then cmp_stats!
+    pane_footer = (pane) ->
+      model = if pane == "local" then sess.local_model else sess.remote_model
+      entries = if pane == "local" then sess.local_entries else sess.remote_entries
+      if cstats and SelectionModel.count_selected(model) == 0
+        st = if pane == "local" then cstats.stats else cstats.rstats
+        return Compare.summary st, nil, { a_label: pane }
+      SelectionModel.footer model, entries
+    l_foot = pad_right(pane_footer("local"), half - 1)
+    r_foot = pad_right(pane_footer("remote"), cols - half)
     table.insert buf, "\x1b[36m#{l_foot}|#{r_foot}\x1b[0m\r\n"
     del_txt = if sess.prompt_mode == "confirm_delete" and sess.op_items
       dcwd = if sess.op_pane == "local" then sess.local_cwd else sess.remote_cwd
@@ -2768,6 +2962,14 @@ open_transfer_tab = (entry) ->
             sess.op_pane = pane
             sess.op_items = [{ name: e.name, is_dir: e.is_dir, size: e.size or 0 } for e in *picked]
             sess.prompt_text = ""
+      elseif bytes == "=" or bytes == "+" -- sftp-14: pane comparison highlight
+        sess.compare_on = not sess.compare_on
+        sess.cmp_stats = nil
+        if sess.compare_on
+          cs = cmp_stats!
+          sess.status = "Compare on (#{Compare.summary cs.stats, cs.rstats})  #{Compare.legend!}"
+        else
+          sess.status = "Compare off."
       elseif bytes == "n" or bytes == "N" or bytes == "s" or bytes == "S" or bytes == "t" or bytes == "T" or bytes == "p" or bytes == "P"
         colmap = { n: "name", s: "size", t: "modified", p: "perms" }
         sess.sort_col, sess.sort_desc = psort.toggle sess.sort_col, sess.sort_desc, colmap[bytes\lower!]
@@ -3075,4 +3277,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :TransferLog, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :TransferLog, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites, :Compare }

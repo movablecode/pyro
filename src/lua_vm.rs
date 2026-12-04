@@ -5963,6 +5963,160 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_directory_comparison_highlight() {
+        // sftp-14: directory comparison highlight between the panes. Prove the
+        // pure Compare module (statuses, index, markers, counts, summary) through
+        // mlua, plus the pane wiring.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_compare_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_cmp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@compare_test"))
+                local mod = fn()
+                local K = mod.Compare
+                if not K then
+                  local names = {}
+                  for k in pairs(mod) do names[#names + 1] = tostring(k) end
+                  table.sort(names)
+                  error("module keys: " .. table.concat(names, ","))
+                end
+
+                -- keys: case-sensitive by default, folded on request
+                assert(K.key("Readme") == "Readme", "case sensitive by default")
+                assert(K.key("Readme", { case_insensitive = true }) == "readme", "folded on request")
+                assert(K.key(nil) == "" and K.key(nil, { case_insensitive = true }) == "", "nil key")
+                assert(K.key(7) == "7", "numbers coerce")
+
+                -- index: parents never enter, duplicates keep the first row
+                local llist = {
+                  { name = "..", is_dir = true },
+                  { name = "a.txt", size = 10, mtime = 100 },
+                  { name = "b.bin", size = 20, mtime = 200 },
+                  { name = "gone.txt", size = 5, mtime = 50 },
+                  { name = "sub", is_dir = true, size = 0 },
+                  { name = "a.txt", size = 999, mtime = 1 },
+                }
+                local rlist = {
+                  { name = "..", is_dir = true },
+                  { name = "a.txt", size = 10, mtime = 100 },
+                  { name = "b.bin", size = 21, mtime = 200 },
+                  { name = "sub", size = 4, mtime = 9 },
+                  { name = "newer.txt", size = 1, mtime = 1 },
+                }
+                local li = K.index(llist)
+                local oi = K.index(rlist)
+                assert(li[".."] == nil, ".. never indexed")
+                assert(K.index({ { name = "." }, { name = "x" } })["."] == nil, ". never indexed")
+                assert(next(K.index(nil)) == nil, "nil listing -> empty index")
+                assert(li["a.txt"].size == 10, "duplicate name keeps the first row")
+                assert(K.index(rlist, { case_insensitive = true })["a.txt"].size == 10, "folded index")
+
+                -- status: every documented verdict
+                assert(K.status(nil, oi) == "skip", "nil row")
+                assert(K.status({ name = ".." }, oi) == "skip", "parent row never compares")
+                assert(K.status({ name = "." }, oi) == "skip", "cwd row never compares")
+                assert(K.status({ name = "a.txt", size = 1 }, nil) == "missing", "opposite pane not listed yet")
+                assert(K.status(li["gone.txt"], oi) == "missing", "absent from the other pane")
+                assert(K.status(li["sub"], oi) == "type", "dir vs file")
+                assert(K.status(oi["sub"], li) == "type", "type mismatch reads the same both ways")
+                assert(K.status(li["a.txt"], oi) == "match", "same kind, size and mtime")
+                assert(K.status(li["b.bin"], oi) == "size", "size differs")
+                assert(K.status({ name = "b.bin", size = 20, mtime = 999999 }, oi) == "size", "size outranks mtime")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 101 }, oi) == "newer", "same size, newer here")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 99 }, oi) == "older", "same size, older here")
+                assert(K.status({ name = "a.txt", size = 10 }, oi) == "match", "no mtime here: no invented difference")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 5 }, K.index({ { name = "a.txt", size = 10 } })) == "match", "no mtime there either")
+                assert(K.status({ name = "x" }, K.index({ { name = "x" } })) == "match", "unknown size both sides matches")
+                assert(K.status({ name = "x", size = 4 }, K.index({ { name = "x" } })) == "size", "unknown size counts as 0")
+                assert(K.status({ name = "x", size = 0 }, K.index({ { name = "x" } })) == "match", "explicit 0 equals unknown")
+                assert(K.status({ name = "sub", is_dir = true, mtime = 7 }, K.index({ { name = "sub", is_dir = true, mtime = 1 } })) == "match", "dirs compare by presence only")
+                assert(K.status({ name = "A.TXT", size = 10, mtime = 100 }, oi, { case_insensitive = true }) == "match", "folded lookup finds the twin")
+                assert(K.status({ name = "A.TXT", size = 10, mtime = 100 }, oi) == "missing", "case-sensitive by default")
+
+                -- markers / colours
+                assert(K.marker("match") == " ", "identical rows carry no marker")
+                assert(K.marker("skip") == " " and K.marker(nil) == " ", "nothing to mark")
+                assert(K.marker("missing") == "!", "missing marker")
+                assert(K.marker("size") == "~" and K.marker("newer") == ">" and K.marker("older") == "<" and K.marker("type") == "?", "diff markers")
+                assert(K.color(nil) == "\x1b[37m" and K.color("nonsense") == "\x1b[37m", "unknown status -> default colour")
+                for _, s in ipairs(K.STATUSES) do
+                  local c = K.color(s)
+                  assert(type(c) == "string" and c:sub(1, 1) == "\x1b", "colour per status: " .. s)
+                  assert(type(K.marker(s)) == "string", "marker per status: " .. s)
+                end
+                assert(K.color("missing") ~= K.color("size"), "the two main verdicts read differently")
+
+                -- mark_line: the marker takes the row's own first column (width-safe)
+                local row = " a.txt          10B"
+                assert(K.mark_line(row, "missing") == "!a.txt          10B", "marker replaces the leading space")
+                assert(#K.mark_line(row, "size") == #row, "width preserved")
+                assert(K.mark_line(row, "match") == row, "match leaves the row alone")
+                assert(K.mark_line(row, nil) == row, "no status leaves the row alone")
+                assert(K.mark_line(nil, "missing") == nil, "nil row stays nil")
+                assert(K.legend():find("!=only here", 1, true) and K.legend():find("~=size", 1, true), "legend explains the markers")
+
+                -- stats: counted per direction, parents excluded
+                local st = K.stats(llist, oi)
+                assert(st.total == 5, ".. excluded from the total, got: " .. st.total)
+                assert(st.match == 1 and st.size == 2 and st.type == 1 and st.missing == 1, "counts: " .. st.total)
+                assert(st.newer == 0 and st.older == 0, "zeroed categories stay 0, not nil")
+                local acc = 0
+                for _, s in ipairs(K.STATUSES) do acc = acc + st[s] end
+                assert(acc == st.total, "categories add up to the total")
+                assert(K.stats(nil, oi).total == 0, "empty pane")
+                assert(K.stats(llist, nil).missing == 5, "nothing listed opposite -> everything missing")
+
+                -- summary: zero categories drop, both labels show
+                local both = K.summary(st, K.stats(rlist, li))
+                assert(both:find("^Compare: same 1", 1), "starts with the same count: " .. both)
+                assert(both:find("size 2", 1, true) and both:find("type 1", 1, true), "difference counts shown: " .. both)
+                assert(both:find("only local 1", 1, true) and both:find("only remote 1", 1, true), "both directions: " .. both)
+                assert(not both:find("newer", 1, true) and not both:find("older", 1, true), "zero categories drop: " .. both)
+                local same_only = K.stats({ { name = "x", size = 1 } }, K.index({ { name = "x", size = 1 } }))
+                assert(K.summary(same_only, nil, { a_label = "left" }) == "Compare: same 1  only left 0", "custom label: " .. K.summary(same_only, nil, { a_label = "left" }))
+                assert(K.summary(nil, nil) == "Compare: nothing to compare", "nothing compared")
+                assert(K.summary({ total = 0, match = 0 }, nil) == "Compare: nothing to compare", "empty listing")
+
+                -- pane wiring: = toggles the highlight, rows colour from the status,
+                -- the lookups run against the FULL opposite listing (sftp-11 rule)
+                assert(src:find('compare_on: false', 1, true), "comparison starts off")
+                assert(src:find('bytes == "=" or bytes == "+" -- sftp-14', 1, true), "= toggles the comparison")
+                assert(src:find('sess.compare_on = not sess.compare_on', 1, true), "toggle flips the flag")
+                assert(src:find('=:Cmp', 1, true), "header advertises the key")
+                assert(src:find('Compare.legend!', 1, true), "legend shown while comparing")
+                assert(src:find('sess.local_all else sess.remote_all', 1, true), "index built from full listings")
+                assert(src:find('Compare.status(le, l_ref)', 1, true), "local rows compared against the remote dir")
+                assert(src:find('Compare.status(re, r_ref)', 1, true), "remote rows compared against the local dir")
+                assert(src:find('Compare.mark_line(l_txt, l_st)', 1, true), "left marker rendered")
+                assert(src:find('Compare.mark_line(r_txt, r_st)', 1, true), "right marker rendered")
+                assert(src:find('Compare.color l_st', 1, true), "left row coloured by status")
+                assert(src:find('Compare.color r_st', 1, true), "right row coloured by status")
+                assert(src:find('Compare.summary st, nil, { a_label: pane }', 1, true), "footer reports the comparison")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_cmp.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
