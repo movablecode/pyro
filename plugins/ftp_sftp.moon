@@ -434,6 +434,7 @@ TransferQueue.enqueue = (q, spec) ->
     src: spec.src or ""
     dest: spec.dest or ""
     size: tonumber(spec.size) or 0
+    resume_from: tonumber(spec.resume_from) -- sftp-08: partial-copy offset (nil = full copy)
     state: "queued"
     done: 0
     error: nil
@@ -936,6 +937,58 @@ psort.line = (e, width, opts) ->
     s ..= pad_right(" " .. psort.mod_text(e), 12)
   pad_right(s .. " " .. sz, width)
 
+-- sftp-08: pure resume-offset decision helpers for interrupted/partial copies
+-- (unit-tested from Rust via mlua; no pyro.* calls so they run anywhere).
+Resume =
+  -- Floored 0..100 completion percent for offset bytes of total.
+  percent: (offset, total) ->
+    return 0 unless total and total > 0
+    off = math.max(0, math.floor(tonumber(offset) or 0))
+    p = math.floor((off * 100) / total)
+    math.min(100, math.max(0, p))
+
+  -- Decide how to start a copy given the source size and the size of an
+  -- existing (partial or stale) copy on the target side:
+  --   "start"    -> no usable partial; copy from 0 (offset always 0)
+  --   "resume"   -> append from offset (0 < offset < source_size)
+  --   "complete" -> target already has every byte (offset == source_size)
+  -- opts.enabled = false forces a fresh full copy (resume policy off).
+  decide: (source_size, existing_size, opts) ->
+    opts = opts or {}
+    src = tonumber(source_size)
+    ex = tonumber(existing_size)
+    ex = 0 if not ex or ex < 0
+    if opts.enabled ~= false and src and src > 0 and ex > 0 and ex <= src
+      if ex == src
+        { action: "complete", offset: ex, remaining: 0, percent: 100 }
+      else
+        pct = math.floor((ex * 100) / src)
+        { action: "resume", offset: ex, remaining: src - ex, percent: math.min(100, math.max(0, pct)) }
+    else
+      -- unknown/garbage source size or a target bigger than the source
+      -- (stale bytes) is never trusted: restart the copy from 0.
+      { action: "start", offset: 0, remaining: src or 0, percent: 0 }
+
+  status_text: (name, decision, source_size) ->
+    d = decision or { action: "start", offset: 0, percent: 0 }
+    if d.action == "resume"
+      "Resuming #{name} from #{fmt_size(d.offset)} of #{fmt_size(source_size)} (#{d.percent}%)"
+    elseif d.action == "complete"
+      "Complete: #{name} already #{fmt_size(d.offset)} on target"
+    else
+      sz_txt = if source_size then fmt_size(source_size) else "?"
+      "Starting #{name} (#{sz_txt})"
+
+  -- Confirmation line shown only when a partial copy was found (nil otherwise),
+  -- with a leading space so draw_tab can print it as the bottom status line.
+  confirm_text: (name, decision, source_size, direction) ->
+    return nil unless decision and decision.action and decision.action != "start"
+    verb = if direction == "upload" then "Upload" else "Download"
+    if decision.action == "resume"
+      " #{verb} resume '#{name}' at #{fmt_size(decision.offset)} of #{fmt_size(source_size)} (#{decision.percent}%)? [y:Resume r:Restart Esc/n:Cancel]"
+    else
+      " #{verb} '#{name}' - target already has all #{fmt_size(source_size)}. Re-copy? [y/N Esc:Cancel]"
+
 -- Dual-pane Tab Session Runner
 open_transfer_tab = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
@@ -960,13 +1013,14 @@ open_transfer_tab = (entry) ->
     remote_model: SelectionModel.new!
     sort_col: "name"
     sort_desc: false
-    prompt_mode: nil -- nil | "mkdir" | "rename" | "goto_*" | "confirm_*" | "overwrite"
+    prompt_mode: nil -- nil | "mkdir" | "rename" | "goto_*" | "confirm_*" | "confirm_resume" | "overwrite"
     prompt_text: ""
     rename_from: ""
     confirm_pairs: nil -- pending bulk transfer: list of {name, src, dest, size}
     confirm_text: nil -- exact prompt shown while awaiting [y/N]
     overwrite: OverwritePolicy.new_state! -- .apply_all = remembered policy
     pending_xfer: nil -- { mode, item } awaiting an overwrite-policy choice
+    resume_pending: nil -- sftp-08: { mode, item, out, dest, decision, offset } awaiting [y:Resume r:Restart]
     xfer_todo: nil -- confirmed items not yet dispatched: { mode, items, i }
     rename_isdir: nil
     op_pane: nil -- pane a delete/chmod applies to
@@ -984,15 +1038,22 @@ open_transfer_tab = (entry) ->
     return if sess.queue.active_id or not sess.xfer_id
     it = TransferQueue.start_next sess.queue
     return unless it
+    -- sftp-08: a queued item may carry resume_from (partial copy confirmed).
     if it.kind == "download"
-      sess.status = "[queue ##{it.id}] Downloading #{it.name} -> #{it.dest}..."
-      pyro.sftp.get sess.xfer_id, it.src, it.dest
+      sess.status = if it.resume_from and it.resume_from > 0
+        Resume.status_text it.name, { action: "resume", offset: it.resume_from, percent: Resume.percent(it.resume_from, it.size) }, it.size
+      else
+        "[queue ##{it.id}] Downloading #{it.name} -> #{it.dest}..."
+      pyro.sftp.get sess.xfer_id, it.src, it.dest, it.resume_from
     else
-      sess.status = "[queue ##{it.id}] Uploading #{it.name} -> #{it.dest}..."
-      pyro.sftp.put sess.xfer_id, it.src, it.dest
+      sess.status = if it.resume_from and it.resume_from > 0
+        Resume.status_text it.name, { action: "resume", offset: it.resume_from, percent: Resume.percent(it.resume_from, it.size) }, it.size
+      else
+        "[queue ##{it.id}] Uploading #{it.name} -> #{it.dest}..."
+      pyro.sftp.put sess.xfer_id, it.src, it.dest, it.resume_from
 
-  enqueue_transfer = (kind, name, src, dest, size) ->
-    TransferQueue.enqueue sess.queue, { :kind, :name, :src, :dest, size: size or 0 }
+  enqueue_transfer = (kind, name, src, dest, size, resume_from) ->
+    TransferQueue.enqueue sess.queue, { :kind, :name, :src, :dest, size: size or 0, resume_from: resume_from }
     sess.queue_sel = #sess.queue.items
     pump_queue!
 
@@ -1064,6 +1125,18 @@ open_transfer_tab = (entry) ->
       else
         sess.status = "Error (#{cmd.fn}): #{tostring err}"
     true
+
+  confirm_prompt = ->
+    cx = sess.confirm_xfer
+    return "" unless cx
+    up = sess.prompt_mode == "confirm_upload"
+    dir_word = if up then "upload" else "download"
+    ct = Resume.confirm_text(cx.name, cx.decision, cx.source_size, dir_word)
+    return ct if ct
+    if up
+      " Upload '#{cx.name}' -> remote? (Enter/y:Upload  Esc/n:Cancel)"
+    else
+      " Download '#{cx.name}' -> local? (Enter/y:Download  Esc/n:Cancel)"
 
   draw_tab = ->
     return unless sess.term_id
@@ -1211,6 +1284,9 @@ open_transfer_tab = (entry) ->
         dst_size: px and px.dst_size
       }
       " #{ow_txt}  (Upper:apply to all  Esc/n:Cancel)"
+    elseif sess.prompt_mode == "confirm_resume"
+      -- sftp-08: partial copy found on the target; exact prompt set by start_transfer.
+      "#{sess.confirm_text or ' Resume partial copy? [y:Resume r:Restart Esc/n:Cancel]'}"
     elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
       " #{sess.confirm_text or 'Confirm transfer? [y/N]'}   (Enter/y:Yes  Esc/n:No)"
     else
@@ -1260,10 +1336,27 @@ open_transfer_tab = (entry) ->
     (dir or "") .. out_name
 
   -- Every accepted transfer goes through the sftp-04 queue (one active at a time).
+  -- sftp-08: when the destination is a strictly-partial copy of this file, defer
+  -- the enqueue behind a [y:Resume r:Restart] prompt and return true (item held
+  -- out of the pump_transfers drain until answered). A byte-complete target is
+  -- *not* re-prompted here: the sftp-03 overwrite policy already ruled on the
+  -- existing file, and re-copying same-size data is what "overwrite" means.
   start_transfer = (mode, item, out_name) ->
     out = out_name or item.name
     dst = if out == item.name then item.dest else renamed_dest item.dest, out
+    unless item.nested or out ~= item.name
+      tgt = find_target mode, item.name
+      if tgt and not tgt.is_dir
+        dec = Resume.decide item.size, tgt.size
+        if dec.action == "resume"
+          sess.prompt_mode = "confirm_resume"
+          sess.confirm_text = Resume.confirm_text item.name, dec, item.size, mode
+          sess.resume_pending = {
+            :mode, :item, out, dest: dst, :dec, offset: dec.offset
+          }
+          return true
     enqueue_transfer mode, out, item.src, dst, item.size
+    false
 
   -- Consult the policy for one item, then transfer or open the conflict prompt.
   -- Returns true when the prompt was opened (item deferred). Items that live in
@@ -1286,12 +1379,15 @@ open_transfer_tab = (entry) ->
     if dec.action == "skip"
       sess.status = "Skipped #{item.name}: already in #{target_dir mode} (#{dec.reason})"
       return false
-    start_transfer mode, item, dec.name
+    if start_transfer mode, item, dec.name
+      return true
     false
 
   -- Dispatch confirmed items one by one; stops at the first conflict prompt and
   -- resumes from there once the user has answered.
   pump_transfers = ->
+    -- A resume/overwrite prompt holds the drain until it is answered.
+    return if sess.prompt_mode == "confirm_resume"
     todo = sess.xfer_todo
     return unless todo
     while todo.i <= #todo.items
@@ -1581,6 +1677,27 @@ open_transfer_tab = (entry) ->
           sess.op_pane = nil
           sess.op_items = nil
           sess.status = "Delete cancelled."
+        draw_tab!
+        return
+      elseif sess.prompt_mode == "confirm_resume"
+        -- sftp-08: y resumes the held item at the partial offset, r restarts it
+        -- from 0, n/Esc cancels the whole batch (same rule as the bulk prompt).
+        rp = sess.resume_pending
+        sess.prompt_mode = nil
+        sess.confirm_text = nil
+        sess.resume_pending = nil
+        if bytes == "\r" or bytes == "y" or bytes == "Y"
+          if rp
+            enqueue_transfer rp.mode, rp.out, rp.item.src, rp.dest, rp.item.size, rp.offset
+          pump_transfers!
+        elseif bytes == "r" or bytes == "R"
+          if rp
+            sess.status = "Restarting #{rp.item.name} from 0..."
+            enqueue_transfer rp.mode, rp.out, rp.item.src, rp.dest, rp.item.size
+          pump_transfers!
+        elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
+          sess.xfer_todo = nil
+          sess.status = "Transfer cancelled."
         draw_tab!
         return
       elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
@@ -2061,4 +2178,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume }

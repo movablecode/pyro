@@ -2292,6 +2292,16 @@ impl LuaVm {
             })?,
         )?;
         fs_tbl.set(
+            "size",
+            self.lua.create_function(move |_, path: String| {
+                // sftp-08: size of an existing local file (for resume decisions); nil otherwise.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() => Ok(Some(m.len())),
+                    _ => Ok(None),
+                }
+            })?,
+        )?;
+        fs_tbl.set(
             "config_dir",
             self.lua.create_function(|_, ()| {
                 let p = settings_file_path()
@@ -2504,15 +2514,15 @@ impl LuaVm {
         let xfer_mgr_c = self.xfer_mgr.clone();
         sftp_tbl.set(
             "get",
-            self.lua.create_function(move |_, (id, remote, local): (usize, String, String)| {
-                Ok(xfer_mgr_c.borrow().get(id, remote, local).is_ok())
+            self.lua.create_function(move |_, (id, remote, local, resume_from): (usize, String, String, Option<u64>)| {
+                Ok(xfer_mgr_c.borrow().get(id, remote, local, resume_from).is_ok())
             })?,
         )?;
         let xfer_mgr_c = self.xfer_mgr.clone();
         sftp_tbl.set(
             "put",
-            self.lua.create_function(move |_, (id, local, remote): (usize, String, String)| {
-                Ok(xfer_mgr_c.borrow().put(id, local, remote).is_ok())
+            self.lua.create_function(move |_, (id, local, remote, resume_from): (usize, String, String, Option<u64>)| {
+                Ok(xfer_mgr_c.borrow().put(id, local, remote, resume_from).is_ok())
             })?,
         )?;
         let xfer_mgr_c = self.xfer_mgr.clone();
@@ -5248,6 +5258,87 @@ mod tests {
         let result = std::fs::read_to_string(base.join("result.txt")).unwrap();
         assert_eq!(result.trim(), "true false true", "mkdir: nested ok, blocked fails with a message");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ftp_sftp_resume_offset_decision() {
+        // sftp-08: the resume offset decision (fresh / resume / complete / stale / policy-off)
+        // is a pure helper inside the plugin; prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_resume.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@resume_test"))
+                local R = assert(fn().Resume, "plugin must export Resume")
+
+                -- fresh target: no partial to trust
+                local d = R.decide(100, nil)
+                assert(d.action == "start" and d.offset == 0 and d.remaining == 100, "fresh")
+                assert(R.decide(100, 0).action == "start", "zero existing")
+
+                -- interrupted copy: resume exactly at the existing size
+                d = R.decide(100, 40)
+                assert(d.action == "resume" and d.offset == 40 and d.remaining == 60 and d.percent == 40, "partial")
+
+                -- byte-complete target: nothing left to send
+                d = R.decide(100, 100)
+                assert(d.action == "complete" and d.offset == 100 and d.remaining == 0 and d.percent == 100, "complete")
+
+                -- target bigger than source: stale bytes, never resume, restart from 0
+                d = R.decide(100, 130)
+                assert(d.action == "start" and d.offset == 0, "stale bigger")
+
+                -- resume policy off forces a fresh full copy even with a partial
+                d = R.decide(100, 40, { enabled = false })
+                assert(d.action == "start" and d.offset == 0, "policy off")
+
+                -- unknown or garbage source size: never trust a partial
+                assert(R.decide(nil, 40).action == "start", "unknown src")
+                assert(R.decide("abc", 40).action == "start", "garbage src")
+                assert(R.decide(0, 40).action == "start", "empty src")
+                assert(R.decide(100, -5).action == "start", "negative existing")
+
+                -- percent floored and clamped
+                assert(R.percent(1, 100) == 1, "p floored down")
+                assert(R.percent(1, 3) == 33, "p floor")
+                assert(R.percent(2, 3) == 66, "p 66")
+                assert(R.percent(999, 100) == 100, "p clamp hi")
+                assert(R.percent(-1, 100) == 0, "p clamp lo")
+                assert(R.percent(10, 0) == 0, "p zero total")
+
+                -- human-readable status lines name the file, byte counts and pct
+                local st = R.status_text("a.bin", R.decide(100, 40), 100)
+                assert(st == "Resuming a.bin from 40B of 100B (40%)", st)
+                assert(R.status_text("a.bin", R.decide(100, 100), 100) == "Complete: a.bin already 100B on target")
+                assert(R.status_text("a.bin", R.decide(100, nil), 100) == "Starting a.bin (100B)")
+
+                -- confirm prompt only when a partial copy was actually found
+                assert(R.confirm_text("a.bin", R.decide(100, nil), 100, "upload") == nil, "no prompt on fresh")
+                local ct = R.confirm_text("big.zip", R.decide(1048576, 524288), 1048576, "download")
+                assert(ct and ct:find("resume 'big.zip' at 512.0K of 1.0M (50%)", 1, true), tostring(ct))
+                assert(ct:find("[y:Resume r:Restart", 1, true), "restart escape hatch")
+                local cc = R.confirm_text("a.bin", R.decide(100, 100), 100, "upload")
+                assert(cc and cc:find("already has all 100B", 1, true), tostring(cc))
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_resume.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
