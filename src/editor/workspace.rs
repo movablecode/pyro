@@ -69,6 +69,53 @@ pub struct SidebarItem {
     pub expanded: bool,
 }
 
+/// ed-14: In-memory most-recently-opened file list (MRU, most-recent first).
+/// Powers Ctrl+P recency ranking only; persistence is ed-18's job.
+#[derive(Debug, Default, Clone)]
+pub struct RecentFiles {
+    paths: Vec<PathBuf>,
+}
+
+/// ed-14: Entries kept for ranking; old ones get no bonus via
+/// `recency_bonus` rather than being forgotten (a file opened 9th ago is
+/// still recent, it just no longer outranks stronger fuzzy matches).
+pub const RECENT_FILES_CAP: usize = 32;
+
+/// ed-14: Separator-insensitive comparison key for paths.
+pub fn path_key(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+impl RecentFiles {
+    /// Mark `path` as most-recent. Re-touching moves it back to the front;
+    /// the list never exceeds [`RECENT_FILES_CAP`] entries.
+    pub fn touch(&mut self, path: &Path) {
+        let key = path_key(path);
+        self.paths.retain(|p| path_key(p) != key);
+        self.paths.insert(0, path.to_path_buf());
+        self.paths.truncate(RECENT_FILES_CAP);
+    }
+
+    /// Position of `path` in the list (0 = most recent).
+    pub fn rank(&self, path: &Path) -> Option<usize> {
+        let key = path_key(path);
+        self.paths.iter().position(|p| path_key(p) == key)
+    }
+
+    /// MRU order, separator-normalized (for palette ranking).
+    pub fn snapshot(&self) -> Vec<String> {
+        self.paths.iter().map(|p| path_key(p)).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// Manages open buffers, tabs, and the project/workspace folders & exclude rules.
 pub struct Workspace {
     pub project_root: Option<PathBuf>,
@@ -81,6 +128,8 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub closed_tabs: Vec<PathBuf>,
+    /// ed-14: files opened most recently (front = newest), feeds Ctrl+P ranking.
+    pub recent_files: RecentFiles,
     next_buffer_id: usize,
     next_terminal_id: usize,
 }
@@ -106,6 +155,7 @@ impl Workspace {
             tabs: Vec::new(),
             active_tab: 0,
             closed_tabs: Vec::new(),
+            recent_files: RecentFiles::default(),
             next_buffer_id: 1,
             next_terminal_id: 1,
         };
@@ -327,12 +377,16 @@ impl Workspace {
         }) {
             self.tabs[existing_idx].is_preview = false;
             self.switch_tab(existing_idx);
+            self.recent_files.touch(&path);
             return Ok(self.tabs[self.active_tab].buffer_id().unwrap_or(0));
         }
         self.close_preview_tabs();
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buf = Buffer::from_file(id, path)?;
+        if let Some(bp) = buf.path.as_ref() {
+            self.recent_files.touch(bp);
+        }
         self.buffers.push(buf);
         self.tabs.push(Tab::editor(id, false));
         self.active_tab = self.tabs.len() - 1;
@@ -349,6 +403,7 @@ impl Workspace {
                     == Some(&path)
             })
         }) {
+            self.recent_files.touch(&path);
             self.switch_tab(existing_idx);
             return Ok(self.tabs[self.active_tab].buffer_id().unwrap_or(0));
         }
@@ -357,6 +412,9 @@ impl Workspace {
             let new_id = self.next_buffer_id;
             self.next_buffer_id += 1;
             let buf = Buffer::from_file(new_id, path)?;
+            if let Some(bp) = buf.path.as_ref() {
+                self.recent_files.touch(bp);
+            }
             self.buffers.retain(|b| b.id != old_buf_id);
             self.buffers.push(buf);
             self.tabs[prev_idx].kind = TabKind::Editor(new_id);
@@ -366,6 +424,9 @@ impl Workspace {
         let id = self.next_buffer_id;
         self.next_buffer_id += 1;
         let buf = Buffer::from_file(id, path)?;
+        if let Some(bp) = buf.path.as_ref() {
+            self.recent_files.touch(bp);
+        }
         self.buffers.push(buf);
         self.tabs.push(Tab::editor(id, true));
         self.active_tab = self.tabs.len() - 1;
@@ -906,15 +967,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(root.join("target/ignored.bin"), "x").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(root.join(".git/objects/ab/cdef"), "x").unwrap();
 
         let ws = Workspace::new(Some(root.clone()));
         let files = ws.collect_project_files(100);
         assert!(files.iter().any(|(rel, _)| rel == "src/main.rs"));
+        // ed-14: the Ctrl+P source list must never surface these.
         assert!(!files.iter().any(|(rel, _)| rel.contains("ignored.bin")));
+        assert!(!files.iter().any(|(rel, _)| rel.contains("node_modules")));
+        assert!(!files.iter().any(|(rel, _)| rel.contains(".git")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_recent_files_touch_order_dedupe_and_cap() {
+        let mut rf = RecentFiles::default();
+        rf.touch(Path::new("/p/a.rs"));
+        rf.touch(Path::new("/p/b.rs"));
+        rf.touch(Path::new("/p/c.rs"));
+        assert_eq!(rf.snapshot(), vec!["/p/c.rs", "/p/b.rs", "/p/a.rs"]);
+        // Re-touching moves back to the front instead of duplicating.
+        rf.touch(Path::new("/p/a.rs"));
+        assert_eq!(rf.snapshot(), vec!["/p/a.rs", "/p/c.rs", "/p/b.rs"]);
+        assert_eq!(rf.rank(Path::new("/p/b.rs")), Some(2));
+        assert_eq!(rf.rank(Path::new("/p/gone.rs")), None);
+        // Capped, oldest dropped.
+        for i in 0..(RECENT_FILES_CAP + 10) {
+            rf.touch(Path::new(&format!("/p/f{i}.rs")));
+        }
+        assert_eq!(rf.len(), RECENT_FILES_CAP);
+        assert_eq!(rf.rank(Path::new("/p/f0.rs")), None);
+        assert_eq!(rf.rank(Path::new(&format!("/p/f{}.rs", RECENT_FILES_CAP + 9))), Some(0));
+    }
+
+    #[test]
+    fn test_recent_files_snapshot_and_rank_ignore_separator_style() {
+        let mut rf = RecentFiles::default();
+        rf.touch(Path::new("crate\\src\\main.rs"));
+        // Normalized snapshot for the palette, and lookup across styles.
+        assert_eq!(rf.snapshot(), vec!["crate/src/main.rs"]);
+        assert_eq!(rf.rank(Path::new("crate/src/main.rs")), Some(0));
+    }
+
+    #[test]
+    fn test_open_file_touches_recent_files() {
+        let tmp = std::env::temp_dir().join(format!("pyro_test_recent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.rs");
+        let b = tmp.join("b.rs");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let mut ws = Workspace::new(None);
+        ws.open_file(a.clone()).unwrap();
+        ws.open_file(b.clone()).unwrap();
+        // Re-opening an already-open tab ranks it up too.
+        ws.open_file(a.clone()).unwrap();
+        let snap = ws.recent_files.snapshot();
+        assert_eq!(snap.len(), 2);
+        assert!(snap[0].ends_with("a.rs"));
+        assert!(snap[1].ends_with("b.rs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

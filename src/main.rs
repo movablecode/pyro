@@ -3527,6 +3527,25 @@ fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
     }
 }
 
+/// ed-14: Ctrl+P recency boost: rank 0 (most recently opened) gets the
+/// largest bonus, dropping to 0 outside the window. The step (1000) dwarfs
+/// any fuzzy score a path difference can produce, so the recent files
+/// occupy the top slots in MRU order; files not in the recent list compete
+/// on fuzzy score alone.
+fn recency_bonus(recent_rank: Option<usize>) -> i32 {
+    recent_rank
+        .filter(|r| *r < 8)
+        .map(|r| (8 - r as i32) * 1000)
+        .unwrap_or(0)
+}
+
+/// ed-14: Score one Ctrl+P file candidate: fuzzy match plus the recency
+/// boost. Recency never bypasses matching — a recent file that does not
+/// match the query is still dropped.
+fn file_open_score(query: &str, target: &str, recent_rank: Option<usize>) -> Option<i32> {
+    fuzzy_score(query, target).map(|s| s + recency_bonus(recent_rank))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaletteMode {
     Commands,
@@ -3548,6 +3567,9 @@ struct CommandPalette {
     mode: PaletteMode,
     all_items: Vec<PaletteItem>,
     filtered: Vec<PaletteItem>,
+    /// ed-14: MRU snapshot (separator-normalized paths, most-recent first),
+    /// set for Files mode; ranks matching/passed files up.
+    recent: Vec<String>,
 }
 
 fn parse_goto_file_query(raw: &str) -> (&str, Option<usize>) {
@@ -3572,7 +3594,20 @@ impl CommandPalette {
             mode,
             all_items,
             filtered,
+            recent: Vec::new(),
         }
+    }
+
+    /// ed-14: Attach the MRU list for Files-mode ranking.
+    fn with_recent(mut self, recent: Vec<String>) -> Self {
+        self.recent = recent;
+        self
+    }
+
+    /// ed-14: Position of a palette item id in the MRU list (0 = newest).
+    fn recent_rank(&self, id: &str) -> Option<usize> {
+        let key = id.replace('\\', "/");
+        self.recent.iter().position(|p| p == &key)
     }
 
     fn refilter(&mut self) {
@@ -3590,13 +3625,26 @@ impl CommandPalette {
             raw_q
         };
         if q.is_empty() {
-            self.filtered = self.all_items.clone();
+            let mut items = self.all_items.clone();
+            if self.mode == PaletteMode::Files {
+                // ed-14: with no query yet, show recent files on top; the
+                // stable sort keeps alphabetical order within each rank.
+                items.sort_by_key(|item| {
+                    self.recent_rank(&item.id).map_or(u32::MAX, |r| r as u32)
+                });
+            }
+            self.filtered = items;
         } else {
             let mut scored: Vec<(i32, &PaletteItem)> = self
                 .all_items
                 .iter()
                 .filter_map(|item| {
-                    let s_label = fuzzy_score(q, &item.label);
+                    let s_label = if self.mode == PaletteMode::Files {
+                        // ed-14: recently opened files rank up.
+                        file_open_score(q, &item.label, self.recent_rank(&item.id))
+                    } else {
+                        fuzzy_score(q, &item.label)
+                    };
                     let s_id = if self.mode != PaletteMode::Commands {
                         None
                     } else {
@@ -5147,15 +5195,21 @@ impl PyroApp {
     }
 
     fn open_goto_anything(&mut self) {
-        let files = self.workspace.borrow().collect_project_files(5000);
-        let items: Vec<PaletteItem> = files
-            .into_iter()
-            .map(|(rel, full)| PaletteItem {
-                id: full.to_string_lossy().into_owned(),
-                label: rel,
-            })
-            .collect();
-        self.palette = Some(CommandPalette::new(items, PaletteMode::Files));
+        let (items, recent): (Vec<PaletteItem>, Vec<String>) = {
+            let ws = self.workspace.borrow();
+            // ed-14: collect_project_files already skips .git/target/
+            // node_modules (and the other project exclude patterns) here.
+            let items = ws
+                .collect_project_files(5000)
+                .into_iter()
+                .map(|(rel, full)| PaletteItem {
+                    id: full.to_string_lossy().into_owned(),
+                    label: rel,
+                })
+                .collect();
+            (items, ws.recent_files.snapshot())
+        };
+        self.palette = Some(CommandPalette::new(items, PaletteMode::Files).with_recent(recent));
         self.request_redraw();
     }
 
@@ -10606,6 +10660,74 @@ mod tests {
         assert!(s1.unwrap() > s2.unwrap());
         assert!(fuzzy_score("xyz", "src/main.rs").is_none());
         assert_eq!(fuzzy_score("", "src/main.rs"), Some(0));
+    }
+
+    #[test]
+    fn test_recency_bonus_window() {
+        // ed-14: newest gets the biggest boost, strictly decreasing inside
+        // the 8-entry window, zero outside/unknown, and always 0 for None.
+        assert_eq!(recency_bonus(None), 0);
+        assert_eq!(recency_bonus(Some(0)), 8000);
+        assert_eq!(recency_bonus(Some(7)), 1000);
+        assert_eq!(recency_bonus(Some(8)), 0);
+        assert_eq!(recency_bonus(Some(100)), 0);
+        assert!(recency_bonus(Some(3)) > recency_bonus(Some(4)));
+    }
+
+    #[test]
+    fn test_file_open_score_recent_ranks_up() {
+        // A recent file outranks a lexically earlier-but-not-recent match.
+        let recent = file_open_score("ma", "docs/main_window.rs", Some(2)).unwrap();
+        let plain = file_open_score("ma", "docs/maybe.md", None).unwrap();
+        assert!(recent > plain, "recent match must rank up: {recent} vs {plain}");
+        // A stale entry (outside the window) loses to the better fuzzy.
+        let stale = file_open_score("ebuf", "src/very_long_unrelated_file_name_b_u_f.rs", Some(20)).unwrap();
+        let better = file_open_score("ebuf", "src/editor/buffer.rs", None).unwrap();
+        assert!(better > stale);
+        // Recency never bypasses matching.
+        assert!(file_open_score("zzz", "src/main.rs", Some(0)).is_none());
+    }
+
+    fn ed14_files_palette(recent: Vec<String>) -> CommandPalette {
+        let items = vec![
+            PaletteItem { id: "/p/docs/maybe.md".into(), label: "docs/maybe.md".into() },
+            PaletteItem { id: "/p/src/main.rs".into(), label: "src/main.rs".into() },
+            PaletteItem { id: "/p/src/app.rs".into(), label: "src/app.rs".into() },
+        ];
+        CommandPalette::new(items, PaletteMode::Files).with_recent(recent)
+    }
+
+    #[test]
+    fn test_palette_files_recent_first_without_query() {
+        // ed-14: opening Ctrl+P shows recently used files on top, MRU order,
+        // the rest still alphabetical below them.
+        let mut pal = ed14_files_palette(vec![
+            "/p/src/main.rs".into(),
+            "/p/docs/maybe.md".into(),
+        ]);
+        pal.refilter();
+        let ids: Vec<&str> = pal.filtered.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["/p/src/main.rs", "/p/docs/maybe.md", "/p/src/app.rs"]
+        );
+    }
+
+    #[test]
+    fn test_palette_files_recent_first_with_query() {
+        // "ma" fuzzy-matches both files and src/main.rs scores higher on
+        // fuzzy alone; making the weaker docs/maybe.md the recent file must
+        // flip the order.
+        let mut pal = ed14_files_palette(vec!["/p/docs/maybe.md".into()]);
+        pal.query = "ma".into();
+        pal.refilter();
+        assert_eq!(pal.filtered.first().map(|i| i.id.as_str()), Some("/p/docs/maybe.md"));
+        assert_eq!(pal.filtered.len(), 2);
+        // Without any recent entry the pure fuzzy winner leads.
+        let mut plain = ed14_files_palette(Vec::new());
+        plain.query = "ma".into();
+        plain.refilter();
+        assert_eq!(plain.filtered.first().map(|i| i.id.as_str()), Some("/p/src/main.rs"));
     }
 
     #[test]
