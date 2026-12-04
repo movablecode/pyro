@@ -6193,6 +6193,75 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh_terminal_disconnect_notice_and_reconnect_key() {
+        // ssh-03: disconnect detection + "Press Enter to reconnect". Detection
+        // is the Rust layer: pty_read_loop always emits SshEvent::Closed with a
+        // reason once the ssh process exits (proven end-to-end by the PTY test
+        // in src/ssh.rs) and a silently dead peer dies via the ssh keepalive
+        // flags proven in test_build_ssh_command_options. The plugin side must
+        // (1) print a banner naming that reason and (2) reconnect on Enter/r/R
+        // — the pure Disconnect layer, proven through mlua here.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_disc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ssh_term_disc.moon"), include_str!("../plugins/ssh_terminal.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_disc_test"))
+                local D = assert(fn().Disconnect, "plugin must export Disconnect")
+
+                -- banner: names the close reason, advertises the way back, and
+                -- lands on its own line in yellow (reset after)
+                local n = D.notice("exited (exit status: 255)")
+                assert(n:find("[pyro] SSH session closed (exited (exit status: 255)).", 1, true), n)
+                assert(n:find("Press [r] or [Enter] to reconnect.", 1, true), "reconnect hint")
+                assert(n:sub(1, 2) == "\r\n" and n:sub(-2) == "\r\n", "own line")
+                assert(n:find("\27[33m", 1, true) and n:find("\27[0m", 1, true), "yellow, reset")
+
+                -- nil/empty reasons render as eof, never as an empty pair of parens
+                assert(D.notice(nil):find("closed (eof)", 1, true), "nil -> eof")
+                assert(D.notice(""):find("closed (eof)", 1, true), "empty -> eof")
+                assert(D.notice("closed"):find("closed (closed)", 1, true), "plain reason kept")
+
+                -- reconnect keys: Enter (CR), r, R — and nothing else
+                assert(D.reconnect_key("\r"), "Enter reconnects")
+                assert(D.reconnect_key("r") and D.reconnect_key("R"), "r/R reconnect")
+                assert(not D.reconnect_key("\n"), "bare LF is not the Enter we emit")
+                assert(not D.reconnect_key("x"), "plain key no-op")
+                assert(not D.reconnect_key(""), "empty no-op")
+                assert(not D.reconnect_key("rr"), "no substring matching")
+                assert(not D.reconnect_key(nil), "nil no-op")
+
+                -- wiring contract: the ssh close event shows the banner, the
+                -- terminal input gate consults the key rule, and a reconnect
+                -- attempt clears the disconnected flag before dialling
+                assert(src:find("Disconnect.notice(reason)", 1, true), "on_close banner")
+                assert(src:find("Disconnect.reconnect_key(bytes)", 1, true), "on_input gate")
+                assert(src:find("disconnected = false", 1, true), "reconnect resets flag")
+                assert(src:find("elseif disconnected and Disconnect.reconnect_key(bytes)", 1, true), "gate only when disconnected")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_disc.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);

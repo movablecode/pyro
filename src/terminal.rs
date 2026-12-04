@@ -45,6 +45,18 @@ pub struct TerminalSession {
     pub scroll_offset: usize,
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_cursor: Option<(usize, usize)>,
+    /// ssh-01: scrollback search state (matches live in virtual-row space:
+    /// 0..scrollback.len() are scrollback rows, then the visible grid rows).
+    pub search_open: bool,
+    /// ssh-02: bracketed paste mode (DEC private mode 2004, ESC [ ? 2004 h/l).
+    /// While set, pasted text is wrapped in ESC [ 200~ ... ESC [ 201~ so the
+    /// application (vim, shells with bracketed-paste support) can tell a paste
+    /// from typed keys.
+    pub bracketed_paste: bool,
+    pub search_query: String,
+    /// (virtual_row, col_start, col_end_exclusive) in cell coordinates.
+    pub search_matches: Vec<(usize, usize, usize)>,
+    pub search_current: usize,
     pub grid: Vec<Vec<TermCell>>,
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
@@ -124,6 +136,11 @@ impl TerminalSession {
             scroll_offset: 0,
             sel_anchor: None,
             sel_cursor: None,
+            search_open: false,
+            bracketed_paste: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_current: 0,
             grid: vec![vec![TermCell::default(); cols]; rows],
             scrollback: VecDeque::new(),
             alt_grid: None,
@@ -589,6 +606,7 @@ impl TerminalSession {
                 for &mode in params {
                     match mode {
                         25 => self.cursor_visible = true,
+                        2004 => self.bracketed_paste = true,
                         1049 | 47 | 1047 => {
                             if self.alt_grid.is_none() {
                                 self.alt_cursor = (self.cursor_col, self.cursor_row);
@@ -609,6 +627,7 @@ impl TerminalSession {
                 for &mode in params {
                     match mode {
                         25 => self.cursor_visible = false,
+                        2004 => self.bracketed_paste = false,
                         1049 | 47 | 1047 => {
                             if let Some(orig) = self.alt_grid.take() {
                                 self.grid = orig;
@@ -812,6 +831,144 @@ impl TerminalSession {
         self.sel_cursor = Some((row, last_col));
         true
     }
+
+    /// Virtual row index of a visible row under the current `scroll_offset`
+    /// (same space as `visible_row`'s internal virtual indexing).
+    pub fn visible_vrow(&self, vis_row: usize) -> usize {
+        let sb_len = self.scrollback.len();
+        let off = self.scroll_offset.min(sb_len);
+        sb_len - off + vis_row
+    }
+
+    /// Case-insensitive, non-overlapping cell-column spans of `query`
+    /// (already lowercased) within one terminal row. Wide chars widen the
+    /// span by their continuation cell; \0 continuations never split a match.
+    pub fn row_matches(cells: &[TermCell], query_lower: &str) -> Vec<(usize, usize)> {
+        if query_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut hay: Vec<char> = Vec::with_capacity(cells.len());
+        let mut cols: Vec<usize> = Vec::with_capacity(cells.len());
+        for (i, cell) in cells.iter().enumerate() {
+            if cell.ch == '\0' {
+                continue;
+            }
+            hay.push(cell.ch.to_lowercase().next().unwrap_or(cell.ch));
+            cols.push(i);
+        }
+        let q: Vec<char> = query_lower.chars().collect();
+        if q.is_empty() || hay.len() < q.len() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i + q.len() <= hay.len() {
+            if hay[i..i + q.len()] == q[..] {
+                let start = cols[i];
+                let last = cols[i + q.len() - 1];
+                let end = last + if is_wide_term_char(cells[last].ch) { 2 } else { 1 };
+                spans.push((start, end));
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+        spans
+    }
+
+    /// Recompute `search_matches` over scrollback + grid for `search_query`.
+    pub fn recompute_search(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let q = self
+            .search_query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>();
+        let sb_len = self.scrollback.len();
+        for (r, row) in self.scrollback.iter().enumerate() {
+            for (sc, ec) in Self::row_matches(row, &q) {
+                self.search_matches.push((r, sc, ec));
+            }
+        }
+        for (g, row) in self.grid.iter().enumerate() {
+            for (sc, ec) in Self::row_matches(row, &q) {
+                self.search_matches.push((sb_len + g, sc, ec));
+            }
+        }
+        self.search_current = self.search_current.min(self.search_matches.len().saturating_sub(1));
+    }
+
+    /// Scroll so `vrow` sits inside the viewport (only moves when outside).
+    pub fn scroll_to_virtual_row(&mut self, vrow: usize) {
+        let sb_len = self.scrollback.len();
+        let off = self.scroll_offset.min(sb_len);
+        let top = sb_len - off;
+        let bottom = top + self.rows.saturating_sub(1);
+        if (top..=bottom).contains(&vrow) {
+            self.scroll_offset = off;
+            return;
+        }
+        self.scroll_offset = if vrow < sb_len { sb_len - vrow } else { 0 };
+    }
+
+    /// Set the query, refresh matches, and jump the viewport to the first hit.
+    pub fn search_set_query(&mut self, query: String) {
+        self.search_query = query;
+        self.recompute_search();
+        if let Some(&(vrow, _, _)) = self.search_matches.first() {
+            self.search_current = 0;
+            self.scroll_to_virtual_row(vrow);
+        }
+    }
+
+    /// Move the current match by `delta` (wrapping) and scroll it into view.
+    pub fn search_goto(&mut self, delta: isize) -> Option<(usize, usize, usize)> {
+        let n = self.search_matches.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = self.search_current.min(n - 1);
+        let next = if delta >= 0 {
+            (cur + (delta as usize) % n) % n
+        } else {
+            (cur + n - ((-delta) as usize) % n) % n
+        };
+        self.search_current = next;
+        let m = self.search_matches[next];
+        self.scroll_to_virtual_row(m.0);
+        Some(m)
+    }
+
+    /// Match spans on a virtual row: ((col_start, col_end), is_current).
+    pub fn search_spans_at(&self, vrow: usize) -> Vec<((usize, usize), bool)> {
+        self.search_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _, _))| *r == vrow)
+            .map(|(i, (_, sc, ec))| ((*sc, *ec), i == self.search_current))
+            .collect()
+    }
+
+    pub fn search_status(&self) -> String {
+        if self.search_query.is_empty() {
+            "Type to find".to_string()
+        } else if self.search_matches.is_empty() {
+            "No results".to_string()
+        } else {
+            format!("{}/{}", self.search_current + 1, self.search_matches.len())
+        }
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_current = 0;
+    }
 }
 
 fn is_wide_term_char(ch: char) -> bool {
@@ -826,9 +983,243 @@ fn is_wide_term_char(ch: char) -> bool {
         || (0x20000..=0x2FFFD).contains(&cp)
 }
 
+// ---------------------------------------------------------------------------
+// ssh-02: paste helpers (pure).
+//
+// Real terminals send every pasted newline as a carriage return (the same
+// byte typed Enter produces) and, when the application enabled bracketed
+// paste mode (ESC [ ? 2004 h), mark the whole paste with
+// ESC [ 200~ ... ESC [ 201~ so it never triggers readline/vim keybindings
+// mid-clip. Multi-line clips may run as a burst of commands, so the UI asks
+// first — paste_needs_confirm / paste_confirm_text drive that prompt.
+// ---------------------------------------------------------------------------
+
+/// Bytes to send for a paste of `text`: every CR, LF and CRLF becomes a
+/// single CR, everything else passes through untouched. When `bracketed`
+/// (mode 2004 set) the result is wrapped in the bracketed-paste markers.
+pub fn paste_send_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 12);
+    if bracketed {
+        out.extend_from_slice(b"\x1b[200~");
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                out.push(b'\r');
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 1; // CRLF is one newline
+                }
+            }
+            b'\n' => out.push(b'\r'),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    if bracketed {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
+}
+
+/// Line count the way an editor counts it: a single trailing newline does
+/// not add a line. "" -> 0, "ls" -> 1, "ls\n" -> 1, "ls\npwd" -> 2,
+/// "ls\n\n" -> 2 (the second line is empty), "\n" -> 1.
+pub fn paste_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    if body.is_empty() {
+        1 // the text was a single (possibly empty) line ending in \n
+    } else {
+        body.split('\n').count()
+    }
+}
+
+/// A paste that carries more than one line must be confirmed before it
+/// reaches the shell: each embedded newline runs like an Enter keypress.
+pub fn paste_needs_confirm(text: &str) -> bool {
+    paste_line_count(text) > 1
+}
+
+/// Up to `max_lines` sanitized lines of `text` for the confirm prompt:
+/// tabs become 4 spaces, other control characters are dropped, each line is
+/// capped at `max_cols` chars (with an ellipsis), and a tail line says how
+/// many lines were left out.
+pub fn paste_preview(text: &str, max_lines: usize, max_cols: usize) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let lines: Vec<&str> = if body.is_empty() {
+        vec![""]
+    } else {
+        body.split('\n').collect()
+    };
+    let shown = lines.len().min(max_lines.max(1));
+    let mut out = String::new();
+    for ln in &lines[..shown] {
+        let mut s = String::new();
+        for ch in ln.chars() {
+            if ch == '\t' {
+                s.push_str("    ");
+            } else if !ch.is_control() {
+                s.push(ch);
+            }
+        }
+        let capped: String = s.chars().take(max_cols).collect();
+        if capped.chars().count() < s.chars().count() {
+            out.push_str(&capped);
+            out.push('…');
+        } else {
+            out.push_str(&capped);
+        }
+        out.push('\n');
+    }
+    if lines.len() > shown {
+        out.push_str(&format!("\u{2026} {} more lines\n", lines.len() - shown));
+    }
+    out.trim_end().to_string()
+}
+
+/// Body text of the multi-line paste confirmation modal.
+pub fn paste_confirm_text(text: &str) -> String {
+    let lines = paste_line_count(text);
+    let chars = text.chars().count();
+    format!(
+        "Paste {lines} lines ({chars} chars) into the terminal?\n\n{}\n\nEmbedded newlines run like Enter.   [Y / Enter] Paste   [N / Esc] Cancel",
+        paste_preview(text, 6, 72)
+    )
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_cells(s: &str, cols: usize) -> Vec<TermCell> {
+        let mut cells: Vec<TermCell> = s
+            .chars()
+            .map(|ch| {
+                let wide = is_wide_term_char(ch);
+                let mut v = vec![TermCell { ch, ..TermCell::default() }];
+                if wide {
+                    v.push(TermCell { ch: '\0', ..TermCell::default() });
+                }
+                v
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect();
+        cells.truncate(cols);
+        cells.resize(cols, TermCell::default());
+        cells
+    }
+
+    #[test]
+    fn test_search_row_matches_case_insensitive_and_spans() {
+        let cells = row_cells("Error: one ERROR two", 32);
+        // single row, two case variants, non-overlapping
+        let hits = TerminalSession::row_matches(&cells, "error");
+        assert_eq!(hits, vec![(0, 5), (11, 16)]);
+        // multiple matches on one row + word boundary independent
+        let cells2 = row_cells("aaaa", 8);
+        assert_eq!(TerminalSession::row_matches(&cells2, "aa"), vec![(0, 2), (2, 4)]);
+        // empty query never matches; miss returns none
+        assert!(TerminalSession::row_matches(&cells, "").is_empty());
+        assert!(TerminalSession::row_matches(&cells, "zzz").is_empty());
+    }
+
+    #[test]
+    fn test_search_row_matches_wide_chars() {
+        // '한' occupies cells 0-1, '글' cells 2-3, then " test" from cell 4.
+        let cells = row_cells("한글 test", 12);
+        let hits = TerminalSession::row_matches(&cells, "글");
+        assert_eq!(hits, vec![(2, 4)], "wide match must cover its continuation cell");
+        let hits = TerminalSession::row_matches(&cells, "test");
+        assert_eq!(hits, vec![(5, 9)]);
+    }
+
+    #[test]
+    fn test_terminal_scrollback_search_and_navigation() {
+        let mut term = TerminalSession::new(1, "ssh", 20, 4);
+        term.write_bytes(b"alpha one\r\nbeta two\r\ngamma hey\r\nEND\r\nmore\r\nlast ONE ok\r\n");
+        // 6 output lines, 4-row grid: vrow 0-2 scrollback, vrow 3-6 grid.
+        assert_eq!(term.scrollback.len(), 3);
+        term.search_open = true;
+        term.search_set_query("one".into());
+        assert_eq!(term.search_matches.len(), 2);
+        assert_eq!(term.search_matches[0].0, 0);
+        assert_eq!(term.search_matches[1], (5, 5, 8));
+        // first hit pulled into view at the top of the viewport
+        assert_eq!(term.scroll_offset, 3);
+        assert_eq!(term.search_status(), "1/2");
+        // Enter -> next match in the grid: viewport snaps back to live rows.
+        let m = term.search_goto(1).unwrap();
+        assert_eq!(m.0, 5);
+        assert_eq!(term.scroll_offset, 0);
+        assert_eq!(term.search_status(), "2/2");
+        let vis2 = term.visible_row(2).unwrap().iter().map(|c| c.ch).collect::<String>();
+        assert!(vis2.starts_with("last ONE ok"));
+        // wrapping both directions
+        term.search_goto(1);
+        assert_eq!(term.search_current, 0);
+        term.search_goto(-1);
+        assert_eq!(term.search_current, 1);
+        // spans carry the current-match flag for rendering
+        let spans = term.search_spans_at(5);
+        assert_eq!(spans, vec![((5, 8), true)]);
+        assert_eq!(term.search_spans_at(0), vec![((6, 9), false)]);
+    }
+
+    #[test]
+    fn test_terminal_search_status_and_close() {
+        let mut term = TerminalSession::new(2, "s", 20, 4);
+        term.write_bytes(b"hello world\r\n");
+        term.search_open = true;
+        assert_eq!(term.search_status(), "Type to find");
+        term.search_set_query("world".into());
+        assert_eq!(term.search_status(), "1/1");
+        term.search_set_query("nope".into());
+        assert_eq!(term.search_status(), "No results");
+        assert!(term.search_goto(1).is_none());
+        assert!(term.search_goto(-1).is_none());
+        // backspace-to-empty clears matches; close resets everything
+        term.search_set_query(String::new());
+        assert!(term.search_matches.is_empty());
+        term.search_open = true;
+        term.search_set_query("hello".into());
+        term.close_search();
+        assert!(!term.search_open);
+        assert!(term.search_query.is_empty() && term.search_matches.is_empty());
+    }
+
+    #[test]
+    fn test_terminal_search_scroll_only_when_outside_view() {
+        let mut term = TerminalSession::new(3, "s", 20, 4);
+        term.write_bytes(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9\r\n");
+        // 9 lines, rows=4 -> scrollback 6; vrows 0..9
+        assert_eq!(term.scrollback.len(), 6);
+        term.search_open = true;
+        term.search_set_query("l".into());
+        assert_eq!(term.search_matches.len(), 9);
+        // match at vrow 0 forces a scroll up
+        assert_eq!(term.scroll_offset, 6);
+        // jumping to a match already inside the viewport must not move it
+        let before = term.scroll_offset;
+        term.search_goto(1); // vrow 1 -> vis 1, still visible
+        assert_eq!(term.scroll_offset, before);
+        let vis1 = term.visible_row(1).unwrap().iter().map(|c| c.ch).collect::<String>();
+        assert!(vis1.starts_with('l'));
+        // grid matches land with offset 0 and stay visible at the bottom
+        term.search_goto(6);
+        assert_eq!(term.search_matches[term.search_current].0, 7);
+        assert_eq!(term.scroll_offset, 0);
+        // visible_vrow maps rendered rows into match space
+        assert_eq!(term.visible_vrow(0), 6);
+    }
 
     #[test]
     fn test_vt100_ansi_parsing_colors_and_alt_screen() {
@@ -1067,5 +1458,99 @@ mod tests {
         assert_eq!(term.cursor_row, 0);
         assert_eq!(term.cursor_col, 0);
         assert!(term.grid.iter().all(|r| r.iter().all(|c| c.ch == ' ')));
+    }
+
+    // ---- ssh-02: paste helpers -------------------------------------------
+
+    #[test]
+    fn test_paste_send_bytes_normalizes_all_newlines_to_cr() {
+        // CRLF collapses to one CR, lone LF and lone CR become CR, the rest
+        // of the stream (incl. UTF-8) passes through byte-identical.
+        assert_eq!(
+            paste_send_bytes("a\r\nb\nc\rd", false),
+            b"a\rb\rc\rd".to_vec()
+        );
+        assert_eq!(paste_send_bytes("ls -la\n", false), b"ls -la\r".to_vec());
+        assert_eq!(paste_send_bytes("한글\nok", false), "한글\rok".as_bytes().to_vec());
+        assert_eq!(paste_send_bytes("", false), Vec::<u8>::new());
+        // No markers when the app never requested bracketed paste.
+        assert!(!paste_send_bytes("x\ny", false).starts_with(b"\x1b["));
+    }
+
+    #[test]
+    fn test_paste_send_bytes_bracketed_wrap() {
+        assert_eq!(
+            paste_send_bytes("echo hi\n", true),
+            b"\x1b[200~echo hi\r\x1b[201~".to_vec()
+        );
+        // Multiline clips are wrapped as ONE paste, newlines already CR'd.
+        assert_eq!(
+            paste_send_bytes("a\r\nb", true),
+            b"\x1b[200~a\rb\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn test_bracketed_paste_mode_tracks_parser() {
+        let mut term = TerminalSession::new(9, "bp", 20, 8);
+        assert!(!term.bracketed_paste);
+        term.write_bytes(b"\x1b[?2004h");
+        assert!(term.bracketed_paste);
+        // Other private modes never disturb it.
+        term.write_bytes(b"\x1b[?25l\x1b[?1049h");
+        assert!(term.bracketed_paste);
+        term.write_bytes(b"\x1b[?2004l");
+        assert!(!term.bracketed_paste);
+        // And the mode survives an alt-screen enter/exit cycle.
+        term.write_bytes(b"\x1b[?2004h\x1b[?1049h\x1b[?1049l");
+        assert!(term.bracketed_paste);
+    }
+
+    #[test]
+    fn test_paste_line_count_and_confirm_rule() {
+        assert_eq!(paste_line_count(""), 0);
+        assert_eq!(paste_line_count("ls"), 1);
+        assert_eq!(paste_line_count("ls\n"), 1); // trailing NL is not a line
+        assert_eq!(paste_line_count("ls\r\n"), 1);
+        assert_eq!(paste_line_count("\n"), 1);
+        assert_eq!(paste_line_count("ls\npwd"), 2);
+        assert_eq!(paste_line_count("a\r\nb\r\nc"), 3);
+        assert_eq!(paste_line_count("a\n\n"), 2); // second line is empty
+        // PuTTY-style instant paste: one command stays unconfirmed even
+        // with its trailing newline; anything multi-line must be asked.
+        assert!(!paste_needs_confirm("ls -la"));
+        assert!(!paste_needs_confirm("ls -la\n"));
+        assert!(!paste_needs_confirm("ls -la\r\n"));
+        assert!(!paste_needs_confirm("\n")); // a lone newline is still one line
+        assert!(paste_needs_confirm("ls\npwd\n"));
+        assert!(paste_needs_confirm("make\r\nmake install\n"));
+        assert!(!paste_needs_confirm(""));
+    }
+
+    #[test]
+    fn test_paste_preview_sanitizes_and_caps() {
+        let text = "first\tline\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\nsixth\r\nseventh";
+        let p = paste_preview(text, 3, 72);
+        let lines: Vec<&str> = p.split('\n').collect();
+        assert_eq!(lines[0], "first    line"); // tab -> 4 spaces
+        assert_eq!(lines[1], "second");
+        assert_eq!(lines[2], "third");
+        assert_eq!(lines[3], "\u{2026} 4 more lines"); // 7 lines, 3 shown
+        // Per-line cap with ellipsis; control chars (other than tab) dropped.
+        let long = "x".repeat(100);
+        let p2 = paste_preview(&long, 6, 8);
+        assert_eq!(p2, "xxxxxxxx\u{2026}");
+        let p3 = paste_preview("a\u{7}b\tc", 6, 72);
+        assert_eq!(p3, "ab    c");
+    }
+
+    #[test]
+    fn test_paste_confirm_text_counts_and_hint() {
+        let t = paste_confirm_text("one\ntwo\nthree\n");
+        assert!(t.starts_with("Paste 3 lines (14 chars) into the terminal?"));
+        assert!(t.contains("one"));
+        assert!(t.contains("three"));
+        assert!(t.contains("[Y / Enter] Paste"));
+        assert!(t.contains("[N / Esc] Cancel"));
     }
 }

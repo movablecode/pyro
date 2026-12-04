@@ -30,6 +30,96 @@ enum CharClass {
     Punctuation,
 }
 
+// ---------------------------------------------------------------- ed-09
+// Large files: opening a huge file must not freeze the UI thread, so past
+// the threshold we read only a bounded preview and mark the buffer
+// read-only (nothing is ever written back to the original file).
+
+/// Files larger than this open as a bounded read-only preview, not in full.
+pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+/// How many leading bytes a large-file preview reads.
+pub const LARGE_FILE_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// ed-09: how `from_file` should read a file of `total_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeFilePlan {
+    /// Read the whole file (the classic path).
+    Full,
+    /// Read only the first `preview_bytes` of a `total_bytes`-byte file.
+    Preview { preview_bytes: usize, total_bytes: u64 },
+}
+
+/// Pure decision: at/below the threshold read fully; above it, a preview
+/// (never larger than the file itself).
+pub fn large_file_plan(total_bytes: u64, threshold: u64, preview_bytes: u64) -> LargeFilePlan {
+    if total_bytes <= threshold {
+        LargeFilePlan::Full
+    } else {
+        LargeFilePlan::Preview {
+            preview_bytes: (preview_bytes.min(total_bytes)) as usize,
+            total_bytes,
+        }
+    }
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Human-readable notice for a truncated preview (tab tooltip / save error).
+pub fn preview_notice_text(total_bytes: u64, preview_bytes: usize) -> String {
+    format!(
+        "large file: showing first {} of {} (read-only)",
+        fmt_size(preview_bytes as u64),
+        fmt_size(total_bytes)
+    )
+}
+
+/// Drop a code point split by the preview cut: a partial UTF-8 sequence at
+/// the tail (max 3 continuation bytes back), or a lone half of a UTF-16
+/// code unit when the file carries a UTF-16 BOM. Pure and byte-exact so the
+/// preview always starts from clean bytes and decoding never invents a
+/// replacement character at the cut.
+pub fn trim_partial_char_tail(bytes: &mut Vec<u8>) {
+    let n = bytes.len();
+    if n == 0 {
+        return;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        if n % 2 == 1 {
+            bytes.pop();
+        }
+        return;
+    }
+    let mut i = n - 1;
+    let mut scanned = 0usize;
+    while scanned < 3 && i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+        scanned += 1;
+    }
+    let lead = bytes[i];
+    let need = if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        1 // invalid byte: lossy decode handles it; never trim further
+    };
+    if scanned + 1 < need {
+        bytes.truncate(i);
+    }
+}
+
 fn classify_char(ch: char) -> CharClass {
     if ch.is_whitespace() {
         CharClass::Whitespace
@@ -47,6 +137,86 @@ struct CursorSnapshot {
     selection_anchor: Option<usize>,
     extra_cursors: Vec<(usize, Option<usize>)>,
     edit_version: u64,
+}
+
+/// ed-12: Cheap identity of the on-disk file at the moment a buffer last
+/// synced with it (load or save). A different current stamp = external change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub mtime: std::time::SystemTime,
+    pub len: u64,
+}
+
+impl DiskStamp {
+    /// ed-12: Pinned state recorded when the user declines a reload of a
+    /// DELETED file: no real file can ever carry this stamp (u64::MAX bytes),
+    /// so it suppresses the prompt for exactly "still gone".
+    pub const DELETED: DiskStamp = DiskStamp {
+        mtime: std::time::SystemTime::UNIX_EPOCH,
+        len: u64::MAX,
+    };
+}
+
+/// ed-12: What happened to a buffer's file on disk since it last synced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalChange {
+    None,
+    Changed,
+    Gone,
+}
+
+/// ed-12: Policy for a detected change. Acceptance: unmodified buffers
+/// auto-reload with no prompt; dirty buffers are only ever prompted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadChoice {
+    Ignore,
+    AutoReload,
+    Prompt,
+}
+
+/// ed-12: stat a path into a [`DiskStamp`]; None when the file is gone or
+/// carries no mtime (then external-change detection for it stays inert).
+pub fn stat_stamp(path: &std::path::Path) -> Option<DiskStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some(DiskStamp { mtime: md.modified().ok()?, len: md.len() })
+}
+
+/// ed-12: Pure comparison of the saved stamp against the current disk state.
+/// A buffer that never synced (saved=None, e.g. untitled or session-restored
+/// dirty content) reports `None`: nothing was observed to contradict.
+pub fn classify_external_change(saved: Option<DiskStamp>, current: Option<DiskStamp>) -> ExternalChange {
+    match (saved, current) {
+        (Some(_), None) => ExternalChange::Gone,
+        (Some(prev), Some(now)) if prev != now => ExternalChange::Changed,
+        _ => ExternalChange::None,
+    }
+}
+
+/// ed-12: Pure decision table. Clean + changed -> reload silently. Dirty +
+/// changed/gone -> prompt, except while the user's last "Keep my version"
+/// answer covers exactly the current disk state (no repeat nagging; a NEW
+/// external edit changes the stamp and the prompt may fire again).
+pub fn reload_choice(
+    dirty: bool,
+    change: ExternalChange,
+    declined: Option<DiskStamp>,
+    current: Option<DiskStamp>,
+) -> ReloadChoice {
+    match change {
+        ExternalChange::None => ReloadChoice::Ignore,
+        // Clean buffer onto a deleted file: there is nothing to load; keep
+        // showing what it has (closing it discards, no data was invented).
+        ExternalChange::Gone if !dirty => ReloadChoice::Ignore,
+        ExternalChange::Changed if !dirty => ReloadChoice::AutoReload,
+        _ => {
+            let current_key = current.or(Some(DiskStamp::DELETED));
+            if declined.is_some() && declined == current_key {
+                ReloadChoice::Ignore
+            } else {
+                ReloadChoice::Prompt
+            }
+        }
+    }
 }
 
 /// Represents a single open document buffer.
@@ -68,6 +238,18 @@ pub struct Buffer {
     /// (save never silently transcodes). The rope holds decoded text without
     /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
     pub encoding: Encoding,
+    /// ed-09: true while the buffer is a truncated preview of a file too
+    /// large to load fully. The original file is never written back.
+    pub read_only: bool,
+    /// Full size on disk when `read_only` (the preview shows less).
+    pub preview_total_bytes: Option<u64>,
+    /// ed-12: mtime+size of the file when this buffer last loaded or saved it.
+    /// None for untitled buffers and session-restored dirty content (never
+    /// observed a sync point, so external-change detection stays silent).
+    pub disk_stamp: Option<DiskStamp>,
+    /// ed-12: The disk state whose reload prompt the user declined ("Keep my
+    /// version"); the same state never prompts again (ed-12).
+    pub reload_declined_stamp: Option<DiskStamp>,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -105,13 +287,42 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            read_only: false,
+            preview_total_bytes: None,
+            disk_stamp: None,
+            reload_declined_stamp: None,
         }
     }
 
     pub fn from_file(id: usize, path: PathBuf) -> std::io::Result<Self> {
+        Self::from_file_with_policy(id, path, LARGE_FILE_THRESHOLD_BYTES, LARGE_FILE_PREVIEW_BYTES)
+    }
+
+    /// ed-09: policy-parameterized `from_file` (thresholds injectable so
+    /// tests exercise the preview path with tiny files).
+    pub fn from_file_with_policy(
+        id: usize,
+        path: PathBuf,
+        threshold: u64,
+        preview_bytes: u64,
+    ) -> std::io::Result<Self> {
         // ed-08: read raw bytes and detect the encoding (UTF-8 / UTF-8-BOM /
         // UTF-16LE/BE / EUC-KR / binary) instead of requiring valid UTF-8.
-        let bytes = std::fs::read(&path)?;
+        // ed-09: past `threshold` bytes only the preview is read, so opening
+        // a 100 MB file stays bounded (no UI freeze).
+        let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let (bytes, read_only, preview_total) = match large_file_plan(total, threshold, preview_bytes) {
+            LargeFilePlan::Full => (std::fs::read(&path)?, false, None),
+            LargeFilePlan::Preview { preview_bytes: cap, total_bytes } => {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                std::fs::File::open(&path)?
+                    .take(cap as u64)
+                    .read_to_end(&mut buf)?;
+                trim_partial_char_tail(&mut buf);
+                (buf, true, Some(total_bytes))
+            }
+        };
         let enc = encoding::detect(&bytes);
         if enc == Encoding::Unknown {
             // Keep the pre-ed-08 contract for undecodable binary files:
@@ -122,9 +333,13 @@ impl Buffer {
             ));
         }
         let content = encoding::decode(&bytes, enc);
+        // ed-12: remember the exact disk state this content came from.
+        let disk_stamp = stat_stamp(&path);
         Ok(Self {
             id,
             path: Some(path),
+            disk_stamp,
+            reload_declined_stamp: None,
             rope: Rope::from_str(&content),
             dirty: false,
             cursor_line: 0,
@@ -144,7 +359,15 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            read_only,
+            preview_total_bytes: preview_total,
         })
+    }
+
+    /// ed-09: read-only buffers (large-file previews) refuse every write
+    /// back to the original file.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     fn snapshot_cursor_state(&self) -> CursorSnapshot {
@@ -219,7 +442,10 @@ impl Buffer {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("untitled");
-        if self.dirty {
+        if self.read_only {
+            // ed-09: visible notice that this tab is a truncated preview.
+            format!("{name} [read-only]")
+        } else if self.dirty {
             format!("{name} *")
         } else {
             name.to_string()
@@ -960,6 +1186,60 @@ impl Buffer {
             _ => None,
         };
         if !self.extra_cursors.is_empty() {
+            // ed-11: overtype at ALL carets. Typing a closing bracket/quote
+            // used to fall through to a plain insert whenever extra cursors
+            // existed, so `)` typed at `f(x|)` x N produced `f(x))` everywhere
+            // instead of hopping over the existing closer like the single-
+            // caret path does. Same rule per caret: a bare caret with the
+            // typed closer right after it hops; every other caret gets the
+            // character plain (replacing any selection), like insert_str.
+            if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`') {
+                let len = self.rope.len_chars();
+                let mut list = self.all_cursors_sorted();
+                let any_hop = list.iter().any(|(c, a, _)| {
+                    a.map_or(true, |anc| anc == *c) && *c < len && self.rope.char(*c) == ch
+                });
+                if any_hop {
+                    let gid = self.alloc_group_id(LastEditKind::None);
+                    let before_cursor = (self.cursor_line, self.cursor_col);
+                    let before_anchor = self.selection_anchor;
+                    let ch_s = ch.to_string();
+                    for i in (0..list.len()).rev() {
+                        let (c, a, _) = list[i];
+                        let has_sel = a.map_or(false, |anc| anc != c);
+                        if !has_sel && c < len && self.rope.char(c) == ch {
+                            list[i].0 = c + 1;
+                            list[i].1 = None;
+                        } else {
+                            let (ds, de) = a.map_or((c, c), |anc| (anc.min(c), anc.max(c)));
+                            let removed = if ds < de {
+                                let s = self.rope.slice(ds..de).to_string();
+                                self.rope.remove(ds..de);
+                                s
+                            } else {
+                                String::new()
+                            };
+                            self.rope.insert(ds, &ch_s);
+                            self.push_undo_entry(ds, removed, ch_s.clone(), before_cursor, before_anchor, gid);
+                            list[i].0 = ds + 1;
+                            list[i].1 = None;
+                            let delta = 1isize - (de - ds) as isize;
+                            for item in list.iter_mut().skip(i + 1) {
+                                item.0 = (item.0 as isize + delta).max(0) as usize;
+                                if let Some(ap) = item.1 {
+                                    item.1 = Some((ap as isize + delta).max(0) as usize);
+                                }
+                            }
+                        }
+                    }
+                    self.apply_cursors_list(list);
+                    if let Some(last) = self.undo_stack.last_mut() {
+                        last.after_cursor = (self.cursor_line, self.cursor_col);
+                        last.after_anchor = self.selection_anchor;
+                    }
+                    return;
+                }
+            }
             if let Some((open_c, close_c)) = pair {
                 // ed-06: typing at all carets runs the SAME auto-close rule at
                 // every caret, judged in that caret's own context: a selection is
@@ -1090,21 +1370,51 @@ impl Buffer {
         prev_ok && next_ok
     }
 
-    fn smart_newline_payload(&self, pos: usize, indent: &str) -> (String, usize) {
+    /// ed-11: line ending for a newline inserted around `line`. A new line
+    /// inherits its line's own terminator; a line without one (last line,
+    /// no trailing newline) falls back to the ending of the buffer's first
+    /// newline (the same detect-by-first-newline rule ed-08 uses), else LF.
+    /// Keeps CRLF files CRLF when Enter/Ctrl+Enter splits them.
+    fn eol_after_line(&self, line: usize) -> &'static str {
+        let slice = self.rope.lines_at(line).next();
+        if let Some(l) = slice {
+            let n = l.len_chars();
+            if n > 0 && l.char(n - 1) == '\n' {
+                return if n > 1 && l.char(n - 2) == '\r' { "\r\n" } else { "\n" };
+            }
+        }
+        self.first_newline_eol()
+    }
+
+    fn first_newline_eol(&self) -> &'static str {
+        for (i, c) in self.rope.chars().enumerate() {
+            if c == '\n' {
+                return if i > 0 && self.rope.char(i - 1) == '\r' { "\r\n" } else { "\n" };
+            }
+        }
+        "\n"
+    }
+
+    fn smart_newline_payload(&self, pos: usize, indent: &str, eol: &str) -> (String, usize) {
         let prev = pos.checked_sub(1).map(|i| self.rope.char(i));
         let next = (pos < self.rope.len_chars()).then(|| self.rope.char(pos));
         let indent_chars = indent.chars().count();
+        // ed-11: the extra indent level after an opening `{` uses one tab on
+        // tab-indented lines (was: always four spaces after tabs too).
+        let bump = if indent.contains('\t') { "\t" } else { "    " };
+        let eol_chars = eol.chars().count();
+        let bump_chars = bump.chars().count();
         match (prev, next) {
             (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')) => {
-                (format!("\n{indent}    \n{indent}"), 1 + indent_chars + 4)
+                (format!("{eol}{indent}{bump}{eol}{indent}"), eol_chars + indent_chars + bump_chars)
             }
             (Some('{'), _) => {
-                let ins = format!("\n{indent}    ");
+                let ins = format!("{eol}{indent}{bump}");
                 let c_off = ins.chars().count();
                 (ins, c_off)
             }
             _ => {
-                let ins = format!("\n{indent}");
+                let ins = format!("{eol}{indent}");
                 let c_off = ins.chars().count();
                 (ins, c_off)
             }
@@ -1136,7 +1446,8 @@ impl Buffer {
                 } else {
                     String::new()
                 };
-                let (inserted, cur_off) = self.smart_newline_payload(ds, &indent);
+                let eol = self.eol_after_line(line_i);
+                let (inserted, cur_off) = self.smart_newline_payload(ds, &indent, eol);
                 self.rope.insert(ds, &inserted);
                 self.dirty = true;
                 self.push_undo_entry(ds, removed, inserted.clone(), before_cursor, before_anchor, gid);
@@ -1164,7 +1475,8 @@ impl Buffer {
             .take_while(|&c| c == ' ' || c == '\t')
             .collect();
         let idx = self.cursor_char_idx();
-        let (inserted, cur_off) = self.smart_newline_payload(idx, &indent);
+        let eol = self.eol_after_line(self.cursor_line);
+        let (inserted, cur_off) = self.smart_newline_payload(idx, &indent, eol);
         self.rope.insert(idx, &inserted);
         self.set_cursor_from_char_idx(idx + cur_off);
         self.dirty = true;
@@ -3057,14 +3369,16 @@ impl Buffer {
                 let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
                 let indent_len = indent.chars().count();
                 let insert_pos = self.rope.line_to_char(*l) + self.line_len_chars(*l);
-                let inserted = format!("\n{indent}");
+                // ed-11: keep the line's own ending (CRLF files stay CRLF).
+                let eol = self.eol_after_line(*l);
+                let inserted = format!("{eol}{indent}");
                 let ins_chars = inserted.chars().count();
                 self.rope.insert(insert_pos, &inserted);
                 self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
                 for c in &mut new_cursors {
                     c.0 += ins_chars;
                 }
-                new_cursors.push((insert_pos + 1 + indent_len, None, *is_p));
+                new_cursors.push((insert_pos + eol.chars().count() + indent_len, None, *is_p));
             }
             new_cursors.reverse();
             self.apply_cursors_list(new_cursors);
@@ -3081,7 +3395,8 @@ impl Buffer {
         let line_text = self.get_line_text(line_idx).unwrap_or_default();
         let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
         let insert_pos = self.rope.line_to_char(line_idx) + self.line_len_chars(line_idx);
-        let inserted = format!("\n{indent}");
+        let eol = self.eol_after_line(line_idx);
+        let inserted = format!("{eol}{indent}");
         self.rope.insert(insert_pos, &inserted);
         self.selection_anchor = None;
         self.cursor_line = line_idx + 1;
@@ -3112,7 +3427,8 @@ impl Buffer {
                 let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
                 let indent_len = indent.chars().count();
                 let insert_pos = self.rope.line_to_char(*l);
-                let inserted = format!("{indent}\n");
+                let eol = self.eol_after_line(*l);
+                let inserted = format!("{indent}{eol}");
                 let ins_chars = inserted.chars().count();
                 self.rope.insert(insert_pos, &inserted);
                 self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
@@ -3136,7 +3452,8 @@ impl Buffer {
         let line_text = self.get_line_text(line_idx).unwrap_or_default();
         let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
         let insert_pos = self.rope.line_to_char(line_idx);
-        let inserted = format!("{indent}\n");
+        let eol = self.eol_after_line(line_idx);
+        let inserted = format!("{indent}{eol}");
         self.rope.insert(insert_pos, &inserted);
         self.selection_anchor = None;
         self.cursor_line = line_idx;
@@ -3494,6 +3811,17 @@ impl Buffer {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
+        if self.read_only {
+            // ed-09: never write a truncated preview back over the original.
+            let total = self.preview_total_bytes.unwrap_or(0);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} — use Save As",
+                    preview_notice_text(total, self.rope.len_bytes())
+                ),
+            ));
+        }
         if let Some(path) = &self.path {
             // ed-08: re-encode to the buffer's encoding; a UTF-16/EUC-KR/BOM
             // file stays that way across saves unless converted explicitly.
@@ -3501,16 +3829,75 @@ impl Buffer {
             std::fs::write(path, bytes)?;
             self.dirty = false;
             self.clean_undo_len = Some(self.undo_stack.len());
+            // ed-12: our own write is not an external change; re-stamp and
+            // forget any declined prompt for this file.
+            self.disk_stamp = stat_stamp(path);
+            self.reload_declined_stamp = None;
         }
         Ok(())
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
+        if self.read_only && self.path.as_deref() == Some(path.as_path()) {
+            // ed-09: Save As onto the original file would replace the full
+            // file with the preview; refuse like plain save does.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only preview would overwrite the full file — pick another name",
+            ));
+        }
         let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
         std::fs::write(&path, bytes)?;
+        self.disk_stamp = stat_stamp(&path);
+        self.reload_declined_stamp = None;
         self.path = Some(path);
         self.dirty = false;
         self.clean_undo_len = Some(self.undo_stack.len());
+        // ed-09: after Save As the buffer is a full (own) document again.
+        self.read_only = false;
+        self.preview_total_bytes = None;
+        Ok(())
+    }
+
+    /// ed-12: Current on-disk stamp of this buffer's file (None if untitled
+    /// or the file/stat is gone).
+    pub fn current_disk_stamp(&self) -> Option<DiskStamp> {
+        self.path.as_deref().and_then(stat_stamp)
+    }
+
+    /// ed-12: How the file on disk differs from what this buffer last synced.
+    pub fn external_change(&self) -> ExternalChange {
+        classify_external_change(self.disk_stamp, self.current_disk_stamp())
+    }
+
+    /// ed-12: What the editor should do about it (see [`reload_choice`]).
+    pub fn reload_choice(&self) -> ReloadChoice {
+        reload_choice(
+            self.dirty,
+            self.external_change(),
+            self.reload_declined_stamp,
+            self.current_disk_stamp(),
+        )
+    }
+
+    /// ed-12: Replace the buffer content with the current file on disk.
+    /// The result is clean, carries the fresh disk stamp (so a successful
+    /// reload never re-prompts), and keeps the cursor/clamped scroll where
+    /// the new document allows. Undo history is dropped: this is a revert.
+    pub fn reload_from_disk(&mut self) -> std::io::Result<()> {
+        let path = self.path.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "buffer has no file to reload")
+        })?;
+        let fresh = Self::from_file_with_policy(self.id, path, LARGE_FILE_THRESHOLD_BYTES, LARGE_FILE_PREVIEW_BYTES)?;
+        let max_line = fresh.rope.len_lines().saturating_sub(1);
+        let line = self.cursor_line.min(max_line);
+        let col = self.cursor_col.min(fresh.line_len_chars(line));
+        let (sy, sx) = (self.scroll_y, self.scroll_x);
+        *self = fresh;
+        self.cursor_line = line;
+        self.cursor_col = col;
+        self.scroll_y = sy;
+        self.scroll_x = sx;
         Ok(())
     }
 
@@ -3915,6 +4302,34 @@ impl Buffer {
             }
         }
         out
+    }
+
+    /// ed-13: language-aware symbol outline for Goto Symbol. When the file's
+    /// extension maps to a known language, per-language regex rules decide the
+    /// symbols (comments stay out, `# heading` lines are not Python symbols);
+    /// otherwise falls back to the generic prefix scan above, so untitled and
+    /// unknown buffers keep the legacy behavior byte-for-byte.
+    pub fn extract_symbols_lang(&self, filename: Option<&str>) -> Vec<(usize, String)> {
+        match super::outline::lang_for_filename(filename) {
+            Some(lang) => super::outline::extract_outline(&self.rope.to_string(), lang),
+            None => self.extract_symbols(),
+        }
+    }
+
+    /// Goto Symbol against the buffer's own path (generic fallback when the
+    /// buffer is untitled or has an unknown extension).
+    pub fn extract_symbols_auto(&self) -> Vec<(usize, String)> {
+        self.extract_symbols_lang(
+            self.path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+        )
+    }
+
+    /// Number of rope lines; an empty buffer still has one line.
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines().max(1)
     }
 
     /// Transposes the two characters around the cursor (Ctrl+T), or swaps two active selections.
@@ -4585,6 +5000,60 @@ mod tests {
         buf.set_text(&big);
         let big_syms = buf.extract_symbols();
         assert_eq!(big_syms.len(), 100);
+    }
+
+    #[test]
+    fn ed13_extract_symbols_lang_is_language_scoped() {
+        // `# heading` lines are Markdown symbols, NOT Python ones; python
+        // comments must never surface as python symbols. The generic legacy
+        // scan (None filename) keeps its old behavior untouched.
+        let mut buf = Buffer::new(1);
+        buf.set_text("# Heading one\n# def commented_out():\n\ndef real():\n    pass\n\nclass C:\n    def m(self):\n        pass\n");
+        let py = buf.extract_symbols_lang(Some("app.py"));
+        assert_eq!(
+            py,
+            vec![
+                (3, "def real():".to_string()),
+                (6, "class C:".to_string()),
+                (7, "def m(self):".to_string()),
+            ]
+        );
+        let md = buf.extract_symbols_lang(Some("NOTES.MD"));
+        assert_eq!(
+            md,
+            vec![(0, "# Heading one".to_string()), (1, "# def commented_out():".to_string())]
+        );
+        // Unknown extension / untitled -> legacy generic prefix scan.
+        let legacy = buf.extract_symbols_lang(Some("weird.xyz"));
+        assert_eq!(legacy, buf.extract_symbols());
+        assert!(legacy.iter().any(|(_, s)| s == "# Heading one"));
+        assert!(buf.extract_symbols_lang(None).iter().any(|(_, s)| s == "class C:"));
+    }
+
+    #[test]
+    fn ed13_extract_symbols_auto_follows_buffer_path() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("# note\nfn alpha() {}\npub struct Beta;\n// fn ghost() {}\n");
+        // Untitled buffer: generic scan picks the Markdown heading too.
+        let generic = buf.extract_symbols_auto();
+        assert!(generic.iter().any(|(_, s)| s == "# note"));
+        buf.path = Some(std::path::PathBuf::from("/tmp/deep/dir/demo.rs"));
+        let rs = buf.extract_symbols_auto();
+        assert_eq!(
+            rs,
+            vec![(1, "fn alpha()".to_string()), (2, "pub struct Beta;".to_string())]
+        );
+    }
+
+    #[test]
+    fn ed13_line_count_never_zero() {
+        let buf = Buffer::new(1);
+        assert_eq!(buf.line_count(), 1); // empty buffer still has one line
+        let mut buf2 = Buffer::new(1);
+        buf2.set_text("a\nb\nc");
+        assert_eq!(buf2.line_count(), 3);
+        buf2.set_text("a\nb\n");
+        assert_eq!(buf2.line_count(), 3); // trailing newline keeps its phantom row
     }
 
     #[test]
@@ -6487,6 +6956,402 @@ mod tests {
         assert_eq!(buf.cycle_encoding(), Encoding::Utf16Be);
         assert_eq!(buf.cycle_encoding(), Encoding::EucKr);
         assert_eq!(buf.cycle_encoding(), Encoding::Utf8);
+        std::fs::remove_file(&p).ok();
+    }
+
+    // ---- ed-09: large files open as bounded read-only previews ----
+
+    fn ed09_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed09_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn large_file_plan_threshold_and_preview_cap() {
+        // at/below threshold: full read, even by 1 byte
+        assert_eq!(large_file_plan(100, 100, 10), LargeFilePlan::Full);
+        assert_eq!(large_file_plan(99, 100, 10), LargeFilePlan::Full);
+        assert_eq!(large_file_plan(0, 100, 10), LargeFilePlan::Full);
+        // above threshold: preview, capped by the requested size...
+        assert_eq!(
+            large_file_plan(1_000_000, 100, 10),
+            LargeFilePlan::Preview { preview_bytes: 10, total_bytes: 1_000_000 }
+        );
+        // ...and never larger than the file itself
+        assert_eq!(
+            large_file_plan(150, 100, 1000),
+            LargeFilePlan::Preview { preview_bytes: 150, total_bytes: 150 }
+        );
+    }
+
+    #[test]
+    fn trim_partial_char_tail_cases() {
+        let t = |b: &[u8]| {
+            let mut v = b.to_vec();
+            trim_partial_char_tail(&mut v);
+            v
+        };
+        assert_eq!(t(b""), b"");
+        assert_eq!(t(b"plain ascii"), b"plain ascii");
+        // complete multi-byte sequences stay
+        let ok = "한글🎉";
+        assert_eq!(t(ok.as_bytes()), ok.as_bytes());
+        // cut inside a 3-byte '한' (E A), and inside a 4-byte emoji
+        let han = "한".as_bytes();
+        assert_eq!(t(&han[0..2]), b"");
+        assert_eq!(t(&han[0..1]), b"");
+        let em = "🎉".as_bytes();
+        assert_eq!(t(&em[0..3]), b"");
+        // trailing partial drops only the tail, text before it survives
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(b"ab");
+        v.extend_from_slice(&han[0..2]);
+        trim_partial_char_tail(&mut v);
+        assert_eq!(v, b"ab");
+        // UTF-16 LE BOM: keep an even number of bytes
+        assert_eq!(t(&[0xFF, 0xFE, 0x12, 0x34, 0x56]), [0xFF, 0xFE, 0x12, 0x34]);
+        assert_eq!(t(&[0xFF, 0xFE, 0x12, 0x34]), [0xFF, 0xFE, 0x12, 0x34]);
+        // UTF-16 BE BOM likewise
+        assert_eq!(t(&[0xFE, 0xFF, 0x12]), [0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn preview_notice_text_readable_sizes() {
+        assert_eq!(
+            preview_notice_text(100 * 1024 * 1024, 8 * 1024 * 1024),
+            "large file: showing first 8.0 MB of 100.0 MB (read-only)"
+        );
+        assert_eq!(
+            preview_notice_text(2048, 512),
+            "large file: showing first 512 B of 2.0 KB (read-only)"
+        );
+    }
+
+    #[test]
+    fn from_file_with_policy_previews_and_gates_writes() {
+        // 1000-byte ASCII file; threshold 512, preview 256.
+        let p = ed09_tmp("prev");
+        let content: String = (0..125).map(|i| format!("line{i:0>3}\n")).collect();
+        assert_eq!(content.len(), 1000);
+        std::fs::write(&p, content.as_bytes()).unwrap();
+
+        let mut buf = Buffer::from_file_with_policy(1, p.clone(), 512, 256).unwrap();
+        assert!(buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, Some(1000));
+        assert!(!buf.dirty, "a preview is not an edit");
+        assert_eq!(buf.rope.to_string(), &content[..256]);
+        assert!(buf.title().ends_with("[read-only]"), "title: {}", buf.title());
+
+        // plain save refuses and never touches the original file
+        let err = buf.save().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("use Save As"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
+
+        // Save As onto the SAME path would truncate the original: refuse
+        assert!(buf.save_as(p.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
+
+        // Save As elsewhere writes exactly the preview and frees the buffer
+        let q = ed09_tmp("saved");
+        buf.save_as(q.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), &content[..256]);
+        assert!(!buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, None);
+        assert!(buf.save().is_ok(), "after Save As, saving our own file works");
+        std::fs::remove_file(&p).ok();
+        std::fs::remove_file(&q).ok();
+    }
+
+    #[test]
+    fn from_file_with_policy_preview_never_splits_multibyte() {
+        // '한'/'글' are 3 bytes; preview 101 cuts mid-character on purpose.
+        let p = ed09_tmp("mb");
+        let content = "한글".repeat(200); // 2400 bytes
+        std::fs::write(&p, content.as_bytes()).unwrap();
+        let buf = Buffer::from_file_with_policy(1, p.clone(), 100, 101).unwrap();
+        let text = buf.rope.to_string();
+        assert!(!text.is_empty());
+        assert!(text.len() <= 101, "preview stays capped ({} bytes)", text.len());
+        assert!(content.starts_with(&text), "preview is a true prefix");
+        assert!(!text.chars().any(|c| c == '\u{FFFD}'), "no replacement char at the cut");
+        assert!(buf.is_read_only());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn from_file_default_policy_keeps_normal_files_editable() {
+        let p = ed09_tmp("small");
+        std::fs::write(&p, b"hello\n").unwrap();
+        let buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert!(!buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, None);
+        assert_eq!(buf.title(), p.file_name().unwrap().to_str().unwrap()); // no read-only marker
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// ed-09 benchmark: a 100 MB file must open in bounded time (the point
+    /// of the feature: no UI freeze). Timing test, ignored by default.
+    #[test]
+    #[ignore = "benchmark: writes a 100 MB temp file and measures open time"]
+    fn bench_open_100mb_file_is_bounded() {
+        use std::io::Write;
+        let p = ed09_tmp("100mb");
+        {
+            let mut f = std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::fs::File::create(&p).unwrap(),
+            );
+            let line = "0123456789".repeat(10);
+            for _ in 0..1024 * 1024 {
+                f.write_all(line.as_bytes()).unwrap();
+                f.write_all(b"\n").unwrap();
+            }
+            f.flush().unwrap();
+        }
+        let total = std::fs::metadata(&p).unwrap().len();
+        assert!(total >= 100 * 1024 * 1024, "fixture is {total} bytes");
+        let started = std::time::Instant::now();
+        let buf = Buffer::from_file(1, p.clone()).unwrap();
+        let elapsed = started.elapsed();
+        std::fs::remove_file(&p).ok();
+        println!("opened {:.1} MB in {:.3?}", total as f64 / 1048576.0, elapsed);
+        assert!(buf.is_read_only(), "100 MB must open as a preview");
+        assert_eq!(buf.preview_total_bytes, Some(total));
+        assert_eq!(buf.rope.len_bytes(), LARGE_FILE_PREVIEW_BYTES as usize);
+        assert!(
+            elapsed.as_secs_f64() < 10.0,
+            "opening must not freeze the UI: {elapsed:?}"
+        );
+    }
+
+    // ---- ed-11: auto-indent on Enter / auto-close & overtype ----
+
+    #[test]
+    fn ed11_enter_keeps_crlf_line_endings() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("alpha\r\nbeta\r\n");
+        buf.set_cursor_clamped(0, 2); // al|pha
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "al\r\npha\r\nbeta\r\n");
+
+        // Ctrl+Enter below/above keeps the CRLF endings too.
+        buf.set_text("x = 1\r\ny = 2\r\n");
+        buf.set_cursor_clamped(0, 5);
+        buf.insert_line_below();
+        assert_eq!(buf.rope.to_string(), "x = 1\r\n\r\ny = 2\r\n");
+        buf.set_cursor_clamped(1, 0);
+        buf.insert_line_above();
+        assert_eq!(buf.rope.to_string(), "x = 1\r\n\r\n\r\ny = 2\r\n");
+    }
+
+    #[test]
+    fn ed11_enter_on_last_line_falls_back_to_first_newline_eol() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\r\nb");
+        buf.set_cursor_clamped(1, 1);
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\n");
+
+        let mut lf = Buffer::new(2);
+        lf.set_text("a\nb");
+        lf.set_cursor_clamped(1, 1);
+        lf.insert_newline();
+        assert_eq!(lf.rope.to_string(), "a\nb\n");
+
+        // A buffer with no newline anywhere inserts a plain LF.
+        let mut one = Buffer::new(3);
+        one.set_text("hello");
+        one.set_cursor_clamped(0, 5);
+        one.insert_newline();
+        assert_eq!(one.rope.to_string(), "hello\n");
+    }
+
+    #[test]
+    fn ed11_multi_caret_enter_keeps_crlf_and_indent() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("    aa\r\n    bb\r\n");
+        buf.set_cursor_clamped(0, 6);
+        buf.add_cursor_at_line_byte(1, 6);
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "    aa\r\n    \r\n    bb\r\n    \r\n");
+        assert_eq!(buf.cursor_count(), 2);
+    }
+
+    #[test]
+    fn ed11_smart_bracket_newline_bump_follows_indent_style() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("\t{}\n");
+        buf.set_cursor_clamped(0, 2); // \t{|}
+        buf.insert_newline();
+        // Tab-indented line: the inner line gets ONE MORE TAB, not tab+4 spaces.
+        assert_eq!(buf.rope.to_string(), "\t{\n\t\t\n\t}\n");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 2));
+
+        // Space-indented bump stays 4 spaces (contract of the old tests).
+        let mut sp = Buffer::new(2);
+        sp.set_text("  {}");
+        sp.set_cursor_clamped(0, 3);
+        sp.insert_newline();
+        assert_eq!(sp.rope.to_string(), "  {\n      \n  }");
+        assert_eq!((sp.cursor_line, sp.cursor_col), (1, 6));
+
+        // Plain Enter on a tab-indented line just copies the indent.
+        let mut pl = Buffer::new(3);
+        pl.set_text("\tfoo();");
+        pl.set_cursor_clamped(0, 7);
+        pl.insert_newline();
+        assert_eq!(pl.rope.to_string(), "\tfoo();\n\t");
+        assert_eq!((pl.cursor_line, pl.cursor_col), (1, 1));
+    }
+
+    #[test]
+    fn ed11_overtype_closing_at_all_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("f(a) g(b)");
+        buf.set_cursor_clamped(0, 3);
+        buf.add_cursor_at_line_byte(0, 8);
+        assert_eq!(buf.cursor_count(), 2);
+        buf.insert_typing_str(")");
+        // Text untouched: both carets hopped over the existing ')'.
+        assert_eq!(buf.rope.to_string(), "f(a) g(b)");
+        assert_eq!(caret_points(&buf), vec![4, 9]);
+
+        // Quotes hop the same way.
+        let mut q = Buffer::new(2);
+        q.set_text("\"a\" \"b\"");
+        q.set_cursor_clamped(0, 2);
+        q.add_cursor_at_line_byte(0, 6);
+        q.insert_typing_str("\"");
+        assert_eq!(q.rope.to_string(), "\"a\" \"b\"");
+        assert_eq!(caret_points(&q), vec![3, 7]);
+    }
+
+    #[test]
+    fn ed11_overtype_mixed_hop_and_plain_insert_is_undoable() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("z(y) w");
+        buf.set_cursor_clamped(0, 3); // before ')' -> hop
+        buf.add_cursor_at_line_byte(0, 6); // end of text -> plain insert
+        buf.insert_typing_str(")");
+        assert_eq!(buf.rope.to_string(), "z(y) w)");
+        assert_eq!(caret_points(&buf), vec![4, 7]);
+        // The inserted character is a normal undoable edit; the hop is not.
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "z(y) w");
+    }
+
+    // ---------- ed-12: external file change detection ----------
+
+    fn ed12_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed12_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn ed12_classify_external_change_matrix() {
+        use std::time::Duration;
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let a = DiskStamp { mtime: base, len: 10 };
+        let newer = DiskStamp { mtime: base + Duration::from_secs(1), len: 10 };
+        let bigger = DiskStamp { mtime: base, len: 11 };
+        assert_eq!(classify_external_change(Some(a), Some(a)), ExternalChange::None);
+        assert_eq!(classify_external_change(Some(a), Some(newer)), ExternalChange::Changed);
+        assert_eq!(classify_external_change(Some(a), Some(bigger)), ExternalChange::Changed);
+        assert_eq!(classify_external_change(Some(a), None), ExternalChange::Gone);
+        // Never-synced buffers (untitled / session-restored dirty) observe nothing.
+        assert_eq!(classify_external_change(None, Some(a)), ExternalChange::None);
+        assert_eq!(classify_external_change(None, None), ExternalChange::None);
+    }
+
+    #[test]
+    fn ed12_reload_choice_matrix() {
+        use std::time::Duration;
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let saved = DiskStamp { mtime: base, len: 1 };
+        let now = DiskStamp { mtime: base + Duration::from_secs(5), len: 2 };
+        // Unmodified buffers: auto-reload on change, never a prompt; a deleted
+        // file has nothing to load, so the clean buffer simply stays.
+        assert_eq!(reload_choice(false, ExternalChange::Changed, None, Some(now)), ReloadChoice::AutoReload);
+        assert_eq!(reload_choice(false, ExternalChange::Gone, None, None), ReloadChoice::Ignore);
+        // Dirty buffers are only ever prompted: changed or gone.
+        assert_eq!(reload_choice(true, ExternalChange::Changed, None, Some(now)), ReloadChoice::Prompt);
+        assert_eq!(reload_choice(true, ExternalChange::Gone, None, None), ReloadChoice::Prompt);
+        assert_eq!(reload_choice(true, ExternalChange::None, None, Some(now)), ReloadChoice::Ignore);
+        assert_eq!(reload_choice(false, ExternalChange::None, None, None), ReloadChoice::Ignore);
+        // "Keep my version" pins exactly the disk state it refused: a NEW
+        // external edit (different stamp) may prompt again.
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(now), Some(now)), ReloadChoice::Ignore);
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(saved), Some(now)), ReloadChoice::Prompt);
+        // Declining a GONE file pins the DELETED sentinel: stays quiet while
+        // still gone, prompts again once the file is back with new content.
+        assert_eq!(
+            reload_choice(true, ExternalChange::Gone, Some(DiskStamp::DELETED), None),
+            ReloadChoice::Ignore
+        );
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(DiskStamp::DELETED), Some(now)), ReloadChoice::Prompt);
+        // An old refusal never silences a different current state.
+        assert_eq!(reload_choice(true, ExternalChange::Gone, Some(saved), None), ReloadChoice::Prompt);
+    }
+
+    #[test]
+    fn ed12_reload_from_disk_reverts_to_external_edit_and_resyncs_stamp() {
+        let p = ed12_tmp("reload");
+        std::fs::write(&p, "mine v1\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::None, "a fresh load is in sync");
+        buf.cursor_line = 9; // pretend the caret was far down
+        // Distinctly longer content: no dependence on mtime granularity.
+        std::fs::write(&p, "an external tool rewrote this file with a much longer body\nsecond line\n").unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::Changed);
+        assert_eq!(buf.reload_choice(), ReloadChoice::AutoReload);
+        buf.reload_from_disk().unwrap();
+        assert_eq!(buf.rope.to_string(), "an external tool rewrote this file with a much longer body\nsecond line\n");
+        assert!(!buf.dirty, "a reload is a sync point, not an edit");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (2, 0), "caret clamped onto the phantom last row (ed-01 semantics)");
+        assert_eq!(buf.external_change(), ExternalChange::None, "the reload itself never re-prompts");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_save_re_stamps_so_our_own_write_is_never_an_external_change() {
+        let p = ed12_tmp("save-stamp");
+        std::fs::write(&p, "one\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        buf.set_text("a much longer replacement body than before it was\n");
+        assert!(buf.dirty);
+        buf.save().unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::None);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_delete_decline_sentinel_survives_and_reappearing_file_prompts() {
+        let p = ed12_tmp("gone");
+        std::fs::write(&p, "content\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        buf.set_text("dirty local work that is longer\n");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::Gone);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Prompt, "first prompt about the deletion");
+        // Decline: pinned to "still gone"; prompts stop while nothing changes.
+        buf.reload_declined_stamp = Some(DiskStamp::DELETED);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
+        // The file comes back: the refusal no longer covers reality.
+        std::fs::write(&p, "brand new content from elsewhere\n").unwrap();
+        assert_eq!(buf.reload_choice(), ReloadChoice::Prompt);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_unsynced_dirty_buffer_stays_out_of_detective_work() {
+        // Session-restored dirty content has no observed sync point: it must
+        // never auto-reload or prompt until the user saves it once.
+        let p = ed12_tmp("unsynced");
+        std::fs::write(&p, "disk says one thing\n").unwrap();
+        let mut buf = Buffer::new(1);
+        buf.path = Some(p.clone());
+        buf.set_text("unsaved content carried across a restart and longer\n");
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
         std::fs::remove_file(&p).ok();
     }
 }

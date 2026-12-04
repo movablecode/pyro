@@ -33,9 +33,9 @@ enum UserEvent {
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
 use config::{
     default_keybindings_map, ensure_default_plugins, ensure_keybindings_file, ensure_settings_file,
-    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, plugins_dir_path,
-    save_project_file, save_session_file, save_settings_file, session_file_path,
-    settings_file_path, syntax_dir_path, themes_dir_path, PyroConfig,
+    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, load_window_geometry, merge_window_geometry, plugins_dir_path, save_project_file, save_session_file, save_settings_file,
+    save_window_geometry, session_file_path, settings_file_path, syntax_dir_path, themes_dir_path,
+    fit_to_monitors, popup_tui_position, window_geometry_save_due, MonitorGeometry, PyroConfig, WindowGeometry,
 };
 use cosmic_text::{
     fontdb, Attrs, Buffer as TextBuffer, Color as TextColor, Family, FontSystem, Metrics, Shaping,
@@ -1736,13 +1736,15 @@ impl GpuState {
             let is_close_confirm = m_dlg.close_action.is_some();
             let is_update_prompt = m_dlg.update_prompt_tag.is_some();
             let is_perm_prompt = m_dlg.permission_prompt.is_some();
+            let is_reload_prompt = m_dlg.reload_prompt.is_some();
+            let is_paste_prompt = m_dlg.paste_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1764,7 +1766,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1875,8 +1877,16 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt {
-                let (lbl_ok, lbl_cancel) = if is_perm_prompt { ("Allow", "Deny") } else { ("Update Now", "Later") };
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
+                let (lbl_ok, lbl_cancel) = if is_perm_prompt {
+                    ("Allow", "Deny")
+                } else if is_reload_prompt {
+                    ("Reload", "Keep Mine")
+                } else if is_paste_prompt {
+                    ("Paste", "Cancel")
+                } else {
+                    ("Update Now", "Later")
+                };
                 self.dropdown_buffers[2].set_size(&mut self.font_system, Some(106.0), Some(28.0));
                 self.dropdown_buffers[2].set_text(&mut self.font_system, lbl_ok, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
                 self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
@@ -2526,6 +2536,38 @@ fn render_terminal_to_frame(
             );
         }
 
+        // Search match highlights (ssh-01) — drawn over cell backgrounds,
+        // under the glyphs, so colored output stays readable through them.
+        if !term.search_matches.is_empty() {
+            let vrow = term.visible_vrow(row);
+            if term.search_spans_at(vrow).iter().any(|(s, _)| s.0 < cells.len() && s.1 > 0) {
+                for ((sc, ec), is_cur) in term.search_spans_at(vrow) {
+                    let sc = sc.min(cells.len().saturating_sub(1));
+                    let ec = ec.min(cells.len());
+                    if sc >= ec {
+                        continue;
+                    }
+                    let color = if is_cur {
+                        [1.0, 0.62, 0.04, 0.62]
+                    } else {
+                        [1.0, 0.8, 0.16, 0.36]
+                    };
+                    fill_rect(
+                        frame,
+                        bw,
+                        bh,
+                        &Rect {
+                            x: (tx0 + sc as f32 * cell_w) * s,
+                            y: row_y * s,
+                            w: ((ec - sc) as f32 * cell_w).ceil() * s,
+                            h: cell_h * s,
+                            color,
+                        },
+                    );
+                }
+            }
+        }
+
         // Cell text spans grouped by foreground color
         let mut col = 0;
         while col < cells.len() {
@@ -2678,6 +2720,64 @@ fn render_terminal_to_frame(
         }
     }
 
+    if term.search_open {
+        let bar_h = cell_h + 8.0;
+        let bar_y = (ty0 + term_h - bar_h - 2.0).max(ty0);
+        fill_rect(
+            frame,
+            bw,
+            bh,
+            &Rect {
+                x: (tx0 + 4.0) * s,
+                y: bar_y * s,
+                w: (term_w - 12.0).max(80.0) * s,
+                h: bar_h * s,
+                color: [0.05, 0.07, 0.11, 0.96],
+            },
+        );
+        fill_rect(
+            frame,
+            bw,
+            bh,
+            &Rect {
+                x: (tx0 + 4.0) * s,
+                y: bar_y * s,
+                w: (term_w - 12.0).max(80.0) * s,
+                h: 1.5_f32.max(1.0) * s,
+                color: [1.0, 0.82, 0.25, 0.85],
+            },
+        );
+        let label = if term.search_query.is_empty() {
+            "Find: _   Type to find   [Enter] next   [Shift+Enter] prev   [Ctrl+Shift+F] next   [Esc] close".to_string()
+        } else {
+            format!(
+                "Find: {}_   {}   [Enter] next   [Shift+Enter] prev   [Esc] close",
+                term.search_query,
+                term.search_status()
+            )
+        };
+        term_buffer.set_text(
+            font_system,
+            &label,
+            Attrs::new().family(Family::Name("Fira Code")),
+            Shaping::Advanced,
+        );
+        term_buffer.shape_until_scroll(font_system, false);
+        draw_text_buffer(
+            frame,
+            bw,
+            bh,
+            font_system,
+            swash_cache,
+            term_buffer,
+            (tx0 + 10.0) * s,
+            (bar_y + 5.0) * s,
+            s,
+            TextColor::rgb(255, 210, 90),
+            term_clip,
+        );
+    }
+
     if !term.scrollback.is_empty() && term_h > 24.0 {
         let total_lines = (term.scrollback.len() + term.rows) as f32;
         let vis_lines = term.rows as f32;
@@ -2764,6 +2864,11 @@ struct ModalDialog {
     close_action: Option<PendingCloseAction>,
     update_prompt_tag: Option<String>,
     permission_prompt: Option<crate::lua_vm::PendingPermissionRequest>,
+    /// ed-12: buffer id whose file changed on disk while the buffer is dirty.
+    reload_prompt: Option<usize>,
+    /// ssh-02: (terminal id, clipboard text) awaiting a multi-line paste
+    /// confirmation before it is sent to the shell.
+    paste_prompt: Option<(usize, String)>,
     progress: Option<f32>,
 }
 
@@ -2779,6 +2884,8 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2798,6 +2905,50 @@ impl ModalDialog {
             close_action: Some(action),
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: None,
+            progress: None,
+        }
+    }
+
+    /// ed-12: The active dirty buffer's file changed on disk. Reload discards
+    /// the user's edits, so it is always an explicit [y/N] decision.
+    fn confirm_reload(buffer_id: usize, title: &str, gone: bool) -> Self {
+        let what = if gone { "was deleted from disk" } else { "changed on disk" };
+        Self {
+            title: "File Changed on Disk".to_string(),
+            body: format!(
+                "'{title}' {what} while you have unsaved edits.\n\n[Y / Enter] Reload from disk (discards your edits)   |   [N / Esc] Keep my version"
+            ),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            permission_prompt: None,
+            reload_prompt: Some(buffer_id),
+            paste_prompt: None,
+            progress: None,
+        }
+    }
+
+    /// ssh-02: A multi-line clipboard clip is about to be pasted into a
+    /// terminal. Embedded newlines run like Enter keypresses, so the whole
+    /// clip is only sent after an explicit [y/N] decision.
+    fn confirm_paste(term_id: usize, text: &str) -> Self {
+        Self {
+            title: "Paste into Terminal".to_string(),
+            body: terminal::paste_confirm_text(text),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: Some((term_id, text.to_string())),
             progress: None,
         }
     }
@@ -2832,6 +2983,8 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: Some(req),
+            reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2849,6 +3002,8 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: Some(tag.to_string()),
             permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: None,
             progress: None,
         }
     }
@@ -2864,6 +3019,8 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
+            paste_prompt: None,
             progress: Some(0.0),
         }
     }
@@ -3542,6 +3699,14 @@ struct PyroApp {
     /// written and when that write happened (throttle for periodic persists).
     hot_exit_saved_stamp: Cell<u64>,
     hot_exit_last_save: RefCell<Option<std::time::Instant>>,
+    /// win-01a: latest window snapshot (normal rect survives maximized),
+    /// the geometry last written to `pyro_window.moon`, when the last
+    /// move/resize landed (debounce), and the last outer position reported
+    /// by the WM (Wayland never reports one; X11 sends Moved events).
+    win_geom_pending: RefCell<Option<WindowGeometry>>,
+    win_geom_saved: RefCell<Option<WindowGeometry>>,
+    win_geom_last_event: RefCell<Option<std::time::Instant>>,
+    win_geom_last_pos: RefCell<Option<(i32, i32)>>,
     lua_vm: LuaVm,
     config: Rc<RefCell<PyroConfig>>,
     reload_syntax_flag: Rc<Cell<bool>>,
@@ -3585,6 +3750,9 @@ struct PyroApp {
     event_proxy: Option<winit::event_loop::EventLoopProxy<UserEvent>>,
     available_update: Option<String>,
     pnt_status_notice: Option<String>,
+    /// ed-12: When the keyboard-driven external-change sweep last ran
+    /// (focus-in sweeps always run, unthrottled).
+    last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
     package_index_refreshing: bool,
 }
@@ -3698,6 +3866,10 @@ impl PyroApp {
             workspace,
             hot_exit_saved_stamp: Cell::new(0),
             hot_exit_last_save: RefCell::new(None),
+            win_geom_pending: RefCell::new(None),
+            win_geom_saved: RefCell::new(None),
+            win_geom_last_event: RefCell::new(None),
+            win_geom_last_pos: RefCell::new(None),
             lua_vm,
             config,
             reload_syntax_flag,
@@ -3741,6 +3913,7 @@ impl PyroApp {
             event_proxy: None,
             available_update: None,
             pnt_status_notice: None,
+            last_external_check: None,
             update_check_started: false,
             package_index_refreshing: false,
         }
@@ -3769,6 +3942,104 @@ impl PyroApp {
             .map(|t| t.elapsed().as_millis());
         if hot_exit_due(stamp, self.hot_exit_saved_stamp.get(), elapsed) {
             self.save_session();
+        }
+    }
+
+    /// win-01b: monitors connected right now (physical px). Platforms that
+    /// report none (Wayland) yield an empty list — `fit_to_monitors` then
+    /// passes the saved placement through untouched.
+    fn monitor_list(&self, event_loop: &ActiveEventLoop) -> (Vec<MonitorGeometry>, Option<usize>) {
+        let mons: Vec<_> = event_loop.available_monitors().collect();
+        // No cross-platform is_primary() on MonitorHandle in winit 0.30;
+        // match the event loop's primary handle back into the list.
+        let primary = event_loop.primary_monitor().and_then(|p| {
+            let (name, pos, size) = (p.name(), p.position(), p.size());
+            mons.iter()
+                .position(|m| m.name() == name && m.position() == pos && m.size() == size)
+        });
+        (
+            mons.iter()
+                .map(|m| MonitorGeometry {
+                    name: m.name().unwrap_or_default(),
+                    x: m.position().x,
+                    y: m.position().y,
+                    w: m.size().width,
+                    h: m.size().height,
+                    scale: m.scale_factor(),
+                })
+                .collect(),
+            primary,
+        )
+    }
+
+    /// win-01a: live window snapshot folded into the pending geometry.
+    /// Tiny sizes (minimized/iconified) are skipped so an iconified exit
+    /// never clobbers the saved placement.
+    fn window_snapshot(&self) -> Option<WindowGeometry> {
+        let win = self.window.as_ref()?;
+        let inner = win.inner_size();
+        if inner.width < 50 || inner.height < 50 {
+            return None;
+        }
+        let outer = win
+            .outer_position()
+            .ok()
+            .map(|p| (p.x, p.y))
+            .or(*self.win_geom_last_pos.borrow());
+        Some(merge_window_geometry(
+            self.win_geom_pending.borrow().as_ref(),
+            outer,
+            (inner.width, inner.height),
+            win.is_maximized(),
+            win.current_monitor().map(|m| MonitorGeometry {
+                name: m.name().unwrap_or_default(),
+                x: m.position().x,
+                y: m.position().y,
+                w: m.size().width,
+                h: m.size().height,
+                scale: m.scale_factor(),
+            }),
+        ))
+    }
+
+    /// win-01a: a move/resize/scale event just arrived — refresh the pending
+    /// snapshot and (re)arm the debounce timer. The extra redraw keeps the
+    /// tick running so the write lands even if the WM falls silent mid-drag.
+    fn note_window_geometry_changed(&self) {
+        if let Some(g) = self.window_snapshot() {
+            *self.win_geom_pending.borrow_mut() = Some(g);
+            *self.win_geom_last_event.borrow_mut() = Some(std::time::Instant::now());
+            self.request_redraw();
+        }
+    }
+
+    /// win-01a: debounced geometry persist, run on every main-window redraw
+    /// next to the hot-exit tick. Writes once the move/resize stream has been
+    /// quiet for WINDOW_GEOMETRY_DEBOUNCE_MS; idle windows cost nothing.
+    fn window_geometry_tick(&self) {
+        let elapsed = self.win_geom_last_event.borrow().map(|t| t.elapsed().as_millis());
+        let due = window_geometry_save_due(
+            self.win_geom_pending.borrow().as_ref(),
+            self.win_geom_saved.borrow().as_ref(),
+            elapsed,
+        );
+        if due {
+            self.save_window_geometry_now();
+        } else if self.win_geom_pending.borrow().is_some()
+            && self.win_geom_saved.borrow().as_ref()
+                != self.win_geom_pending.borrow().as_ref()
+        {
+            // Still inside the quiet window: keep frames coming until it ends.
+            self.request_redraw();
+        }
+    }
+
+    /// win-01a: persist immediately (startup seed, focus-lost, quit paths).
+    fn save_window_geometry_now(&self) {
+        if let Some(g) = self.window_snapshot() {
+            if save_window_geometry(&g).is_ok() {
+                *self.win_geom_saved.borrow_mut() = Some(g);
+            }
         }
     }
 
@@ -4013,6 +4284,9 @@ impl PyroApp {
     }
 
     fn request_quit(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        // win-01a: persist placement on every quit path (the dirty-tabs modal
+        // returns here once resolved); cheap and cancel-safe.
+        self.save_window_geometry_now();
         let dirty_first = {
             let ws = self.workspace.borrow();
             ws.tabs.iter().enumerate().find_map(|(i, t)| {
@@ -4404,6 +4678,7 @@ impl PyroApp {
     ) -> Result<(), String> {
         let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
         self.save_session();
+        self.save_window_geometry_now();
 
         #[cfg(target_os = "windows")]
         {
@@ -4499,6 +4774,117 @@ impl PyroApp {
             }
         }
         self.maybe_show_pending_permission_modal();
+        self.request_redraw();
+    }
+
+    /// ed-12: Look for files that changed outside pyro. Clean buffers reload
+    /// silently (no prompt per the acceptance rule); an active dirty buffer
+    /// whose file changed or vanished opens the Reload/Keep Mine prompt.
+    /// Returns true when a prompt opened, so the caller swallows the key.
+    fn sweep_external_changes(&mut self) -> bool {
+        if self.modal.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let sweep = self.workspace.borrow_mut().check_external_changes();
+        if let Some(buf_id) = sweep.prompt_buffer {
+            let (title, gone) = {
+                let ws = self.workspace.borrow();
+                let title = ws
+                    .buffer_title_by_id(buf_id)
+                    .unwrap_or_else(|| "untitled".to_string());
+                let gone = ws
+                    .buffers
+                    .iter()
+                    .find(|b| b.id == buf_id)
+                    .is_some_and(|b| {
+                        b.external_change() == crate::editor::buffer::ExternalChange::Gone
+                    });
+                (title, gone)
+            };
+            self.modal = Some(ModalDialog::confirm_reload(buf_id, &title, gone));
+            return true;
+        }
+        sweep.reloaded > 0
+    }
+
+    /// ssh-02: Route one terminal paste. A single line goes out immediately
+    /// (PuTTY-style right-click convenience); a multi-line clip arms the
+    /// confirm modal instead, because every embedded newline executes like
+    /// an Enter keypress once it reaches the shell.
+    fn request_terminal_paste(&mut self, tid: usize, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if terminal::paste_needs_confirm(&text) {
+            self.modal = Some(ModalDialog::confirm_paste(tid, &text));
+            self.request_redraw();
+            return;
+        }
+        self.send_terminal_paste(tid, &text);
+    }
+
+    /// ssh-02: Send `text` to terminal `tid` the way a real terminal sends
+    /// pastes: newlines as CR, wrapped in bracketed-paste markers when the
+    /// application enabled mode 2004. Also snaps the view back to live.
+    fn send_terminal_paste(&mut self, tid: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .workspace
+            .borrow_mut()
+            .terminal_by_id_mut(tid)
+            .map(|t| {
+                t.scroll_offset = 0;
+                t.clear_selection();
+                t.bracketed_paste
+            })
+            .unwrap_or(false);
+        self.lua_vm
+            .emit_term_input(tid, &terminal::paste_send_bytes(text, bracketed));
+        self.request_redraw();
+    }
+
+    /// ssh-02: Close the multi-line paste prompt. Paste sends the stored
+    /// clip exactly once; Cancel drops it unsent.
+    fn resolve_paste_modal(&mut self, accept: bool) {
+        let Some((tid, text)) = self
+            .modal
+            .as_ref()
+            .and_then(|m| m.paste_prompt.clone())
+        else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if accept {
+            self.send_terminal_paste(tid, &text);
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    /// ed-12: Close the changed-on-disk prompt. Reload discards the user's
+    /// edits and reverts the buffer; keeping theirs pins the refusal to the
+    /// exact disk state so the same state never prompts twice.
+    fn resolve_reload_modal(&mut self, reload: bool) {
+        let Some(buf_id) = self.modal.as_ref().and_then(|m| m.reload_prompt) else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        let reloaded = {
+            let mut ws = self.workspace.borrow_mut();
+            if reload {
+                ws.accept_reload(buf_id)
+            } else {
+                ws.decline_reload(buf_id);
+                false
+            }
+        };
+        if reloaded {
+            self.save_session();
+        }
         self.request_redraw();
     }
 
@@ -4757,7 +5143,7 @@ impl PyroApp {
             .workspace
             .borrow()
             .active_buffer()
-            .map(|b| b.extract_symbols())
+            .map(|b| b.extract_symbols_auto())
             .unwrap_or_default();
         let items: Vec<PaletteItem> = syms
             .into_iter()
@@ -4956,6 +5342,51 @@ impl PyroApp {
     }
 
     fn execute_command(&mut self, cmd: &str, event_loop: Option<&ActiveEventLoop>) -> bool {
+        // ed-09: large-file previews are view-only: refuse mutating editor
+        // commands (save/save_as are not listed; Buffer::save itself refuses
+        // with a "read-only preview ... use Save As" message).
+        if matches!(
+            cmd,
+            "undo"
+                | "redo"
+                | "soft_undo"
+                | "soft_redo"
+                | "cut"
+                | "paste"
+                | "paste_and_indent"
+                | "delete_line"
+                | "duplicate_line"
+                | "join_lines"
+                | "trim_trailing_whitespace"
+                | "toggle_comment"
+                | "indent_lines"
+                | "unindent_lines"
+                | "reindent_lines"
+                | "wrap_lines"
+                | "increment_number"
+                | "decrement_number"
+                | "to_uppercase"
+                | "to_lowercase"
+                | "sort_lines"
+                | "sort_lines_case_sensitive"
+                | "unique_lines"
+                | "reverse_lines"
+                | "to_title_case"
+                | "swap_case"
+                | "to_snake_case"
+                | "to_camel_case"
+                | "insert_line_below"
+                | "insert_line_above"
+                | "transpose"
+        ) && self
+            .workspace
+            .borrow()
+            .active_buffer()
+            .map_or(false, |b| b.is_read_only())
+        {
+            self.request_redraw();
+            return true;
+        }
         match cmd {
             "command_palette" => self.open_command_palette(),
             "goto_anything" => self.open_goto_anything(),
@@ -5903,6 +6334,22 @@ impl PyroApp {
                 let mut attrs = Window::default_attributes()
                     .with_title(&title)
                     .with_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                // win-01b: Popup TUI windows are never position-remembered;
+                // open them centered over the MAIN window (physical px) so
+                // they land on the monitor the main window is on, never on a
+                // lost display. No main position (Wayland) -> WM placement.
+                if let Some(main) = self.window.as_ref() {
+                    if let Some(pos) = main.outer_position().ok().filter(|p| !(p.x == 0 && p.y == 0)) {
+                        let size = main.outer_size();
+                        let sf = main.scale_factor();
+                        let pw = (lw * sf).round() as u32;
+                        let ph = (lh * sf).round() as u32;
+                        let (px, py) = popup_tui_position((pos.x, pos.y, size.width, size.height), (pw, ph));
+                        attrs = attrs.with_position(winit::dpi::Position::Physical(
+                            winit::dpi::PhysicalPosition::new(px, py),
+                        ));
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(tb_icon) = load_window_icon(48) {
                     attrs = attrs.with_taskbar_icon(Some(tb_icon));
@@ -6446,8 +6893,32 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 .unwrap_or_else(|| "pyro".to_string());
             let mut attrs = Window::default_attributes()
                 .with_title(title)
-                .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0))
                 .with_visible(false);
+            // win-01a/b: restore the saved placement (physical px), validated
+            // against the monitors connected right now — a saved monitor that
+            // was unplugged never gets the window dropped onto it; no file or
+            // a malformed one keeps the historical 1100x720 default.
+            let saved_geom = load_window_geometry();
+            let (monitors, primary) = self.monitor_list(event_loop);
+            let placement = saved_geom
+                .as_ref()
+                .map(|g| fit_to_monitors(g, &monitors, primary));
+            attrs = match (&saved_geom, &placement) {
+                (Some(_), Some(p)) => {
+                    let mut a = attrs.with_inner_size(winit::dpi::Size::Physical(
+                        winit::dpi::PhysicalSize::new(p.w, p.h),
+                    ));
+                    // (0,0) doubles as "position unknown" (Wayland reports no
+                    // positions): let the WM place the window as usual.
+                    if !(p.x == 0 && p.y == 0) {
+                        a = a.with_position(winit::dpi::Position::Physical(
+                            winit::dpi::PhysicalPosition::new(p.x, p.y),
+                        ));
+                    }
+                    a
+                }
+                _ => attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0)),
+            };
             if let Some(icon) = load_window_icon(32) {
                 attrs = attrs.with_window_icon(Some(icon));
             }
@@ -6468,6 +6939,25 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             }
             window.set_visible(true);
             window.set_ime_allowed(true);
+            if let (Some(g), Some(p)) = (saved_geom, placement) {
+                if p.maximized {
+                    window.set_maximized(true);
+                }
+                // Seed both slots with the PLACED (not the raw saved) rect so
+                // the debounce tick never rewrites the file to coordinates we
+                // just refused to honor, and maximized snapshots keep the
+                // restored normal rect.
+                let placed = WindowGeometry {
+                    x: p.x,
+                    y: p.y,
+                    w: p.w,
+                    h: p.h,
+                    maximized: p.maximized,
+                    monitor: g.monitor,
+                };
+                *self.win_geom_pending.borrow_mut() = Some(placed.clone());
+                *self.win_geom_saved.borrow_mut() = Some(placed);
+            }
             let mut gpu = GpuState::new(window.clone());
             gpu.apply_config(&self.config.borrow());
             window.request_redraw();
@@ -6537,7 +7027,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_quit(Some(event_loop));
             }
             WindowEvent::Focused(false) => {
+                // win-01a: same cheap crash-resilience hedge as save_session.
+                self.save_window_geometry_now();
                 self.save_session();
+            }
+            WindowEvent::Focused(true) => {
+                // ed-12: gaining focus is the classic moment an external edit
+                // landed (git checkout, formatter, another editor): sweep now.
+                self.last_external_check = Some(std::time::Instant::now());
+                self.sweep_external_changes();
+                self.request_redraw();
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
@@ -6547,6 +7046,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     gpu.scale_factor = scale_factor as f32;
                     gpu.resize(gpu.width, gpu.height);
                 }
+                self.note_window_geometry_changed();
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -6872,17 +7372,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 // Right-click inside terminal -> PuTTY-style instant paste
+                // (ssh-02: single line only; a multi-line clip goes through
+                // the confirm modal first, and newlines are always sent as
+                // CR, bracket-wrapped when the app asked for mode 2004).
                 let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
                 if let Some(tid) = active_tid {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         if let Ok(text) = cb.get_text() {
-                            if !text.is_empty() {
-                                if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
-                                    term.scroll_offset = 0;
-                                }
-                                self.lua_vm.emit_term_input(tid, text.as_bytes());
-                                self.request_redraw();
-                            }
+                            self.request_terminal_paste(tid, text);
                         }
                     }
                     return;
@@ -7168,6 +7665,28 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.resolve_permission_modal(true, Some(event_loop));
                             } else if lx >= deny_x && lx <= deny_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                                 self.resolve_permission_modal(false, Some(event_loop));
+                            }
+                            return;
+                        }
+                        if self.modal.as_ref().is_some_and(|m| m.reload_prompt.is_some()) {
+                            // ed-12: [Reload] [Keep Mine], same slots as Allow/Deny.
+                            let reload_x = bx + box_w - 202.0;
+                            let keep_x = bx + box_w - 88.0;
+                            if lx >= reload_x && lx <= reload_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_reload_modal(true);
+                            } else if lx >= keep_x && lx <= keep_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_reload_modal(false);
+                            }
+                            return;
+                        }
+                        if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
+                            // ssh-02: [Paste] [Cancel], same slots as Reload/Keep Mine.
+                            let paste_x = bx + box_w - 202.0;
+                            let cancel_x = bx + box_w - 88.0;
+                            if lx >= paste_x && lx <= paste_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_paste_modal(true);
+                            } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_paste_modal(false);
                             }
                             return;
                         }
@@ -7630,8 +8149,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     }
                                 }
                                 SearchMode::GotoLine => {
-                                    if let Ok(line_1) = sb.query.trim().parse::<usize>() {
-                                        goto_target = Some(line_1.saturating_sub(1));
+                                    let lc = self
+                                        .workspace
+                                        .borrow()
+                                        .active_buffer()
+                                        .map(|b| b.line_count())
+                                        .unwrap_or(1);
+                                    if let Some(target) =
+                                        editor::search::goto_line_target(&sb.query, lc)
+                                    {
+                                        goto_target = Some(target);
                                     }
                                     close_bar = true;
                                 }
@@ -8181,6 +8708,33 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         return;
                     }
+                    if self.modal.as_ref().is_some_and(|m| m.reload_prompt.is_some()) {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_reload_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_reload_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_reload_modal(true),
+                                "n" => self.resolve_reload_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
+                        // ssh-02: multi-line terminal paste confirm.
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_paste_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_paste_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_paste_modal(true),
+                                "n" => self.resolve_paste_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
                     if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
                         return;
                     }
@@ -8193,6 +8747,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.request_redraw();
                     }
                     return;
+                }
+                // ed-12: While the user is active (typing after a build or a
+                // git command in the built-in terminal), sweep file changes
+                // from keys at most ~every 2s; focus-in sweeps run unthrottled.
+                if self
+                    .last_external_check
+                    .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2))
+                {
+                    self.last_external_check = Some(std::time::Instant::now());
+                    if self.sweep_external_changes() {
+                        self.request_redraw();
+                        return;
+                    }
                 }
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();
@@ -8292,6 +8859,70 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
+                    // ssh-01: scrollback search (Ctrl+Shift+F opens / finds next,
+                    // Shift+Enter finds previous, Esc closes). Keys go to the bar
+                    // while it is open, never to the remote shell.
+                    let search_open = self
+                        .workspace
+                        .borrow()
+                        .active_terminal()
+                        .map(|t| t.search_open)
+                        .unwrap_or(false);
+                    let is_find_chord = ctrl
+                        && shift
+                        && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
+                    if is_find_chord {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            if term.search_open {
+                                term.search_goto(1);
+                            } else {
+                                term.search_open = true;
+                                term.recompute_search();
+                                if let Some(&(vrow, _, _)) = term.search_matches.first() {
+                                    term.search_current = 0;
+                                    term.scroll_to_virtual_row(vrow);
+                                }
+                            }
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    if search_open {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            match &event.logical_key {
+                                Key::Named(NamedKey::Escape) => term.close_search(),
+                                Key::Named(NamedKey::Enter) => {
+                                    term.search_goto(if shift { -1 } else { 1 });
+                                }
+                                Key::Named(NamedKey::Backspace) => {
+                                    let mut q: String = term.search_query.chars().collect();
+                                    q.pop();
+                                    term.search_set_query(q);
+                                }
+                                Key::Named(
+                                    NamedKey::Control
+                                    | NamedKey::Shift
+                                    | NamedKey::Alt
+                                    | NamedKey::Super,
+                                ) => {}
+                                _ => {
+                                    if !ctrl && !alt {
+                                        if let Some(ch) = event
+                                            .text
+                                            .as_deref()
+                                            .and_then(|t| t.chars().next())
+                                            .filter(|c| !c.is_control())
+                                        {
+                                            let q = format!("{}{}", term.search_query, ch);
+                                            term.search_set_query(q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.request_redraw();
+                        return;
+                    }
                     if ctrl && shift {
                         if let Key::Character(c) = &event.logical_key {
                             if c.eq_ignore_ascii_case("c") {
@@ -8311,13 +8942,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if c.eq_ignore_ascii_case("v") {
                                 if let Ok(mut cb) = arboard::Clipboard::new() {
                                     if let Ok(text) = cb.get_text() {
-                                        if !text.is_empty() {
-                                            if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
-                                                term.scroll_offset = 0;
-                                            }
-                                            self.lua_vm.emit_term_input(tid, text.as_bytes());
-                                            self.request_redraw();
-                                        }
+                                        self.request_terminal_paste(tid, text);
                                     }
                                 }
                                 return;
@@ -8580,6 +9205,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 if !handled_visual {
                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        // ed-09: a read-only large-file preview is view-only:
+                        // every mutation arm below is gated; navigation/find
+                        // and Save(As) still run (save refuses with a notice).
+                        let ro = buf.is_read_only();
                         match &event.logical_key {
                             Key::Named(NamedKey::Escape) => {
                                 if self.editor_fm.is_some() || self.tab_fm.is_some() || self.context_menu.is_some() {
@@ -8592,13 +9221,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     buf.clear_extra_cursors();
                                 }
                             }
-                            Key::Named(NamedKey::Enter) => { buf.insert_newline(); edited = true; }
-                            Key::Named(NamedKey::Backspace) if ctrl && shift => { buf.delete_to_line_start(); edited = true; }
-                            Key::Named(NamedKey::Delete) if ctrl && shift => { buf.delete_to_line_end(); edited = true; }
-                            Key::Named(NamedKey::Backspace) if ctrl => { buf.delete_word_left(); edited = true; }
-                            Key::Named(NamedKey::Delete) if ctrl => { buf.delete_word_right(); edited = true; }
-                            Key::Named(NamedKey::Backspace) => { buf.backspace(); edited = true; }
-                            Key::Named(NamedKey::Delete) => { buf.delete_forward(); edited = true; }
+                            Key::Named(NamedKey::Enter) if !ro => { buf.insert_newline(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if ctrl && shift && !ro => { buf.delete_to_line_start(); edited = true; }
+                            Key::Named(NamedKey::Delete) if ctrl && shift && !ro => { buf.delete_to_line_end(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if ctrl && !ro => { buf.delete_word_left(); edited = true; }
+                            Key::Named(NamedKey::Delete) if ctrl && !ro => { buf.delete_word_right(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if !ro => { buf.backspace(); edited = true; }
+                            Key::Named(NamedKey::Delete) if !ro => { buf.delete_forward(); edited = true; }
                             Key::Named(NamedKey::ArrowLeft) if ctrl => buf.move_word_left(shift),
                             Key::Named(NamedKey::ArrowRight) if ctrl => buf.move_word_right(shift),
                             Key::Named(NamedKey::ArrowLeft) if alt && shift && !ctrl => {
@@ -8610,8 +9239,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             Key::Named(NamedKey::ArrowLeft) => buf.move_left(shift),
                             Key::Named(NamedKey::ArrowRight) => buf.move_right(shift),
-                            Key::Named(NamedKey::ArrowUp) if alt && !ctrl => { buf.move_lines_vertical(true); edited = true; }
-                            Key::Named(NamedKey::ArrowDown) if alt && !ctrl => { buf.move_lines_vertical(false); edited = true; }
+                            Key::Named(NamedKey::ArrowUp) if alt && !ctrl && !ro => { buf.move_lines_vertical(true); edited = true; }
+                            Key::Named(NamedKey::ArrowDown) if alt && !ctrl && !ro => { buf.move_lines_vertical(false); edited = true; }
                             Key::Named(NamedKey::ArrowUp) if ctrl && !alt => {
                                 buf.scroll_y = (buf.scroll_y - line_h).max(0.0);
                                 self.ensure_cursor_visible = false;
@@ -8631,12 +9260,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     buf.find_match(&self.last_search_query, !shift, false);
                                 }
                             }
-                            Key::Named(NamedKey::Space) => { buf.insert_str(" "); edited = true; }
-                            Key::Named(NamedKey::Tab) if shift => { buf.unindent(tab_size); edited = true; }
-                            Key::Named(NamedKey::Tab) => { buf.indent_or_insert_tab(tab_size); edited = true; }
+                            Key::Named(NamedKey::Space) if !ro => { buf.insert_str(" "); edited = true; }
+                            Key::Named(NamedKey::Tab) if shift && !ro => { buf.unindent(tab_size); edited = true; }
+                            Key::Named(NamedKey::Tab) if !ro => { buf.indent_or_insert_tab(tab_size); edited = true; }
                             _ => {
                                 if let Some(text) = &event.text {
-                                    if !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
+                                    if !ro && !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
                                         buf.insert_typing_str(text);
                                         edited = true;
                                     }
@@ -8650,13 +9279,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 self.request_redraw();
             }
+            WindowEvent::Moved(pos) => {
+                // win-01a: X11 reports the outer-frame position here; the WM
+                // never sends one on Wayland, so this stays None there.
+                *self.win_geom_last_pos.borrow_mut() = Some((pos.x, pos.y));
+                self.note_window_geometry_changed();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.note_window_geometry_changed();
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                self.window_geometry_tick();
                 self.hot_exit_tick();
                 if self.render_current_frame() {
                     event_loop.exit();
