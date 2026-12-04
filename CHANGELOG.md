@@ -2,6 +2,37 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.113
+
+Interim release: integrates the first batch of the SFTP and editor hardening work (`auto/sftp-08..14`, `auto/ed-01..08`, `auto/ed-10`).
+
+### Added — SFTP/FTP plugin (`plugins/ftp_sftp.moon`, `src/sftp.rs`, `src/lua_vm.rs`)
+- **Resume interrupted transfers:** when a partial copy exists on the target, the confirm prompt offers `y` Resume / `r` Restart / `Esc` Cancel; resume uses FTP `REST` and SFTP reget/reput.
+- **Keepalive + auto-reconnect:** a silent 45 s idle keepalive; a dropped connection reconnects automatically (3 attempts, 1 s base with exponential backoff capped at 30 s) with a `Reconnecting (2/3)...` status line. A manual `r`/F5 resets the policy.
+- **Site manager:** `Ctrl+O` quick-connect (`[proto://][user@]host[:port][/dir]`, IPv6 in brackets), `Ctrl+K` clone site (clash-free names) and `Ctrl+D` delete site, and each saved site remembers its last remote folder (falls back to the server default if it no longer exists).
+- **Pane filter:** `/` filters the active pane as you type (`Esc` clears); `Ctrl+H` toggles hidden files in both panes; pane titles show the filter/hidden state.
+- **Edit remote files:** `e` downloads the file to a scratch copy, opens it in the editor and uploads it back on every save; if the server copy changed meanwhile you get an `[y/N]` prompt before overwriting.
+- **Transfer log:** `l` opens a timestamped log of queued/done/failed/cancelled transfers with the failure reason (`c` clears, `l` returns).
+- **Directory comparison:** `=` highlights differences between the two panes (newer / older / size differs / type differs / missing on the other side) with row colours, markers, a legend and a footer summary.
+- New Lua binding `pyro.fs.mtime`, app-scoped `pyro.timer.after/every/cancel`.
+
+### Added — Editor (`src/editor/*`, `src/main.rs`, `src/config.rs`)
+- **Find/replace:** regex, case-sensitive and whole-word options, match count, wrap-around notice, replace-all with count (new `regex` dependency).
+- **Keyboard column (box) selection:** `Alt+Shift+Arrows` build/extend a rectangular selection; `Alt+Shift+Up/Down` extends an active box; `Esc` or any plain caret move resets it.
+- **Encoding and line endings:** detects UTF-8, UTF-8 with BOM, UTF-16 LE/BE and EUC-KR; the status bar shows the encoding and line ending and clicking cycles the conversion; saving re-encodes to the detected target (never a silent transcode; binary files are still refused). New `convert_line_ending` / `set_encoding` commands.
+- **Hot exit:** unsaved buffers and open tabs are autosaved to the session file (2 s debounce), so a crash or kill restores them on restart; explicit saves are never rewritten needlessly.
+- **Line operations:** `Ctrl+Shift+D` duplicate, `Ctrl+Shift+K` delete, `Ctrl+J` join, `Ctrl+Shift+Up/Down` move, `Ctrl+/` toggle comment, `Ctrl+]` / `Ctrl+[` indent/unindent, `Ctrl+L` select line, `Ctrl+Home/End` (+Shift) document start/end.
+
+### Fixed — Editor
+- **Undo/redo grouping:** a typed word is one undo step; a caret reposition or paste always starts a new step; selection and caret are restored on undo/redo.
+- **Selection:** unshifted `Ctrl+Left/Right` collapses the selection to its movement edge; click-count (double/triple click) logic made a pure helper with tests.
+- **Toggle comment** places the marker at each line's own indent, with correct per-language prefixes.
+- **Multi-cursor:** auto-pair is decided per caret and a bare caret never loses a typed character; a word typed at N carets is one undo step; `Ctrl+Click` toggles a caret off; `Ctrl+D` wraps and de-duplicates; `Esc` collapses to one caret.
+- **Caret movement edge cases** (line boundaries, blank lines, tabs, CJK/emoji, CRLF, trailing newline) are now covered by tests.
+
+### Tests
+- 278 passing, 5 ignored (was 181 at v0.5.111): pure-module tests for resume, reconnect backoff, sites, filter, remote edit, transfer log, compare, caret/selection, undo grouping, search, line ops, multi-cursor, column selection, encodings (EUC-KR bijection) and session serialization. Windows-sensitive tests avoid `/`-only paths and POSIX permission assumptions.
+
 ## [2026-12-04] — v0.5.112
 
 ### Fixed
