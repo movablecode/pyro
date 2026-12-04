@@ -68,4 +68,15 @@ jobs:
 
       - name: Run tests
         timeout-minutes: 20
-        run: cargo test --locked --bin pyro
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cargo test --locked --bin pyro 2>&1 | tee test-output.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # Surface the failure summary as annotations (job logs need admin
+            # rights to download via the REST API; annotations are public).
+            grep -E '^(error|test .* FAILED|---- .* stdout ----|thread .* panicked|failures:|    [A-Za-z0-9_:]+$)|^error' test-output.log \
+              | head -60 | sed 's/^/::error::/' || true
+          fi
+          exit "$rc"
