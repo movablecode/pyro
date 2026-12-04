@@ -42,9 +42,12 @@ export default defineConfig({
         {
           text: 'Editing & Navigation',
           items: [
+            { text: 'Caret & Selection', link: '/manual/editing/caret-and-selection' },
             { text: 'Multi-Cursor & Selection', link: '/manual/editing/multi-cursor' },
+            { text: 'Editing Essentials', link: '/manual/editing/editing-essentials' },
             { text: 'Quick Navigation', link: '/manual/editing/navigation' },
             { text: 'Search, Replace & Wrap', link: '/manual/editing/search-and-wrap' },
+            { text: 'Files, Encodings & Session', link: '/manual/editing/files-encodings-session' },
           ],
         },
         {
