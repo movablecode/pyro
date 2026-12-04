@@ -1,0 +1,648 @@
+//! ed-17a: split view layout MODEL (pure, no window/rendering).
+//!
+//! A split view is a binary tree: either a `Leaf` (one pane showing a
+//! buffer) or a `Split` (two child nodes side by side, `LeftRight` or
+//! `TopBottom`, with the first child's share as an integer percentage —
+//! deterministic rounding, no floats). `SplitViews` pairs the layout with
+//! per-pane view state (caret/selection anchor/scroll) so several panes
+//! can show the SAME buffer with independent carets: the renderer
+//! (ed-17b) `apply`s a pane's view before drawing/typing and `capture`s
+//! it back when leaving the pane.
+#![allow(dead_code)] // model lands first; ed-17b wires the renderer
+
+use std::collections::BTreeMap;
+
+use super::buffer::Buffer;
+
+/// Direction a split divides its container.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    LeftRight,
+    TopBottom,
+}
+
+/// Screen rect of one pane inside the split container (px).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rect {
+    pub pane: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: u32, y: u32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// First child's share of a split, in percent. Dividers stay grabbable.
+pub const MIN_PCT: u32 = 10;
+pub const MAX_PCT: u32 = 90;
+
+/// Layout tree node.
+#[derive(Clone, Debug)]
+pub enum Node {
+    Leaf { pane: u32 },
+    Split {
+        direction: Direction,
+        /// First child's share in percent, always within MIN_PCT..=MAX_PCT.
+        first_pct: u32,
+        first: Box<Node>,
+        second: Box<Node>,
+    },
+}
+
+/// Split layout: tree + focused pane. Pane ids are handed out by `split`.
+#[derive(Clone, Debug)]
+pub struct SplitLayout {
+    pub root: Node,
+    next_pane: u32,
+    pub active: u32,
+}
+
+impl SplitLayout {
+    /// One pane filling the container.
+    pub fn new() -> Self {
+        SplitLayout { root: Node::Leaf { pane: 0 }, next_pane: 1, active: 0 }
+    }
+
+    /// Pane ids in layout order (left->right / top->bottom, depth-first).
+    pub fn panes(&self) -> Vec<u32> {
+        fn walk(node: &Node, out: &mut Vec<u32>) {
+            match node {
+                Node::Leaf { pane } => out.push(*pane),
+                Node::Split { first, second, .. } => {
+                    walk(first, out);
+                    walk(second, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    pub fn contains(&self, pane: u32) -> bool {
+        self.panes().contains(&pane)
+    }
+
+    /// Split `pane` in `dir`: the original stays the first child (left/top),
+    /// a fresh pane id becomes the second. Returns the new id; None for an
+    /// unknown pane. Nesting is always allowed (splitting a pane whose
+    /// parent split already runs the same way just nests another split).
+    pub fn split(&mut self, pane: u32, dir: Direction) -> Option<u32> {
+        if !self.contains(pane) {
+            return None;
+        }
+        let new = self.next_pane;
+        self.next_pane += 1;
+        let node = Node::Split {
+            direction: dir,
+            first_pct: 50,
+            first: Box::new(Node::Leaf { pane }),
+            second: Box::new(Node::Leaf { pane: new }),
+        };
+        replace_leaf(&mut self.root, pane, node);
+        Some(new) // focus stays on the original pane
+    }
+
+    /// Close a pane, collapsing its parent split (the sibling takes the
+    /// space). Returns the pane that should take focus — the neighbour
+    /// filling the closed pane's reading-order slot; None means the last
+    /// pane closed and the split view itself should go away. Unknown panes
+    /// are a no-op that keeps the current focus.
+    pub fn close(&mut self, pane: u32) -> Option<u32> {
+        if !self.contains(pane) {
+            return Some(self.active);
+        }
+        if matches!(self.root, Node::Leaf { .. }) {
+            return None; // last pane
+        }
+        let list = self.panes();
+        let idx = list.iter().position(|p| *p == pane).unwrap_or(0);
+        remove_leaf(&mut self.root, pane);
+        let after = self.panes();
+        self.active = after[idx.min(after.len() - 1)];
+        Some(self.active)
+    }
+
+    /// First/next pane in reading order (wraps).
+    pub fn focus_next(&mut self) {
+        self.cycle(1);
+    }
+    pub fn focus_prev(&mut self) {
+        self.cycle(-1);
+    }
+    fn cycle(&mut self, step: i64) {
+        let list = self.panes();
+        if list.is_empty() {
+            return;
+        }
+        let pos = list.iter().position(|p| *p == self.active).unwrap_or(0);
+        let n = list.len() as i64;
+        let next = (((pos as i64 + step) % n) + n) % n;
+        self.active = list[next as usize];
+    }
+
+    pub fn set_active(&mut self, pane: u32) -> bool {
+        if self.contains(pane) {
+            self.active = pane;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Grow the side containing `pane` by `delta_pct` percentage points at
+    /// its nearest ancestor split (clamped to MIN_PCT..=MAX_PCT, sign
+    /// flipped automatically when the pane hangs on the second side).
+    /// Returns whether the fraction changed.
+    pub fn adjust(&mut self, pane: u32, delta_pct: i32) -> bool {
+        match find_pct(&mut self.root, pane) {
+            Some((pct, second_side)) => {
+                let d = if second_side { -delta_pct } else { delta_pct };
+                let want = (*pct as i64 + d as i64).clamp(MIN_PCT as i64, MAX_PCT as i64) as u32;
+                if want != *pct {
+                    *pct = want;
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Pane rects filling (0,0,w,h). Rounding: the first child gets
+    /// floor(size * pct / 100), kept at >= 1px while the container has
+    /// >= 2px; the second gets the remainder, so rects always tile the
+    /// container exactly (nested splits too).
+    pub fn rects(&self, w: u32, h: u32) -> Vec<Rect> {
+        let mut out = Vec::new();
+        fill_rects(&self.root, Rect { pane: u32::MAX, x: 0, y: 0, w, h }, &mut out);
+        out
+    }
+
+    /// Pane under a container point; None outside the container. A point
+    /// exactly on a divider belongs to the second side.
+    pub fn pane_at(&self, x: u32, y: u32, w: u32, h: u32) -> Option<u32> {
+        if x >= w || y >= h {
+            return None;
+        }
+        let mut node = &self.root;
+        let (mut lx, mut ly, mut cw, mut ch) = (x, y, w, h);
+        loop {
+            match node {
+                Node::Leaf { pane } => return Some(*pane),
+                Node::Split { direction, first_pct, first, second } => {
+                    let (fw, fh) = split_size(cw, ch, *direction, *first_pct);
+                    let in_first = match direction {
+                        Direction::LeftRight => lx < fw,
+                        Direction::TopBottom => ly < fh,
+                    };
+                    if in_first {
+                        if matches!(direction, Direction::LeftRight) {
+                            cw = fw;
+                        } else {
+                            ch = fh;
+                        }
+                        node = first.as_ref();
+                    } else {
+                        match direction {
+                            Direction::LeftRight => {
+                                lx -= fw;
+                                cw -= fw;
+                            }
+                            Direction::TopBottom => {
+                                ly -= fh;
+                                ch -= fh;
+                            }
+                        }
+                        node = second.as_ref();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for SplitLayout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pixel size of a split's first child inside a (w, h) container.
+fn split_size(w: u32, h: u32, dir: Direction, pct: u32) -> (u32, u32) {
+    match dir {
+        Direction::LeftRight => {
+            let mut first = (w * pct / 100).min(w);
+            if w >= 2 {
+                first = first.clamp(1, w - 1);
+            }
+            (first, h)
+        }
+        Direction::TopBottom => {
+            let mut first = (h * pct / 100).min(h);
+            if h >= 2 {
+                first = first.clamp(1, h - 1);
+            }
+            (w, first)
+        }
+    }
+}
+
+fn fill_rects(node: &Node, r: Rect, out: &mut Vec<Rect>) {
+    match node {
+        Node::Leaf { pane } => out.push(Rect { pane: *pane, ..r }),
+        Node::Split { direction, first_pct, first, second } => {
+            let (fw, fh) = split_size(r.w, r.h, *direction, *first_pct);
+            match direction {
+                Direction::LeftRight => {
+                    fill_rects(first, Rect { pane: u32::MAX, x: r.x, y: r.y, w: fw, h: r.h }, out);
+                    fill_rects(second, Rect { pane: u32::MAX, x: r.x + fw, y: r.y, w: r.w - fw, h: r.h }, out);
+                }
+                Direction::TopBottom => {
+                    fill_rects(first, Rect { pane: u32::MAX, x: r.x, y: r.y, w: r.w, h: fh }, out);
+                    fill_rects(second, Rect { pane: u32::MAX, x: r.x, y: r.y + fh, w: r.w, h: r.h - fh }, out);
+                }
+            }
+        }
+    }
+}
+
+fn leaf_is(node: &Node, pane: u32) -> bool {
+    matches!(node, Node::Leaf { pane: p } if *p == pane)
+}
+
+fn contains_node(node: &Node, pane: u32) -> bool {
+    match node {
+        Node::Leaf { pane: p } => *p == pane,
+        Node::Split { first, second, .. } => contains_node(first, pane) || contains_node(second, pane),
+    }
+}
+
+/// Replace the leaf showing `pane` with `new` (pane is known to exist).
+fn replace_leaf(node: &mut Node, pane: u32, new: Node) -> bool {
+    match node {
+        Node::Leaf { pane: p } => {
+            if *p == pane {
+                *node = new;
+                true
+            } else {
+                false
+            }
+        }
+        Node::Split { first, second, .. } => {
+            if leaf_is(first, pane) {
+                *first = Box::new(new);
+                true
+            } else if leaf_is(second, pane) {
+                *second = Box::new(new);
+                true
+            } else if replace_leaf(first, pane, new.clone()) {
+                true
+            } else {
+                replace_leaf(second, pane, new)
+            }
+        }
+    }
+}
+
+/// Replace the leaf showing `pane` with its sibling (bottom-up so the
+/// enclosing split collapses). Returns whether anything changed.
+fn remove_leaf(node: &mut Node, pane: u32) -> bool {
+    match node {
+        Node::Leaf { .. } => false,
+        Node::Split { first, second, .. } => {
+            if leaf_is(first, pane) {
+                *node = *second.clone();
+                true
+            } else if leaf_is(second, pane) {
+                *node = *first.clone();
+                true
+            } else if remove_leaf(first, pane) {
+                true
+            } else {
+                remove_leaf(second, pane)
+            }
+        }
+    }
+}
+
+/// Nearest ancestor split of `pane`: its `first_pct` and whether the pane
+/// hangs on the second side (so the caller can flip the drag sign).
+fn find_pct<'a>(node: &'a mut Node, pane: u32) -> Option<(&'a mut u32, bool)> {
+    match node {
+        Node::Leaf { .. } => None,
+        Node::Split { first_pct, first, second, .. } => {
+            let in_first = contains_node(first, pane);
+            let in_second = contains_node(second, pane);
+            if !in_first && !in_second {
+                return None;
+            }
+            // A deeper (nearer) split wins; this one is only the fallback.
+            let deeper = if in_first { find_pct(first, pane) } else { find_pct(second, pane) };
+            Some(deeper.unwrap_or((first_pct, in_second)))
+        }
+    }
+}
+
+// ---- per-pane view state ------------------------------------------------
+
+/// One pane's view into a buffer: independent caret/selection/scroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaneView {
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub selection_anchor: Option<usize>,
+    pub scroll_row: usize,
+    pub scroll_col: usize,
+    /// Sticky column for up/down movement across short lines (ed-01 note).
+    pub preferred_col: Option<usize>,
+}
+
+impl PaneView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take the caret/selection out of the buffer (leaving the pane).
+    pub fn capture(&mut self, buf: &Buffer) {
+        self.cursor_line = buf.cursor_line;
+        self.cursor_col = buf.cursor_col;
+        self.selection_anchor = buf.selection_anchor;
+    }
+
+    /// Put this pane's caret/selection into the buffer (entering the pane).
+    pub fn apply(&self, buf: &mut Buffer) {
+        buf.cursor_line = self.cursor_line;
+        buf.cursor_col = self.cursor_col;
+        buf.selection_anchor = self.selection_anchor;
+    }
+
+    /// Clamp caret/scroll to a buffer with `total_lines` shown in a
+    /// `view_rows`-row viewport, keeping the caret visible (scrolling the
+    /// view only as far as needed).
+    pub fn clamp_to_view(&mut self, total_lines: usize, view_rows: usize) {
+        let lines = total_lines.max(1);
+        let rows = view_rows.max(1);
+        self.cursor_line = self.cursor_line.min(lines - 1);
+        self.scroll_row = self.scroll_row.min(lines - 1);
+        if self.cursor_line < self.scroll_row {
+            self.scroll_row = self.cursor_line;
+        } else if self.cursor_line >= self.scroll_row + rows {
+            self.scroll_row = self.cursor_line - rows + 1;
+        }
+    }
+}
+
+/// Layout + per-pane views + which buffer each pane shows (several panes
+/// may share one buffer id — that is the whole point).
+#[derive(Clone, Debug)]
+pub struct SplitViews {
+    pub layout: SplitLayout,
+    buffers: BTreeMap<u32, u32>,
+    views: BTreeMap<u32, PaneView>,
+}
+
+impl SplitViews {
+    /// A split view whose single pane shows `buffer`.
+    pub fn new(buffer: u32) -> Self {
+        SplitViews {
+            layout: SplitLayout::new(),
+            buffers: BTreeMap::from([(0, buffer)]),
+            views: BTreeMap::from([(0, PaneView::new())]),
+        }
+    }
+
+    /// Split `pane`; the new pane shows the same buffer and starts at the
+    /// same view position, then lives independently.
+    pub fn split(&mut self, pane: u32, dir: Direction) -> Option<u32> {
+        let buffer = *self.buffers.get(&pane)?;
+        let view = *self.views.get(&pane)?;
+        let new = self.layout.split(pane, dir)?;
+        self.buffers.insert(new, buffer);
+        self.views.insert(new, view);
+        Some(new)
+    }
+
+    /// Close a pane; None = the last pane closed (drop the split view).
+    pub fn close(&mut self, pane: u32) -> Option<u32> {
+        let focused = self.layout.close(pane);
+        if focused.is_none() || !self.layout.contains(pane) {
+            self.buffers.remove(&pane);
+            self.views.remove(&pane);
+        }
+        focused
+    }
+
+    pub fn view(&self, pane: u32) -> Option<&PaneView> {
+        self.views.get(&pane)
+    }
+    pub fn view_mut(&mut self, pane: u32) -> Option<&mut PaneView> {
+        self.views.get_mut(&pane)
+    }
+    pub fn active_view(&self) -> Option<&PaneView> {
+        let p = self.layout.active;
+        self.views.get(&p)
+    }
+    pub fn active_view_mut(&mut self) -> Option<&mut PaneView> {
+        let p = self.layout.active;
+        self.views.get_mut(&p)
+    }
+    pub fn buffer_of(&self, pane: u32) -> Option<u32> {
+        self.buffers.get(&pane).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split2(dir: Direction) -> SplitLayout {
+        let mut l = SplitLayout::new();
+        assert_eq!(l.split(0, dir), Some(1));
+        l
+    }
+
+    #[test]
+    fn split_and_panes_reading_order() {
+        let mut l = split2(Direction::LeftRight);
+        assert_eq!(l.panes(), vec![0, 1]); // original stays first
+        assert_eq!(l.active, 0); // splitting never steals focus
+        assert_eq!(l.split(9, Direction::TopBottom), None); // unknown pane
+        // Nesting: split the right pane top/bottom -> reading order 0,1,2.
+        assert_eq!(l.split(1, Direction::TopBottom), Some(2));
+        assert_eq!(l.panes(), vec![0, 1, 2]);
+        assert_eq!(
+            l.rects(100, 50),
+            vec![
+                Rect { pane: 0, x: 0, y: 0, w: 50, h: 50 },
+                Rect { pane: 1, x: 50, y: 0, w: 50, h: 25 },
+                Rect { pane: 2, x: 50, y: 25, w: 50, h: 25 },
+            ]
+        );
+    }
+
+    #[test]
+    fn rects_tile_the_container_including_odd_sizes() {
+        for w in [0u32, 1, 2, 3, 7, 101, 1337] {
+            let l = split2(Direction::LeftRight);
+            let r = l.rects(w, 9);
+            assert_eq!(r[0].w + r[1].w, w, "width {w}");
+            assert_eq!(r[1].x, r[0].w);
+            if w >= 2 {
+                assert!(r[0].w >= 1 && r[1].w >= 1);
+            }
+        }
+        let l = split2(Direction::TopBottom);
+        let r = l.rects(9, 101); // floor(101*50/100) = 50 / remainder 51
+        assert_eq!((r[0].h, r[1].h), (50, 51));
+    }
+
+    #[test]
+    fn adjust_moves_the_nearest_divider_clamped_and_signed() {
+        let mut l = split2(Direction::LeftRight);
+        assert!(l.adjust(0, 10)); // grow from the first side
+        assert_eq!(l.rects(100, 10)[0].w, 60);
+        assert!(l.adjust(1, 10)); // second side: positive delta grows RIGHT
+        assert_eq!(l.rects(100, 10)[0].w, 50);
+        for _ in 0..20 {
+            l.adjust(1, 10);
+        }
+        assert_eq!(l.rects(100, 10)[0].w, 10); // clamped at MIN_PCT
+        for _ in 0..20 {
+            l.adjust(1, -10);
+        }
+        assert_eq!(l.rects(100, 10)[0].w, 90); // clamped at MAX_PCT
+        assert!(!l.adjust(9, 10)); // unknown pane
+        assert!(!l.adjust(1, 0)); // no change reported
+        // Nearest ancestor only: adjusting pane 2 must not move the outer LR.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        assert!(l.adjust(2, 20));
+        let r = l.rects(100, 100);
+        assert_eq!(r[0].w, 50); // outer divider untouched
+        assert_eq!(r[1].h, 30); // inner divider moved: pane 2 (second side) grew
+        assert_eq!(r[2].y, 30);
+    }
+
+    #[test]
+    fn pane_at_hit_test_matches_rects() {
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        assert_eq!(l.pane_at(0, 0, 100, 50), Some(0));
+        assert_eq!(l.pane_at(49, 49, 100, 50), Some(0));
+        assert_eq!(l.pane_at(50, 0, 100, 50), Some(1)); // boundary belongs to second
+        assert_eq!(l.pane_at(99, 24, 100, 50), Some(1));
+        assert_eq!(l.pane_at(50, 25, 100, 50), Some(2));
+        assert_eq!(l.pane_at(100, 0, 100, 50), None); // outside
+        assert_eq!(l.pane_at(0, 50, 100, 50), None);
+        assert_eq!(l.pane_at(10, 10, 0, 0), None); // empty container
+    }
+
+    #[test]
+    fn close_collapses_and_focuses_the_reading_order_neighbour() {
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom); // 0 | (1 / 2)
+        assert_eq!(l.close(2), Some(1)); // fills the closed slot
+        assert_eq!(l.panes(), vec![0, 1]);
+        match l.root {
+            Node::Split { direction, .. } => assert_eq!(direction, Direction::LeftRight),
+            _ => panic!("inner split should have collapsed away"),
+        }
+        assert_eq!(l.close(0), Some(1));
+        assert!(matches!(l.root, Node::Leaf { pane: 1 }));
+        assert_eq!(l.close(1), None); // last pane
+        assert_eq!(l.close(123), Some(1)); // unknown pane: no-op keeps focus
+        // Closing the FIRST pane when two remain focuses the new first.
+        let mut l = split2(Direction::TopBottom);
+        assert_eq!(l.close(0), Some(1));
+        assert_eq!(l.active, 1);
+    }
+
+    #[test]
+    fn focus_cycles_wrap() {
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom); // panes [0, 1, 2]
+        l.set_active(2);
+        l.focus_next();
+        assert_eq!(l.active, 0); // wraps around the end
+        l.focus_prev();
+        assert_eq!(l.active, 2); // and back
+        assert!(!l.set_active(42));
+        let mut solo = SplitLayout::new();
+        solo.focus_next();
+        solo.focus_prev();
+        assert_eq!(solo.active, 0);
+    }
+
+    #[test]
+    fn views_share_one_buffer_with_independent_carets() {
+        let mut sv = SplitViews::new(7);
+        let mut buf = Buffer::new(7);
+        buf.set_text("one\ntwo\nthree\n");
+        // Pane 0 works on line 1 with a selection; capture on leave.
+        buf.cursor_line = 1;
+        buf.cursor_col = 2;
+        buf.selection_anchor = Some(0);
+        sv.active_view_mut().unwrap().capture(&buf);
+        // Split: the new pane shows the SAME buffer, starting at the same
+        // spot, then lives independently.
+        let p1 = sv.split(0, Direction::LeftRight).unwrap();
+        assert_eq!(sv.buffer_of(0), Some(7));
+        assert_eq!(sv.buffer_of(p1), Some(7));
+        // Enter pane 1 and move on with a bare caret.
+        sv.layout.set_active(p1);
+        sv.active_view_mut().unwrap().apply(&mut buf);
+        assert_eq!((buf.cursor_line, buf.cursor_col, buf.selection_anchor), (1, 2, Some(0)));
+        buf.selection_anchor = None;
+        buf.cursor_line = 2;
+        buf.cursor_col = 5;
+        sv.active_view_mut().unwrap().capture(&buf);
+        // Back to pane 0: its caret AND selection anchor come back untouched.
+        sv.layout.set_active(0);
+        sv.active_view_mut().unwrap().apply(&mut buf);
+        assert_eq!((buf.cursor_line, buf.cursor_col, buf.selection_anchor), (1, 2, Some(0)));
+        assert_eq!(sv.view(p1).unwrap().cursor_line, 2);
+        assert_eq!(sv.view(p1).unwrap().selection_anchor, None);
+    }
+
+    #[test]
+    fn splitviews_split_and_close_track_buffers_and_views() {
+        let mut sv = SplitViews::new(3);
+        sv.view_mut(0).unwrap().cursor_line = 12;
+        let p1 = sv.split(0, Direction::TopBottom).unwrap();
+        assert_eq!(sv.view(p1).unwrap().cursor_line, 12); // copies the position
+        assert_eq!(sv.split(9, Direction::LeftRight), None);
+        assert_eq!(sv.close(p1), Some(0));
+        assert_eq!(sv.view(p1), None); // view state dropped with the pane
+        assert_eq!(sv.buffer_of(0), Some(3));
+        assert_eq!(sv.close(0), None); // last pane closes the split view
+        assert_eq!(sv.view(0), None);
+        assert!(sv.active_view().is_none());
+    }
+
+    #[test]
+    fn clamp_to_view_keeps_the_caret_visible() {
+        let mut v = PaneView::new();
+        v.cursor_line = 99; // past EOF (9 lines)
+        v.clamp_to_view(9, 5);
+        assert_eq!((v.cursor_line, v.scroll_row), (8, 4));
+        v.cursor_line = 0; // caret above the scroll window
+        v.scroll_row = 4;
+        v.clamp_to_view(9, 5);
+        assert_eq!(v.scroll_row, 0);
+        // caret inside the window: scroll untouched
+        v.cursor_line = 2;
+        v.scroll_row = 1;
+        v.clamp_to_view(9, 5);
+        assert_eq!(v.scroll_row, 1);
+        // empty buffer + zero rows never underflow
+        let mut e = PaneView { cursor_line: 3, scroll_row: 3, ..PaneView::new() };
+        e.clamp_to_view(0, 0);
+        assert_eq!((e.cursor_line, e.scroll_row), (0, 0));
+    }
+}
