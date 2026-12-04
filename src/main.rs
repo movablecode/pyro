@@ -3887,6 +3887,13 @@ struct PyroApp {
     sidebar_scroll_y: f32,
     selected_sidebar_idx: Option<usize>,
     last_sidebar_click: Option<(usize, std::time::Instant)>,
+    /// ed-16a2: the sidebar owns the keyboard while focused (arrows /
+    /// Enter / Esc); entered by clicking a row or the Focus Sidebar
+    /// command, left with Esc or any click outside the sidebar.
+    sidebar_focused: bool,
+    /// ed-16a2: (active tab, file path) when the sidebar reveal was last
+    /// synced — tab switches re-highlight the open file in the tree.
+    last_sidebar_reveal: Option<(usize, Option<PathBuf>)>,
     last_tab_click: Option<(usize, std::time::Instant)>,
     last_editor_click: Option<(std::time::Instant, usize, usize, u8)>,
     ensure_cursor_visible: bool,
@@ -4053,6 +4060,8 @@ impl PyroApp {
             sidebar_scroll_y: 0.0,
             selected_sidebar_idx: None,
             last_sidebar_click: None,
+            sidebar_focused: false,
+            last_sidebar_reveal: None,
             last_tab_click: None,
             last_editor_click: None,
             ensure_cursor_visible: true,
@@ -4085,6 +4094,133 @@ impl PyroApp {
             update_check_started: false,
             package_index_refreshing: false,
         }
+    }
+
+    /// ed-16a2: minimum scroll that keeps sidebar row `idx` visible — the
+    /// same keep-visible math as the ed-16a1 model, stored in px.
+    fn sidebar_scroll_to_row(&mut self, idx: usize) {
+        let Some(gpu) = &self.gpu else { return };
+        let vp_h = gpu.last_viewport_h;
+        let count = self.workspace.borrow().sidebar_items.len();
+        if count == 0 {
+            return;
+        }
+        let viewport_rows = (vp_h / SIDEBAR_ROW_H).max(1.0) as usize;
+        let cur = (self.sidebar_scroll_y / SIDEBAR_ROW_H).floor().max(0.0) as usize;
+        let rows = editor::filetree::scroll_rows_for(idx.min(count - 1), cur, viewport_rows);
+        let max_sb = (count as f32 * SIDEBAR_ROW_H - vp_h).max(0.0);
+        self.sidebar_scroll_y = (rows as f32 * SIDEBAR_ROW_H).clamp(0.0, max_sb);
+    }
+
+    /// ed-16a2: whenever the ACTIVE TAB changes, highlight its file in the
+    /// sidebar, expanding collapsed ancestors through the ed-16a1 reveal
+    /// model. The (tab, path) signature keeps every unchanged redraw O(1)
+    /// and makes files outside the project a silent no-op.
+    fn sync_sidebar_reveal(&mut self) {
+        let sig = {
+            let ws = self.workspace.borrow();
+            let path = match ws.tabs.get(ws.active_tab) {
+                Some(tab) if matches!(tab.kind, TabKind::Editor(_)) => {
+                    ws.active_buffer().and_then(|b| b.path.clone())
+                }
+                _ => None,
+            };
+            (ws.active_tab, path)
+        };
+        if self.last_sidebar_reveal.as_ref() == Some(&sig) {
+            return;
+        }
+        self.last_sidebar_reveal = Some(sig.clone());
+        if !self.config.borrow().show_sidebar {
+            return;
+        }
+        if let Some(path) = sig.1 {
+            let idx = self.workspace.borrow_mut().reveal_file(&path);
+            if let Some(i) = idx {
+                self.selected_sidebar_idx = Some(i);
+                self.sidebar_scroll_to_row(i);
+            }
+        }
+    }
+
+    /// Palette command: show the sidebar if hidden and hand the keyboard
+    /// to the tree, selecting the active file (or the first row).
+    fn focus_sidebar(&mut self) {
+        if !self.config.borrow().show_sidebar {
+            {
+                let mut cfg = self.config.borrow_mut();
+                cfg.show_sidebar = true;
+            }
+            let cfg = self.config.borrow();
+            let _ = save_settings_file(&cfg);
+            drop(cfg);
+            self.last_sidebar_reveal = None; // force a reveal on next sync
+        }
+        self.sidebar_focused = true;
+        self.sync_sidebar_reveal();
+        if self.selected_sidebar_idx.is_none() {
+            let n = self.workspace.borrow().sidebar_items.len();
+            if n > 0 {
+                self.selected_sidebar_idx = Some(0);
+                self.sidebar_scroll_to_row(0);
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// ed-16a2: the focused sidebar consumes every key; returns false only
+    /// on Escape so focus returns to the editor. Decisions live in the
+    /// pure `editor::filetree::nav` model.
+    fn handle_sidebar_key(&mut self, key: &Key) -> bool {
+        use editor::filetree::{Nav, NavKey};
+        let navkey = match key {
+            Key::Named(NamedKey::Escape) => return false,
+            Key::Named(NamedKey::ArrowUp) => NavKey::Up,
+            Key::Named(NamedKey::ArrowDown) => NavKey::Down,
+            Key::Named(NamedKey::ArrowLeft) => NavKey::Left,
+            Key::Named(NamedKey::ArrowRight) => NavKey::Right,
+            Key::Named(NamedKey::Enter) => NavKey::Enter,
+            Key::Named(NamedKey::Home) => NavKey::Home,
+            Key::Named(NamedKey::End) => NavKey::End,
+            _ => return true, // swallowed: never leaks into the editor buffer
+        };
+        let action = {
+            let ws = self.workspace.borrow();
+            editor::filetree::nav(&ws.sidebar_items, self.selected_sidebar_idx, navkey)
+        };
+        match action {
+            Nav::Keep => {}
+            Nav::Select(i) => {
+                self.selected_sidebar_idx = Some(i);
+                self.sidebar_scroll_to_row(i);
+            }
+            Nav::Toggle(i) => {
+                let path = self.workspace.borrow().sidebar_items.get(i).map(|it| it.path.clone());
+                if let Some(p) = path {
+                    self.workspace.borrow_mut().toggle_sidebar_dir(&p);
+                    // The toggled row itself never disappears; clamp anyway.
+                    let n = self.workspace.borrow().sidebar_items.len();
+                    if n > 0 {
+                        let i = i.min(n - 1);
+                        self.selected_sidebar_idx = Some(i);
+                        self.sidebar_scroll_to_row(i);
+                    } else {
+                        self.selected_sidebar_idx = None;
+                    }
+                }
+            }
+            Nav::Open(i) => {
+                let path = self.workspace.borrow().sidebar_items.get(i).map(|it| it.path.clone());
+                if let Some(p) = path {
+                    let ps = p.to_string_lossy().into_owned();
+                    let _ = self.workspace.borrow_mut().open_file(p);
+                    self.lua_vm.emit_event("on_open", Some(&ps));
+                    self.flush_lua_effects();
+                    self.save_session();
+                }
+            }
+        }
+        true
     }
 
     fn save_session(&self) {
@@ -5261,6 +5397,7 @@ impl PyroApp {
             PaletteItem { id: "toggle_word_wrap".into(), label: "View: Toggle Word Wrap (Alt+Z)".into() },
             PaletteItem { id: "toggle_menu_bar".into(), label: "View: Toggle Menu Bar (Ctrl+Alt+M)".into() },
             PaletteItem { id: "toggle_sidebar".into(), label: "View: Toggle Sidebar (Ctrl+B)".into() },
+            PaletteItem { id: "focus_sidebar".into(), label: "View: Focus Sidebar File Tree (Esc returns)".into() },
             PaletteItem { id: "zoom_in".into(), label: "View: Zoom In (Ctrl+=)".into() },
             PaletteItem { id: "zoom_out".into(), label: "View: Zoom Out (Ctrl+-)".into() },
             PaletteItem { id: "zoom_reset".into(), label: "View: Reset Zoom (Ctrl+0)".into() },
@@ -5945,6 +6082,7 @@ impl PyroApp {
                 self.request_redraw();
             }
             "toggle_sidebar" => self.execute_action(MenuAction::ToggleSidebar, event_loop),
+            "focus_sidebar" => self.focus_sidebar(),
             "zoom_in" => {
                 let mut cfg = self.config.borrow_mut();
                 cfg.zoom_font(Some(1.0));
@@ -6984,6 +7122,11 @@ impl PyroApp {
                 let mut cfg = self.config.borrow_mut();
                 cfg.show_sidebar = !cfg.show_sidebar;
                 let _ = save_settings_file(&cfg);
+                // ed-16a2: re-showing must re-sync the reveal; hiding drops focus.
+                self.last_sidebar_reveal = None;
+                if !cfg.show_sidebar {
+                    self.sidebar_focused = false;
+                }
             }
             MenuAction::SplitIntoLines => {
                 self.execute_command("split_selection_into_lines", event_loop);
@@ -7817,6 +7960,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
                 let lx = x / s;
                 let ly = y / s;
+                // ed-16a2: any left click defocuses the sidebar; a click on
+                // a sidebar row below re-focuses it.
+                self.sidebar_focused = false;
                 if let Some(tfm) = self.tab_fm.take() {
                     self.hover_tab_fm = None;
                     let (lw, lh) = self
@@ -8152,6 +8298,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let item_opt = self.workspace.borrow().sidebar_items.get(idx).cloned();
                         if let Some(item) = item_opt {
                             self.selected_sidebar_idx = Some(idx);
+                            self.sidebar_focused = true; // ed-16a2: click to navigate
                             let now = std::time::Instant::now();
                             let is_double = self
                                 .last_sidebar_click
@@ -9130,6 +9277,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                     return;
                 }
+                // ed-16a2: sidebar tree keyboard navigation (Focus Sidebar
+                // command or a sidebar click; Esc returns to the editor).
+                // Owns every key so none leaks into a buffer or the terminal.
+                if self.sidebar_focused {
+                    if !self.handle_sidebar_key(&event.logical_key) {
+                        self.sidebar_focused = false;
+                    }
+                    self.request_redraw();
+                    return;
+                }
                 // ed-12: While the user is active (typing after a build or a
                 // git command in the built-in terminal), sweep file changes
                 // from keys at most ~every 2s; focus-in sweeps run unthrottled.
@@ -9689,6 +9846,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
 
 impl PyroApp {
     fn render_current_frame(&mut self) -> bool {
+        // ed-16a2: tab switches re-highlight the open file in the sidebar.
+        self.sync_sidebar_reveal();
         let term_resize_event = if let Some(gpu) = &self.gpu {
             let cfg = self.config.borrow();
             let s = gpu.scale_factor.max(0.1);
