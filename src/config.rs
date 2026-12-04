@@ -255,8 +255,11 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
 }
 "#;
 
-pub fn default_keybindings_map() -> HashMap<String, String> {
-    [
+/// m2-02: the built-in default chords as ONE auditable table (context
+/// `editor`). `default_keybindings_map()` is derived from it, and the
+/// keybinding audit (`crate::keymap`) fails if a chord appears twice here or
+/// if this table drifts from `DEFAULT_KEYBINDINGS_MOON` (the shipped file).
+pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+n", "new_tab"),
         ("ctrl+w", "close_tab"),
         ("ctrl+shift+t", "reopen_closed_tab"),
@@ -347,10 +350,13 @@ pub fn default_keybindings_map() -> HashMap<String, String> {
         ("ctrl+-", "zoom_out"),
         ("ctrl+0", "zoom_reset"),
         ("alt+z", "toggle_word_wrap"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+];
+
+pub fn default_keybindings_map() -> HashMap<String, String> {
+    DEFAULT_KEYBINDING_PAIRS
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 fn exe_dir_file(name: &str) -> PathBuf {
