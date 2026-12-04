@@ -39,6 +39,8 @@ pub struct RemoteEntry {
     pub is_dir: bool,
     pub size: u64,
     pub perms: String,
+    /// Best-effort modification time (unix epoch seconds, UTC day/hour as listed).
+    pub mtime: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +60,7 @@ enum WorkerCmd {
     Mkdir { path: String },
     Remove { path: String, is_dir: bool },
     Rename { from: String, to: String },
+    Chmod { path: String, mode: u32 },
     Close,
 }
 
@@ -165,6 +168,10 @@ impl TransferManager {
 
     pub fn rename(&self, id: usize, from: String, to: String) -> Result<(), String> {
         self.send_cmd(id, WorkerCmd::Rename { from, to })
+    }
+
+    pub fn chmod(&self, id: usize, path: String, mode: u32) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Chmod { path, mode })
     }
 
     pub fn close(&mut self, id: usize) -> bool {
@@ -321,6 +328,18 @@ fn worker_loop(
                             message: e,
                         }),
                     },
+                    WorkerCmd::Chmod { path, mode } => match client.simple_cmd(&format_chmod_ftp(mode, &path)) {
+                        Ok(_) => emit(TransferEvent::OpOk {
+                            id,
+                            op: "chmod".into(),
+                            detail: path,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "chmod".into(),
+                            message: e,
+                        }),
+                    },
                     WorkerCmd::Close => break,
                 }
             }
@@ -428,6 +447,18 @@ fn worker_loop(
                             }),
                         }
                     }
+                    WorkerCmd::Chmod { path, mode } => match sftp.run_cmd_checked(&format_chmod_sftp(mode, &path)) {
+                        Ok(_) => emit(TransferEvent::OpOk {
+                            id,
+                            op: "chmod".into(),
+                            detail: path,
+                        }),
+                        Err(e) => emit(TransferEvent::Error {
+                            id,
+                            op: "chmod".into(),
+                            message: e,
+                        }),
+                    },
                     WorkerCmd::Close => break,
                 }
             }
@@ -439,6 +470,14 @@ fn worker_loop(
 
 fn escape_sftp(s: &str) -> String {
     s.replace('"', "\\\"")
+}
+
+fn format_chmod_sftp(mode: u32, path: &str) -> String {
+    format!("chmod {:o} \"{}\"", mode, escape_sftp(path))
+}
+
+fn format_chmod_ftp(mode: u32, path: &str) -> String {
+    format!("SITE CHMOD {:03o} {}", mode, path)
 }
 
 struct SftpPtyClient {
@@ -879,9 +918,10 @@ pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
     let _owner = parts.next()?;
     let _group = parts.next()?;
     let size: u64 = parts.next()?.parse().unwrap_or(0);
-    let _mon = parts.next()?;
-    let _day = parts.next()?;
+    let mon = parts.next()?;
+    let day = parts.next()?;
     let time_or_year = parts.next()?;
+    let mtime = parse_ls_mtime(mon, day, time_or_year, current_year());
     let idx = (time_or_year.as_ptr() as usize - line.as_ptr() as usize) + time_or_year.len();
     let name_raw = line[idx..].trim_start();
     let name = name_raw
@@ -897,13 +937,118 @@ pub fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
         is_dir,
         size,
         perms,
+        mtime,
     })
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Days since the unix epoch for a proleptic-Gregorian date (Howard Hinnant's
+/// days_from_civil; deterministic and pure).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn current_year() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| {
+            let z = d.as_secs() as i64 / 86_400 + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            if m <= 2 { y + 1 } else { y }
+        })
+        .unwrap_or(2026)
+}
+
+/// unix `ls -l` `Mon DD HH:MM` / `Mon DD YYYY` timestamp -> epoch seconds (UTC).
+/// `now_year` keeps this pure/testable: recent timestamps in ls show time, not year.
+pub fn parse_ls_mtime(mon: &str, day: &str, time_or_year: &str, now_year: i64) -> Option<u64> {
+    let mi = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(mon))?;
+    let d: i64 = day.parse().ok()?;
+    if !(1..=31).contains(&d) {
+        return None;
+    }
+    let (y, secs_of_day) = if time_or_year.len() == 4
+        && time_or_year.bytes().all(|b| b.is_ascii_digit())
+    {
+        (time_or_year.parse::<i64>().ok()?, 0u64)
+    } else if let Some((h, m)) = time_or_year.split_once(':') {
+        let h: i64 = h.parse().ok()?;
+        let m: i64 = m.parse().ok()?;
+        if h > 23 || m > 59 {
+            return None;
+        }
+        (now_year, (h * 3600 + m * 60) as u64)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(y, mi as i64 + 1, d);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + secs_of_day)
+}
+
+/// IIS/DOS FTP listing `MM-DD-YY  HH:MMAM|PM` -> epoch seconds (UTC).
+pub fn parse_dos_mtime(date: &str, time: &str) -> Option<u64> {
+    let mut p = date.split('-');
+    let m: i64 = p.next()?.parse().ok()?;
+    let d: i64 = p.next()?.parse().ok()?;
+    let yy: i64 = p.next()?.parse().ok()?;
+    let y = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let upper = time.to_ascii_uppercase();
+    let (hm, pm) = if let Some(rest) = upper.strip_suffix("PM") {
+        (rest, true)
+    } else if let Some(rest) = upper.strip_suffix("AM") {
+        (rest, false)
+    } else {
+        (upper.as_str(), false)
+    };
+    let mut it = hm.split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let mi: i64 = it.next().unwrap_or("0").parse().ok()?;
+    let h24 = if pm && h < 12 {
+        h + 12
+    } else if !pm && h == 12 {
+        0
+    } else {
+        h
+    };
+    if h24 > 23 || mi > 59 {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + (h24 * 3600 + mi * 60) as u64)
 }
 
 fn parse_dos_dir_line(line: &str) -> Option<RemoteEntry> {
     let mut parts = line.split_whitespace();
-    let _date = parts.next()?;
-    let _time = parts.next()?;
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let mtime = parse_dos_mtime(date, time);
     let size_or_dir = parts.next()?;
     let (is_dir, size, perms) = if size_or_dir.eq_ignore_ascii_case("<DIR>") {
         (true, 0, "drwxr-xr-x".to_string())
@@ -922,6 +1067,7 @@ fn parse_dos_dir_line(line: &str) -> Option<RemoteEntry> {
         is_dir,
         size,
         perms,
+        mtime,
     })
 }
 
@@ -929,6 +1075,52 @@ fn parse_dos_dir_line(line: &str) -> Option<RemoteEntry> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn test_parse_ls_mtime_pure() {
+        // Year form: 2024-12-02 00:00 UTC.
+        assert_eq!(parse_ls_mtime("Dec", "2", "2024", 2026), Some(1_733_097_600));
+        // Time form uses the supplied current year: 2026-12-02 06:00 UTC.
+        assert_eq!(parse_ls_mtime("Dec", "2", "06:00", 2026), Some(1_796_191_200));
+        // Case-insensitive month, zero-padded day.
+        assert_eq!(parse_ls_mtime("dec", "02", "06:00", 2026), Some(1_796_191_200));
+        // Epoch floor and rejects.
+        assert_eq!(parse_ls_mtime("Jan", "1", "1970", 2026), Some(0));
+        assert_eq!(parse_ls_mtime("Foo", "2", "2024", 2026), None);
+        assert_eq!(parse_ls_mtime("Dec", "32", "2024", 2026), None);
+        assert_eq!(parse_ls_mtime("Dec", "2", "25:61", 2026), None);
+        assert_eq!(parse_ls_mtime("Dec", "2", "soon", 2026), None);
+    }
+
+    #[test]
+    fn test_days_from_civil_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 1, 1), 10_957);
+        assert_eq!(days_from_civil(2024, 12, 2), 20_059);
+        assert_eq!(days_from_civil(2026, 12, 2), 20_789);
+    }
+
+    #[test]
+    fn test_parse_dos_mtime() {
+        // 2026-12-02 09:30 UTC.
+        assert_eq!(parse_dos_mtime("12-02-26", "09:30AM"), Some(1_796_203_800));
+        // PM handling: +12h.
+        assert_eq!(parse_dos_mtime("12-02-26", "09:30PM"), Some(1_796_247_000));
+        // 12AM -> midnight; 2-digit 99 -> 1999.
+        assert_eq!(parse_dos_mtime("12-31-99", "12:00AM"), Some(946_598_400));
+        assert_eq!(parse_dos_mtime("13-01-26", "09:30AM"), None);
+        assert_eq!(parse_dos_mtime("12-32-26", "09:30AM"), None);
+    }
+
+    #[test]
+    fn test_unix_and_dos_line_mtime_plumbing() {
+        let e = parse_unix_ls_line("-rw-r--r-- 1 u g 5 Jan 15 2020 f.txt").unwrap();
+        assert_eq!(e.mtime, Some(1_579_046_400)); // 2020-01-15 00:00 UTC
+        let d = parse_unix_ls_line("12-02-26  09:30AM       <DIR>          Windows Folder").unwrap();
+        assert_eq!(d.mtime, Some(1_796_203_800));
+        let t = parse_unix_ls_line("-rw-r--r-- 1 smlee users 12345 Dec  2 06:00 app.log").unwrap();
+        assert!(t.mtime.is_some(), "time-form ls lines still yield a sortable mtime");
+    }
 
     #[test]
     fn test_parse_unix_ls_line() {
@@ -955,6 +1147,14 @@ mod tests {
         assert!(!dos_file.is_dir);
         assert_eq!(dos_file.size, 1234);
         assert_eq!(dos_file.name, "hello world.txt");
+    }
+
+    #[test]
+    fn test_format_chmod_commands() {
+        assert_eq!(format_chmod_sftp(0o644, "/srv/a b.txt"), "chmod 644 \"/srv/a b.txt\"");
+        assert_eq!(format_chmod_sftp(0o755, "/a\"b"), "chmod 755 \"/a\\\"b\"");
+        assert_eq!(format_chmod_ftp(0o644, "file.txt"), "SITE CHMOD 644 file.txt");
+        assert_eq!(format_chmod_ftp(0o64, "x"), "SITE CHMOD 064 x");
     }
 
     #[test]
@@ -1169,6 +1369,7 @@ mod tests {
             is_dir,
             size: 0,
             perms: String::new(),
+            mtime: None,
         };
         let mut entries = vec![
             mk("zeta.rs", false),

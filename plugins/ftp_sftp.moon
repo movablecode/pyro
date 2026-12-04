@@ -125,6 +125,817 @@ parent_remote = (p) ->
   return "/" if not idx or idx <= 1
   clean\sub 1, idx - 1
 
+-- Pane multi-selection model (sftp-01). Pure state + operations, no UI/IO, so it is
+-- unit-testable: the plugin exports it and Rust tests drive it directly. State shape:
+--   { sel: { [index] = true }, anchor: index|nil }
+-- Methods take the model as their first argument.
+selection_model_impl =
+  new: ->
+    { sel: {}, anchor: nil }
+
+  clear: (m) ->
+    m.sel = {}
+    m.anchor = nil
+    m
+
+  -- Space / Ctrl+T on the cursor row: flip membership, keep everything else selected.
+  toggle: (m, idx) ->
+    if m.sel[idx]
+      m.sel[idx] = nil
+    else
+      m.sel[idx] = true
+    m.anchor = idx
+    m
+
+  has: (m, idx) ->
+    m.sel[idx] ~= nil
+
+  -- Shift+Up/Down: contiguous range from anchor (or idx when unset) through idx.
+  range: (m, idx, count) ->
+    first = m.anchor or idx
+    lo = math.min first, idx
+    hi = math.max first, idx
+    hi = math.min hi, count if count
+    for i = lo, hi
+      m.sel[i] = true
+    m.anchor = idx
+    m
+
+  select_all: (m, count) ->
+    for i = 1, count or 0
+      m.sel[i] = true
+    m.anchor = nil
+    m
+
+  count_selected: (m) ->
+    n = 0
+    for _ in pairs m.sel
+      n += 1
+    n
+
+  total_size: (m, entries) ->
+    total = 0
+    for idx in pairs m.sel
+      e = entries and entries[idx]
+      if e and not e.is_dir
+        total += e.size or 0
+    total
+
+  -- Directory contents changed: indices point at the previous listing, so drop
+  -- the whole selection (FileZilla parity). Same reset as clear; kept as a named
+  -- method because the panes call it from their dir-refresh paths.
+  dir_changed: (m) ->
+    m.sel = {}
+    m.anchor = nil
+    m
+
+  -- Footer text like " 3 selected (12.4K)"; " 0 selected (0B)" when empty.
+  footer: (m, entries) ->
+    n = 0
+    total = 0
+    for idx in pairs m.sel
+      n += 1
+      e = entries and entries[idx]
+      if e and not e.is_dir
+        total += e.size or 0
+    " #{n} selected (#{fmt_size total})"
+
+export SelectionModel = selection_model_impl
+
+-- Pure bulk-transfer helpers (sftp-02): no pyro.* calls, unit tested.
+-- Every bulk upload/download asks the human first; the answer defaults to No.
+export BulkTransfer = {}
+
+BulkTransfer.fmt_bytes = (n) ->
+  n = tonumber(n) or 0
+  if n < 1024
+    "#{n} B"
+  elseif n < 1024 * 1024
+    string.format "%.1f KB", n / 1024
+  elseif n < 1024 * 1024 * 1024
+    string.format "%.1f MB", n / (1024 * 1024)
+  else
+    string.format "%.1f GB", n / (1024 * 1024 * 1024)
+
+-- Sum of the sizes of the selected regular files (dirs never count).
+BulkTransfer.sum_sizes = (items) ->
+  total = 0
+  for it in *(items or {})
+    unless it.is_dir
+      total += tonumber(it.size) or 0
+  total
+
+-- Confirmation prompt: "Download 12 items (34.5 MB) to /local/path? [y/N]"
+BulkTransfer.confirm_text = (verb, items, target) ->
+  n = 0
+  for it in *(items or {})
+    unless it.is_dir
+      n += 1
+  verb = verb or "Transfer"
+  unit = if n == 1 then "item" else "items"
+  "#{verb} #{n} #{unit} (#{BulkTransfer.fmt_bytes BulkTransfer.sum_sizes(items)}) to #{target}? [y/N]"
+
+-- Only an explicit yes proceeds; empty/nil/everything else = No.
+BulkTransfer.is_yes = (input) ->
+  s = (tostring(input or "")\match("^%s*(.-)%s*$"))\lower!
+  s == "y" or s == "yes"
+
+-- Transfer plan for the non-dir entries: list of {name, src, dest, size}.
+-- join_src/join_dest are caller-supplied so remote "/" paths and local
+-- platform paths each use their own joiner (pure: no pyro.fs here).
+BulkTransfer.plan_pairs = (entries, src_base, dest_base, join_src, join_dest) ->
+  join_dest = join_dest or join_src
+  out = {}
+  for e in *(entries or {})
+    if e and not e.is_dir and e.name and e.name ~= "" and e.name ~= ".."
+      table.insert out, {
+        name: e.name
+        src: join_src src_base, e.name
+        dest: join_dest dest_base, e.name
+        size: tonumber(e.size) or 0
+      }
+  out
+
+-- Overwrite policy (sftp-03). Pure decision helpers for transfers whose target
+-- already exists: Overwrite / Skip / Overwrite-if-newer / Rename, plus an
+-- "apply to all remaining" memory kept in a plain state table.
+export OverwritePolicy = {}
+
+OverwritePolicy.POLICIES = { "overwrite", "skip", "newer", "rename" }
+
+OverwritePolicy.label = (policy) ->
+  if policy == "overwrite"
+    "Overwrite"
+  elseif policy == "skip"
+    "Skip"
+  elseif policy == "newer"
+    "Overwrite if newer"
+  elseif policy == "rename"
+    "Rename"
+  else
+    "Ask"
+
+-- Map a pressed key to a policy. Unknown keys (and Esc/Enter) are ignored.
+OverwritePolicy.key_policy = (key) ->
+  return nil unless key
+  k = tostring(key)\lower!
+  if k == "o"
+    "overwrite"
+  elseif k == "s"
+    "skip"
+  elseif k == "i"
+    "newer"
+  elseif k == "r"
+    "rename"
+  else
+    nil
+
+-- An uppercase key means "apply this to all remaining transfers".
+OverwritePolicy.is_apply_all = (key) ->
+  return false unless key
+  return true if tostring(key)\match("^%u$")
+  false
+
+-- "a.txt" => "a", ".txt". Leading dots (hidden files) and trailing dots keep
+-- the whole name as the base so generated names stay readable.
+OverwritePolicy.split_ext = (name) ->
+  n = tostring name or ""
+  i = n\find "%.[^.]-$"
+  return n, "" if not i or i <= 1 or i >= #n
+  n\sub(1, i - 1), n\sub(i)
+
+-- FileZilla-style "file (1).ext": first candidate free of `taken`, which may be
+-- a sequence of names or a name => true set.
+OverwritePolicy.unique_name = (name, taken) ->
+  used = {}
+  if type(taken) == "table"
+    if #taken > 0
+      for item in *taken
+        used[tostring item] = true
+    else
+      for k, v in pairs taken
+        used[tostring k] = true if v
+  n = tostring name or ""
+  return n unless used[n]
+  base, ext = OverwritePolicy.split_ext n
+  i = 1
+  while true
+    cand = "#{base} (#{i})#{ext}"
+    return cand unless used[cand]
+    i += 1
+
+-- decide(opts) -> { policy, action, name, reason }
+-- action: "ask" | "overwrite" | "skip" | "rename"; `name` is the destination
+-- file name to use (changed only under the rename policy).
+OverwritePolicy.decide = (opts) ->
+  o = opts or {}
+  name = tostring(o.name or "")
+  policy = o.policy
+  out = { policy: policy, action: "ask", name: name }
+  unless o.exists
+    out.action = "overwrite"
+    out.reason = "target does not exist"
+    return out
+  if policy == "overwrite"
+    out.action = "overwrite"
+    out.reason = "policy overwrite"
+  elseif policy == "skip"
+    out.action = "skip"
+    out.reason = "policy skip"
+  elseif policy == "newer"
+    sm, dm = tonumber(o.src_mtime), tonumber(o.dst_mtime)
+    if sm and dm
+      if sm > dm
+        out.action = "overwrite"
+        out.reason = "source is newer"
+      else
+        out.action = "skip"
+        out.reason = "target is not older"
+    else
+      -- Pane listings carry no timestamps, so fall back to size ("differs").
+      if tonumber(o.src_size) != tonumber(o.dst_size)
+        out.action = "overwrite"
+        out.reason = "size differs (timestamps unavailable)"
+      else
+        out.action = "skip"
+        out.reason = "same size (timestamps unavailable)"
+  elseif policy == "rename"
+    out.action = "rename"
+    out.name = OverwritePolicy.unique_name name, o.taken
+    out.reason = "policy rename"
+  else
+    out.action = "ask"
+    out.reason = "no policy set"
+  out
+
+-- "apply to all remaining" state: a plain table the UI can hold per session.
+OverwritePolicy.new_state = ->
+  {}
+
+OverwritePolicy.remember = (state, policy) ->
+  if state
+    state.apply_all = policy
+  state
+
+OverwritePolicy.reset_state = (state) ->
+  if state
+    state.apply_all = nil
+  state
+
+-- decide, but honour the remembered policy when the caller has none.
+OverwritePolicy.resolve = (state, opts) ->
+  o = opts or {}
+  remembered = if o.policy then nil else state and state.apply_all
+  return OverwritePolicy.decide(o) unless remembered
+  merged = {}
+  for k, v in pairs o
+    merged[k] = v
+  merged.policy = remembered
+  out = OverwritePolicy.decide merged
+  out.all = true
+  out
+
+OverwritePolicy.prompt_text = (opts) ->
+  o = opts or {}
+  dst_sz = tonumber(o.dst_size) or 0
+  src_sz = tonumber(o.src_size) or 0
+  "Overwrite '#{o.name or ""}' in #{o.target or ""}? exists #{fmt_size dst_sz}, src #{fmt_size src_sz}. [O]ver [S]kip [I]f-newer [R]name"
+
+-- Transfer Queue (sftp-04): pure state machine shared by both panes.
+-- States: queued -> active -> done | failed | cancelled. Only one active item
+-- at a time (the sftp worker serializes transfers anyway). Cancelling the
+-- active item returns "abort" so the caller can drop/ignore its late event.
+export TransferQueue = {}
+
+TransferQueue.fmt_bytes = (n) ->
+  n = tonumber(n) or 0
+  if n < 1024
+    "#{n} B"
+  elseif n < 1024 * 1024
+    string.format "%.1f KB", n / 1024
+  elseif n < 1024 * 1024 * 1024
+    string.format "%.1f MB", n / (1024 * 1024)
+  else
+    string.format "%.1f GB", n / (1024 * 1024 * 1024)
+
+TransferQueue.new = ->
+  { items: {}, next_id: 1, active_id: nil }
+
+TransferQueue.find = (q, id) ->
+  for it in *q.items
+    return it if it.id == id
+  nil
+
+TransferQueue.enqueue = (q, spec) ->
+  it =
+    id: q.next_id
+    kind: spec.kind or "upload" -- "upload" | "download"
+    name: spec.name or ""
+    src: spec.src or ""
+    dest: spec.dest or ""
+    size: tonumber(spec.size) or 0
+    state: "queued"
+    done: 0
+    error: nil
+    retries: 0
+  q.next_id += 1
+  table.insert q.items, it
+  it
+
+-- Returns the item started, or nil if one is already active / nothing queued.
+TransferQueue.start_next = (q) ->
+  return nil if q.active_id
+  for it in *q.items
+    if it.state == "queued"
+      it.state = "active"
+      it.error = nil
+      q.active_id = it.id
+      return it
+  nil
+
+TransferQueue.progress = (q, id, done, total) ->
+  it = TransferQueue.find q, id
+  return nil if not it or (it.state ~= "active" and it.state ~= "queued")
+  it.size = tonumber(total) or it.size
+  d = math.max 0, tonumber(done) or it.done
+  it.done = if it.size > 0 and d > it.size then it.size else d
+  it
+
+TransferQueue.complete = (q, id, bytes) ->
+  it = TransferQueue.find q, id
+  return nil if not it or it.state ~= "active"
+  it.state = "done"
+  it.done = tonumber(bytes) or it.size
+  if it.size <= 0 or it.done > it.size then it.size = it.done
+  it.error = nil
+  q.active_id = nil if q.active_id == id
+  it
+
+TransferQueue.fail = (q, id, err) ->
+  it = TransferQueue.find q, id
+  return nil if not it or it.state ~= "active"
+  it.state = "failed"
+  it.error = tostring(err or "error")
+  q.active_id = nil if q.active_id == id
+  it
+
+-- Returns "cancelled" (was queued), "abort" (was active; caller must abort /
+-- ignore its transfer), or nil for terminal states.
+TransferQueue.cancel = (q, id) ->
+  it = TransferQueue.find q, id
+  return nil if not it
+  if it.state == "queued"
+    it.state = "cancelled"
+    return "cancelled"
+  if it.state == "active"
+    it.state = "cancelled"
+    q.active_id = nil
+    return "abort"
+  nil
+
+-- Cancels queued + active; returns the active id that must be aborted (or nil).
+TransferQueue.cancel_all = (q) ->
+  aborted = nil
+  for it in *q.items
+    if it.state == "queued"
+      it.state = "cancelled"
+    elseif it.state == "active"
+      it.state = "cancelled"
+      aborted = it.id
+  q.active_id = nil
+  aborted
+
+-- Re-queues every failed item; returns the count re-queued.
+TransferQueue.retry_failed = (q) ->
+  n = 0
+  for it in *q.items
+    if it.state == "failed"
+      it.state = "queued"
+      it.error = nil
+      it.retries = (it.retries or 0) + 1
+      n += 1
+  n
+
+TransferQueue.counts = (q) ->
+  c = { queued: 0, active: 0, done: 0, failed: 0, cancelled: 0 }
+  for it in *q.items
+    c[it.state] = (c[it.state] or 0) + 1
+  c
+
+-- Total progress across non-cancelled items, 0..100 (100 when idle/empty).
+TransferQueue.stats = (q) ->
+  c = TransferQueue.counts q
+  total = 0
+  finished = 0
+  for it in *q.items
+    if it.state ~= "cancelled"
+      total += it.size
+      finished += it.done
+  pct = if total <= 0 then (if c.queued + c.active + c.failed > 0 then 0 else 100) else math.floor finished * 100 / total
+  { :c, :total, :finished, :pct, active_id: q.active_id }
+
+TransferQueue.summary_text = (q) ->
+  s = TransferQueue.stats q
+  if #q.items == 0
+    return "Queue empty"
+  "Queue #{s.c.queued}q #{s.c.active}a #{s.c.done}d #{s.c.failed}f | #{TransferQueue.fmt_bytes s.finished}/#{TransferQueue.fmt_bytes s.total} (#{s.pct}%)"
+
+TransferQueue.line_text = (q, it) ->
+  tag = if it.state == "queued"
+    "[ q ]"
+  elseif it.state == "active"
+    "[ >> ]"
+  elseif it.state == "done"
+    "[ok ]"
+  elseif it.state == "failed"
+    "[!! ]"
+  else
+    "[ x ]"
+  arrow = if it.kind == "download" then "v" else "^"
+  base = "#{tag} #{arrow} #{it.name}"
+  if it.state == "active" and it.size > 0
+    pct = math.floor it.done * 100 / it.size
+    "#{base}  #{pct}% #{TransferQueue.fmt_bytes it.done}/#{TransferQueue.fmt_bytes it.size}"
+  elseif it.state == "failed"
+    "#{base}  FAILED: #{it.error or ''}"
+  else
+    "#{base}  #{TransferQueue.fmt_bytes it.size}"
+
+-- Pure recursive directory-transfer helpers (sftp-05a): no pyro.* calls, unit tested.
+-- collect_tree() gathers a nested tree from any list_fn; build() turns a tree into
+-- an ordered op list that recreates the relative tree at the destination:
+-- mkdir top-down (creates the missing dirs), then copy files. ".."/"." never travel.
+export RecursePlan = {}
+
+RecursePlan.MAX_DEPTH = 12
+
+RecursePlan.join_slash = (base, name) ->
+  return name if not base or base == "" or base == "."
+  if base\sub(#base) == "/" then base .. name else base .. "/" .. name
+
+RecursePlan.fmt_bytes = (n) ->
+  n = tonumber(n) or 0
+  if n < 1024
+    "#{n} B"
+  elseif n < 1024 * 1024
+    string.format "%.1f KB", n / 1024
+  elseif n < 1024 * 1024 * 1024
+    string.format "%.1f MB", n / (1024 * 1024)
+  else
+    string.format "%.1f GB", n / (1024 * 1024 * 1024)
+
+-- list_fn(path) returns a flat entries list ({ name, is_dir, size }, like
+-- pyro.fs.list_dir entries); join_fn defaults to "/" joins. opts:
+-- { skip_hidden = bool, max_depth = number }. Symlink loops are bounded by max_depth.
+RecursePlan.collect_tree = (dir_name, dir_path, list_fn, join_fn, opts) ->
+  opts = opts or {}
+  join_fn = join_fn or RecursePlan.join_slash
+  max_depth = tonumber(opts.max_depth) or RecursePlan.MAX_DEPTH
+  walk = (name, path, depth) ->
+    node = { name: name, is_dir: true, entries: {} }
+    for e in *(list_fn(path) or {})
+      if e and e.name and e.name ~= "" and e.name ~= "." and e.name ~= ".."
+        hidden = e.name\sub(1, 1) == "." and #e.name > 1
+        unless hidden and opts.skip_hidden
+          child_path = join_fn path, e.name
+          if e.is_dir
+            if depth < max_depth
+              table.insert node.entries, walk(e.name, child_path, depth + 1)
+          else
+            table.insert node.entries, { name: e.name, size: tonumber(e.size) or 0 }
+    node
+  walk dir_name, dir_path, 1
+
+-- tree node: dir = { name, is_dir = true, entries = { children } }; file = { name, size }.
+-- Returns ops in execution order: { op = "mkdir", name, dest } (parent before every
+-- child/copy) and { op = "copy", name, src, dest, size }. Deeper than MAX_DEPTH is
+-- silently truncated. join_dest defaults to join_src.
+RecursePlan.build = (tree, src_base, dest_base, join_src, join_dest, opts) ->
+  opts = opts or {}
+  join_dest = join_dest or join_src
+  ops = {}
+  walk = (node, src_dir, dest_dir, depth) ->
+    src_p = join_src src_dir, node.name
+    dest_p = join_dest dest_dir, node.name
+    if not node.is_dir
+      table.insert ops, { op: "copy", name: node.name, src: src_p, dest: dest_p, size: tonumber(node.size) or 0 }
+    else
+      table.insert ops, { op: "mkdir", name: node.name, dest: dest_p }
+      if depth < RecursePlan.MAX_DEPTH
+        for child in *(node.entries or {})
+          if child and child.name and child.name ~= "" and child.name ~= "." and child.name ~= ".."
+            hidden = child.name\sub(1, 1) == "." and #child.name > 1
+            unless hidden and opts.skip_hidden
+              walk child, src_p, dest_p, depth + 1
+  if tree and tree.name and tree.name ~= "" and tree.name ~= "." and tree.name ~= ".."
+    walk tree, src_base, dest_base, 1
+  ops
+
+-- Counts for the confirm prompt: dirs created, files copied, total bytes.
+RecursePlan.stats = (ops) ->
+  dirs = 0
+  files = 0
+  size = 0
+  for op in *(ops or {})
+    if op.op == "mkdir"
+      dirs += 1
+    elseif op.op == "copy"
+      files += 1
+      size += tonumber(op.size) or 0
+  { :dirs, :files, :size }
+
+-- "Upload 5 files in 3 dirs (12.3 KB) to /srv/app/proj? [y/N]" (default No).
+RecursePlan.confirm_text = (verb, ops, target) ->
+  st = RecursePlan.stats ops
+  verb = verb or "Transfer"
+  file_unit = if st.files == 1 then "file" else "files"
+  dir_unit = if st.dirs == 1 then "dir" else "dirs"
+  dir_txt = if st.dirs > 0 then " in #{st.dirs} #{dir_unit}" else ""
+  "#{verb} #{st.files} #{file_unit}#{dir_txt} (#{RecursePlan.fmt_bytes(st.size)}) to #{target}? [y/N]"
+
+-- Async sibling of collect_tree for remote trees (sftp-05b): pyro.sftp.list_dir is
+-- event-driven, so a sync list_fn cannot work there. The collector hands out the
+-- dir paths to list (next_path) and takes each dir_listed payload back (feed);
+-- once done(), tree() yields the very nested tree build() consumes. feed() returns
+-- false for paths it never asked for (a user refresh landing mid-scan). Same
+-- "."/".." rules, skip_hidden opt-out, seen-guard, and MAX_DEPTH cut as
+-- collect_tree. Pure: no pyro.* calls, unit tested.
+RecursePlan.new_collector = (root_name, root_path, opts) ->
+  opts = opts or {}
+  c =
+    root_name: root_name
+    root_path: root_path
+    max_depth: tonumber(opts.max_depth) or RecursePlan.MAX_DEPTH
+    skip_hidden: not not opts.skip_hidden
+    todo: { { path: root_path, depth: 1 } }
+    seen: { [root_path]: true }
+    listed: {}
+
+  c.next_path = () ->
+    item = c.todo[1]
+    if item then item.path else nil
+
+  c.pending = () -> #c.todo
+
+  c.scanned = () ->
+    n = 0
+    for _ in pairs(c.listed)
+      n += 1
+    n
+
+  c.done = () -> #c.todo == 0
+
+  c.feed = (path, entries) ->
+    idx = nil
+    for i, item in ipairs c.todo
+      if item.path == path
+        idx = i
+        break
+    return false unless idx
+    item = table.remove c.todo, idx
+    rec = { files: {}, dirs: {} }
+    for e in *(entries or {})
+      if e and e.name and e.name ~= "" and e.name ~= "." and e.name ~= ".."
+        hidden = e.name\sub(1, 1) == "." and #e.name > 1
+        unless hidden and c.skip_hidden
+          if e.is_dir
+            child = RecursePlan.join_slash path, e.name
+            -- Deeper than the cap: dropped entirely, exactly like collect_tree.
+            if item.depth < c.max_depth
+              unless c.seen[child]
+                c.seen[child] = true
+                table.insert c.todo, { path: child, depth: item.depth + 1 }
+              table.insert rec.dirs, { name: e.name, path: child }
+          else
+            table.insert rec.files, { name: e.name, size: tonumber(e.size) or 0 }
+    c.listed[path] = rec
+    true
+
+  c.tree = () ->
+    build = (name, path) ->
+      node = { name: name, is_dir: true, entries: {} }
+      rec = c.listed[path]
+      if rec
+        for f in *rec.files
+          table.insert node.entries, { name: f.name, size: f.size }
+        for d in *rec.dirs
+          table.insert node.entries, build(d.name, d.path)
+      node
+    build c.root_name, c.root_path
+
+  c
+
+-- Pure file-operation command builders (sftp-06): rename / delete / mkdir / chmod.
+-- plan() turns (pane, cwd, op, entry, opts) into a command table { api, fn, ... }
+-- consumable by run_op(); confirm_text() is the counted [y/N] prompt line.
+fops = {}
+
+fops.fmt_size = fmt_size
+
+fops.parse_mode = (s) ->
+  return nil unless s
+  t = tostring(s)\gsub("%s", "")
+  if (#t == 3 or #t == 4) and t\match("^[0-7]+$")
+    tonumber t, 8
+  else
+    nil
+
+fops.mode_text = (m) ->
+  if m and m >= 0 and m <= 511
+    string.format "%03o", m
+  else
+    "?"
+
+fops.total_size = (items) ->
+  n = 0
+  if items
+    for it in *items
+      n += (it.size or 0) unless it.is_dir
+  n
+
+valid_base_name = (name) ->
+  return false unless name and name ~= "" and name ~= "." and name ~= ".."
+  not name\find("[/\\]")
+
+fops.plan = (pane, cwd, op, entry, opts) ->
+  opts = opts or {}
+  return nil, "unknown pane" unless pane == "local" or pane == "remote"
+  api = if pane == "remote" then "sftp" else "fs"
+  joiner = if pane == "remote" then join_remote else pyro.fs.join
+  if op == "delete"
+    return nil, "no target" unless entry and entry.name and entry.name ~= ".."
+    { :api, fn: "remove", path: joiner(cwd, entry.name), is_dir: entry.is_dir or false }
+  elseif op == "rename"
+    return nil, "no target" unless entry and entry.name and entry.name ~= ".."
+    nn = opts.new_name and (opts.new_name\match "^%s*(.-)%s*$")
+    return nil, "empty name" unless nn and nn ~= ""
+    return nil, "invalid name" unless valid_base_name nn
+    return nil, "unchanged" if nn == entry.name
+    { :api, fn: "rename", from: joiner(cwd, entry.name), to: joiner(cwd, nn), is_dir: entry.is_dir or false }
+  elseif op == "mkdir"
+    nm = opts.name and (opts.name\match "^%s*(.-)%s*$")
+    return nil, "invalid name" unless valid_base_name nm
+    { :api, fn: "mkdir", path: joiner(cwd, nm), is_dir: true }
+  elseif op == "chmod"
+    return nil, "no target" unless entry and entry.name and entry.name ~= ".."
+    m = opts.mode
+    return nil, "invalid mode" unless m and m >= 0 and m <= 511 and m == math.floor(m)
+    { :api, fn: "chmod", path: joiner(cwd, entry.name), mode: m, is_dir: entry.is_dir or false }
+  else
+    nil, "unsupported op: #{op}"
+
+fops.confirm_text = (op, pane, cwd, items, opts) ->
+  opts = opts or {}
+  items = items or {}
+  n = #items
+  noun = if n == 1 then "item" else "items"
+  sz = fops.fmt_size(fops.total_size(items))
+  if op == "delete"
+    extra = if pane == "local" and items[1] and items[1].is_dir then " (empty dirs only)" else ""
+    "Delete #{n} #{noun} (#{sz}) in #{cwd}#{extra}? [y/N]"
+  elseif op == "chmod"
+    "chmod #{fops.mode_text(opts.mode)} #{n} #{noun} (#{sz}) in #{cwd}? [y/N]"
+  elseif op == "rename"
+    old = items[1] and items[1].name or ""
+    "Rename '#{old}' -> '#{opts.new_name or ''}' in #{cwd}? [y/N]"
+  elseif op == "mkdir"
+    "Create #{opts.path or ''}? [y/N]"
+  else
+    "Confirm #{op} in #{cwd}? [y/N]"
+
+-- Pure pane sort/column helpers (sftp-07): sort by name / size / modified / perms,
+-- asc/desc toggle, dirs first. A ".." entry in first position always stays on top.
+psort = {}
+
+psort.is_column = (c) ->
+  c == "name" or c == "size" or c == "modified" or c == "perms"
+
+-- -1/0/1; case-insensitive first, byte-wise tiebreak (so "Apple" < "apple").
+cmp_name = (a, b) ->
+  an = tostring(a or "")
+  bn = tostring(b or "")
+  al = an\lower!
+  bl = bn\lower!
+  if al < bl
+    return -1
+  if al > bl
+    return 1
+  if an < bn
+    return -1
+  if an > bn
+    return 1
+  0
+
+cmp_num = (a, b) ->
+  x = tonumber(a) or 0
+  y = tonumber(b) or 0
+  if x < y then -1 elseif x > y then 1 else 0
+
+cmp_str = (a, b) ->
+  x = tostring(a or "")
+  y = tostring(b or "")
+  if x < y then -1 elseif x > y then 1 else 0
+
+-- compare(a, b, column, desc, dirs_first) -> -1/0/1 (strict weak ordering).
+-- Ties on non-name columns break by name asc; missing size/mtime count as 0,
+-- so entries without mtime sort oldest-first.
+psort.compare = (a, b, column, desc, dirs_first) ->
+  unless a and b
+    return 0
+  if dirs_first != false and (not not a.is_dir) != (not not b.is_dir)
+    if a.is_dir
+      return -1
+    return 1
+  r = if column == "size"
+    cmp_num(a.size, b.size)
+  elseif column == "modified"
+    cmp_num(tonumber(a.mtime) or 0, tonumber(b.mtime) or 0)
+  elseif column == "perms"
+    cmp_str(a.perms, b.perms)
+  else
+    cmp_name(a.name, b.name)
+  if r != 0
+    if desc
+      return -r
+    return r
+  if column == "name"
+    return 0
+  cmp_name(a.name, b.name)
+
+-- New table, never mutates input. Leading ".." stays pinned first.
+psort.sort_entries = (entries, column, desc, dirs_first) ->
+  out = {}
+  rest = {}
+  if entries
+    for i, e in ipairs entries
+      if i == 1 and e.name == ".."
+        table.insert out, e
+      else
+        table.insert rest, e
+  table.sort rest, (a, b) -> psort.compare(a, b, column, desc, dirs_first) < 0
+  for e in *rest
+    table.insert out, e
+  out
+
+-- Column-header toggle: same column flips asc/desc, new column starts asc.
+psort.toggle = (column, desc, col) ->
+  return column, desc unless psort.is_column col
+  if col == column
+    return col, not desc
+  return col, false
+
+psort.any = (list, k) ->
+  if list
+    for e in *list
+      v = e[k]
+      if v != nil and v != "" and v != 0
+        return true
+  false
+
+psort.mod_text = (e) ->
+  t = tonumber(e and e.mtime)
+  if t and t > 0
+    return os.date("!%Y-%m-%d", t)
+  return "--"
+
+psort.col_header = (column, desc) ->
+  mark = ""
+  if psort.is_column(column)
+    if desc
+      mark = "v"
+    else
+      mark = "^"
+  cells = {
+    { "name", "Name", 10 }
+    { "size", "Size", 7 }
+    { "modified", "Mod", 12 }
+    { "perms", "Perms", 11 }
+  }
+  out = " "
+  for c in *cells
+    suffix = ""
+    suffix = mark if c[1] == column
+    out ..= pad_right(c[2] .. suffix, c[3])
+  out
+
+-- One list row: name | perms? | mod? | right-aligned size. Cells shown only
+-- when the pane has the data (opts.has_perms / opts.has_mod).
+psort.line = (e, width, opts) ->
+  return nil unless e
+  opts = opts or {}
+  tag = if e.is_dir then "/" else ""
+  perm_w = if opts.has_perms then 11 else 0
+  mod_w = if opts.has_mod then 12 else 0
+  sz = if e.is_dir then "<DIR>" else fmt_size(e.size)
+  sz = string.rep(" ", math.max(7 - #sz, 0)) .. sz
+  name_w = math.max(width - 3 - 7 - perm_w - mod_w, 10)
+  s = " " .. pad_right(e.name .. tag, name_w)
+  if opts.has_perms
+    s ..= pad_right(" " .. tostring(e.perms or ""), 11)
+  if opts.has_mod
+    s ..= pad_right(" " .. psort.mod_text(e), 12)
+  pad_right(s .. " " .. sz, width)
+
 -- Dual-pane Tab Session Runner
 open_transfer_tab = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
@@ -141,38 +952,170 @@ open_transfer_tab = (entry) ->
     local_entries: {}
     local_sel: 1
     local_scroll: 1
+    local_model: SelectionModel.new!
     remote_cwd: "/"
     remote_entries: {}
     remote_sel: 1
     remote_scroll: 1
-    prompt_mode: nil -- nil | "mkdir" | "rename"
+    remote_model: SelectionModel.new!
+    sort_col: "name"
+    sort_desc: false
+    prompt_mode: nil -- nil | "mkdir" | "rename" | "goto_*" | "confirm_*" | "overwrite"
     prompt_text: ""
     rename_from: ""
+    confirm_pairs: nil -- pending bulk transfer: list of {name, src, dest, size}
+    confirm_text: nil -- exact prompt shown while awaiting [y/N]
+    overwrite: OverwritePolicy.new_state! -- .apply_all = remembered policy
+    pending_xfer: nil -- { mode, item } awaiting an overwrite-policy choice
+    xfer_todo: nil -- confirmed items not yet dispatched: { mode, items, i }
+    rename_isdir: nil
+    op_pane: nil -- pane a delete/chmod applies to
+    op_items: nil -- entries {name, size, is_dir} a pending delete/chmod applies to
+    scan: nil -- staged remote-tree scan for a download: { picked, dirs, i, trees }
+    remote_collect: nil -- RecursePlan collector of the dir currently being scanned
+    queue: TransferQueue.new!
+    queue_view: false
+    queue_sel: 1
+    queue_scroll: 1
     status: "Connecting to #{proto}://#{entry.host}..."
+
+  -- Queue plumbing: every get/put goes through the queue and one pump.
+  pump_queue = ->
+    return if sess.queue.active_id or not sess.xfer_id
+    it = TransferQueue.start_next sess.queue
+    return unless it
+    if it.kind == "download"
+      sess.status = "[queue ##{it.id}] Downloading #{it.name} -> #{it.dest}..."
+      pyro.sftp.get sess.xfer_id, it.src, it.dest
+    else
+      sess.status = "[queue ##{it.id}] Uploading #{it.name} -> #{it.dest}..."
+      pyro.sftp.put sess.xfer_id, it.src, it.dest
+
+  enqueue_transfer = (kind, name, src, dest, size) ->
+    TransferQueue.enqueue sess.queue, { :kind, :name, :src, :dest, size: size or 0 }
+    sess.queue_sel = #sess.queue.items
+    pump_queue!
+
+  -- Overwrite-policy target lookups (sftp-03): upload writes into the remote pane,
+  -- download into the local pane. Defined before draw_tab, which uses target_dir.
+  target_list = (mode) ->
+    if mode == "upload" then sess.remote_entries else sess.local_entries
+
+  target_dir = (mode) ->
+    if mode == "upload" then sess.remote_cwd else sess.local_cwd
+
+  -- "Apply to all" lives until the directory changes; a refresh of the same
+  -- directory while a confirmed bulk transfer is still dispatching must not drop it.
+  reset_apply_all = (moved) ->
+    OverwritePolicy.reset_state sess.overwrite if moved or not sess.xfer_todo
 
   load_local = (dir) ->
     res = pyro.fs.list_dir dir
     return unless res and res.ok
+    moved = (res.path or dir) ~= sess.local_cwd
     sess.local_cwd = res.path or dir
-    sess.local_entries = {}
+    list = {}
     par = pyro.fs.parent sess.local_cwd
     if par
-      table.insert sess.local_entries, { name: "..", is_dir: true, size: 0 }
+      table.insert list, { name: "..", is_dir: true, size: 0 }
     for e in *(res.entries or {})
-      table.insert sess.local_entries, e
+      table.insert list, e
+    sess.local_entries = psort.sort_entries list, sess.sort_col, sess.sort_desc
+    SelectionModel.dir_changed sess.local_model
     sess.local_sel = 1
     sess.local_scroll = 1
+    reset_apply_all moved
+
+  -- Executes a command table produced by fops.plan (remote ops settle via events).
+  run_op = (cmd) ->
+    return false unless cmd
+    if cmd.api == "sftp"
+      return false unless sess.xfer_id
+      if cmd.fn == "remove"
+        sess.status = "Removing #{cmd.path}..."
+        pyro.sftp.remove sess.xfer_id, cmd.path, cmd.is_dir
+      elseif cmd.fn == "rename"
+        sess.status = "Renaming -> #{cmd.to}..."
+        pyro.sftp.rename sess.xfer_id, cmd.from, cmd.to
+      elseif cmd.fn == "mkdir"
+        sess.status = "Creating #{cmd.path}..."
+        pyro.sftp.mkdir sess.xfer_id, cmd.path
+      elseif cmd.fn == "chmod"
+        sess.status = "chmod #{fops.mode_text(cmd.mode)} #{cmd.path}..."
+        pyro.sftp.chmod sess.xfer_id, cmd.path, cmd.mode
+      else
+        return false
+    else
+      local ok, err
+      if cmd.fn == "remove"
+        ok, err = pyro.fs.remove(cmd.path, cmd.is_dir)
+      elseif cmd.fn == "rename"
+        ok, err = pyro.fs.rename(cmd.from, cmd.to)
+      elseif cmd.fn == "mkdir"
+        ok, err = pyro.fs.mkdir(cmd.path)
+      elseif cmd.fn == "chmod"
+        ok, err = pyro.fs.chmod(cmd.path, cmd.mode)
+      else
+        ok, err = false, "unsupported op"
+      target = cmd.path or cmd.from
+      if ok
+        sess.status = "OK: #{cmd.fn} #{target}"
+        load_local sess.local_cwd
+      else
+        sess.status = "Error (#{cmd.fn}): #{tostring err}"
+    true
 
   draw_tab = ->
     return unless sess.term_id
     cols = math.max sess.cols, 60
     rows = math.max sess.rows, 14
     half = math.floor cols / 2
-    list_h = rows - 6
+    list_h = rows - 7 -- header, titles, column header, selection footer, status
     buf = { "\x1b[?25l\x1b[H" }
 
+    -- Transfer Queue view (sftp-04): replaces the panes while open.
+    if sess.queue_view
+      hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Transfer Queue  Up/Dn:Sel x:Cancel c:CancelAll t:Retry q:Back "
+      table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
+      st = TransferQueue.stats sess.queue
+      bar = " queued #{st.c.queued}  active #{st.c.active}  done #{st.c.done}  failed #{st.c.failed}  cancelled #{st.c.cancelled}  |  total #{TransferQueue.fmt_bytes st.finished}/#{TransferQueue.fmt_bytes st.total} (#{st.pct}%)"
+      table.insert buf, "\x1b[1;36m" .. pad_right(bar, cols) .. "\x1b[0m\r\n"
+      n = #sess.queue.items
+      sess.queue_sel = 1 if sess.queue_sel < 1
+      sess.queue_sel = math.max 1, n if sess.queue_sel > n
+      if sess.queue_sel < sess.queue_scroll
+        sess.queue_scroll = sess.queue_sel
+      elseif sess.queue_sel >= sess.queue_scroll + list_h
+        sess.queue_scroll = sess.queue_sel - list_h + 1
+      for i = 0, list_h - 1
+        li = sess.queue_scroll + i
+        it = sess.queue.items[li]
+        if it
+          txt = pad_right(" " .. TransferQueue.line_text(sess.queue, it), cols - 1)
+          col = if li == sess.queue_sel
+            "\x1b[30;46m"
+          elseif it.state == "done"
+            "\x1b[32m"
+          elseif it.state == "failed"
+            "\x1b[31m"
+          elseif it.state == "active"
+            "\x1b[1;33m"
+          elseif it.state == "cancelled"
+            "\x1b[90m"
+          else
+            "\x1b[37m"
+          table.insert buf, "#{col}#{txt}\x1b[0m\r\n"
+        else
+          table.insert buf, string.rep(" ", cols - 1) .. "\x1b[K\r\n"
+      table.insert buf, "\x1b[36m" .. string.rep("-", cols) .. "\x1b[0m\r\n"
+      table.insert buf, "\x1b[1;32m" .. pad_right(" #{sess.status}", cols) .. "\x1b[0m\x1b[K"
+      pyro.term.write sess.term_id, table.concat(buf)
+      return
+
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir f:Ren Del:Rm r:Ref "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue "
+    if sess.overwrite.apply_all
+      hdr ..= " [OvrPolicy: #{OverwritePolicy.label sess.overwrite.apply_all} for all] "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
 
     -- Pane titles
@@ -181,6 +1124,10 @@ open_transfer_tab = (entry) ->
     l_hdr = pad_right(" LOCAL: #{sess.local_cwd}", half - 1)
     r_hdr = pad_right(" REMOTE: #{sess.remote_cwd}", cols - half)
     table.insert buf, "#{l_style}#{l_hdr}\x1b[0m|#{r_style}#{r_hdr}\x1b[0m\r\n"
+
+    -- Column header (sftp-07): ^/v marks the active sort column.
+    chdr = psort.col_header sess.sort_col, sess.sort_desc
+    table.insert buf, "\x1b[1;36m" .. pad_right(chdr, half - 1) .. "\x1b[0m|" .. "\x1b[1;36m" .. pad_right(chdr, cols - half) .. "\x1b[0m\x1b[K\r\n"
 
     -- Adjust scrolls
     if sess.local_sel < sess.local_scroll
@@ -194,6 +1141,8 @@ open_transfer_tab = (entry) ->
 
     blank_l = string.rep(" ", math.max(half - 1, 0))
     blank_r = string.rep(" ", math.max(cols - half, 0))
+    l_opts = { has_mod: psort.any(sess.local_entries, "mtime"), has_perms: psort.any(sess.local_entries, "perms") }
+    r_opts = { has_mod: psort.any(sess.remote_entries, "mtime"), has_perms: psort.any(sess.remote_entries, "perms") }
     for i = 0, list_h - 1
       li = sess.local_scroll + i
       ri = sess.remote_scroll + i
@@ -201,21 +1150,19 @@ open_transfer_tab = (entry) ->
       re = sess.remote_entries[ri]
 
       l_txt = if le
-        tag = if le.is_dir then "/" else ""
-        sz = if le.is_dir then "<DIR>" else fmt_size(le.size)
-        pad_right(" #{pad_right(le.name .. tag, math.max(half - 10, 10))} #{sz}", half - 1)
+        pad_right psort.line(le, half - 1, l_opts), half - 1
       else
         blank_l
 
       r_txt = if re
-        tag = if re.is_dir then "/" else ""
-        sz = if re.is_dir then "<DIR>" else fmt_size(re.size)
-        pad_right(" #{pad_right(re.name .. tag, math.max(cols - half - 9, 10))} #{sz}", cols - half)
+        pad_right psort.line(re, cols - half, r_opts), cols - half
       else
         blank_r
 
       l_col = if li == sess.local_sel
         if sess.active_pane == "local" then "\x1b[30;46m" else "\x1b[37;44m"
+      elseif le and SelectionModel.has sess.local_model, li
+        "\x1b[30;43m"
       elseif le and le.is_dir
         "\x1b[33m"
       else
@@ -223,6 +1170,8 @@ open_transfer_tab = (entry) ->
 
       r_col = if ri == sess.remote_sel
         if sess.active_pane == "remote" then "\x1b[30;46m" else "\x1b[37;44m"
+      elseif re and SelectionModel.has sess.remote_model, ri
+        "\x1b[30;43m"
       elseif re and re.is_dir
         "\x1b[33m"
       else
@@ -230,25 +1179,267 @@ open_transfer_tab = (entry) ->
 
       table.insert buf, "#{l_col}#{l_txt}\x1b[0m|#{r_col}#{r_txt}\x1b[0m\r\n"
 
-    table.insert buf, "\x1b[36m" .. string.rep("-", cols) .. "\x1b[0m\r\n"
-    bot_line = if sess.prompt_mode == "mkdir"
+    -- Per-pane footer: selection count + total selected size.
+    l_foot = pad_right SelectionModel.footer(sess.local_model, sess.local_entries), half - 1
+    r_foot = pad_right SelectionModel.footer(sess.remote_model, sess.remote_entries), cols - half
+    table.insert buf, "\x1b[36m#{l_foot}|#{r_foot}\x1b[0m\r\n"
+    del_txt = if sess.prompt_mode == "confirm_delete" and sess.op_items
+      dcwd = if sess.op_pane == "local" then sess.local_cwd else sess.remote_cwd
+      fops.confirm_text "delete", sess.op_pane, dcwd, sess.op_items
+    bot_line = if sess.prompt_mode == "confirm_delete"
+      " #{del_txt or 'Delete selected item(s)? [y/N]'}  (Enter/y:Delete  Esc/n:Cancel)"
+    elseif sess.prompt_mode == "chmod" or sess.prompt_mode == "chmod_local"
+      n_items = sess.op_items and #sess.op_items or 0
+      what = if n_items == 1 then "'#{sess.op_items[1].name}'" else "#{n_items} items"
+      " chmod #{what} octal 000-777: #{sess.prompt_text}_   (Enter:Apply  Esc:Cancel)"
+    elseif sess.prompt_mode == "mkdir_local"
+      " New Local Dir: #{sess.prompt_text}_   (Enter:Create  Esc:Cancel)"
+    elseif sess.prompt_mode == "mkdir"
       " New Remote Dir: #{sess.prompt_text}_   (Enter:Create  Esc:Cancel)"
-    elseif sess.prompt_mode == "rename"
+    elseif sess.prompt_mode == "rename" or sess.prompt_mode == "rename_local"
       " Rename '#{sess.rename_from}' -> #{sess.prompt_text}_   (Enter:Apply  Esc:Cancel)"
     elseif sess.prompt_mode == "goto_local"
       " Go to Local Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
     elseif sess.prompt_mode == "goto_remote"
       " Go to Remote Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
-    elseif sess.prompt_mode == "confirm_upload"
-      " Upload '#{sess.confirm_xfer and sess.confirm_xfer.name or ''}' -> remote? (Enter/y:Upload  Esc/n:Cancel)"
-    elseif sess.prompt_mode == "confirm_download"
-      " Download '#{sess.confirm_xfer and sess.confirm_xfer.name or ''}' -> local? (Enter/y:Download  Esc/n:Cancel)"
+    elseif sess.prompt_mode == "overwrite"
+      px = sess.pending_xfer
+      ow_txt = OverwritePolicy.prompt_text {
+        name: px and px.item.name
+        target: target_dir(px and px.mode or "upload")
+        src_size: px and px.item.size
+        dst_size: px and px.dst_size
+      }
+      " #{ow_txt}  (Upper:apply to all  Esc/n:Cancel)"
+    elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
+      " #{sess.confirm_text or 'Confirm transfer? [y/N]'}   (Enter/y:Yes  Esc/n:No)"
     else
-      " #{sess.status}"
+      qline = TransferQueue.summary_text sess.queue
+      if #sess.queue.items > 0
+        " #{sess.status}  |  #{qline}"
+      else
+        " #{sess.status}"
     table.insert buf, "\x1b[1;32m" .. pad_right(bot_line, cols) .. "\x1b[0m\x1b[K"
     pyro.term.write sess.term_id, table.concat(buf)
 
   load_local sess.local_cwd
+
+  -- Entries a bulk action applies to: the pane's selection (index order, ".."
+  -- excluded) or, when nothing is selected, just the cursor row.
+  targets_of = (entries, model, cursor) ->
+    out = {}
+    if SelectionModel.count_selected(model) > 0
+      idxs = [i for i in pairs model.sel]
+      table.sort idxs
+      for i in *idxs
+        e = entries[i]
+        table.insert out, e if e and e.name ~= ".."
+    else
+      e = entries[cursor]
+      table.insert out, e if e and e.name ~= ".."
+    out
+
+  -- Overwrite policy plumbing (sftp-03). `mode` is "upload" (target = remote
+  -- pane) or "download" (target = local pane); `item` is a BulkTransfer plan
+  -- entry {name, src, dest, size}.
+  find_target = (mode, name) ->
+    for e in *(target_list mode)
+      return e if e and e.name == name
+    nil
+
+  taken_names = (mode) ->
+    names = {}
+    for e in *(target_list mode)
+      if e and e.name and e.name ~= ".."
+        table.insert names, e.name
+    names
+
+  -- Destination path with its last component replaced (rename policy).
+  renamed_dest = (dest, out_name) ->
+    dir = dest\match "^(.*[/\\])[^/\\]*$"
+    (dir or "") .. out_name
+
+  -- Every accepted transfer goes through the sftp-04 queue (one active at a time).
+  start_transfer = (mode, item, out_name) ->
+    out = out_name or item.name
+    dst = if out == item.name then item.dest else renamed_dest item.dest, out
+    enqueue_transfer mode, out, item.src, dst, item.size
+
+  -- Consult the policy for one item, then transfer or open the conflict prompt.
+  -- Returns true when the prompt was opened (item deferred). Items that live in
+  -- sub-directories (item.nested) have no listing to compare with: they count as
+  -- a potential conflict (item.maybe_exists) only when their top-level directory
+  -- already exists at the target.
+  request_transfer = (mode, item) ->
+    tgt = if item.nested then nil else find_target mode, item.name
+    dec = OverwritePolicy.resolve sess.overwrite, {
+      name: item.name
+      exists: if item.nested then item.maybe_exists == true else tgt != nil
+      src_size: item.size
+      dst_size: tgt and tgt.size
+      taken: taken_names mode
+    }
+    if dec.action == "ask"
+      sess.pending_xfer = { mode: mode, item: item, dst_size: tgt and tgt.size }
+      sess.prompt_mode = "overwrite"
+      return true
+    if dec.action == "skip"
+      sess.status = "Skipped #{item.name}: already in #{target_dir mode} (#{dec.reason})"
+      return false
+    start_transfer mode, item, dec.name
+    false
+
+  -- Dispatch confirmed items one by one; stops at the first conflict prompt and
+  -- resumes from there once the user has answered.
+  pump_transfers = ->
+    todo = sess.xfer_todo
+    return unless todo
+    while todo.i <= #todo.items
+      item = todo.items[todo.i]
+      todo.i += 1
+      if item.op == "mkdir"
+        -- Directory ops of a recursive plan run immediately, parent before child;
+        -- an already-existing directory just reports an error and is harmless.
+        if todo.mode == "upload"
+          pyro.sftp.mkdir sess.xfer_id, item.dest if sess.xfer_id
+        elseif pyro.fs.mkdir
+          pyro.fs.mkdir item.dest
+      elseif request_transfer todo.mode, item
+        return
+    sess.xfer_todo = nil
+
+  apply_conflict_key = (key) ->
+    pol = OverwritePolicy.key_policy key
+    if pol
+      if OverwritePolicy.is_apply_all key
+        OverwritePolicy.remember sess.overwrite, pol
+      px = sess.pending_xfer
+      sess.pending_xfer = nil
+      sess.prompt_mode = nil
+      if px
+        dec = OverwritePolicy.decide {
+          policy: pol
+          name: px.item.name
+          exists: true
+          src_size: px.item.size
+          dst_size: px.dst_size
+          taken: taken_names px.mode
+        }
+        if dec.action == "skip"
+          sess.status = "Skipped #{px.item.name}: already in #{target_dir px.mode} (#{dec.reason})"
+        else
+          start_transfer px.mode, px.item, dec.name
+          if dec.name and dec.name ~= px.item.name
+            sess.status = "#{sess.status} (saved as #{dec.name})"
+      pump_transfers!
+    elseif key == "n" or key == "N" or key == "\x1b"
+      sess.pending_xfer = nil
+      sess.xfer_todo = nil
+      sess.prompt_mode = nil
+      sess.status = "Transfer cancelled."
+
+  -- Arm a bulk transfer prompt. Nothing starts until an explicit yes. `ops` is a
+  -- plan from make_ops: "copy" items, plus "mkdir" ops when directories are in it.
+  open_confirm = (mode, verb, ops, target) ->
+    st = RecursePlan.stats ops
+    if st.files == 0 and st.dirs == 0
+      sess.status = "Nothing to transfer."
+    else
+      sess.prompt_mode = mode
+      sess.confirm_pairs = ops
+      -- One counted prompt for everything: files only -> sftp-02 wording, with
+      -- directories in the selection -> sftp-05 "N files in M dirs" wording.
+      sess.confirm_text = if st.dirs > 0
+        RecursePlan.confirm_text verb, ops, target
+      else
+        BulkTransfer.confirm_text verb, ops, target
+
+  -- Turn the picked entries (+ collected trees for the directories among them)
+  -- into one ordered op list: plain files first, then each directory as
+  -- mkdir-top-down + copies (RecursePlan.build). `trees` maps dir name -> tree.
+  make_ops = (mode, picked, trees) ->
+    src_cwd, dest_cwd, join_src, join_dest = if mode == "upload"
+      sess.local_cwd, sess.remote_cwd, pyro.fs.join, join_remote
+    else
+      sess.remote_cwd, sess.local_cwd, join_remote, pyro.fs.join
+    ops = {}
+    files = [e for e in *picked when not e.is_dir]
+    for it in *BulkTransfer.plan_pairs(files, src_cwd, dest_cwd, join_src, join_dest)
+      it.op = "copy"
+      table.insert ops, it
+    for e in *picked
+      tree = e.is_dir and e.name ~= ".." and trees and trees[e.name]
+      if tree
+        exists = find_target(mode, e.name) ~= nil
+        for op in *RecursePlan.build(tree, src_cwd, dest_cwd, join_src, join_dest)
+          op.nested = true
+          op.maybe_exists = exists
+          table.insert ops, op
+    ops
+
+  plan_ready = (mode, picked, trees) ->
+    ops = make_ops mode, picked, trees
+    if mode == "upload"
+      open_confirm "confirm_upload", "Upload", ops, sess.remote_cwd
+    else
+      open_confirm "confirm_download", "Download", ops, sess.local_cwd
+
+  -- Entry point for u / d / Enter-on-file: plan the picked entries, then confirm.
+  cancel_scan = ->
+    sess.scan = nil
+    sess.remote_collect = nil
+
+  -- Remote-tree scan pump (sftp-05b): ask the collector for the next dir to list;
+  -- when a tree is complete move to the next selected dir, and when all are in,
+  -- plan the download ops and show the one counted [y/N] prompt. Called from
+  -- start_plan (kickoff) and every dir_listed event the collector accepts.
+  begin_dir_scan = ->
+    sc = sess.scan
+    d = sc.dirs[sc.i]
+    sess.remote_collect = RecursePlan.new_collector d.name, join_remote(sc.remote_cwd, d.name), {}
+
+  pump_remote_scan = ->
+    c = sess.remote_collect
+    sc = sess.scan
+    return unless c and sc
+    if c.done!
+      sc.trees[c.root_name] = c.tree!
+      sc.i += 1
+      if sc.dirs[sc.i]
+        begin_dir_scan!
+        return pump_remote_scan!
+      cancel_scan!
+      plan_ready "download", sc.picked, sc.trees
+    else
+      sess.status = "Scanning #{c.root_name}/ (#{c.scanned!} scanned, #{c.pending!} to go; Esc cancels)..."
+      ok = pyro.sftp.list_dir sess.xfer_id, c.next_path!
+      unless ok
+        cancel_scan!
+        sess.status = "Scan interrupted: #{c.root_name}/"
+    draw_tab!
+
+  start_plan = (mode, picked) ->
+    return unless sess.xfer_id
+    trees = {}
+    if mode == "upload"
+      list_fn = (path) ->
+        res = pyro.fs.list_dir path
+        if res and res.ok then (res.entries or {}) else {}
+      for e in *picked
+        if e.is_dir and e.name ~= ".."
+          trees[e.name] = RecursePlan.collect_tree e.name, pyro.fs.join(sess.local_cwd, e.name), list_fn, pyro.fs.join, {}
+    elseif sess.remote_collect
+      return -- a scan is already running
+    else
+      -- Remote trees need event-driven list_dir: stage the scan dir by dir, then
+      -- plan_ready runs from pump_remote_scan once every tree is in.
+      dirs = [e for e in *picked when e.is_dir and e.name ~= ".."]
+      if #dirs > 0
+        sess.scan = { picked: picked, dirs: dirs, i: 1, trees: {}, remote_cwd: sess.remote_cwd }
+        begin_dir_scan!
+        pump_remote_scan!
+        return
+    plan_ready mode, picked, trees
 
   connect_remote = ->
     return if sess.xfer_id
@@ -266,14 +1457,26 @@ open_transfer_tab = (entry) ->
           sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
         elseif ev.type == "dir_listed"
-          sess.remote_cwd = ev.path or sess.remote_cwd
-          sess.remote_entries = { { name: "..", is_dir: true, size: 0 } }
-          for e in *(ev.entries or {})
-            table.insert sess.remote_entries, e
-          sess.remote_sel = 1
-          sess.remote_scroll = 1
-          sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
+          if sess.remote_collect and sess.remote_collect.feed(ev.path, ev.entries)
+            -- A staged scan listing: keep the pane untouched, ask for the next dir.
+            pump_remote_scan!
+          else
+            moved = (ev.path or sess.remote_cwd) ~= sess.remote_cwd
+            sess.remote_cwd = ev.path or sess.remote_cwd
+            list = { { name: "..", is_dir: true, size: 0 } }
+            for e in *(ev.entries or {})
+              table.insert list, e
+            sess.remote_entries = psort.sort_entries list, sess.sort_col, sess.sort_desc
+            SelectionModel.dir_changed sess.remote_model
+            sess.remote_sel = 1
+            sess.remote_scroll = 1
+            reset_apply_all moved
+            sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
         elseif ev.type == "transfer_done"
+          ait = sess.queue.active_id
+          if ait and (ev.op == "get" or ev.op == "put")
+            TransferQueue.complete sess.queue, ait, tonumber(ev.bytes) or 0
+            pump_queue!
           sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
           load_local sess.local_cwd
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
@@ -281,15 +1484,24 @@ open_transfer_tab = (entry) ->
           sess.status = "OK: #{ev.op} #{ev.detail}"
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
         elseif ev.type == "error"
+          cancel_scan! if sess.remote_collect and ev.op == "list_dir"
           sess.status = "Error (#{ev.op}): #{ev.message}"
+          ait = sess.queue.active_id
+          if ait and (ev.op == "get" or ev.op == "put")
+            TransferQueue.fail sess.queue, ait, ev.message
+            pump_queue! -- keep the queue moving past a failed item (FileZilla-style)
         elseif ev.type == "closed"
           sess.xfer_id = nil
+          cancel_scan!
+          ait = sess.queue.active_id
+          TransferQueue.fail sess.queue, ait, "disconnected" if ait
           sess.status = "Disconnected. Press r or F5 to reconnect."
         draw_tab!
     if not cid
       sess.status = "Connect failed: #{tostring err}"
     else
       sess.xfer_id = cid
+      pump_queue!
     draw_tab!
 
   sess.term_id = pyro.term.create
@@ -305,22 +1517,89 @@ open_transfer_tab = (entry) ->
         pyro.sftp.close sess.xfer_id
         sess.xfer_id = nil
     on_input: (tid, bytes) ->
-      if sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
-        mode = sess.prompt_mode
-        xf = sess.confirm_xfer
-        if bytes == "\r" or bytes == "y" or bytes == "Y"
-          sess.prompt_mode = nil
-          sess.confirm_xfer = nil
-          if xf and sess.xfer_id
-            if mode == "confirm_upload"
-              sess.status = "Uploading #{xf.name} -> #{xf.rpath}..."
-              pyro.sftp.put sess.xfer_id, xf.lpath, xf.rpath
+      if sess.queue_view
+        if bytes == "\x1b[A"
+          sess.queue_sel -= 1 if sess.queue_sel > 1
+        elseif bytes == "\x1b[B"
+          sess.queue_sel += 1 if sess.queue_sel < #sess.queue.items
+        elseif bytes == "x" or bytes == "X"
+          it = sess.queue.items[sess.queue_sel]
+          if it
+            res = TransferQueue.cancel sess.queue, it.id
+            if res == "abort"
+              -- The bundled sftp worker has no abort; the item is dropped and
+              -- its late transfer_done/error event is ignored (no active id).
+              sess.status = "Cancelled ##{it.id} #{it.name} (in-flight transfer will be ignored)."
+            elseif res
+              sess.status = "Cancelled ##{it.id} #{it.name}."
             else
-              sess.status = "Downloading #{xf.name} -> #{xf.lpath}..."
-              pyro.sftp.get sess.xfer_id, xf.rpath, xf.lpath
+              sess.status = "##{it.id} already #{it.state}; nothing to cancel."
+        elseif bytes == "c" or bytes == "C"
+          aborted = TransferQueue.cancel_all sess.queue
+          sess.status = if aborted then "Queue cleared; active item dropped." else "Queue cleared."
+        elseif bytes == "t" or bytes == "T"
+          n = TransferQueue.retry_failed sess.queue
+          sess.status = "Re-queued #{n} failed item(s)."
+          pump_queue!
+        elseif bytes == "q" or bytes == "Q" or bytes == "\x1b"
+          sess.queue_view = false
+          sess.status = TransferQueue.summary_text sess.queue
+        draw_tab!
+        return
+      if sess.scan
+        -- A scan is in flight: only Esc is accepted so the pane/cwd it was
+        -- started from cannot change underneath the plan.
+        if bytes == "\x1b"
+          cancel_scan!
+          sess.status = "Scan cancelled."
+        draw_tab!
+        return
+      if sess.prompt_mode == "overwrite"
+        apply_conflict_key bytes
+        draw_tab!
+        return
+      elseif sess.prompt_mode == "confirm_delete"
+        -- Destructive: only an explicit y / Enter proceeds (counted prompt above).
+        if bytes == "\r" or bytes == "y" or bytes == "Y"
+          pane = sess.op_pane
+          cwd = if pane == "local" then sess.local_cwd else sess.remote_cwd
+          items = sess.op_items or {}
+          sess.prompt_mode = nil
+          sess.op_pane = nil
+          sess.op_items = nil
+          SelectionModel.clear(if pane == "local" then sess.local_model else sess.remote_model)
+          failed = nil
+          for it in *items
+            cmd, err = fops.plan pane, cwd, "delete", it
+            if cmd
+              run_op cmd
+            else
+              failed = tostring err
+          sess.status = "Delete failed: #{failed}" if failed
         elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
           sess.prompt_mode = nil
-          sess.confirm_xfer = nil
+          sess.op_pane = nil
+          sess.op_items = nil
+          sess.status = "Delete cancelled."
+        draw_tab!
+        return
+      elseif sess.prompt_mode == "confirm_upload" or sess.prompt_mode == "confirm_download"
+        mode = sess.prompt_mode
+        if bytes == "\r" or bytes == "y" or bytes == "Y"
+          xfer_pairs = sess.confirm_pairs
+          sess.prompt_mode = nil
+          sess.confirm_pairs = nil
+          sess.confirm_text = nil
+          if xfer_pairs and #xfer_pairs > 0 and sess.xfer_id
+            xmode = if mode == "confirm_upload" then "upload" else "download"
+            -- The selection is consumed by the confirmed plan.
+            SelectionModel.clear(if xmode == "upload" then sess.local_model else sess.remote_model)
+            sess.xfer_todo = { mode: xmode, items: xfer_pairs, i: 1 }
+            pump_transfers!
+        elseif bytes == "\x1b" or bytes == "n" or bytes == "N"
+          sess.prompt_mode = nil
+          sess.confirm_pairs = nil
+          sess.confirm_text = nil
           sess.status = "Transfer cancelled."
         draw_tab!
         return
@@ -337,16 +1616,31 @@ open_transfer_tab = (entry) ->
             if mode == "goto_local"
               load_local val
               sess.status = "Local: #{sess.local_cwd}"
+            elseif mode == "mkdir_local"
+              cmd, err = fops.plan "local", sess.local_cwd, "mkdir", nil, { name: val }
+              if cmd then run_op cmd else sess.status = "Mkdir failed: #{tostring err}"
+            elseif mode == "rename_local"
+              cmd, err = fops.plan "local", sess.local_cwd, "rename", { name: sess.rename_from, is_dir: sess.rename_isdir }, { new_name: val }
+              if cmd then run_op cmd else sess.status = "Rename failed: #{tostring err}"
+            elseif mode == "chmod_local" or (mode == "chmod" and sess.xfer_id)
+              pane = if mode == "chmod_local" then "local" else "remote"
+              cwd = if pane == "local" then sess.local_cwd else sess.remote_cwd
+              cmode = fops.parse_mode val
+              if cmode
+                for it in *(sess.op_items or {})
+                  cmd, err = fops.plan pane, cwd, "chmod", it, { mode: cmode }
+                  if cmd then run_op cmd else sess.status = "Chmod failed: #{tostring err}"
+              else
+                sess.status = "Invalid octal mode (e.g. 644)"
+              sess.op_pane = nil
+              sess.op_items = nil
             elseif sess.xfer_id
               if mode == "mkdir"
-                target = join_remote sess.remote_cwd, val
-                sess.status = "Creating #{target}..."
-                pyro.sftp.mkdir sess.xfer_id, target
+                cmd, err = fops.plan "remote", sess.remote_cwd, "mkdir", nil, { name: val }
+                if cmd then run_op cmd else sess.status = "Mkdir failed: #{tostring err}"
               elseif mode == "rename"
-                from_p = join_remote sess.remote_cwd, sess.rename_from
-                to_p = join_remote sess.remote_cwd, val
-                sess.status = "Renaming #{sess.rename_from} -> #{val}..."
-                pyro.sftp.rename sess.xfer_id, from_p, to_p
+                cmd, err = fops.plan "remote", sess.remote_cwd, "rename", { name: sess.rename_from, is_dir: sess.rename_isdir }, { new_name: val }
+                if cmd then run_op cmd else sess.status = "Rename failed: #{tostring err}"
               elseif mode == "goto_remote"
                 sess.status = "Listing #{val}..."
                 pyro.sftp.list_dir sess.xfer_id, val
@@ -360,6 +1654,10 @@ open_transfer_tab = (entry) ->
       step_page = math.max(sess.rows - 8, 5)
       if bytes == "\t"
         sess.active_pane = if sess.active_pane == "local" then "remote" else "local"
+      elseif bytes == "q" or bytes == "Q" -- Transfer Queue view
+        sess.queue_view = true
+        sess.queue_sel = math.max 1, #sess.queue.items
+        sess.queue_scroll = 1
       elseif bytes == "\x1b[A" -- Up
         if sess.active_pane == "local"
           sess.local_sel -= 1 if sess.local_sel > 1
@@ -387,6 +1685,35 @@ open_transfer_tab = (entry) ->
           sess.local_sel = math.max 1, #sess.local_entries
         else
           sess.remote_sel = math.max 1, #sess.remote_entries
+      elseif bytes == " " or bytes == "\x14" -- Space / Ctrl+T: toggle selection at cursor
+        if sess.active_pane == "local"
+          SelectionModel.toggle sess.local_model, sess.local_sel if #sess.local_entries > 0
+        elseif #sess.remote_entries > 0
+          SelectionModel.toggle sess.remote_model, sess.remote_sel
+      elseif bytes == "\x1b[1;2A" -- Shift+Up: extend selection range upward
+        if sess.active_pane == "local"
+          sess.local_sel = math.max 1, sess.local_sel - 1
+          SelectionModel.range sess.local_model, sess.local_sel, #sess.local_entries
+        else
+          sess.remote_sel = math.max 1, sess.remote_sel - 1
+          SelectionModel.range sess.remote_model, sess.remote_sel, #sess.remote_entries
+      elseif bytes == "\x1b[1;2B" -- Shift+Down: extend selection range downward
+        if sess.active_pane == "local"
+          sess.local_sel = math.min math.max(1, #sess.local_entries), sess.local_sel + 1
+          SelectionModel.range sess.local_model, sess.local_sel, #sess.local_entries
+        else
+          sess.remote_sel = math.min math.max(1, #sess.remote_entries), sess.remote_sel + 1
+          SelectionModel.range sess.remote_model, sess.remote_sel, #sess.remote_entries
+      elseif bytes == "\x01" -- Ctrl+A: select all in the active pane
+        if sess.active_pane == "local"
+          SelectionModel.select_all sess.local_model, #sess.local_entries
+        else
+          SelectionModel.select_all sess.remote_model, #sess.remote_entries
+      elseif bytes == "\x1b" -- Esc: clear the active pane's selection
+        if sess.active_pane == "local"
+          SelectionModel.clear sess.local_model
+        else
+          SelectionModel.clear sess.remote_model
       elseif bytes == "\r" -- Enter
         if sess.active_pane == "local"
           e = sess.local_entries[sess.local_sel]
@@ -394,12 +1721,7 @@ open_transfer_tab = (entry) ->
             next_p = if e.name == ".." then (pyro.fs.parent(sess.local_cwd) or sess.local_cwd) else pyro.fs.join(sess.local_cwd, e.name)
             load_local next_p
           elseif e and not e.is_dir and sess.xfer_id
-            sess.prompt_mode = "confirm_upload"
-            sess.confirm_xfer = {
-              name: e.name
-              lpath: pyro.fs.join(sess.local_cwd, e.name)
-              rpath: join_remote(sess.remote_cwd, e.name)
-            }
+            start_plan "upload", { e }
         else
           e = sess.remote_entries[sess.remote_sel]
           if e and e.is_dir and sess.xfer_id
@@ -407,12 +1729,7 @@ open_transfer_tab = (entry) ->
             sess.status = "Listing #{next_p}..."
             pyro.sftp.list_dir sess.xfer_id, next_p
           elseif e and not e.is_dir and sess.xfer_id
-            sess.prompt_mode = "confirm_download"
-            sess.confirm_xfer = {
-              name: e.name
-              lpath: pyro.fs.join(sess.local_cwd, e.name)
-              rpath: join_remote(sess.remote_cwd, e.name)
-            }
+            start_plan "download", { e }
       elseif bytes == "\x7f" -- Backspace
         if sess.active_pane == "local"
           par = pyro.fs.parent sess.local_cwd
@@ -421,20 +1738,13 @@ open_transfer_tab = (entry) ->
           pyro.sftp.list_dir sess.xfer_id, parent_remote(sess.remote_cwd)
       elseif bytes == "u" or bytes == "U"
         if sess.xfer_id
-          e = sess.local_entries[sess.local_sel]
-          if e and not e.is_dir
-            lpath = pyro.fs.join sess.local_cwd, e.name
-            rpath = join_remote sess.remote_cwd, e.name
-            sess.status = "Uploading #{e.name} -> #{rpath}..."
-            pyro.sftp.put sess.xfer_id, lpath, rpath
+          -- sftp-01 selection feeds sftp-02 bulk transfer; no selection = cursor row.
+          picked = targets_of sess.local_entries, sess.local_model, sess.local_sel
+          start_plan "upload", picked
       elseif bytes == "d" or bytes == "D"
         if sess.xfer_id
-          e = sess.remote_entries[sess.remote_sel]
-          if e and not e.is_dir
-            rpath = join_remote sess.remote_cwd, e.name
-            lpath = pyro.fs.join sess.local_cwd, e.name
-            sess.status = "Downloading #{e.name} -> #{lpath}..."
-            pyro.sftp.get sess.xfer_id, rpath, lpath
+          picked = targets_of sess.remote_entries, sess.remote_model, sess.remote_sel
+          start_plan "download", picked
       elseif bytes == "r" or bytes == "R" or bytes == "\x1b[15~" or bytes == "\x12"
         load_local sess.local_cwd
         if sess.xfer_id
@@ -457,23 +1767,53 @@ open_transfer_tab = (entry) ->
             pyro.open_file lpath
             sess.status = "Opened in editor: #{e.name}"
       elseif bytes == "m" or bytes == "M"
-        if sess.xfer_id
+        if sess.active_pane == "local"
+          sess.prompt_mode = "mkdir_local"
+          sess.prompt_text = ""
+        elseif sess.xfer_id
           sess.prompt_mode = "mkdir"
           sess.prompt_text = ""
-      elseif bytes == "f" or bytes == "F"
-        if sess.active_pane == "remote" and sess.xfer_id
-          e = sess.remote_entries[sess.remote_sel]
-          if e and e.name ~= ".."
-            sess.prompt_mode = "rename"
-            sess.rename_from = e.name
-            sess.prompt_text = e.name
-      elseif bytes == "\x1b[3~" -- Delete selected remote item
-        if sess.active_pane == "remote" and sess.xfer_id
-          e = sess.remote_entries[sess.remote_sel]
-          if e and e.name ~= ".."
-            rpath = join_remote sess.remote_cwd, e.name
-            sess.status = "Removing #{rpath}..."
-            pyro.sftp.remove sess.xfer_id, rpath, e.is_dir
+      elseif bytes == "f" or bytes == "F" or bytes == "\x1b[OQ" -- rename (f or F2), cursor row
+        pane = sess.active_pane
+        e = if pane == "local" then sess.local_entries[sess.local_sel] else sess.remote_entries[sess.remote_sel]
+        if e and e.name ~= ".." and (pane == "local" or sess.xfer_id)
+          sess.prompt_mode = if pane == "local" then "rename_local" else "rename"
+          sess.rename_from = e.name
+          sess.rename_isdir = e.is_dir
+          sess.prompt_text = e.name
+      elseif bytes == "c" or bytes == "C" -- chmod (octal prompt); selection or cursor row
+        pane = sess.active_pane
+        if pane == "local" or sess.xfer_id
+          picked = if pane == "local"
+            targets_of sess.local_entries, sess.local_model, sess.local_sel
+          else
+            targets_of sess.remote_entries, sess.remote_model, sess.remote_sel
+          if #picked > 0
+            sess.prompt_mode = if pane == "local" then "chmod_local" else "chmod"
+            sess.op_pane = pane
+            sess.op_items = [{ name: e.name, is_dir: e.is_dir, size: e.size or 0 } for e in *picked]
+            sess.prompt_text = ""
+      elseif bytes == "n" or bytes == "N" or bytes == "s" or bytes == "S" or bytes == "t" or bytes == "T" or bytes == "p" or bytes == "P"
+        colmap = { n: "name", s: "size", t: "modified", p: "perms" }
+        sess.sort_col, sess.sort_desc = psort.toggle sess.sort_col, sess.sort_desc, colmap[bytes\lower!]
+        sess.local_entries = psort.sort_entries sess.local_entries, sess.sort_col, sess.sort_desc
+        sess.remote_entries = psort.sort_entries sess.remote_entries, sess.sort_col, sess.sort_desc
+        -- Selections are index based: re-sorting invalidates them.
+        SelectionModel.dir_changed sess.local_model
+        SelectionModel.dir_changed sess.remote_model
+        dir_txt = if sess.sort_desc then "desc" else "asc"
+        sess.status = "Sort: #{sess.sort_col} #{dir_txt} (dirs first)"
+      elseif bytes == "\x1b[3~" -- Delete selection / cursor row (counted confirm first)
+        pane = sess.active_pane
+        if pane == "local" or sess.xfer_id
+          picked = if pane == "local"
+            targets_of sess.local_entries, sess.local_model, sess.local_sel
+          else
+            targets_of sess.remote_entries, sess.remote_model, sess.remote_sel
+          if #picked > 0
+            sess.prompt_mode = "confirm_delete"
+            sess.op_pane = pane
+            sess.op_items = [{ name: e.name, is_dir: e.is_dir, size: e.size or 0 } for e in *picked]
       draw_tab!
 
   connect_remote!
@@ -721,4 +2061,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort }

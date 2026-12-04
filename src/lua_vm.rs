@@ -418,6 +418,7 @@ impl LuaVm {
                                         let _ = row.set("is_dir", e.is_dir);
                                         let _ = row.set("size", e.size);
                                         let _ = row.set("perms", e.perms);
+                                        let _ = row.set("mtime", e.mtime);
                                         let _ = list.set(idx + 1, row);
                                     }
                                 }
@@ -2170,6 +2171,16 @@ impl LuaVm {
                 Ok(clean_display_path(&joined))
             })?,
         )?;
+        // sftp-05b: recursive downloads recreate local dirs before each copy.
+        fs_tbl.set(
+            "mkdir",
+            self.lua.create_function(|_, path: String| {
+                match std::fs::create_dir_all(&path) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
         fs_tbl.set(
             "drives",
             self.lua.create_function(|lua, ()| {
@@ -2202,24 +2213,45 @@ impl LuaVm {
                     tbl.set("ok", false)?;
                     return Ok(tbl);
                 };
-                let mut dirs: Vec<(String, u64)> = Vec::new();
-                let mut files: Vec<(String, u64)> = Vec::new();
+                let mut dirs: Vec<(String, u64, i64, String)> = Vec::new();
+                let mut files: Vec<(String, u64, i64, String)> = Vec::new();
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
+                    let meta = entry.metadata().ok();
                     let ft_dir = entry.file_type().map(|ft| ft.is_dir());
                     let is_dir = match ft_dir {
                         Ok(true) => true,
                         Ok(false) => false,
                         Err(_) => entry.metadata().map(|m| m.is_dir()).unwrap_or(false),
                     };
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let perms = meta
+                        .as_ref()
+                        .map(|m| {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                format!("{:03o}", m.permissions().mode() & 0o777)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                String::new()
+                            }
+                        })
+                        .unwrap_or_default();
                     if is_dir {
-                        dirs.push((name, 0));
+                        dirs.push((name, 0, mtime, perms));
                     } else {
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        files.push((name, size));
+                        let size = meta.map(|m| m.len()).unwrap_or(0);
+                        files.push((name, size, mtime, perms));
                     }
                 }
-                let cmp_ci = |a: &(String, u64), b: &(String, u64)| {
+                let cmp_ci = |a: &(String, u64, i64, String), b: &(String, u64, i64, String)| {
                     if a.0.is_ascii() && b.0.is_ascii() {
                         a.0.bytes()
                             .map(|c| c.to_ascii_lowercase())
@@ -2233,19 +2265,23 @@ impl LuaVm {
 
                 let entries = lua.create_table()?;
                 let mut idx = 1;
-                for (name, _) in dirs {
+                for (name, _, mtime, perms) in dirs {
                     let row = lua.create_table()?;
                     row.set("name", name)?;
                     row.set("is_dir", true)?;
                     row.set("size", 0)?;
+                    row.set("mtime", mtime)?;
+                    row.set("perms", perms)?;
                     entries.set(idx, row)?;
                     idx += 1;
                 }
-                for (name, size) in files {
+                for (name, size, mtime, perms) in files {
                     let row = lua.create_table()?;
                     row.set("name", name)?;
                     row.set("is_dir", false)?;
                     row.set("size", size)?;
+                    row.set("mtime", mtime)?;
+                    row.set("perms", perms)?;
                     entries.set(idx, row)?;
                     idx += 1;
                 }
@@ -2281,6 +2317,45 @@ impl LuaVm {
                 match std::fs::write(&p, content) {
                     Ok(()) => Ok((true, Option::<String>::None)),
                     Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
+        fs_tbl.set(
+            "rename",
+            self.lua.create_function(|_, (from, to): (String, String)| match std::fs::rename(&from, &to) {
+                Ok(()) => Ok((true, Option::<String>::None)),
+                Err(e) => Ok((false, Some(e.to_string()))),
+            })?,
+        )?;
+        fs_tbl.set(
+            "remove",
+            self.lua.create_function(|_, (path, is_dir): (String, Option<bool>)| {
+                let res = if is_dir.unwrap_or(false) {
+                    std::fs::remove_dir(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match res {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
+        fs_tbl.set(
+            "chmod",
+            self.lua.create_function(|_, (path, mode): (String, u32)| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
+                        Ok(()) => Ok((true, Option::<String>::None)),
+                        Err(e) => Ok((false, Some(e.to_string()))),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (path, mode);
+                    Ok((false, Some("chmod unsupported on this platform".to_string())))
                 }
             })?,
         )?;
@@ -2459,6 +2534,13 @@ impl LuaVm {
             "rename",
             self.lua.create_function(move |_, (id, from, to): (usize, String, String)| {
                 Ok(xfer_mgr_c.borrow().rename(id, from, to).is_ok())
+            })?,
+        )?;
+        let xfer_mgr_c = self.xfer_mgr.clone();
+        sftp_tbl.set(
+            "chmod",
+            self.lua.create_function(move |_, (id, path, mode): (usize, String, u32)| {
+                Ok(xfer_mgr_c.borrow().chmod(id, path, mode).is_ok())
             })?,
         )?;
         let xfer_mgr_c = self.xfer_mgr.clone();
@@ -4078,6 +4160,1097 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_bulk_transfer_confirm_helpers() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_bulk_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Execute the module once (opens + closes the Site Manager TUI) so its
+        // exports, including the pure BulkTransfer table, land in the plugin env.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let bt: Table = env.get("BulkTransfer").expect("exported BulkTransfer");
+        let fmt_f: Function = bt.get("fmt_bytes").expect("BulkTransfer.fmt_bytes");
+        let sum_f: Function = bt.get("sum_sizes").expect("BulkTransfer.sum_sizes");
+        let text_f: Function = bt.get("confirm_text").expect("BulkTransfer.confirm_text");
+        let yes_f: Function = bt.get("is_yes").expect("BulkTransfer.is_yes");
+        let plan_f: Function = bt.get("plan_pairs").expect("BulkTransfer.plan_pairs");
+
+        // fmt_bytes: units switch at the 1024 boundaries, space between value and unit.
+        let cases: Vec<(i64, &str)> = vec![
+            (0, "0 B"),
+            (512, "512 B"),
+            (1024, "1.0 KB"),
+            (36175872, "34.5 MB"),
+            (1073741824, "1.0 GB"),
+        ];
+        for (n, want) in cases {
+            let got: mlua::String = fmt_f.call((n,)).unwrap();
+            assert_eq!(got.to_str().unwrap().to_string(), want, "fmt_bytes({n})");
+        }
+
+        let mk = |name: &str, size: i64, is_dir: bool| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("size", size).unwrap();
+            t.set("is_dir", is_dir).unwrap();
+            t
+        };
+
+        // sum_sizes: directories never count toward the total.
+        let items = vm.lua.create_table().unwrap();
+        items.set(1, mk("a.txt", 1000, false)).unwrap();
+        items.set(2, mk("sub", 0, true)).unwrap();
+        items.set(3, mk("b.bin", 2048, false)).unwrap();
+        let total: i64 = sum_f.call((items.clone(),)).unwrap();
+        assert_eq!(total, 3048, "sum_sizes must skip directories and sum file sizes");
+
+        // confirm_text: count + total size + target path + [y/N], singular/plural.
+        let got: mlua::String = text_f.call(("Download", items.clone(), "/home/user/dl")).unwrap();
+        assert_eq!(
+            got.to_str().unwrap().to_string(),
+            "Download 2 items (3.0 KB) to /home/user/dl? [y/N]"
+        );
+        let one = vm.lua.create_table().unwrap();
+        one.set(1, mk("x.bin", 512, false)).unwrap();
+        one.set(2, mk("logs", 0, true)).unwrap(); // dirs are not counted either
+        let got: mlua::String = text_f.call(("Upload", one.clone(), "/srv/incoming")).unwrap();
+        assert_eq!(
+            got.to_str().unwrap().to_string(),
+            "Upload 1 item (512 B) to /srv/incoming? [y/N]"
+        );
+
+        // is_yes: default is No; only y/yes (any case, trimmed) proceeds.
+        let yes_cases: Vec<(&str, bool)> = vec![
+            ("y", true), ("Y", true), (" yes ", true), ("YES", true),
+            ("", false), ("n", false), ("N", false), ("no", false), ("1", false), ("maybe", false),
+        ];
+        for (inp, want) in yes_cases {
+            let got: bool = yes_f.call((inp,)).unwrap();
+            assert_eq!(got, want, "is_yes({inp:?})");
+        }
+        let nil_yes: bool = yes_f.call((LuaValue::Nil,)).unwrap();
+        assert!(!nil_yes, "absent input must default to No");
+
+        // plan_pairs: only regular files, joined per side; '..' and dirs excluded.
+        let join = vm
+            .lua
+            .create_function(|_, (base, name): (mlua::String, mlua::String)| {
+                let base = base.to_str().unwrap().to_string();
+                let name = name.to_str().unwrap().to_string();
+                Ok(if base == "/" || base.is_empty() || base.ends_with('/') {
+                    format!("{base}{name}")
+                } else {
+                    format!("{base}/{name}")
+                })
+            })
+            .unwrap();
+        let entries = vm.lua.create_table().unwrap();
+        entries.set(1, mk("..", 0, true)).unwrap();
+        entries.set(2, mk("docs", 0, true)).unwrap();
+        entries.set(3, mk("a.txt", 1000, false)).unwrap();
+        entries.set(4, mk("b.bin", 2048, false)).unwrap();
+        let plan: Table = plan_f
+            .call((entries.clone(), "/remote", "/local", join.clone(), LuaValue::Nil))
+            .unwrap();
+        assert_eq!(plan.raw_len(), 2, "dirs and '..' must never enter the plan");
+        let p1: Table = plan.get(1).unwrap();
+        assert_eq!(p1.get::<String>("name").unwrap(), "a.txt");
+        assert_eq!(p1.get::<String>("src").unwrap(), "/remote/a.txt");
+        assert_eq!(p1.get::<String>("dest").unwrap(), "/local/a.txt");
+        assert_eq!(p1.get::<i64>("size").unwrap(), 1000);
+        let p2: Table = plan.get(2).unwrap();
+        assert_eq!(p2.get::<String>("src").unwrap(), "/remote/b.bin");
+        assert_eq!(p2.get::<String>("dest").unwrap(), "/local/b.bin");
+        // Root base must not double the separator; omitted join_dest reuses join_src.
+        let plan2: Table = plan_f
+            .call((entries.clone(), "/", "/dst", join.clone(), LuaValue::Nil))
+            .unwrap();
+        let q: Table = plan2.get(1).unwrap();
+        assert_eq!(q.get::<String>("src").unwrap(), "/a.txt");
+        assert_eq!(q.get::<String>("dest").unwrap(), "/dst/a.txt");
+        // A directory-only listing yields an empty plan (=> "Nothing to transfer").
+        let dirs_only = vm.lua.create_table().unwrap();
+        dirs_only.set(1, mk("..", 0, true)).unwrap();
+        dirs_only.set(2, mk("docs", 0, true)).unwrap();
+        let plan3: Table = plan_f
+            .call((dirs_only, "/remote", "/local", join.clone(), LuaValue::Nil))
+            .unwrap();
+        assert_eq!(plan3.raw_len(), 0, "no files => empty plan");
+    }
+
+    #[test]
+    fn test_ftp_sftp_selection_model_toggle_range_selectall_clear() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_sel_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Execute the module once (opens + closes the Site Manager TUI) so that its
+        // exports, including the pure SelectionModel used by the transfer panes, land
+        // in the plugin env where this test can drive it directly.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let sel: Table = env.get("SelectionModel").expect("exported SelectionModel");
+        let new_f: Function = sel.get("new").expect("SelectionModel.new");
+        let toggle: Function = sel.get("toggle").expect("SelectionModel.toggle");
+        let range_f: Function = sel.get("range").expect("SelectionModel.range");
+        let has: Function = sel.get("has").expect("SelectionModel.has");
+        let count_f: Function = sel.get("count_selected").expect("SelectionModel.count_selected");
+        let total_f: Function = sel.get("total_size").expect("SelectionModel.total_size");
+        let select_all_f: Function = sel.get("select_all").expect("SelectionModel.select_all");
+        let dir_changed_f: Function = sel.get("dir_changed").expect("SelectionModel.dir_changed");
+        let footer_f: Function = sel.get("footer").expect("SelectionModel.footer");
+
+        let mk_entry = |name: &str, size: i64, is_dir: bool| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("size", size).unwrap();
+            t.set("is_dir", is_dir).unwrap();
+            t
+        };
+        let entries = vm.lua.create_table().unwrap();
+        entries.set(1, mk_entry("..", 0, true)).unwrap();
+        entries.set(2, mk_entry("a.txt", 1000, false)).unwrap();
+        entries.set(3, mk_entry("b.bin", 2048, false)).unwrap();
+
+        // toggle: adds, removes, and keeps every other member selected.
+        let m1: Table = new_f.call(()).unwrap();
+        toggle.call::<()>((m1.clone(), 2)).unwrap();
+        let h2: bool = has.call((m1.clone(), 2)).unwrap();
+        assert!(h2, "toggle must add the index");
+        toggle.call::<()>((m1.clone(), 3)).unwrap();
+        toggle.call::<()>((m1.clone(), 2)).unwrap();
+        let h2: bool = has.call((m1.clone(), 2)).unwrap();
+        assert!(!h2, "second toggle must remove the index");
+        let h3: bool = has.call((m1.clone(), 3)).unwrap();
+        assert!(h3, "toggling one row must not drop other selections");
+        let n: i64 = count_f.call((m1.clone(),)).unwrap();
+        assert_eq!(n, 1);
+        let total: i64 = total_f.call((m1.clone(), entries.clone())).unwrap();
+        assert_eq!(total, 2048, "total_size must sum selected files only");
+        let footer: mlua::String = footer_f.call((m1.clone(), entries.clone())).unwrap();
+        assert_eq!(footer.to_str().unwrap().to_string(), " 1 selected (2.0K)");
+
+        // range: Shift+Down from the anchor, then Shift+Up back across the range, with
+        // clamping to the listing size.
+        let m2: Table = new_f.call(()).unwrap();
+        toggle.call::<()>((m2.clone(), 3)).unwrap(); // cursor/anchor at 3
+        range_f.call::<()>((m2.clone(), 5, 8)).unwrap(); // anchor 3 -> 5 selects 3..5
+        for i in 3..=5 {
+            let hi: bool = has.call((m2.clone(), i)).unwrap();
+            assert!(hi, "range must select {i}");
+        }
+        let h2: bool = has.call((m2.clone(), 2)).unwrap();
+        assert!(!h2, "range must not select above the anchor");
+        let n: i64 = count_f.call((m2.clone(),)).unwrap();
+        assert_eq!(n, 3);
+        range_f.call::<()>((m2.clone(), 4, 8)).unwrap(); // Shift+Up: anchor 5 -> 4
+        range_f.call::<()>((m2.clone(), 9, 8)).unwrap(); // clamped at count 8 -> selects 4..8
+        let h8: bool = has.call((m2.clone(), 8)).unwrap();
+        assert!(h8, "range must clamp to the listing size and select up to it");
+        let h9: bool = has.call((m2.clone(), 9)).unwrap();
+        assert!(!h9, "index past the listing must stay unselected");
+        let n: i64 = count_f.call((m2.clone(),)).unwrap();
+        assert_eq!(n, 6, "selection must be 3..8");
+
+        // select_all + clear on directory change.
+        let m3: Table = new_f.call(()).unwrap();
+        select_all_f.call::<()>((m3.clone(), 5)).unwrap();
+        let n: i64 = count_f.call((m3.clone(),)).unwrap();
+        assert_eq!(n, 5);
+        dir_changed_f.call::<()>((m3.clone(),)).unwrap();
+        let n: i64 = count_f.call((m3.clone(),)).unwrap();
+        assert_eq!(n, 0, "directory change must clear the selection");
+        let h1: bool = has.call((m3.clone(), 1)).unwrap();
+        assert!(!h1);
+        let footer: mlua::String = footer_f.call((m3.clone(), entries.clone())).unwrap();
+        assert_eq!(footer.to_str().unwrap().to_string(), " 0 selected (0B)");
+    }
+
+    #[test]
+    fn test_ftp_sftp_overwrite_policy_decisions() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_ovr_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Execute the module once so its exports (incl. the pure OverwritePolicy
+        // table) land in the plugin env.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let op: Table = env.get("OverwritePolicy").expect("exported OverwritePolicy");
+        let decide: Function = op.get("decide").expect("OverwritePolicy.decide");
+        let unique_f: Function = op.get("unique_name").expect("OverwritePolicy.unique_name");
+        let split_f: Function = op.get("split_ext").expect("OverwritePolicy.split_ext");
+        let key_f: Function = op.get("key_policy").expect("OverwritePolicy.key_policy");
+        let all_f: Function = op.get("is_apply_all").expect("OverwritePolicy.is_apply_all");
+        let label_f: Function = op.get("label").expect("OverwritePolicy.label");
+        let resolve_f: Function = op.get("resolve").expect("OverwritePolicy.resolve");
+        let new_state_f: Function = op.get("new_state").expect("OverwritePolicy.new_state");
+        let remember_f: Function = op.get("remember").expect("OverwritePolicy.remember");
+        let reset_f: Function = op.get("reset_state").expect("OverwritePolicy.reset_state");
+        let text_f: Function = op.get("prompt_text").expect("OverwritePolicy.prompt_text");
+
+        let s = |x: &str| -> LuaValue { LuaValue::String(vm.lua.create_string(x).unwrap()) };
+        let b = |x: bool| -> LuaValue { LuaValue::Boolean(x) };
+        let n = |x: i64| -> LuaValue { LuaValue::Integer(x) };
+        let txt = |v: LuaValue| -> String {
+            match v {
+                LuaValue::String(str_) => str_.to_str().unwrap().to_string(),
+                LuaValue::Nil => String::new(),
+                LuaValue::Boolean(x) => x.to_string(),
+                LuaValue::Integer(x) => x.to_string(),
+                other => format!("{other:?}"),
+            }
+        };
+        let names = |items: &[&str]| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            for (i, name) in items.iter().enumerate() {
+                t.set(i + 1, *name).unwrap();
+            }
+            t
+        };
+        let opts = |fields: Vec<(&str, LuaValue)>| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            for (k, v) in fields {
+                t.set(k, v).unwrap();
+            }
+            t
+        };
+        let field = |d: &Table, key: &str| -> String { txt(d.get::<LuaValue>(key).unwrap()) };
+        let action_of = |fields: Vec<(&str, LuaValue)>| -> (String, String) {
+            let d: Table = decide.call((opts(fields),)).unwrap();
+            (field(&d, "action"), field(&d, "name"))
+        };
+
+        // label + key bindings.
+        for (pol, want) in [
+            ("overwrite", "Overwrite"),
+            ("skip", "Skip"),
+            ("newer", "Overwrite if newer"),
+            ("rename", "Rename"),
+        ] {
+            let got: LuaString = label_f.call((pol,)).unwrap();
+            assert_eq!(got.to_str().unwrap(), want, "label({pol})");
+        }
+        assert_eq!(txt(label_f.call((LuaValue::Nil,)).unwrap()), "Ask");
+        for (key, want) in [("o", "overwrite"), ("S", "skip"), ("i", "newer"), ("r", "rename")] {
+            let got: LuaString = key_f.call((key,)).unwrap();
+            assert_eq!(got.to_str().unwrap(), want, "key_policy({key})");
+        }
+        for bad in ["", "x", "\r", "\x1b"] {
+            let v: LuaValue = key_f.call((bad,)).unwrap();
+            assert!(v.is_nil(), "key_policy({bad:?}) must be ignored");
+        }
+        let v: LuaValue = key_f.call((LuaValue::Nil,)).unwrap();
+        assert!(v.is_nil());
+        for (key, want) in [("O", true), ("R", true), ("o", false), ("n", false), ("1", false)] {
+            let got: bool = all_f.call((key,)).unwrap();
+            assert_eq!(got, want, "is_apply_all({key:?})");
+        }
+        let no_key: bool = all_f.call((LuaValue::Nil,)).unwrap();
+        assert!(!no_key, "no key must not mean apply-to-all");
+
+        // split_ext: (base, ext); hidden and trailing dots keep the whole name.
+        let split_of = |name: &str| -> (String, String) {
+            let mv: mlua::MultiValue = split_f.call((name,)).unwrap();
+            let vals = mv.into_vec();
+            (txt(vals[0].clone()), txt(vals[1].clone()))
+        };
+        assert_eq!(split_of("a.txt"), ("a".to_string(), ".txt".to_string()));
+        assert_eq!(split_of("archive.tar.gz"), ("archive.tar".to_string(), ".gz".to_string()));
+        assert_eq!(split_of("Makefile"), ("Makefile".to_string(), String::new()));
+        assert_eq!(split_of(".bashrc"), (".bashrc".to_string(), String::new()));
+        assert_eq!(split_of("trailing."), ("trailing.".to_string(), String::new()));
+
+        // unique_name: "file (N).ext", skipping candidates already in use.
+        let unique_of = |name: &str, taken: &Table| -> String {
+            txt(unique_f.call((name, taken.clone())).unwrap())
+        };
+        assert_eq!(unique_of("a.txt", &names(&[])), "a.txt");
+        assert_eq!(unique_of("a.txt", &names(&["a.txt"])), "a (1).txt");
+        assert_eq!(
+            unique_of("a.txt", &names(&["a.txt", "a (1).txt"])),
+            "a (2).txt",
+            "rename must skip names that already exist"
+        );
+        assert_eq!(unique_of("Makefile", &names(&["Makefile"])), "Makefile (1)");
+        assert_eq!(unique_of(".bashrc", &names(&[".bashrc"])), ".bashrc (1)");
+        assert_eq!(unique_of("a.tar.gz", &names(&["a.tar.gz"])), "a.tar (1).gz");
+        let as_set = vm.lua.create_table().unwrap();
+        as_set.set("a.txt", true).unwrap();
+        assert_eq!(unique_of("a.txt", &as_set), "a (1).txt", "name=>true set also accepted");
+
+        // decide: no conflict, ask, and each explicit policy.
+        let (action, name) = action_of(vec![("name", s("a.txt")), ("exists", b(false))]);
+        assert_eq!(action, "overwrite", "no target => transfer as-is");
+        assert_eq!(name, "a.txt");
+
+        let (action, _) = action_of(vec![("name", s("a.txt")), ("exists", b(true))]);
+        assert_eq!(action, "ask", "conflict with no policy set must ask");
+
+        let (action, name) = action_of(vec![("name", s("a.txt")), ("exists", b(true)), ("policy", s("overwrite"))]);
+        assert_eq!((action.as_str(), name.as_str()), ("overwrite", "a.txt"));
+        let (action, name) = action_of(vec![("name", s("a.txt")), ("exists", b(true)), ("policy", s("skip"))]);
+        assert_eq!((action.as_str(), name.as_str()), ("skip", "a.txt"));
+        let (action, name) = action_of(vec![
+            ("name", s("a.txt")),
+            ("exists", b(true)),
+            ("policy", s("rename")),
+            ("taken", LuaValue::Table(names(&["a.txt", "a (1).txt"]).clone())),
+        ]);
+        assert_eq!((action.as_str(), name.as_str()), ("rename", "a (2).txt"));
+        let (action, _) = action_of(vec![("name", s("a.txt")), ("exists", b(true)), ("policy", s("bogus"))]);
+        assert_eq!(action, "ask", "unknown policy must not guess");
+
+        // newer: timestamps win; differing size is the documented fallback.
+        let newer = |src_mtime: Option<i64>, dst_mtime: Option<i64>, src_size: i64, dst_size: i64| -> (String, String) {
+            let mut fields: Vec<(&str, LuaValue)> = vec![
+                ("name", s("a.txt")),
+                ("exists", b(true)),
+                ("policy", s("newer")),
+                ("src_size", n(src_size)),
+                ("dst_size", n(dst_size)),
+            ];
+            if let Some(m) = src_mtime {
+                fields.push(("src_mtime", LuaValue::Number(m as f64)));
+            }
+            if let Some(m) = dst_mtime {
+                fields.push(("dst_mtime", LuaValue::Number(m as f64)));
+            }
+            let d: Table = decide.call((opts(fields),)).unwrap();
+            (field(&d, "action"), field(&d, "reason"))
+        };
+        assert_eq!(newer(Some(200), Some(100), 10, 10).0, "overwrite", "src mtime newer");
+        assert_eq!(newer(Some(100), Some(200), 999, 1).0, "skip", "older src skips despite size");
+        assert_eq!(newer(Some(100), Some(100), 999, 1).0, "skip", "equal mtime is not newer");
+        assert_eq!(newer(None, None, 3000, 1000).0, "overwrite", "size differs => transfer");
+        let (act, why) = newer(None, None, 1000, 1000);
+        assert_eq!((act.as_str(), why.as_str()), ("skip", "same size (timestamps unavailable)"));
+
+        // resolve + "apply to all remaining" state.
+        let conflict = opts(vec![
+            ("name", s("a.txt")),
+            ("exists", b(true)),
+            ("src_size", n(3000)),
+            ("dst_size", n(1000)),
+            ("taken", LuaValue::Table(names(&["a.txt", "a (1).txt"]).clone())),
+        ]);
+        let state: Table = new_state_f.call(()).unwrap();
+        let d: Table = resolve_f.call((state.clone(), conflict.clone())).unwrap();
+        assert_eq!(field(&d, "action"), "ask", "empty state still asks");
+        assert!(!d.contains_key("all").unwrap_or(false), "a fresh decision is not an all-decision");
+        let _: Table = remember_f.call((state.clone(), "skip")).unwrap();
+        let d: Table = resolve_f.call((state.clone(), conflict.clone())).unwrap();
+        assert_eq!(field(&d, "action"), "skip", "remembered policy applies to the rest");
+        assert!(d.get::<bool>("all").unwrap_or(false), "applied-all is reported");
+        let d: Table = resolve_f.call((
+            state.clone(),
+            opts(vec![("name", s("a.txt")), ("exists", b(true)), ("policy", s("overwrite"))]),
+        ))
+        .unwrap();
+        assert_eq!(field(&d, "action"), "overwrite", "an explicit policy beats the remembered one");
+        let _: Table = reset_f.call((state.clone(),)).unwrap();
+        let d: Table = resolve_f.call((state.clone(), conflict.clone())).unwrap();
+        assert_eq!(field(&d, "action"), "ask", "reset forgets the remembered policy");
+        let _: Table = remember_f.call((state.clone(), "skip")).unwrap();
+        let d: Table = resolve_f
+            .call((state, opts(vec![("name", s("new.txt")), ("exists", b(false))])))
+            .unwrap();
+        assert_eq!(field(&d, "action"), "overwrite", "no conflict => never skipped");
+
+        // prompt_text: target path + both sizes + the four choices.
+        let got: LuaString = text_f
+            .call(opts(vec![
+                ("name", s("report.pdf")),
+                ("target", s("/srv/incoming")),
+                ("src_size", n(3_600_000)),
+                ("dst_size", n(1200)),
+            ]))
+            .unwrap();
+        assert_eq!(
+            got.to_str().unwrap(),
+            "Overwrite 'report.pdf' in /srv/incoming? exists 1.2K, src 3.4M. [O]ver [S]kip [I]f-newer [R]name"
+        );
+        let got: LuaString = text_f.call(opts(vec![])).unwrap();
+        assert!(
+            got.to_str().unwrap().starts_with("Overwrite '' in ? exists 0B, src 0B."),
+            "missing fields must not error: {:?}",
+            got.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_ftp_sftp_transfer_queue_state_machine() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_queue_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Execute the module once so its exports (incl. the pure TransferQueue)
+        // land in the plugin env.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let tq: Table = env.get("TransferQueue").expect("exported TransferQueue");
+        let f = |name: &str| -> Function {
+            tq.get::<Function>(name).unwrap_or_else(|_| panic!("TransferQueue.{name}"))
+        };
+        let (new_f, enqueue_f, start_f) = (f("new"), f("enqueue"), f("start_next"));
+        let (prog_f, done_f, fail_f, cancel_f) = (f("progress"), f("complete"), f("fail"), f("cancel"));
+        let (cancel_all_f, retry_f, counts_f, stats_f) = (f("cancel_all"), f("retry_failed"), f("counts"), f("stats"));
+        let (summary_f, line_f, fmt_f) = (f("summary_text"), f("line_text"), f("fmt_bytes"));
+        let find_f = f("find");
+        let text = |v: LuaString| v.to_str().unwrap().to_string();
+        let is_nil = |v: LuaValue| matches!(v, LuaValue::Nil);
+        let state_of = |q: &Table, id: i64| -> String {
+            let it: Table = find_f.call((q.clone(), id)).unwrap();
+            it.get::<String>("state").unwrap()
+        };
+        let spec = |vm_: &LuaVm, kind: &str, name: &str, size: i64| -> Table {
+            let t = vm_.lua.create_table().unwrap();
+            t.set("kind", kind).unwrap();
+            t.set("name", name).unwrap();
+            t.set("src", format!("/src/{name}")).unwrap();
+            t.set("dest", format!("/dest/{name}")).unwrap();
+            t.set("size", size).unwrap();
+            t
+        };
+
+        // fmt_bytes units match the bulk-transfer prompt.
+        for (n, want) in [(0i64, "0 B"), (512, "512 B"), (1024, "1.0 KB"), (36175872, "34.5 MB"), (1073741824, "1.0 GB")] {
+            assert_eq!(text(fmt_f.call((n,)).unwrap()), want, "fmt_bytes({n})");
+        }
+
+        // Empty queue.
+        let q: Table = new_f.call(()).unwrap();
+        assert_eq!(text(summary_f.call((q.clone(),)).unwrap()), "Queue empty");
+        assert!(start_f.call::<LuaValue>((q.clone(),)).unwrap().is_nil(), "nothing to start");
+
+        // Enqueue: queued state + ids in order.
+        let a: Table = enqueue_f.call((q.clone(), spec(&vm, "upload", "a.txt", 1024))).unwrap();
+        let b: Table = enqueue_f.call((q.clone(), spec(&vm, "upload", "b.bin", 2048))).unwrap();
+        let c: Table = enqueue_f.call((q.clone(), spec(&vm, "download", "c.log", 1024))).unwrap();
+        assert_eq!(a.get::<i64>("id").unwrap(), 1);
+        assert_eq!(b.get::<i64>("id").unwrap(), 2);
+        assert_eq!(c.get::<i64>("id").unwrap(), 3);
+        assert_eq!(state_of(&q, 1), "queued");
+
+        // Only one active at a time; FIFO order.
+        let started: Table = start_f.call((q.clone(),)).unwrap();
+        assert_eq!(started.get::<i64>("id").unwrap(), 1);
+        assert_eq!(state_of(&q, 1), "active");
+        assert!(start_f.call::<LuaValue>((q.clone(),)).unwrap().is_nil(), "second start blocked");
+
+        // Per-item progress with clamping, and the active line shows percent.
+        let _: LuaValue = prog_f.call((q.clone(), 1, 256i64, 1024i64)).unwrap();
+        let it1: Table = find_f.call((q.clone(), 1)).unwrap();
+        assert_eq!(it1.get::<i64>("done").unwrap(), 256);
+        let _: LuaValue = prog_f.call((q.clone(), 1, 9999i64, 1024i64)).unwrap();
+        assert_eq!(it1.get::<i64>("done").unwrap(), 1024, "progress clamps to total");
+        assert!(text(line_f.call((q.clone(), it1.clone())).unwrap()).contains("100%"));
+
+        // done -> terminal; complete() on a done item is a no-op.
+        let fin: Table = done_f.call((q.clone(), 1, 1024i64)).unwrap();
+        assert_eq!(fin.get::<String>("state").unwrap(), "done");
+        assert!(done_f.call::<LuaValue>((q.clone(), 1, 5i64)).unwrap().is_nil(), "complete only from active");
+        assert!(cancel_f.call::<LuaValue>((q.clone(), 1)).unwrap().is_nil(), "cannot cancel done");
+        assert!(!start_f.call::<LuaValue>((q.clone(),)).unwrap().is_nil(), "next queued auto-starts after finish");
+        assert_eq!(state_of(&q, 2), "active");
+
+        // fail -> failed with reason shown on the line; retry_failed re-queues.
+        let _: LuaValue = fail_f.call((q.clone(), 2, "Permission denied")).unwrap();
+        assert_eq!(state_of(&q, 2), "failed");
+        assert!(text(line_f.call((q.clone(), b)).unwrap()).contains("Permission denied"));
+        let requeued: i64 = retry_f.call((q.clone(),)).unwrap();
+        assert_eq!(requeued, 1);
+        assert_eq!(state_of(&q, 2), "queued");
+        let counts: Table = counts_f.call((q.clone(),)).unwrap();
+        assert_eq!(counts.get::<i64>("done").unwrap(), 1);
+        assert_eq!(counts.get::<i64>("queued").unwrap(), 2);
+
+        // Cancel one: queued -> "cancelled", active -> "abort", terminal -> nil.
+        assert_eq!(text(cancel_f.call((q.clone(), 3)).unwrap()), "cancelled");
+        assert_eq!(state_of(&q, 3), "cancelled");
+        assert!(cancel_f.call::<LuaValue>((q.clone(), 3)).unwrap().is_nil(), "cannot cancel twice");
+        let _: LuaValue = start_f.call((q.clone(),)).unwrap(); // item 2 active again
+        assert_eq!(text(cancel_f.call((q.clone(), 2)).unwrap()), "abort");
+        assert!(start_f.call::<LuaValue>((q.clone(),)).unwrap().is_nil(), "no queued items left");
+
+        // Cancel-all drops queued and returns the active id to abort.
+        let _: LuaValue = enqueue_f.call((q.clone(), spec(&vm, "upload", "d.txt", 0))).unwrap();
+        let _: LuaValue = start_f.call((q.clone(),)).unwrap();
+        let d_id: i64 = 4;
+        let aborted: i64 = cancel_all_f.call((q.clone(),)).unwrap();
+        assert_eq!(aborted, d_id);
+        assert_eq!(state_of(&q, d_id), "cancelled");
+        let s0: Table = stats_f.call((q.clone(),)).unwrap();
+        assert!(s0.get::<LuaValue>("active_id").unwrap().is_nil(), "cancel_all clears active");
+
+        // Total progress: finished/total bytes across non-cancelled items, floored pct.
+        let q2: Table = new_f.call(()).unwrap();
+        let _: LuaValue = enqueue_f.call((q2.clone(), spec(&vm, "upload", "x", 1024))).unwrap(); // id1
+        let _: LuaValue = enqueue_f.call((q2.clone(), spec(&vm, "upload", "y", 2048))).unwrap(); // id2
+        let _: LuaValue = enqueue_f.call((q2.clone(), spec(&vm, "upload", "z-cancelled", 999999))).unwrap(); // id3
+        let it1t: Table = start_f.call((q2.clone(),)).unwrap();
+        assert_eq!(it1t.get::<i64>("id").unwrap(), 1);
+        let _: LuaValue = done_f.call((q2.clone(), 1, 1024i64)).unwrap();
+        let it2: Table = start_f.call((q2.clone(),)).unwrap();
+        assert_eq!(it2.get::<i64>("id").unwrap(), 2, "id2 becomes active next");
+        let _: LuaValue = prog_f.call((q2.clone(), 2, 1536i64, 2048i64)).unwrap();
+        let _: LuaValue = cancel_f.call((q2.clone(), 3)).unwrap(); // cancelled: excluded from totals
+        let s: Table = stats_f.call((q2.clone(),)).unwrap();
+        assert_eq!(s.get::<i64>("total").unwrap(), 3072, "cancelled bytes excluded");
+        assert_eq!(s.get::<i64>("finished").unwrap(), 2560);
+        assert_eq!(s.get::<i64>("pct").unwrap(), 83, "pct floored");
+        assert_eq!(text(summary_f.call((q2.clone(),)).unwrap()), "Queue 0q 1a 1d 0f | 2.5 KB/3.0 KB (83%)");
+
+        // All-terminal queue reports 100%.
+        let _: LuaValue = done_f.call((q2.clone(), 2, 2048i64)).unwrap();
+        let s2: Table = stats_f.call((q2.clone(),)).unwrap();
+        assert_eq!(s2.get::<i64>("pct").unwrap(), 100);
+    }
+
+    #[test]
+    fn test_ftp_sftp_recursive_plan_helpers() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_recurse_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Execute the module once (opens + closes the Site Manager TUI) so its
+        // exports, including the pure RecursePlan table, land in the plugin env.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let rp: Table = env.get("RecursePlan").expect("exported RecursePlan");
+        let build_f: Function = rp.get("build").expect("RecursePlan.build");
+        let stats_f: Function = rp.get("stats").expect("RecursePlan.stats");
+        let text_f: Function = rp.get("confirm_text").expect("RecursePlan.confirm_text");
+        let collect_f: Function = rp.get("collect_tree").expect("RecursePlan.collect_tree");
+        let join_f: Function = rp.get("join_slash").expect("RecursePlan.join_slash");
+        let fmt_f: Function = rp.get("fmt_bytes").expect("RecursePlan.fmt_bytes");
+        let max_depth: i64 = rp.get("MAX_DEPTH").expect("RecursePlan.MAX_DEPTH");
+
+        let file = |name: &str, size: i64| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("size", size).unwrap();
+            t
+        };
+        let dir = |name: &str, kids: Vec<Table>| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("is_dir", true).unwrap();
+            let arr = vm.lua.create_table().unwrap();
+            for (i, k) in kids.into_iter().enumerate() {
+                arr.set(i + 1, k).unwrap();
+            }
+            t.set("entries", arr).unwrap();
+            t
+        };
+
+        // fmt_bytes keeps the same units as the bulk prompt.
+        let fmt_cases: Vec<(i64, &str)> = vec![
+            (0, "0 B"),
+            (512, "512 B"),
+            (1024, "1.0 KB"),
+            (36175872, "34.5 MB"),
+            (1073741824, "1.0 GB"),
+        ];
+        for (n, want) in fmt_cases {
+            let got: LuaString = fmt_f.call((n,)).unwrap();
+            assert_eq!(got.to_str().unwrap().to_string(), want, "fmt_bytes({n})");
+        }
+
+        // Fake tree: proj/{a.txt, .hidden, src/{main.c, gen/out.h}, empty/} plus a
+        // ".." entry that must never be part of a plan.
+        let tree = dir(
+            "proj",
+            vec![
+                dir("..", vec![]),
+                file("a.txt", 1000),
+                file(".hidden", 42),
+                dir("src", vec![file("main.c", 2048), dir("gen", vec![file("out.h", 0)])]),
+                dir("empty", vec![]),
+            ],
+        );
+        let plan: Table = build_f
+            .call((tree.clone(), "/home/u", "/srv/app", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+
+        // Every dir is created (top-down, parent before child) and every file is
+        // copied after its containing dirs exist; the relative tree is preserved.
+        let want: Vec<(&str, &str, &str)> = vec![
+            ("mkdir", "/home/u/proj", "/srv/app/proj"),
+            ("copy", "/home/u/proj/a.txt", "/srv/app/proj/a.txt"),
+            ("copy", "/home/u/proj/.hidden", "/srv/app/proj/.hidden"),
+            ("mkdir", "/home/u/proj/src", "/srv/app/proj/src"),
+            ("copy", "/home/u/proj/src/main.c", "/srv/app/proj/src/main.c"),
+            ("mkdir", "/home/u/proj/src/gen", "/srv/app/proj/src/gen"),
+            ("copy", "/home/u/proj/src/gen/out.h", "/srv/app/proj/src/gen/out.h"),
+            ("mkdir", "/home/u/proj/empty", "/srv/app/proj/empty"),
+        ];
+        assert_eq!(plan.raw_len(), want.len(), "full plan (skip_hidden off)");
+        for (i, (op_want, src_want, dest_want)) in want.into_iter().enumerate() {
+            let op: Table = plan.get(i + 1).unwrap();
+            assert_eq!(op.get::<String>("op").unwrap(), op_want, "op #{} op", i + 1);
+            if op_want == "copy" {
+                assert_eq!(op.get::<String>("src").unwrap(), src_want, "op #{} src", i + 1);
+                assert_eq!(op.get::<String>("dest").unwrap(), dest_want, "op #{} dest", i + 1);
+            } else {
+                assert_eq!(op.get::<String>("dest").unwrap(), dest_want, "op #{} dest", i + 1);
+            }
+        }
+
+        // stats counts dirs, files, and total bytes for the confirm prompt.
+        let st: Table = stats_f.call((plan.clone(),)).unwrap();
+        assert_eq!(st.get::<i64>("dirs").unwrap(), 4);
+        assert_eq!(st.get::<i64>("files").unwrap(), 4);
+        assert_eq!(st.get::<i64>("size").unwrap(), 1000 + 42 + 2048 + 0);
+
+        // Confirm prompt shows count + dir count + total size + target, [y/N].
+        let got: LuaString = text_f.call(("Upload", plan.clone(), "/srv/app/proj")).unwrap();
+        assert_eq!(
+            got.to_str().unwrap().to_string(),
+            "Upload 4 files in 4 dirs (3.0 KB) to /srv/app/proj? [y/N]"
+        );
+        // Single file, no dirs: singular noun, no "in N dirs" segment.
+        let one = dir("d", vec![file("x.bin", 512)]);
+        let plan_one: Table = build_f
+            .call((one, "", "/dst", join_f.clone(), LuaValue::Nil, LuaValue::Nil))
+            .unwrap();
+        // dirs counts the root dir itself: 1 file in 1 dir.
+        let got: LuaString = text_f.call(("Download", plan_one, "/dst/d")).unwrap();
+        assert_eq!(
+            got.to_str().unwrap().to_string(),
+            "Download 1 file in 1 dir (512 B) to /dst/d? [y/N]"
+        );
+        // Pure file tree (no dir at all): no "in N dirs" segment.
+        let plan_file: Table = build_f
+            .call((file("solo.txt", 7), "/s", "/d", join_f.clone(), LuaValue::Nil, LuaValue::Nil))
+            .unwrap();
+        assert_eq!(plan_file.raw_len(), 1);
+        let solo: Table = plan_file.get(1).unwrap();
+        assert_eq!(solo.get::<String>("op").unwrap(), "copy");
+        let got: LuaString = text_f.call(("Upload", plan_file, "/d/solo.txt")).unwrap();
+        assert_eq!(got.to_str().unwrap().to_string(), "Upload 1 file (7 B) to /d/solo.txt? [y/N]");
+
+        // skip_hidden drops dotfiles but keeps the chosen root dir itself.
+        let opts = vm.lua.create_table().unwrap();
+        opts.set("skip_hidden", true).unwrap();
+        let plan_h: Table = build_f
+            .call((tree.clone(), "/home/u", "/srv/app", join_f.clone(), join_f.clone(), opts))
+            .unwrap();
+        for i in 1..=plan_h.raw_len() {
+            let op: Table = plan_h.get(i).unwrap();
+            assert_ne!(op.get::<String>("name").unwrap(), ".hidden", "skip_hidden must drop dotfiles");
+        }
+        assert_eq!(plan_h.raw_len(), 7);
+
+        // Depth is capped: deeper dirs are truncated, never infinite.
+        let mut deep = dir("leaf", vec![]);
+        for i in 0..(max_depth + 6) {
+            deep = dir(&format!("d{i}"), vec![deep]);
+        }
+        let plan_d: Table = build_f
+            .call((deep, "/s", "/d", join_f.clone(), LuaValue::Nil, LuaValue::Nil))
+            .unwrap();
+        let std_d: Table = stats_f.call((plan_d,)).unwrap();
+        assert_eq!(std_d.get::<i64>("dirs").unwrap(), max_depth, "mkdir ops cap at MAX_DEPTH");
+
+        // collect_tree with a fake list_fn feeds the same builder: a ".." entry in a
+        // listing never leaks into the plan, and relative paths use the join_fn.
+        let mut listing: std::collections::HashMap<String, LuaValue> = std::collections::HashMap::new();
+        let root_entries = vm.lua.create_table().unwrap();
+        root_entries.set(1, file("f.txt", 10)).unwrap();
+        root_entries.set(2, dir("sub", vec![file("b.bin", 5)])).unwrap();
+        root_entries.set(3, dir("..", vec![])).unwrap();
+        listing.insert("/root".into(), LuaValue::Table(root_entries));
+        let sub_entries = vm.lua.create_table().unwrap();
+        sub_entries.set(1, file("b.bin", 5)).unwrap();
+        sub_entries.set(2, dir("..", vec![])).unwrap();
+        listing.insert("/root/sub".into(), LuaValue::Table(sub_entries));
+        let list_fn = vm
+            .lua
+            .create_function(move |_, path: LuaString| {
+                let key = path.to_str().unwrap().to_string();
+                Ok(listing.get(&key).cloned().unwrap_or(LuaValue::Nil))
+            })
+            .unwrap();
+        let gathered: Table = collect_f.call(("root", "/root", list_fn.clone(), join_f.clone(), LuaValue::Nil)).unwrap();
+        let plan_c: Table = build_f
+            .call((gathered, "", "/dst", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+        let want_c: Vec<(&str, &str)> = vec![
+            ("mkdir", "/dst/root"),
+            ("copy", "/dst/root/f.txt"),
+            ("mkdir", "/dst/root/sub"),
+            ("copy", "/dst/root/sub/b.bin"),
+        ];
+        assert_eq!(plan_c.raw_len(), want_c.len());
+        for (i, (op_want, dest_want)) in want_c.into_iter().enumerate() {
+            let op: Table = plan_c.get(i + 1).unwrap();
+            assert_eq!(op.get::<String>("op").unwrap(), op_want, "collect op #{}", i + 1);
+            assert_eq!(op.get::<String>("dest").unwrap(), dest_want, "collect op #{} dest", i + 1);
+        }
+        // An empty listing yields just the root mkdir; nil listing behaves the same.
+        let empty_dir = vm.lua.create_function(|_, _: LuaString| Ok(LuaValue::Nil)).unwrap();
+        let gathered_e: Table = collect_f.call(("e", "/e", empty_dir, join_f.clone(), LuaValue::Nil)).unwrap();
+        let plan_e: Table = build_f
+            .call((gathered_e, "/s", "/d", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+        assert_eq!(plan_e.raw_len(), 1);
+        let only: Table = plan_e.get(1).unwrap();
+        assert_eq!(only.get::<String>("op").unwrap(), "mkdir");
+        assert_eq!(only.get::<String>("dest").unwrap(), "/d/e");
+    }
+
+    #[test]
+    fn test_ftp_sftp_recursive_download_collector() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_recurse_dl_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        std::fs::write(tmp_dir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        vm.dispatch_tui_key(&tui, "Escape", None, false, false, false);
+
+        let env = vm.get_or_create_plugin_env("ftp_sftp").expect("ftp_sftp plugin env");
+        let rp: Table = env.get("RecursePlan").expect("exported RecursePlan");
+        let new_f: Function = rp.get("new_collector").expect("RecursePlan.new_collector");
+        let build_f: Function = rp.get("build").expect("RecursePlan.build");
+        let stats_f: Function = rp.get("stats").expect("RecursePlan.stats");
+        let text_f: Function = rp.get("confirm_text").expect("RecursePlan.confirm_text");
+        let join_f: Function = rp.get("join_slash").expect("RecursePlan.join_slash");
+
+        let file = |name: &str, size: i64| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("size", size).unwrap();
+            t
+        };
+        let dir = |name: &str| -> Table {
+            let t = vm.lua.create_table().unwrap();
+            t.set("name", name).unwrap();
+            t.set("is_dir", true).unwrap();
+            t
+        };
+        let listing = |items: Vec<Table>| -> Table {
+            let arr = vm.lua.create_table().unwrap();
+            for (i, k) in items.into_iter().enumerate() {
+                arr.set(i + 1, k).unwrap();
+            }
+            arr
+        };
+
+        // Drive the async collector the way the event pump does: ask for a path,
+        // feed the dir_listed payload back, repeat until done. Fake remote tree:
+        // /srv/proj/{a.txt, .hidden, src/{main.c, gen/out.h}, empty/, ".."}.
+        let c: Table = new_f.call(("proj", "/srv/proj", LuaValue::Nil)).unwrap();
+        let next_f: Function = c.get("next_path").unwrap();
+        let feed_f: Function = c.get("feed").unwrap();
+        let done_f: Function = c.get("done").unwrap();
+        let tree_f: Function = c.get("tree").unwrap();
+
+        assert_eq!(next_f.call::<LuaString>(()).unwrap().to_str().unwrap(), "/srv/proj");
+        // A user refresh landing mid-scan is not ours: feed says false, queue intact.
+        assert!(!feed_f.call::<bool>(("/srv/elsewhere", LuaValue::Nil)).unwrap());
+        assert!(!done_f.call::<bool>(()).unwrap());
+
+        let root_entries = listing(vec![
+            file("a.txt", 1000),
+            file(".hidden", 42),
+            dir("src"),
+            dir("empty"),
+            dir(".."),
+        ]);
+        assert!(feed_f.call::<bool>(("/srv/proj", root_entries)).unwrap());
+        // Sub-dirs queue in listing order; ".." never travels.
+        assert_eq!(next_f.call::<LuaString>(()).unwrap().to_str().unwrap(), "/srv/proj/src");
+        assert!(feed_f.call::<bool>(("/srv/proj/src", listing(vec![file("main.c", 2048), dir("gen")]))).unwrap());
+        assert_eq!(next_f.call::<LuaString>(()).unwrap().to_str().unwrap(), "/srv/proj/empty");
+        // A nil payload (empty dir listing) is accepted and yields an empty node.
+        assert!(feed_f.call::<bool>(("/srv/proj/empty", LuaValue::Nil)).unwrap());
+        assert_eq!(next_f.call::<LuaString>(()).unwrap().to_str().unwrap(), "/srv/proj/src/gen");
+        assert!(feed_f.call::<bool>(("/srv/proj/src/gen", listing(vec![file("out.h", 0)]))).unwrap());
+        assert!(done_f.call::<bool>(()).unwrap());
+
+        // The tree feeds the very same builder as uploads, sides swapped: every
+        // mkdir is parent-first, so local dirs exist right before each copy.
+        let tree: Table = tree_f.call(()).unwrap();
+        let plan: Table = build_f
+            .call((tree, "/srv", "/local", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+        let want: Vec<(&str, &str, &str)> = vec![
+            ("mkdir", "/srv/proj", "/local/proj"),
+            ("copy", "/srv/proj/a.txt", "/local/proj/a.txt"),
+            ("copy", "/srv/proj/.hidden", "/local/proj/.hidden"),
+            ("mkdir", "/srv/proj/src", "/local/proj/src"),
+            ("copy", "/srv/proj/src/main.c", "/local/proj/src/main.c"),
+            ("mkdir", "/srv/proj/src/gen", "/local/proj/src/gen"),
+            ("copy", "/srv/proj/src/gen/out.h", "/local/proj/src/gen/out.h"),
+            ("mkdir", "/srv/proj/empty", "/local/proj/empty"),
+        ];
+        assert_eq!(plan.raw_len(), want.len(), "download plan length");
+        for (i, (op_want, src_want, dest_want)) in want.into_iter().enumerate() {
+            let op: Table = plan.get(i + 1).unwrap();
+            assert_eq!(op.get::<String>("op").unwrap(), op_want, "op #{} op", i + 1);
+            if op_want == "copy" {
+                assert_eq!(op.get::<String>("src").unwrap(), src_want, "op #{} src", i + 1);
+            }
+            assert_eq!(op.get::<String>("dest").unwrap(), dest_want, "op #{} dest", i + 1);
+        }
+
+        let st: Table = stats_f.call((plan.clone(),)).unwrap();
+        assert_eq!(st.get::<i64>("dirs").unwrap(), 4);
+        assert_eq!(st.get::<i64>("files").unwrap(), 4);
+        assert_eq!(st.get::<i64>("size").unwrap(), 1000 + 42 + 2048 + 0);
+
+        // The counted prompt is the same shape as uploads, verb "Download".
+        let got: LuaString = text_f.call(("Download", plan, "/local/proj")).unwrap();
+        assert_eq!(
+            got.to_str().unwrap().to_string(),
+            "Download 4 files in 4 dirs (3.0 KB) to /local/proj? [y/N]"
+        );
+
+        // skip_hidden drops dotfiles at feed time.
+        let opts = vm.lua.create_table().unwrap();
+        opts.set("skip_hidden", true).unwrap();
+        let ch: Table = new_f.call(("proj", "/srv/proj", opts)).unwrap();
+        let ch_feed: Function = ch.get("feed").unwrap();
+        let ch_tree_f: Function = ch.get("tree").unwrap();
+        assert!(ch_feed
+            .call::<bool>(("/srv/proj", listing(vec![file("a.txt", 1), file(".hidden", 2)])))
+            .unwrap());
+        let ch_tree: Table = ch_tree_f.call(()).unwrap();
+        let ch_plan: Table = build_f
+            .call((ch_tree, "/srv", "/local", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+        for i in 1..=ch_plan.raw_len() {
+            let op: Table = ch_plan.get(i).unwrap();
+            assert_ne!(op.get::<String>("name").unwrap(), ".hidden", "skip_hidden must drop dotfiles");
+        }
+
+        // Depth cap: with max_depth = 2 the src dir is still listed, but its
+        // child gen is never queued and drops from the plan entirely, matching
+        // what the sync collect_tree() would have produced.
+        let opts2 = vm.lua.create_table().unwrap();
+        opts2.set("max_depth", 2).unwrap();
+        let cd: Table = new_f.call(("proj", "/srv/proj", opts2)).unwrap();
+        let cd_next: Function = cd.get("next_path").unwrap();
+        let cd_feed: Function = cd.get("feed").unwrap();
+        let cd_done: Function = cd.get("done").unwrap();
+        let cd_tree_f: Function = cd.get("tree").unwrap();
+        assert!(cd_feed.call::<bool>(("/srv/proj", listing(vec![file("a.txt", 1), dir("src")]))).unwrap());
+        assert_eq!(cd_next.call::<LuaString>(()).unwrap().to_str().unwrap(), "/srv/proj/src");
+        assert!(cd_feed.call::<bool>(("/srv/proj/src", listing(vec![file("main.c", 2), dir("gen")]))).unwrap());
+        assert!(cd_done.call::<bool>(()).unwrap(), "over-deep dirs must never queue");
+        let cd_tree: Table = cd_tree_f.call(()).unwrap();
+        let cd_plan: Table = build_f
+            .call((cd_tree, "/srv", "/local", join_f.clone(), join_f.clone(), LuaValue::Nil))
+            .unwrap();
+        for i in 1..=cd_plan.raw_len() {
+            let op: Table = cd_plan.get(i).unwrap();
+            let dest: String = op.get("dest").unwrap();
+            assert!(!dest.contains("/gen"), "depth cap must drop over-deep dirs, got {dest}");
+        }
+        let cd_st: Table = stats_f.call((cd_plan,)).unwrap();
+        assert_eq!(cd_st.get::<i64>("dirs").unwrap(), 2);
+        assert_eq!(cd_st.get::<i64>("files").unwrap(), 2);
+    }
+
+    #[test]
+    fn test_bundled_ftp_sftp_pane_sort_and_columns() {
+        let tmp = std::env::temp_dir().join(format!("pyro_psort_r1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::config::ensure_plugins_in_dir(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("builtin").join("ftp_sftp").join("probe.txt"),
+            "probe\n",
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+        assert!(vm.load_plugins_dir(&tmp).is_empty());
+
+        let pass: bool = vm
+            .lua
+            .load(
+                r#"
+                local moon_path = ...
+                local dir_path = moon_path:match("^(.*)/")
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(moon_path), "@psort_test"))
+                local mod = fn()
+                local f = assert(mod.psort, "psort export missing")
+                -- compare: mixed case name order, byte tiebreak ("Apple" < "apple")
+                assert(f.compare({ name = "b" }, { name = "A" }, "name", false, true) == 1, "ci order")
+                assert(f.compare({ name = "Apple" }, { name = "apple" }, "name", false, true) == -1, "tiebreak")
+                assert(f.compare({ name = "x" }, { name = "x" }, "name", false, true) == 0, "equal")
+                -- dirs-first wins over column and desc
+                assert(f.compare({ name = "z", is_dir = true }, { name = "a" }, "name", true, true) == -1, "dirs first asc/desc")
+                assert(f.compare({ name = "z", is_dir = true }, { name = "a" }, "name", false, false) == 1, "dirs_first=false")
+                -- size/modified/perms comparators, nil-safe; ties break by name
+                assert(f.compare({ name = "s", size = 5 }, { name = "t", size = 20 }, "size", false, true) == -1, "size asc")
+                assert(f.compare({ name = "s", size = 5 }, { name = "t" }, "size", false, true) == 1, "nil size is 0")
+                assert(f.compare({ name = "s", size = 5 }, { name = "t", size = 5, mtime = 1 }, "size", false, true) == -1, "tie -> name")
+                assert(f.compare({ name = "m", mtime = 100 }, { name = "n", mtime = 50 }, "modified", false, true) == 1, "mtime asc")
+                assert(f.compare({ name = "m" }, { name = "n", mtime = 1 }, "modified", false, true) == -1, "no mtime oldest asc")
+                assert(f.compare({ name = "m", perms = "755" }, { name = "n", perms = "644" }, "perms", true, true) == -1, "perms desc")
+                assert(f.compare({ name = "m", perms = "644" }, { name = "m" }, "perms", false, true) == 1, "nil perms sorts first")
+                -- sort_entries: full list behaviors
+                local list = {
+                  { name = "..", is_dir = true },
+                  { name = "Zeta", size = 9 },
+                  { name = "beta", size = 300, mtime = 2000 },
+                  { name = "docs", is_dir = true },
+                  { name = "Apple", size = 300, mtime = 1000 },
+                  { name = "apple", size = 300, mtime = 1000 }
+                }
+                local names = function(t) local s = {} for i = 1, #t do s[i] = t[i].name end return table.concat(s, ",") end
+                assert(names(f.sort_entries(list, "name", false, true)) == "..,docs,Apple,apple,beta,Zeta", "name asc: " .. names(f.sort_entries(list, "name", false, true)))
+                assert(names(f.sort_entries(list, "name", true, true)) == "..,docs,Zeta,beta,apple,Apple", "name desc keeps dirs first: " .. names(f.sort_entries(list, "name", true, true)))
+                assert(names(f.sort_entries(list, "size", false, true)) == "..,docs,Zeta,Apple,apple,beta", "size asc, ties by name, no-size dir first")
+                assert(names(f.sort_entries(list, "modified", true, true)) == "..,docs,beta,Apple,apple,Zeta", "mtime desc; Zeta(no mtime)=oldest")
+                -- input not mutated, ".." pinned first even in desc
+                assert(#list == 6 and list[1].name == ".." and list[2].name == "Zeta", "input untouched")
+                assert(f.sort_entries(list, "size", true, true)[1].name == "..", "dotdot pinned")
+                assert(f.sort_entries({}, "name", false, true) ~= nil and #f.sort_entries({}, "name", false, true) == 0, "empty ok")
+                -- toggle: same column flips, new column resets asc, bogus ignored
+                local c, d = f.toggle("name", false, "name")
+                assert(c == "name" and d == true, "flip")
+                c, d = f.toggle("size", true, "modified")
+                assert(c == "modified" and d == false, "reset asc")
+                c, d = f.toggle("perms", true, "bogus")
+                assert(c == "perms" and d == true, "ignore bogus")
+                -- column header marks the active column
+                local h = f.col_header("name", false)
+                assert(h:find("Name^", 1, true) and h:find("Size", 1, true) and h:find("Mod", 1, true) and h:find("Perms", 1, true), "header cols")
+                assert(#h == #f.col_header("size", true), "header width stable")
+                assert(f.col_header("size", true):find("Sizev", 1, true), "desc mark")
+                assert(f.col_header("bogus", false):find("^", 1, true) == nil, "no mark for bogus column")
+                -- mod_text / line renderer
+                assert(f.mod_text({ mtime = 0 }) == "--", "no mtime")
+                assert(f.mod_text({ mtime = 1796342400 }) == "2026-12-04", "utc date: " .. f.mod_text({ mtime = 1796342400 }))
+                local line = f.line({ name = "app.log", size = 1234, perms = "-rw-r--r--", mtime = 1796342400 }, 46, { has_mod = true, has_perms = true })
+                assert(line:find("app.log", 1, true) and line:find("-rw-r--r--", 1, true) and line:find("2026-12-04", 1, true) and line:find("1.2K", 1, true), "cells: " .. line)
+                assert(#line == 46, "row padded to width")
+                local dl = f.line({ name = "src", is_dir = true }, 46, { has_mod = false, has_perms = false })
+                assert(dl:find("src/", 1, true) and dl:find("<DIR>", 1, true), "dir row")
+                assert(#dl == 46, "dir row width")
+                -- pyro.fs.list_dir now exposes mtime/perms used by the columns
+                local res = pyro.fs.list_dir(dir_path)
+                assert(res and res.ok, "list_dir ok")
+                local found
+                for _, e in ipairs(res.entries or {}) do
+                  if e.name == "probe.txt" then found = e end
+                end
+                assert(found and found.mtime and found.mtime > 0 and found.perms and #found.perms >= 3, "list_dir fields: " .. tostring(found and found.perms))
+                return true
+                "#,
+            )
+            .call(tmp.join("builtin").join("ftp_sftp").join("init.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert!(pass);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_pyro_fs_mkdir_binding() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        // sftp-05b: recursive downloads recreate local dirs through pyro.fs.mkdir.
+        let base = std::env::temp_dir().join(format!("pyro_test_fs_mkdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("blocked.txt"), "x").unwrap();
+        let base_s = base.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            base.join("mkdirtest.moon"),
+            format!(
+                "pyro.command \"go\", ->\n  ok1 = pyro.fs.mkdir \"{base_s}/a/b/c\"\n  ok2, err = pyro.fs.mkdir \"{base_s}/blocked.txt/x\"\n  pyro.fs.write_text \"{base_s}/result.txt\", \"#{{ok1}} #{{ok2}} #{{err != nil}}\"\n",
+            ),
+        )
+        .unwrap();
+        let errs = vm.load_plugins_dir(&base);
+        assert!(errs.is_empty(), "mkdirtest load errors: {errs:?}");
+        assert!(vm.run_command("mkdirtest:go").unwrap());
+
+        assert!(base.join("a/b/c").is_dir(), "pyro.fs.mkdir must create nested dirs");
+        let result = std::fs::read_to_string(base.join("result.txt")).unwrap();
+        assert_eq!(result.trim(), "true false true", "mkdir: nested ok, blocked fails with a message");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5096,6 +6269,86 @@ pyro.bus.publish "live.ready", "PNT_UP"
             .call(tmp.join("builtin").join("ssh_terminal").join("init.moon").to_string_lossy().to_string())
             .unwrap();
         assert_eq!(res, "ab  ");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_bundled_ftp_sftp_file_ops_plan_and_confirm() {
+        let tmp = std::env::temp_dir().join(format!("pyro_fops_r1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::config::ensure_plugins_in_dir(&tmp).unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
+        assert!(vm.load_plugins_dir(&tmp).is_empty());
+
+        let pass: bool = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@fops_test"))
+                local mod = fn()
+                local f = assert(mod.fops, "fops export missing")
+                -- parse_mode: 3-4 octal digits only
+                assert(f.parse_mode("755") == 493, "755")
+                assert(f.parse_mode("0644") == 420, "0644")
+                assert(f.parse_mode(" 77 ") == nil, "padded 2-digit")
+                assert(f.parse_mode("888") == nil, "non-octal")
+                assert(f.parse_mode("0778") == nil, "4-digit non-octal")
+                assert(f.parse_mode(nil) == nil, "nil")
+                assert(f.mode_text(493) == "755")
+                assert(f.mode_text(420) == "644")
+                assert(f.mode_text(511) == "777")
+                -- total_size skips dirs
+                local items = { { name = "a", size = 1000 }, { name = "d", is_dir = true }, { name = "b", size = 536 } }
+                assert(f.total_size(items) == 1536, "total")
+                -- plan: remote delete/rename/mkdir/chmod via sftp api
+                local c = f.plan("remote", "/srv", "delete", { name = "a.txt" })
+                assert(c and c.api == "sftp" and c.fn == "remove" and c.path == "/srv/a.txt" and not c.is_dir, "remote delete")
+                assert(f.plan("remote", "/srv", "delete", { name = ".." }) == nil, "dotdot delete")
+                assert(f.plan("remote", "/srv", "delete", { name = "x", is_dir = true }).is_dir == true, "dir flag")
+                local r = f.plan("remote", "/srv", "rename", { name = "old.txt" }, { new_name = " new.txt " })
+                assert(r and r.fn == "rename" and r.from == "/srv/old.txt" and r.to == "/srv/new.txt", "remote rename")
+                assert(f.plan("remote", "/srv", "rename", { name = "a" }, { new_name = "a" }) == nil, "unchanged")
+                assert(f.plan("remote", "/srv", "rename", { name = "a" }, { new_name = "x/y" }) == nil, "slash name")
+                assert(f.plan("remote", "/srv", "rename", { name = "a" }, { new_name = "" }) == nil, "empty name")
+                local md = f.plan("remote", "/srv", "mkdir", nil, { name = "stuff" })
+                assert(md and md.fn == "mkdir" and md.path == "/srv/stuff", "remote mkdir")
+                assert(f.plan("remote", "/srv", "mkdir", nil, { name = "a/b" }) == nil, "mkdir slash")
+                local cm = f.plan("remote", "/srv", "chmod", { name = "x" }, { mode = 511 })
+                assert(cm and cm.fn == "chmod" and cm.mode == 511 and cm.path == "/srv/x", "remote chmod")
+                assert(f.plan("remote", "/srv", "chmod", { name = "x" }, { mode = 999 }) == nil, "bad mode")
+                assert(f.plan("weird", "/srv", "delete", { name = "x" }) == nil, "bad pane")
+                -- plan: local delete uses fs api + pyro.fs.join paths
+                local lc = f.plan("local", "/tmp/fopsroot", "delete", { name = "sub", is_dir = true })
+                assert(lc and lc.api == "fs" and lc.fn == "remove" and lc.is_dir == true, "local delete")
+                assert(lc.path == pyro.fs.join("/tmp/fopsroot", "sub"), "local join")
+                -- confirm_text: count + total size + target path + [y/N]
+                local t = f.confirm_text("delete", "remote", "/srv", items)
+                assert(t:find("3 items", 1, true), "count: " .. t)
+                assert(t:find("1.5K", 1, true), "size: " .. t)
+                assert(t:find("/srv", 1, true), "path")
+                assert(t:find("[y/N]", 1, true), "default-no")
+                local one = f.confirm_text("delete", "local", "/d", { { name = "a", size = 5 } })
+                assert(one:find("1 item ", 1, true), "singular: " .. one)
+                assert(one:find("(empty dirs only)") == nil, "no dir note for file")
+                local ddir = f.confirm_text("delete", "local", "/d", { { name = "a", is_dir = true } })
+                assert(ddir:find("(empty dirs only)", 1, true) ~= nil, "dir note")
+                local ct = f.confirm_text("chmod", "remote", "/srv", items, { mode = 493 })
+                assert(ct:find("755", 1, true) and ct:find("3 items", 1, true), "chmod text")
+                local rt = f.confirm_text("rename", "remote", "/srv", { { name = "old" } }, { new_name = "new" })
+                assert(rt:find("'old'", 1, true) and rt:find("'new'", 1, true), "rename text")
+                return true
+                "#,
+            )
+            .call(tmp.join("builtin").join("ftp_sftp").join("init.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert!(pass);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

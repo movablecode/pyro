@@ -2,6 +2,24 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.111
+
+### Added
+- **SFTP/FTP plugin — FileZilla-style basics (`plugins/ftp_sftp.moon`, `src/lua_vm.rs`, `src/sftp.rs`):**
+  - **Multi-selection:** Space/Ctrl+T toggles a row, Shift+↑/↓ extends a range, Ctrl+A selects all, Esc clears; each pane footer shows the selected count and total size.
+  - **Bulk transfer with confirm:** `u` uploads / `d` downloads the selection (or the cursor row). One counted `[y/N]` prompt (default No) lists item count, total size and target path before anything moves.
+  - **Overwrite policy:** when the target exists, choose `O` overwrite, `S` skip, `I` overwrite if newer, `R` rename to `name (1).ext`; uppercase applies the choice to all remaining files.
+  - **Transfer queue:** `q` opens the queue (queued/active/done/failed) with per-item and total progress; `x` cancels one, `c` cancels all, `t` retries failed.
+  - **Recursive directories:** directories in the selection upload/download recursively (remote trees are scanned in stages, Esc cancels) and are included in the confirm count.
+  - **File operations:** `m` mkdir, `f`/F2 rename, `c` chmod (octal), `Del` delete with a counted confirm — in both panes.
+  - **Sortable columns:** `n`/`s`/`t`/`p` sort by name/size/modified/permissions (press again to reverse, directories first); modified and permission columns shown when the server provides them.
+
+### Fixed
+- **Plugin list modal (`src/main.rs`):** `Package: List Installed Plugins` sizes table columns to their content instead of fixed widths, so the header and separator no longer wrap in the default window; very narrow windows fall back to per-plugin `key: value` blocks.
+
+### Tests
+- 181 passing (was 162): pure-helper tests for selection, bulk confirm, overwrite policy, transfer queue, recursive plans, file-op builders and sorting; plugin-table width/shaping tests; extra editor caret geometry coverage.
+
 ## [2026-12-04] — v0.5.110
 
 ### Fixed
