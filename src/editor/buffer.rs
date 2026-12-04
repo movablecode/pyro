@@ -58,6 +58,11 @@ pub struct Buffer {
     pub cursor_col: usize,
     pub selection_anchor: Option<usize>,
     pub extra_cursors: Vec<(usize, Option<usize>)>,
+    /// Active keyboard/drag column box (ed-07): ((anchor_row, anchor_col),
+    /// (end_row, end_col)) in *virtual* (unclamped) line/char coords; each
+    /// line's selection is still clamped to its own length. Cleared by any
+    /// plain caret op (`prepare_move`) and by `clear_extra_cursors` (Esc).
+    column_sel: Option<((usize, usize), (usize, usize))>,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -82,6 +87,7 @@ impl Buffer {
             cursor_col: 0,
             selection_anchor: None,
             extra_cursors: Vec::new(),
+            column_sel: None,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -107,6 +113,7 @@ impl Buffer {
             cursor_col: 0,
             selection_anchor: None,
             extra_cursors: Vec::new(),
+            column_sel: None,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -208,6 +215,7 @@ impl Buffer {
     }
 
     fn set_cursor_from_char_idx(&mut self, idx: usize) {
+        self.column_sel = None; // caret reposition leaves column mode (ed-07)
         let clamped = idx.min(self.rope.len_chars());
         self.cursor_line = self.rope.char_to_line(clamped);
         let line_start = self.rope.line_to_char(self.cursor_line);
@@ -243,6 +251,9 @@ impl Buffer {
 
     fn prepare_move(&mut self, extend: bool) {
         self.last_edit_kind = LastEditKind::None;
+        // Any plain caret operation ends column-box keyboard state (ed-07);
+        // box ops go through select_column_box and re-arm it themselves.
+        self.column_sel = None;
         if extend {
             if self.selection_anchor.is_none() {
                 self.selection_anchor = Some(self.cursor_char_idx());
@@ -253,6 +264,7 @@ impl Buffer {
     }
 
     pub fn clear_extra_cursors(&mut self) -> bool {
+        self.column_sel = None; // Esc leaves column mode too (ed-07)
         if self.extra_cursors.is_empty() {
             false
         } else {
@@ -307,6 +319,9 @@ impl Buffer {
             .filter(|&(i, _)| i != prim_idx)
             .map(|(_, (c, a, _))| (c, a))
             .collect();
+        // Any caret operation other than (re)building a box leaves column mode
+        // (ed-07); select_column_box re-arms the state right after this call.
+        self.column_sel = None;
     }
 
     pub fn add_cursor_at_line_byte(&mut self, line: usize, byte_in_line: usize) {
@@ -3413,6 +3428,42 @@ impl Buffer {
             list.push((p2, anchor, l == el));
         }
         self.apply_cursors_list(list);
+        // Remember the box (caller orientation) so Alt+Shift+arrows can keep
+        // extending from it, mouse-drag-built included (ed-07). Set after
+        // apply_cursors_list, which clears column state for every other caller.
+        self.column_sel = Some(((sl, start_col), (el, end_col)));
+    }
+
+    /// True while a column box is active (keyboard or drag), i.e. the next
+    /// Alt+Shift+arrow extends the box instead of starting a fresh one.
+    pub fn has_column_selection(&self) -> bool {
+        self.column_sel.is_some()
+    }
+
+    /// Keyboard column selection (ed-07, Alt+Shift+arrows): extend the active
+    /// box's end corner by one row (`dline`) and/or column (`dcol`) and
+    /// re-select. With no active box, a fresh one starts at the current caret,
+    /// which behaves like `add_cursor_vertical` for vertical-only presses
+    /// (equal anchor/end columns select nothing). Rows clamp to the buffer,
+    /// columns clamp at 0; returns false when the press hit an edge, letting
+    /// callers fall back. The end corner keeps its virtual (unclamped) column,
+    /// so short lines never shrink the box.
+    pub fn column_select_arrow(&mut self, dline: isize, dcol: isize) -> bool {
+        let max_line = self.rope.len_lines().saturating_sub(1);
+        let ((al, ac), (el, ec)) = match self.column_sel {
+            Some(b) => b,
+            None => {
+                let pos = (self.cursor_line.min(max_line), self.cursor_col);
+                (pos, pos)
+            }
+        };
+        let nl = (el as isize + dline).clamp(0, max_line as isize) as usize;
+        let nc = (ec as isize + dcol).max(0) as usize;
+        if nl == el && nc == ec {
+            return false;
+        }
+        self.select_column_box(al, ac, nl, nc);
+        true
     }
 
     pub fn move_to_line_byte(&mut self, line: usize, byte_in_line: usize, extend: bool) {
@@ -4702,6 +4753,159 @@ mod tests {
         assert_eq!(buf.selected_text().as_deref(), Some("bc\nfg\njk"));
         buf.insert_str("X");
         assert_eq!(buf.rope.to_string(), "aXd\neXh\niXl");
+    }
+
+    // ed-07: keyboard column (box) selection via Alt+Shift+arrows.
+    #[test]
+    fn test_column_select_arrow_starts_and_extends_box() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        buf.move_to_line_byte(0, 1, false);
+        assert!(buf.column_select_arrow(0, 1));
+        assert!(buf.column_select_arrow(0, 1));
+        // Same-line box: one caret, selection [1..3) on line 0.
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.selected_text().as_deref(), Some("bc"));
+        assert!(buf.has_column_selection());
+        assert!(buf.column_select_arrow(1, 0));
+        // Line 1 ("gh", len 2) clamps the box column 3 to 2; primary is the end row.
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.cursor_line, 1);
+        assert_eq!(buf.cursor_col, 2);
+        assert_eq!(buf.selection_anchor, Some(buf.rope.line_to_char(1) + 1));
+        assert!(buf.column_select_arrow(1, 0));
+        assert_eq!(buf.cursor_count(), 3);
+        assert_eq!(buf.cursor_line, 2);
+        assert_eq!(buf.cursor_col, 3);
+        assert_eq!(buf.selection_anchor, Some(buf.rope.line_to_char(2) + 1));
+        buf.insert_str("X");
+        assert_eq!(buf.rope.to_string(), "aXdef\ngX\niXlm");
+    }
+
+    #[test]
+    fn test_column_select_arrow_edge_clamps_and_shrink_back() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        buf.move_to_line_byte(0, 0, false);
+        // No box yet + nothing to the left/above: press is a no-op the caller may fall back on.
+        assert!(!buf.column_select_arrow(0, -1));
+        assert!(!buf.column_select_arrow(-1, 0));
+        assert!(!buf.has_column_selection());
+        assert_eq!(buf.cursor_count(), 1);
+        buf.move_to_line_byte(0, 2, false);
+        for _ in 0..3 {
+            assert!(buf.column_select_arrow(0, 1));
+        }
+        assert_eq!(buf.selected_text().as_deref(), Some("cde"));
+        // Shrink back through the anchor: end col 5 -> 1 in four presses, then 0.
+        for _ in 0..4 {
+            assert!(buf.column_select_arrow(0, -1));
+        }
+        assert_eq!(buf.cursor_col, 1);
+        assert_eq!(buf.selection_anchor, Some(2)); // caret left of anchor (col 2)
+        assert!(buf.column_select_arrow(0, -1)); // end col 0
+        assert!(!buf.column_select_arrow(0, -1)); // clamped at 0 -> false
+        assert_eq!(buf.selected_text().as_deref(), Some("ab"));
+        // Vertical: end row also clamps at both buffer ends.
+        assert!(!buf.column_select_arrow(-1, 0));
+        assert!(buf.column_select_arrow(1, 0));
+    }
+
+    #[test]
+    fn test_column_select_arrow_short_lines_keep_virtual_width() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        let l1 = buf.rope.line_to_char(1);
+        buf.move_to_line_byte(0, 0, false);
+        assert!(buf.column_select_arrow(1, 0)); // equal cols -> bare carets, no selection
+        assert_eq!(buf.selected_range(), None);
+        assert_eq!(buf.cursor_count(), 2);
+        for _ in 0..4 {
+            assert!(buf.column_select_arrow(0, 1)); // virtual end col 4
+        }
+        // Primary (line 1, "gh") is clamped to the whole row; line 0 takes 4 cols.
+        assert_eq!(buf.cursor_line, 1);
+        assert_eq!(buf.cursor_col, 2);
+        assert_eq!(buf.selection_anchor, Some(l1));
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == 4 && a == Some(0)));
+        assert!(buf.column_select_arrow(1, 0)); // extend to line 2
+        assert_eq!(buf.cursor_count(), 3);
+        assert!(!buf.column_select_arrow(1, 0)); // clamped at the last row
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l1 + 2 && a == Some(l1)));
+        // Shrinking one column keeps the short line clamped to its own length.
+        assert!(buf.column_select_arrow(0, -1)); // virtual end col 3, line 1 unchanged
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l1 + 2 && a == Some(l1)));
+    }
+
+    #[test]
+    fn test_column_select_arrow_state_reset_by_plain_move_and_esc() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\nghij\nklmnop");
+        let l1 = buf.rope.line_to_char(1);
+        buf.move_to_line_byte(0, 1, false);
+        assert!(buf.column_select_arrow(1, 0));
+        assert!(buf.column_select_arrow(1, 0));
+        assert_eq!(buf.cursor_count(), 3); // equal cols -> bare carets
+        assert!(buf.has_column_selection());
+        // A plain (non-column) caret op leaves column mode and drops the box.
+        buf.move_right(true);
+        assert!(!buf.has_column_selection());
+        assert!(buf.column_select_arrow(0, 1)); // fresh box: primary row only
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.cursor_line, 2);
+        assert_eq!(buf.selected_text().as_deref(), Some("m"));
+        // Esc collapses the box and clears column state.
+        assert!(buf.column_select_arrow(-1, 0));
+        assert!(buf.column_select_arrow(0, 2));
+        assert!(buf.cursor_count() > 1);
+        buf.clear_extra_cursors();
+        assert_eq!(buf.cursor_count(), 1);
+        assert!(!buf.has_column_selection());
+        // After Esc the next press starts from the caret with no selection.
+        assert!(buf.column_select_arrow(-1, 0));
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.selection_anchor, None);
+        assert!(buf.extra_cursors.iter().all(|&(_, a)| a.is_none()));
+        assert_eq!(buf.cursor_line, 0); // end corner row is the primary caret
+        assert!(l1 > 0);
+    }
+
+    #[test]
+    fn test_column_select_arrow_continues_drag_box_and_bare_caret_parity() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aaa\nbbb\nccc\nddd\neee");
+        // A mouse-drag box (select_column_box) is remembered, keyboard extends it.
+        buf.select_column_box(2, 1, 4, 3);
+        assert!(buf.has_column_selection());
+        assert!(buf.column_select_arrow(-1, 0)); // end 4 -> 3: lines 2..=3
+        assert_eq!(buf.cursor_count(), 2);
+        let l2 = buf.rope.line_to_char(2);
+        let l3 = buf.rope.line_to_char(3);
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l2 + 3 && a == Some(l2 + 1)));
+        assert_eq!(buf.cursor_line, 3);
+        // Vertical-only press from a bare caret matches add_cursor_vertical's
+        // result: an extra caret on the row above, same column, no selection.
+        let mut b2 = Buffer::new(2);
+        b2.set_text("aaaa\nbbbb\ncccc");
+        b2.move_to_line_byte(1, 2, false);
+        assert!(b2.column_select_arrow(-1, 0));
+        assert_eq!(b2.cursor_count(), 2);
+        assert_eq!(b2.cursor_line, 0);
+        assert_eq!(b2.cursor_col, 2);
+        assert_eq!(b2.selection_anchor, None);
+        assert!(b2.extra_cursors.iter().all(|&(_, a)| a.is_none()));
     }
 
     #[test]

@@ -5014,7 +5014,13 @@ impl PyroApp {
             }
             "add_cursor_up" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.add_cursor_vertical(-1);
+                    // ed-07: while a column box is active keep extending the box;
+                    // otherwise keep the plain "add caret above" behavior.
+                    if !buf.has_column_selection() {
+                        buf.add_cursor_vertical(-1);
+                    } else {
+                        let _ = buf.column_select_arrow(-1, 0);
+                    }
                 }
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
@@ -5022,7 +5028,11 @@ impl PyroApp {
             }
             "add_cursor_down" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.add_cursor_vertical(1);
+                    if !buf.has_column_selection() {
+                        buf.add_cursor_vertical(1);
+                    } else {
+                        let _ = buf.column_select_arrow(1, 0);
+                    }
                 }
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
@@ -8531,6 +8541,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             Key::Named(NamedKey::Delete) => { buf.delete_forward(); edited = true; }
                             Key::Named(NamedKey::ArrowLeft) if ctrl => buf.move_word_left(shift),
                             Key::Named(NamedKey::ArrowRight) if ctrl => buf.move_word_right(shift),
+                            Key::Named(NamedKey::ArrowLeft) if alt && shift && !ctrl => {
+                                // ed-07: keyboard column (box) selection.
+                                buf.column_select_arrow(0, -1);
+                            }
+                            Key::Named(NamedKey::ArrowRight) if alt && shift && !ctrl => {
+                                buf.column_select_arrow(0, 1);
+                            }
                             Key::Named(NamedKey::ArrowLeft) => buf.move_left(shift),
                             Key::Named(NamedKey::ArrowRight) => buf.move_right(shift),
                             Key::Named(NamedKey::ArrowUp) if alt && !ctrl => { buf.move_lines_vertical(true); edited = true; }
@@ -9675,6 +9692,27 @@ mod tests {
         assert_eq!(kb.get("alt+up"), None);
         assert_eq!(kb.get("alt+down"), None);
         assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+    }
+
+    #[test]
+    fn test_column_selection_key_wiring() {
+        // ed-07 wiring contract: Alt+Shift+Left/Right stay out of the key map so
+        // the editor's hardcoded column-select handler owns them, the chord
+        // builder produces those exact keys, and Alt+Shift+Up/Down keep their
+        // add_cursor commands (which extend the box while one is active).
+        let kb = config::default_keybindings_map();
+        assert_eq!(kb.get("alt+shift+left"), None);
+        assert_eq!(kb.get("alt+shift+right"), None);
+        assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+        assert_eq!(kb.get("alt+shift+down").map(String::as_str), Some("add_cursor_down"));
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowLeft)).as_deref(),
+            Some("alt+shift+left")
+        );
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowRight)).as_deref(),
+            Some("alt+shift+right")
+        );
     }
 
     #[test]
