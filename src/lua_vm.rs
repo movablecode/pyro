@@ -73,6 +73,9 @@ struct TermCallbacks {
     on_input: Option<RegistryKey>,
     on_resize: Option<RegistryKey>,
     on_close: Option<RegistryKey>,
+    /// m2-05: audit-table context id this Workarea TUI tab declared at
+    /// `pyro.term.create` time; F1 shows exactly this context's keys.
+    context: Option<String>,
 }
 
 struct SshCallbacks {
@@ -1828,6 +1831,7 @@ impl LuaVm {
                     on_input: None,
                     on_resize: None,
                     on_close: None,
+                    context: None,
                 };
                 if let Some(t) = opts {
                     if let Ok(s) = t.get::<String>("title") {
@@ -1849,6 +1853,11 @@ impl LuaVm {
                     }
                     if let Ok(f) = t.get::<Function>("on_close") {
                         cb.on_close = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(s) = t.get::<String>("context") {
+                        if !s.trim().is_empty() {
+                            cb.context = Some(s);
+                        }
                     }
                 }
                 let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
@@ -2034,6 +2043,13 @@ impl LuaVm {
                     let _ = lua.remove_registry_value(t.cb);
                 }
                 tui_c.borrow_mut().open(cols, rows, is_window, title, key);
+                // m2-05: remember which audit-table context this popup TUI
+                // declared, so F1 shows its keys (set unconditionally: a
+                // popup opened without `context` clears any previous owner's).
+                tui_c.borrow_mut().context = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<String>("context").ok())
+                    .filter(|s| !s.trim().is_empty());
                 Ok(())
             })?,
         )?;
@@ -3771,6 +3787,12 @@ impl LuaVm {
                 }
             }
         }
+    }
+
+    /// m2-05: The audit-table context id this Workarea TUI tab declared at
+    /// `pyro.term.create` time (F1 shows exactly that context's keys).
+    pub fn term_context(&self, term_id: usize) -> Option<String> {
+        self.term_callbacks.borrow().get(&term_id).and_then(|c| c.context.clone())
     }
 
     /// Number of pending main-VM TUI interval timers (event loop / diagnostics).

@@ -2223,7 +2223,7 @@ impl GpuState {
             );
         }
 
-        if tui.active && !tui.is_window {
+        if tui.active && !tui.is_window && !modal.map_or(false, |m| m.help_dialog) {
             let cell_w = 8.4_f32;
             let cell_h = 20.0_f32;
             let tui_w = tui.cols as f32 * cell_w;
@@ -2873,6 +2873,10 @@ struct ModalDialog {
     /// confirmation before it is sent to the shell.
     paste_prompt: Option<(usize, String)>,
     progress: Option<f32>,
+    /// m2-05: the F1 context help dialog. Unlike the prompts above it has no
+    /// answer to deliver - and while it is open it owns the keyboard even
+    /// over an embedded popup TUI, which would otherwise swallow its keys.
+    help_dialog: bool,
 }
 
 impl ModalDialog {
@@ -2890,7 +2894,14 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             progress: None,
+            help_dialog: false,
         }
+    }
+
+    /// m2-05: The F1 context help dialog. Title/body come from the m2-02
+    /// keybinding table (`crate::keymap::help_dialog_for`), never from here.
+    fn context_help(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self { help_dialog: true, ..Self::new(title, body) }
     }
 
     fn confirm_close(
@@ -2911,6 +2922,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             progress: None,
+            help_dialog: false,
         }
     }
 
@@ -2933,6 +2945,7 @@ impl ModalDialog {
             reload_prompt: Some(buffer_id),
             paste_prompt: None,
             progress: None,
+            help_dialog: false,
         }
     }
 
@@ -2953,6 +2966,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: Some((term_id, text.to_string())),
             progress: None,
+            help_dialog: false,
         }
     }
 
@@ -2989,6 +3003,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             progress: None,
+            help_dialog: false,
         }
     }
 
@@ -3008,6 +3023,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             progress: None,
+            help_dialog: false,
         }
     }
 
@@ -3025,6 +3041,7 @@ impl ModalDialog {
             reload_prompt: None,
             paste_prompt: None,
             progress: Some(0.0),
+            help_dialog: false,
         }
     }
 
@@ -5084,6 +5101,7 @@ impl PyroApp {
             PaletteItem { id: "clear_bookmarks".into(), label: "Bookmarks: Clear Bookmarks (Ctrl+Shift+F2)".into() },
             PaletteItem { id: "open_settings".into(), label: "Config: Settings...".into() },
             PaletteItem { id: "open_keybindings".into(), label: "Config: Key Bindings...".into() },
+            PaletteItem { id: "help:context".into(), label: "Help: Keys for This Context (F1)".into() },
             PaletteItem { id: "select_color_scheme".into(), label: "UI: Select Color Scheme...".into() },
             PaletteItem { id: "select_ui_theme".into(), label: "UI: Select UI Theme...".into() },
             PaletteItem { id: "next_tab".into(), label: "Tab: Next Tab (Ctrl+PgDn)".into() },
@@ -5392,6 +5410,9 @@ impl PyroApp {
         }
         match cmd {
             "command_palette" => self.open_command_palette(),
+            // m2-05: F1 anywhere the editor keymap (or a terminal tab's
+            // global-nav subset) sees it, opens the focused context's keys.
+            "help:context" => self.open_context_help(),
             "goto_anything" => self.open_goto_anything(),
             "goto_symbol" => self.open_goto_symbol(),
             "jump_back" => self.jump_back(),
@@ -6310,6 +6331,37 @@ impl PyroApp {
         true
     }
 
+    /// m2-05: the audit-table id (`crate::keymap`) of the context that owns
+    /// the keyboard right now: a plugin Popup TUI wins over a plugin
+    /// Workarea TUI tab, and the editor keymap is the fallback. Popup and
+    /// tab contexts are the ids the plugin declared at open/create time.
+    fn focused_help_context(&self) -> String {
+        let popup = self.tui.borrow().context.clone();
+        let workarea = self
+            .workspace
+            .borrow()
+            .active_terminal()
+            .and_then(|t| self.lua_vm.term_context(t.id));
+        crate::keymap::focused_context_id(popup.as_deref(), workarea.as_deref())
+    }
+
+    /// m2-05: open the F1 context help dialog. The keys shown come from
+    /// `crate::keymap::keybinding_table()` - the single source of truth the
+    /// manual is generated from - never from a second copy.
+    fn open_context_help(&mut self) {
+        let id = self.focused_help_context();
+        let table = crate::keymap::keybinding_table();
+        let (title, body) = crate::keymap::help_dialog_for(&table, &id);
+        self.modal = Some(ModalDialog::context_help(title, body));
+        // The dialog draws on the MAIN window: pull focus there when a Popup
+        // TUI window owns it, else the keys that close it keep reaching the
+        // popup (whose own F1 handling above still toggles it back).
+        if let Some(w) = &self.window {
+            w.focus_window();
+        }
+        self.request_redraw();
+    }
+
     fn sync_tui_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
         let (want_close, want_open, cols, rows, title) = {
             let mut t = self.tui.borrow_mut();
@@ -6377,6 +6429,20 @@ impl PyroApp {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
+        // m2-05: F1 belongs to the context help dialog, not to the popup's
+        // Lua. Pressed again while the dialog is open (the Popup TUI window
+        // keeps focus until the dialog pulls it to the main window) it
+        // closes it, so F1 toggles from either window.
+        if matches!(key, Key::Named(NamedKey::F1)) && !(ctrl || shift || alt) {
+            if self.modal.as_ref().is_some_and(|m| m.help_dialog) {
+                self.modal = None;
+                self.modal_dragging = false;
+            } else {
+                self.open_context_help();
+            }
+            self.request_redraw();
+            return;
+        }
         // m2-01c: route the winit press through the shared popup key-event
         // shaper, then the shared `dispatch_tui_key` entry (harness parity).
         let (key_name, text_opt) = tui_key_event_fields(key, text, ctrl, alt);
@@ -8619,6 +8685,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                     return;
                 }
+                // m2-05: while the F1 context help dialog is open it owns the
+                // keyboard - even over an embedded popup TUI, whose dispatch
+                // below would otherwise swallow the closing keypress.
+                if self.modal.as_ref().is_some_and(|m| m.help_dialog) {
+                    if matches!(
+                        &event.logical_key,
+                        Key::Named(NamedKey::Escape | NamedKey::Enter | NamedKey::Space | NamedKey::F1)
+                    ) {
+                        self.modal = None;
+                        self.modal_dragging = false;
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 if self.tui.borrow().active && !self.tui.borrow().is_window {
                     self.handle_tui_key(event_loop, &event.logical_key, event.text.as_deref());
                     return;
@@ -8839,6 +8919,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "ssh_terminal:quick"
                                     | "ftp_sftp:open"
                                     | "term_file_selector:open"
+                                    | "help:context"
                             ) || cmd.starts_with("switch_tab_");
                             if is_global_nav && self.execute_command(&cmd, Some(event_loop)) {
                                 return;

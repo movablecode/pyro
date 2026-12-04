@@ -66,6 +66,10 @@ pub struct TuiState {
     pub active: bool,
     pub is_window: bool,
     pub window_title: String,
+    /// m2-05: audit-table context id this popup TUI declared at open time
+    /// (`pyro.tui.open { context = "popup.ssh_terminal.list" }`); F1 shows
+    /// exactly this context's keys. `None` for popups that pass nothing.
+    pub context: Option<String>,
     pub pending_open_window: bool,
     pub pending_close_window: bool,
     pub cols: usize,
@@ -84,6 +88,7 @@ impl TuiState {
             active: false,
             is_window: false,
             window_title: "pyro TUI".to_string(),
+            context: None,
             pending_open_window: false,
             pending_close_window: false,
             cols,
@@ -143,6 +148,7 @@ impl TuiState {
         self.is_window = false;
         self.pending_open_window = false;
         self.on_key_cb = None;
+        self.context = None;
         self.boxes.clear();
         self.lines.clear();
     }

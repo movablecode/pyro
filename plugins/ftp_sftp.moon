@@ -2498,6 +2498,8 @@ open_transfer_tab = (entry) ->
 
   sess.term_id = pyro.term.create
     title: "#{proto}: #{label}"
+    -- m2-05: F1 in this tab shows the audit table's Transfer Tab rows.
+    context: "workarea.ftp_sftp.transfer"
     cols: 100
     rows: 30
     on_resize: (tid, c, r) ->
@@ -3262,6 +3264,8 @@ open_ui = ->
   apply_filter!
   ui.open = true
   pyro.tui.open
+    -- m2-05: the keys the F1 dialog shows while this popup owns the keyboard.
+    context: "popup.ftp_sftp.sites"
     cols: ui.cols
     rows: ui.rows
     window: false

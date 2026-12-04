@@ -252,6 +252,7 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+-"]: "zoom_out"
   ["ctrl+0"]: "zoom_reset"
   ["alt+z"]: "toggle_word_wrap"
+  ["f1"]: "help:context"
 }
 "#;
 
@@ -350,6 +351,7 @@ pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+-", "zoom_out"),
         ("ctrl+0", "zoom_reset"),
         ("alt+z", "toggle_word_wrap"),
+        ("f1", "help:context"),
 ];
 
 pub fn default_keybindings_map() -> HashMap<String, String> {

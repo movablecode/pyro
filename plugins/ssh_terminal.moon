@@ -180,6 +180,8 @@ connect_host = (entry) ->
 
   term_id = pyro.term.create
     title: "ssh: #{label}"
+    -- m2-05: F1 in this tab shows the audit table's SSH Terminal rows.
+    context: "workarea.ssh_terminal"
     cols: 100
     rows: 30
     on_input: (tid, bytes) ->
@@ -458,6 +460,8 @@ open_ui = (mode) ->
   apply_filter!
   state.open = true
   pyro.tui.open
+    -- m2-05: the keys the F1 dialog shows while this popup owns the keyboard.
+    context: "popup.ssh_terminal.list"
     cols: state.cols
     rows: state.rows
     window: false

@@ -16,8 +16,9 @@
 //!
 //! m2-05 (F1 context help) is meant to read this same table.
 
-// m2-05 (F1 context help) is the runtime consumer of this table; until it
-// lands, only the audit tests read it.
+// m2-05 (F1 context help) is the runtime consumer of this table: the F1
+// dialog renders the focused context's rows from `keybinding_table()` and
+// never keeps a copy of its own (single source of truth).
 #![allow(dead_code)]
 
 use std::borrow::Cow;
@@ -594,6 +595,85 @@ pub fn render_doc(table: &[KeyContext]) -> String {
     s
 }
 
+// ---------------------------------------------------------------------------
+// m2-05: F1 context help overlay - the runtime consumer of this table.
+// ---------------------------------------------------------------------------
+
+/// Find one context by its stable id (the same id the manual anchors use).
+pub fn context_by_id<'a>(table: &'a [KeyContext], id: &str) -> Option<&'a KeyContext> {
+    table.iter().find(|c| c.id == id)
+}
+
+/// Which audit-table context owns the keyboard right now. Only the owners
+/// the host still sees when F1 arrives can appear here: a plugin Popup TUI
+/// (it takes the keyboard before the editor keymap does), else the focused
+/// plugin Workarea TUI tab, else the editor keymap. The prompt overlays and
+/// dialogs consume their own keys before any keymap runs, so F1 never fires
+/// while one of them holds the keyboard.
+pub fn focused_context_id(popup: Option<&str>, workarea: Option<&str>) -> String {
+    popup.or(workarea).unwrap_or("editor").to_string()
+}
+
+/// Title of the F1 context help dialog for one context.
+pub fn help_title(ctx: &KeyContext) -> String {
+    format!("F1 Help - {} ({})", ctx.title, ctx.kind)
+}
+
+/// One line per binding: the key exactly as the manual spells it, then the
+/// action. Editor chords go through `spell_chord` (and sort), every other
+/// context keeps the table's order.
+fn help_rows(ctx: &KeyContext) -> String {
+    let mut keyed: Vec<(String, &str)> = ctx
+        .bindings
+        .iter()
+        .map(|kb| {
+            let k = if ctx.id == "editor" {
+                spell_chord(&kb.key)
+            } else {
+                kb.key.to_string()
+            };
+            (k, kb.action)
+        })
+        .collect();
+    if ctx.id == "editor" {
+        keyed.sort();
+    }
+    keyed.iter().map(|(k, action)| format!("{k:<20}{action}\n")).collect()
+}
+
+/// Modal body for one context: its keys, then the closing keys and the
+/// pointer to the full audit table. The modal body is monospace, so the
+/// fixed key column aligns.
+pub fn help_body(ctx: &KeyContext) -> String {
+    let mut s = help_rows(ctx);
+    s.push_str(&format!("\n[Esc / F1 / Enter] close - full audit table: {DOC_PATH}"));
+    s
+}
+
+/// Body for a focused context with no audit rows (a plugin popup that did
+/// not declare a `context` at `pyro.tui.open` time): list every context of
+/// the table, so the dialog stays informative instead of empty.
+pub fn context_index_body(table: &[KeyContext], missing_id: &str) -> String {
+    let mut s = format!("No audit rows for `{missing_id}` yet.\n\nContexts in the audit table:\n");
+    for ctx in table {
+        s.push_str(&format!("{:<36}{} ({})\n", ctx.id, ctx.title, ctx.kind));
+    }
+    s.push_str(&format!("\n[Esc / F1 / Enter] close - full audit table: {DOC_PATH}"));
+    s
+}
+
+/// The F1 dialog's (title, body) for a context id. Unknown ids fall back to
+/// an index built from the same table.
+pub fn help_dialog_for(table: &[KeyContext], context_id: &str) -> (String, String) {
+    match context_by_id(table, context_id) {
+        Some(ctx) => (help_title(ctx), help_body(ctx)),
+        None => (
+            "F1 Help - Key Bindings (context index)".to_string(),
+            context_index_body(table, context_id),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +841,86 @@ mod tests {
             got, want,
             "{DOC_PATH} is stale: PYRO_EMIT_KEYBINDINGS_DOC=1 cargo test --bin pyro keybindings_doc"
         );
+    }
+
+    #[test]
+    fn test_f1_help_shows_the_focused_context_keys() {
+        // Single source of truth: for every context, the F1 dialog carries
+        // that context's title and EVERY key/action row of the table.
+        let table = keybinding_table();
+        for ctx in &table {
+            let (title, body) = help_dialog_for(&table, ctx.id);
+            assert_eq!(title, help_title(ctx));
+            for kb in &ctx.bindings {
+                assert!(body.contains(kb.action), "{}: F1 body misses action `{}`", ctx.id, kb.action);
+                if ctx.id != "editor" {
+                    // the editor context spells its chords for the user
+                    assert!(body.contains(kb.key.as_ref()), "{}: F1 body misses key `{}`", ctx.id, kb.key);
+                }
+            }
+            assert!(body.contains(DOC_PATH), "{}: F1 body must point at the audit table", ctx.id);
+        }
+    }
+
+    #[test]
+    fn test_f1_help_editor_spells_chords_and_includes_f1_itself() {
+        let table = keybinding_table();
+        let (_, body) = help_dialog_for(&table, "editor");
+        assert!(body.contains("Ctrl+Shift+PageDown"), "chords spelled like the manual");
+        assert!(body.contains("F1"), "the F1 row itself is listed in the editor help");
+        assert!(body.contains("help:context"));
+        for (_, action) in DEFAULT_KEYBINDING_PAIRS {
+            assert!(body.contains(action), "editor help misses command `{action}`");
+        }
+    }
+
+    #[test]
+    fn test_focused_context_id_prefers_the_owner_on_top() {
+        assert_eq!(
+            focused_context_id(Some("popup.ssh_terminal.list"), Some("workarea.ssh_terminal")),
+            "popup.ssh_terminal.list"
+        );
+        assert_eq!(focused_context_id(None, Some("workarea.ftp_sftp.transfer")), "workarea.ftp_sftp.transfer");
+        assert_eq!(focused_context_id(None, None), "editor");
+    }
+
+    #[test]
+    fn test_f1_help_unknown_context_lists_the_table() {
+        let table = keybinding_table();
+        let (title, body) = help_dialog_for(&table, "popup.mystery");
+        assert!(title.contains("context index"));
+        assert!(body.contains("popup.mystery"));
+        for ctx in &table {
+            assert!(body.contains(ctx.id), "context index misses {}", ctx.id);
+        }
+    }
+
+    #[test]
+    fn test_plugin_declared_f1_contexts_exist_in_the_table() {
+        // The `context` strings the bundled plugins pass to pyro.tui.open /
+        // pyro.term.create must be real ids of this table, or their F1 help
+        // silently degrades to the index.
+        let table = keybinding_table();
+        let needle = "context: \"";
+        for file in ["plugins/ssh_terminal.moon", "plugins/ftp_sftp.moon", "plugins/term_file_selector.moon"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+            let mut declared = 0;
+            let mut rest = src.as_str();
+            while let Some(i) = rest.find(needle) {
+                let tail = &rest[i + needle.len()..];
+                if let Some(end) = tail.find('"') {
+                    let id = &tail[..end];
+                    assert!(
+                        context_by_id(&table, id).is_some(),
+                        "{file}: plugin declares context `{id}` that is not in the audit table"
+                    );
+                    declared += 1;
+                }
+                rest = tail;
+            }
+            assert!(declared > 0, "{file}: no F1 context declared");
+        }
     }
 
     #[test]
