@@ -33,10 +33,9 @@ enum UserEvent {
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
 use config::{
     default_keybindings_map, ensure_default_plugins, ensure_keybindings_file, ensure_settings_file,
-    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, load_window_geometry,
-    merge_window_geometry, plugins_dir_path, save_project_file, save_session_file, save_settings_file,
+    keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, load_window_geometry, merge_window_geometry, plugins_dir_path, save_project_file, save_session_file, save_settings_file,
     save_window_geometry, session_file_path, settings_file_path, syntax_dir_path, themes_dir_path,
-    window_geometry_save_due, MonitorGeometry, PyroConfig, WindowGeometry,
+    fit_to_monitors, popup_tui_position, window_geometry_save_due, MonitorGeometry, PyroConfig, WindowGeometry,
 };
 use cosmic_text::{
     fontdb, Attrs, Buffer as TextBuffer, Color as TextColor, Family, FontSystem, Metrics, Shaping,
@@ -3785,6 +3784,33 @@ impl PyroApp {
         }
     }
 
+    /// win-01b: monitors connected right now (physical px). Platforms that
+    /// report none (Wayland) yield an empty list — `fit_to_monitors` then
+    /// passes the saved placement through untouched.
+    fn monitor_list(&self, event_loop: &ActiveEventLoop) -> (Vec<MonitorGeometry>, Option<usize>) {
+        let mons: Vec<_> = event_loop.available_monitors().collect();
+        // No cross-platform is_primary() on MonitorHandle in winit 0.30;
+        // match the event loop's primary handle back into the list.
+        let primary = event_loop.primary_monitor().and_then(|p| {
+            let (name, pos, size) = (p.name(), p.position(), p.size());
+            mons.iter()
+                .position(|m| m.name() == name && m.position() == pos && m.size() == size)
+        });
+        (
+            mons.iter()
+                .map(|m| MonitorGeometry {
+                    name: m.name().unwrap_or_default(),
+                    x: m.position().x,
+                    y: m.position().y,
+                    w: m.size().width,
+                    h: m.size().height,
+                    scale: m.scale_factor(),
+                })
+                .collect(),
+            primary,
+        )
+    }
+
     /// win-01a: live window snapshot folded into the pending geometry.
     /// Tiny sizes (minimized/iconified) are skipped so an iconified exit
     /// never clobbers the saved placement.
@@ -6036,6 +6062,22 @@ impl PyroApp {
                 let mut attrs = Window::default_attributes()
                     .with_title(&title)
                     .with_inner_size(winit::dpi::LogicalSize::new(lw, lh));
+                // win-01b: Popup TUI windows are never position-remembered;
+                // open them centered over the MAIN window (physical px) so
+                // they land on the monitor the main window is on, never on a
+                // lost display. No main position (Wayland) -> WM placement.
+                if let Some(main) = self.window.as_ref() {
+                    if let Some(pos) = main.outer_position().ok().filter(|p| !(p.x == 0 && p.y == 0)) {
+                        let size = main.outer_size();
+                        let sf = main.scale_factor();
+                        let pw = (lw * sf).round() as u32;
+                        let ph = (lh * sf).round() as u32;
+                        let (px, py) = popup_tui_position((pos.x, pos.y, size.width, size.height), (pw, ph));
+                        attrs = attrs.with_position(winit::dpi::Position::Physical(
+                            winit::dpi::PhysicalPosition::new(px, py),
+                        ));
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(tb_icon) = load_window_icon(48) {
                     attrs = attrs.with_taskbar_icon(Some(tb_icon));
@@ -6580,24 +6622,30 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             let mut attrs = Window::default_attributes()
                 .with_title(title)
                 .with_visible(false);
-            // win-01a: restore the saved placement (physical px); no file or a
-            // malformed one keeps the historical 1100x720 default.
+            // win-01a/b: restore the saved placement (physical px), validated
+            // against the monitors connected right now — a saved monitor that
+            // was unplugged never gets the window dropped onto it; no file or
+            // a malformed one keeps the historical 1100x720 default.
             let saved_geom = load_window_geometry();
-            attrs = match &saved_geom {
-                Some(g) => {
+            let (monitors, primary) = self.monitor_list(event_loop);
+            let placement = saved_geom
+                .as_ref()
+                .map(|g| fit_to_monitors(g, &monitors, primary));
+            attrs = match (&saved_geom, &placement) {
+                (Some(_), Some(p)) => {
                     let mut a = attrs.with_inner_size(winit::dpi::Size::Physical(
-                        winit::dpi::PhysicalSize::new(g.w, g.h),
+                        winit::dpi::PhysicalSize::new(p.w, p.h),
                     ));
                     // (0,0) doubles as "position unknown" (Wayland reports no
                     // positions): let the WM place the window as usual.
-                    if !(g.x == 0 && g.y == 0) {
+                    if !(p.x == 0 && p.y == 0) {
                         a = a.with_position(winit::dpi::Position::Physical(
-                            winit::dpi::PhysicalPosition::new(g.x, g.y),
+                            winit::dpi::PhysicalPosition::new(p.x, p.y),
                         ));
                     }
                     a
                 }
-                None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0)),
+                _ => attrs.with_inner_size(winit::dpi::LogicalSize::new(1100.0, 720.0)),
             };
             if let Some(icon) = load_window_icon(32) {
                 attrs = attrs.with_window_icon(Some(icon));
@@ -6619,15 +6667,24 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             }
             window.set_visible(true);
             window.set_ime_allowed(true);
-            if let Some(g) = saved_geom {
-                if g.maximized {
+            if let (Some(g), Some(p)) = (saved_geom, placement) {
+                if p.maximized {
                     window.set_maximized(true);
                 }
-                // Seed both slots so the debounce tick never rewrites the
-                // file we just read, and maximized snapshots keep the
+                // Seed both slots with the PLACED (not the raw saved) rect so
+                // the debounce tick never rewrites the file to coordinates we
+                // just refused to honor, and maximized snapshots keep the
                 // restored normal rect.
-                *self.win_geom_pending.borrow_mut() = Some(g.clone());
-                *self.win_geom_saved.borrow_mut() = Some(g);
+                let placed = WindowGeometry {
+                    x: p.x,
+                    y: p.y,
+                    w: p.w,
+                    h: p.h,
+                    maximized: p.maximized,
+                    monitor: g.monitor,
+                };
+                *self.win_geom_pending.borrow_mut() = Some(placed.clone());
+                *self.win_geom_saved.borrow_mut() = Some(placed);
             }
             let mut gpu = GpuState::new(window.clone());
             gpu.apply_config(&self.config.borrow());
