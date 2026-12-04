@@ -3,6 +3,8 @@
 mod canvas;
 mod config;
 mod editor;
+#[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
+mod harness;
 mod lua_vm;
 mod menu;
 mod package_mgr;
