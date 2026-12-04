@@ -755,6 +755,8 @@ mod tests {
         let got = std::fs::read_to_string(&path).unwrap_or_else(|_| {
             panic!("{DOC_PATH} missing: PYRO_EMIT_KEYBINDINGS_DOC=1 cargo test --bin pyro keybindings_doc")
         });
+        // Windows checkouts may convert LF -> CRLF (git autocrlf); compare line endings-agnostic.
+        let got = got.replace("\r\n", "\n");
         assert_eq!(
             got, want,
             "{DOC_PATH} is stale: PYRO_EMIT_KEYBINDINGS_DOC=1 cargo test --bin pyro keybindings_doc"
