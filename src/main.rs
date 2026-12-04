@@ -5517,11 +5517,11 @@ impl PyroApp {
             PaletteItem { id: "goto_line".into(), label: "Find: Go to Line... (Ctrl+G)".into() },
             PaletteItem { id: "select_word".into(), label: "Edit: Add Next Occurrence / Select Word (Ctrl+D)".into() },
             PaletteItem { id: "split_selection_into_lines".into(), label: "Edit: Split Selection into Lines (Ctrl+Shift+L)".into() },
-            PaletteItem { id: "split_right".into(), label: "View: Split Right (same file, second pane)".into() },
-            PaletteItem { id: "split_down".into(), label: "View: Split Down (same file, second pane)".into() },
-            PaletteItem { id: "focus_next_pane".into(), label: "View: Focus Next Pane".into() },
-            PaletteItem { id: "focus_prev_pane".into(), label: "View: Focus Previous Pane".into() },
-            PaletteItem { id: "close_pane".into(), label: "View: Close Pane".into() },
+            PaletteItem { id: "split_right".into(), label: "View: Split Right (same file, second pane) (Ctrl+\\)".into() },
+            PaletteItem { id: "split_down".into(), label: "View: Split Down (same file, second pane) (Ctrl+Alt+\\)".into() },
+            PaletteItem { id: "focus_next_pane".into(), label: "View: Focus Next Pane (Ctrl+Alt+Right)".into() },
+            PaletteItem { id: "focus_prev_pane".into(), label: "View: Focus Previous Pane (Ctrl+Alt+Left)".into() },
+            PaletteItem { id: "close_pane".into(), label: "View: Close Pane (Ctrl+Alt+W)".into() },
             PaletteItem { id: "expand_selection_to_indentation".into(), label: "Selection: Expand to Indentation (Ctrl+Shift+J)".into() },
             PaletteItem { id: "expand_selection".into(), label: "Selection: Expand Selection (Ctrl+Shift+Space)".into() },
             PaletteItem { id: "transpose".into(), label: "Edit: Transpose Characters / Selections (Ctrl+T)".into() },
@@ -11366,6 +11366,60 @@ mod tests {
             format_key_chord(true, false, false, &Key::Character("l".into())).as_deref(),
             Some("ctrl+l")
         );
+    }
+
+    #[test]
+    fn test_split_view_key_chord_wiring() {
+        // ed-17b2a: the five ed-17b1 View commands get default chords. Pinned
+        // against the layout traps: shift+\\ spells "|" on some layouts (so
+        // split-down is ctrl+alt+\\, never ctrl+shift+\\), and ctrl+alt+up /
+        // ctrl+alt+down already add extra cursors (panes cycle sideways).
+        let kb = config::default_keybindings_map();
+        for (chord, want) in [
+            ("ctrl+\\", "split_right"),
+            ("ctrl+alt+\\", "split_down"),
+            ("ctrl+alt+left", "focus_prev_pane"),
+            ("ctrl+alt+right", "focus_next_pane"),
+            ("ctrl+alt+w", "close_pane"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            // the shipped file spells the key as a Lua string (escaped \\)
+            // and must parse back to this exact chord;
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON
+                    .contains(&format!("[\"{}\"]: \"{want}\"", chord.replace('\\', "\\\\"))),
+                "{chord} missing from the shipped keybindings file"
+            );
+        }
+        // no chord drift onto existing bindings
+        assert_eq!(kb.get("ctrl+alt+up").map(String::as_str), Some("add_cursor_up"));
+        assert_eq!(kb.get("ctrl+alt+down").map(String::as_str), Some("add_cursor_down"));
+        assert_eq!(kb.get("ctrl+shift+\\"), None, "shift+\\ is layout-dependent");
+        // the chord builder spells single-key chords exactly like the map
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("\\".into())).as_deref(),
+            Some("ctrl+\\")
+        );
+        assert_eq!(
+            format_key_chord(true, false, true, &Key::Character("\\".into())).as_deref(),
+            Some("ctrl+alt+\\")
+        );
+        assert_eq!(
+            format_key_chord(true, false, true, &Key::Named(NamedKey::ArrowRight)).as_deref(),
+            Some("ctrl+alt+right")
+        );
+        // and each chord round-trips through the harness's synthetic press
+        // parser (the shared chord-resolution proof for all defaults).
+        for (chord, _) in [
+            ("ctrl+\\", "split_right"),
+            ("ctrl+alt+\\", "split_down"),
+            ("ctrl+alt+left", "focus_prev_pane"),
+            ("ctrl+alt+right", "focus_next_pane"),
+            ("ctrl+alt+w", "close_pane"),
+        ] {
+            let ev = harness::SynKey::parse(chord).unwrap_or_else(|| panic!("{chord} parses"));
+            assert_eq!(ev.chord().as_deref(), Some(chord), "{chord} round-trip");
+        }
     }
 
     #[test]

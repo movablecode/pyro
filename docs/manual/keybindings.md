@@ -17,7 +17,7 @@ No context binds the same key twice.
 
 ## Contexts
 
-- [Editor and global commands](#editor) - Editor, 91 keys
+- [Editor and global commands](#editor) - Editor, 96 keys
 - [FTP/SFTP Site Manager (list)](#popup.ftp_sftp.sites) - Popup TUI, 12 keys
 - [FTP/SFTP Site Manager (quick connect)](#popup.ftp_sftp.quick) - Popup TUI, 4 keys
 - [FTP/SFTP Site Manager (site form)](#popup.ftp_sftp.form) - Popup TUI, 6 keys
@@ -70,9 +70,13 @@ No context binds the same key twice.
 | Ctrl+A | select_all |
 | Ctrl+Alt+Down | add_cursor_down |
 | Ctrl+Alt+F | ftp_sftp:open |
+| Ctrl+Alt+Left | focus_prev_pane |
 | Ctrl+Alt+M | toggle_menu_bar |
+| Ctrl+Alt+Right | focus_next_pane |
 | Ctrl+Alt+T | ssh_terminal:open |
 | Ctrl+Alt+Up | add_cursor_up |
+| Ctrl+Alt+W | close_pane |
+| Ctrl+Alt+\ | split_down |
 | Ctrl+B | toggle_sidebar |
 | Ctrl+C | copy |
 | Ctrl+D | select_word |
@@ -133,6 +137,7 @@ No context binds the same key twice.
 | Ctrl+Y | redo |
 | Ctrl+Z | undo |
 | Ctrl+[ | unindent_lines |
+| Ctrl+\ | split_right |
 | Ctrl+] | indent_lines |
 | F1 | help:context |
 | F2 | next_bookmark |

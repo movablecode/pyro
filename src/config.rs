@@ -213,6 +213,11 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+t"]: "transpose"
   ["ctrl+]"]: "indent_lines"
   ["ctrl+["]: "unindent_lines"
+  ["ctrl+\\"]: "split_right"
+  ["ctrl+alt+\\"]: "split_down"
+  ["ctrl+alt+left"]: "focus_prev_pane"
+  ["ctrl+alt+right"]: "focus_next_pane"
+  ["ctrl+alt+w"]: "close_pane"
   ["alt+f3"]: "select_all_occurrences"
   ["alt+q"]: "wrap_lines"
   ["ctrl+alt+m"]: "toggle_menu_bar"
@@ -312,6 +317,15 @@ pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+t", "transpose"),
         ("ctrl+]", "indent_lines"),
         ("ctrl+[", "unindent_lines"),
+        // ed-17b2a: split view chords over the ed-17b1 commands. No
+        // shift+punctuation chord for split-down (shift+\ is layout-
+        // dependent), so down gets ctrl+alt+\\; panes cycle with
+        // ctrl+alt+arrows and close with ctrl+alt+w.
+        ("ctrl+\\", "split_right"),
+        ("ctrl+alt+\\", "split_down"),
+        ("ctrl+alt+left", "focus_prev_pane"),
+        ("ctrl+alt+right", "focus_next_pane"),
+        ("ctrl+alt+w", "close_pane"),
         ("alt+f3", "select_all_occurrences"),
         ("alt+q", "wrap_lines"),
         ("ctrl+alt+m", "toggle_menu_bar"),
