@@ -5603,6 +5603,129 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_pane_filter_and_hidden_toggle() {
+        // sftp-11: pane filter-as-you-type + show-hidden toggle use a pure
+        // PaneFilter module inside the plugin (substring matching, hidden-file
+        // rule, ".." pinning, badge/status lines). Prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_filter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_filter.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local fn = assert(ms.loadstring(pyro.fs.read_text(path), "@filter_test"))
+                local K = assert(fn().PaneFilter, "plugin must export PaneFilter")
+
+                -- hidden-file rule: dotfiles only; ".", ".." and plain names never
+                assert(K.is_hidden(".git") == true, ".git hidden")
+                assert(K.is_hidden(".x") == true, ".x hidden")
+                assert(K.is_hidden("..") == false, ".. not hidden")
+                assert(K.is_hidden(".") == false, ". not hidden")
+                assert(K.is_hidden("a") == false, "plain not hidden")
+                assert(K.is_hidden("a.txt") == false, "mid-dot not hidden")
+                assert(K.is_hidden("") == false and K.is_hidden(nil) == false, "empty/nil")
+
+                -- substring match: case-insensitive, plain (Lua magic chars safe)
+                assert(K.matches("anything", nil) == true, "nil pattern matches")
+                assert(K.matches("anything", "") == true, "empty pattern matches")
+                assert(K.matches("Foo.TXT", ".txt") == true, "ci substring")
+                assert(K.matches("a+b.log", "+") == true, "magic + is plain text")
+                assert(K.matches("ab", "a.b") == false, "dot is not a class")
+                assert(K.matches("readme", "EAD") == true, "ci middle")
+                assert(K.matches(nil, "x") == false, "nil name never matches a pattern")
+
+                -- apply: pinned "..", hidden dropped by default, filter applied,
+                -- input never mutated, nil-safe
+                local ents = {
+                  { name = "..", is_dir = true },
+                  { name = ".git", is_dir = true },
+                  { name = "src", is_dir = true },
+                  { name = "a.log" },
+                  { name = "B.LOG" },
+                  { name = ".hidden.log" },
+                }
+                local n_before = #ents
+                local v = K.apply(ents, {})
+                local names = {}
+                for i, e in ipairs(v) do names[i] = e.name end
+                assert(names[1] == "..", ".. pinned first")
+                assert(#v == 4, "default view hides dotfiles")
+                assert(names[2] == "src" and names[3] == "a.log" and names[4] == "B.LOG", "order kept")
+                assert(#ents == n_before and ents[2].name == ".git", "input list untouched")
+
+                local v2 = K.apply(ents, { show_hidden = true })
+                assert(#v2 == 6, "show_hidden keeps dotfiles")
+                local names2 = {}
+                for i, e in ipairs(v2) do names2[i] = e.name end
+                assert(names2[1] == ".." and names2[2] == ".git" and names2[6] == ".hidden.log", ".. still pinned; hidden kept")
+
+                local v3 = K.apply(ents, { pattern = "log" })
+                local names3 = {}
+                for i, e in ipairs(v3) do names3[i] = e.name end
+                assert(#v3 == 3 and names3[1] == "..", "filter keeps .. plus ci matches")
+                assert(names3[2] == "a.log" and names3[3] == "B.LOG", "filter is ci substring")
+
+                local v4 = K.apply(ents, { pattern = "log", show_hidden = true })
+                local names4 = {}
+                for i, e in ipairs(v4) do names4[i] = e.name end
+                assert(#v4 == 4 and names4[4] == ".hidden.log", "filter + hidden together")
+
+                local v5 = K.apply(ents, { pattern = "zzz" })
+                assert(#v5 == 1 and v5[1].name == "..", "no match leaves only ..")
+                local empty = K.apply(ents, { pattern = "zzz", show_hidden = true })
+                assert(#empty == 1, ".. never filters out")
+                local vnil = K.apply(nil, {})
+                assert(type(vnil) == "table" and #vnil == 0, "nil entries -> empty list")
+                local holes = K.apply({ { name = "a" }, nil, { name = "b" } }, {})
+                assert(type(holes) == "table" and holes[1].name == "a", "nil hole stops ipairs, never crashes")
+
+                -- no leading ".." (bare list) is filtered normally
+                local v6 = K.apply({ { name = ".x" }, { name = "x" } }, {})
+                assert(#v6 == 1 and v6[1].name == "x", "plain list: hidden dropped")
+
+                -- title badge
+                assert(K.badge({}) == "", "neutral badge")
+                assert(K.badge({ pattern = "" }) == "", "empty pattern neutral")
+                assert(K.badge({ pattern = "src" }) == " {src}", "filter badge")
+                assert(K.badge({ show_hidden = true }) == " {hidden}", "hidden badge")
+                assert(K.badge({ pattern = "log", show_hidden = true }) == " {log|hidden}", "both badge")
+
+                -- status line
+                assert(K.status_text({}) == nil, "neutral status")
+                assert(K.status_text({ pattern = "log", shown = 3, total = 40 }) == "Filter 'log': 3/40", K.status_text({ pattern = "log", shown = 3, total = 40 }))
+                assert(K.status_text({ pattern = "log", shown = 4, total = 41, show_hidden = true }) == "Filter 'log': 4/41  (hidden visible)", "status w/ hidden")
+                assert(K.status_text({ pattern = "log" }) == "Filter 'log': 0/0", "missing counts -> 0/0")
+                assert(K.status_text({ show_hidden = true }) == "Hidden files shown (Ctrl+H to hide)", "hidden-only status")
+                assert(K.status_text(nil) == nil, "nil opts neutral")
+
+                -- the tab wires the module: keys + full-list target lookups
+                local src = pyro.fs.read_text(path)
+                assert(src:find('bytes == "/"', 1, true), "slash opens the filter prompt")
+                assert(src:find('bytes == "\\x08"', 1, true), "Ctrl+H toggles hidden")
+                assert(src:find('sess.remote_all = psort.sort_entries', 1, true), "remote full list kept")
+                assert(src:find('if mode == "upload" then sess.remote_all else sess.local_all', 1, true), "conflict lookups use full lists")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_filter.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);

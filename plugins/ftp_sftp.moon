@@ -939,6 +939,64 @@ psort.line = (e, width, opts) ->
     s ..= pad_right(" " .. psort.mod_text(e), 12)
   pad_right(s .. " " .. sz, width)
 
+-- sftp-11: pure pane filter + hidden-toggle helpers (unit-tested from Rust via
+-- mlua; no pyro.* calls). A pane's displayed list is always
+-- apply(full_sorted_list, { pattern, show_hidden }): cursor, selection, and
+-- transfer logic only ever index the filtered view, while the unfiltered list
+-- stays available for target/conflict lookups.
+PaneFilter = {}
+
+-- Dotfiles are hidden. "."/".." and empty names are never treated as hidden.
+PaneFilter.is_hidden = (name) ->
+  return false unless name and name ~= "." and name ~= ".."
+  name\sub(1, 1) == "." and #name > 1
+
+-- Case-insensitive plain substring match; empty/nil pattern matches all.
+PaneFilter.matches = (name, pattern) ->
+  return true unless pattern and pattern ~= ""
+  return false unless name
+  tostring(name)\lower!\find(tostring(pattern)\lower!, 1, true) != nil
+
+-- New list, never mutates input. A leading ".." always stays pinned first and
+-- is never filtered out; hidden entries drop unless opts.show_hidden.
+PaneFilter.apply = (entries, opts) ->
+  opts = opts or {}
+  out = {}
+  if entries
+    for i, e in ipairs entries
+      if e
+        if i == 1 and e.name == ".."
+          table.insert out, e
+        else
+          unless not opts.show_hidden and PaneFilter.is_hidden(e.name)
+            if PaneFilter.matches(e.name, opts.pattern)
+              table.insert out, e
+  out
+
+-- Pane-title marker: "", " {src}", " {hidden}", or " {src|hidden}".
+PaneFilter.badge = (opts) ->
+  opts = opts or {}
+  parts = {}
+  p = opts.pattern
+  if p and p ~= ""
+    table.insert parts, p
+  if opts.show_hidden
+    table.insert parts, "hidden"
+  return "" if #parts == 0
+  " {" .. table.concat(parts, "|") .. "}"
+
+-- Bottom status line after filtering/toggling; nil means nothing to report.
+PaneFilter.status_text = (opts) ->
+  opts = opts or {}
+  p = opts.pattern
+  if p and p ~= ""
+    t = "Filter '#{p}': #{tonumber(opts.shown) or 0}/#{tonumber(opts.total) or 0}"
+    if opts.show_hidden
+      t ..= "  (hidden visible)"
+    return t
+  return "Hidden files shown (Ctrl+H to hide)" if opts.show_hidden
+  nil
+
 -- sftp-08: pure resume-offset decision helpers for interrupted/partial copies
 -- (unit-tested from Rust via mlua; no pyro.* calls so they run anywhere).
 Resume =
@@ -1218,7 +1276,13 @@ open_transfer_tab = (entry) ->
     remote_model: SelectionModel.new!
     sort_col: "name"
     sort_desc: false
-    prompt_mode: nil -- nil | "mkdir" | "rename" | "goto_*" | "confirm_*" | "confirm_resume" | "overwrite"
+    local_all: {} -- sftp-11: full sorted listing; *_entries is its filtered view
+    remote_all: {}
+    filter_local: "" -- sftp-11: per-pane filter-as-you-type pattern ('/ to edit)
+    filter_remote: ""
+    show_hidden: false -- sftp-11: Ctrl+H hidden-file toggle (both panes)
+    filter_pane: nil -- pane the "/" filter prompt edits
+    prompt_mode: nil -- nil | "mkdir" | "rename" | "goto_*" | "confirm_*" | "confirm_resume" | "overwrite" | "filter"
     prompt_text: ""
     rename_from: ""
     confirm_pairs: nil -- pending bulk transfer: list of {name, src, dest, size}
@@ -1272,8 +1336,10 @@ open_transfer_tab = (entry) ->
 
   -- Overwrite-policy target lookups (sftp-03): upload writes into the remote pane,
   -- download into the local pane. Defined before draw_tab, which uses target_dir.
+  -- sftp-03: lookups run against the FULL listings (sftp-11): an overwrite or
+  -- a name clash counts even when the target is filtered out of the view.
   target_list = (mode) ->
-    if mode == "upload" then sess.remote_entries else sess.local_entries
+    if mode == "upload" then sess.remote_all else sess.local_all
 
   target_dir = (mode) ->
     if mode == "upload" then sess.remote_cwd else sess.local_cwd
@@ -1282,6 +1348,28 @@ open_transfer_tab = (entry) ->
   -- directory while a confirmed bulk transfer is still dispatching must not drop it.
   reset_apply_all = (moved) ->
     OverwritePolicy.reset_state sess.overwrite if moved or not sess.xfer_todo
+
+  -- sftp-11: rebuild a pane's displayed list from its full sorted listing with
+  -- the current filter + hidden toggle; the cursor is only clamped here, and
+  -- callers that reset the cursor (dir change) do so afterwards.
+  apply_view = (pane) ->
+    if pane == "local"
+      sess.local_entries = PaneFilter.apply sess.local_all, { pattern: sess.filter_local, show_hidden: sess.show_hidden }
+      n = #sess.local_entries
+      sess.local_sel = math.max 1, math.min sess.local_sel, n
+      sess.local_scroll = math.max 1, math.min sess.local_scroll, math.max 1, n
+    else
+      sess.remote_entries = PaneFilter.apply sess.remote_all, { pattern: sess.filter_remote, show_hidden: sess.show_hidden }
+      n = #sess.remote_entries
+      sess.remote_sel = math.max 1, math.min sess.remote_sel, n
+      sess.remote_scroll = math.max 1, math.min sess.remote_scroll, math.max 1, n
+
+  -- The filter/hidden status line for a pane, or nil when nothing is active.
+  pane_status = (pane) ->
+    shown = if pane == "local" then #sess.local_entries else #sess.remote_entries
+    total = if pane == "local" then #sess.local_all else #sess.remote_all
+    pattern = if pane == "local" then sess.filter_local else sess.filter_remote
+    PaneFilter.status_text { :pattern, show_hidden: sess.show_hidden, :shown, :total }
 
   load_local = (dir) ->
     res = pyro.fs.list_dir dir
@@ -1294,7 +1382,8 @@ open_transfer_tab = (entry) ->
       table.insert list, { name: "..", is_dir: true, size: 0 }
     for e in *(res.entries or {})
       table.insert list, e
-    sess.local_entries = psort.sort_entries list, sess.sort_col, sess.sort_desc
+    sess.local_all = psort.sort_entries list, sess.sort_col, sess.sort_desc
+    apply_view "local"
     SelectionModel.dir_changed sess.local_model
     sess.local_sel = 1
     sess.local_scroll = 1
@@ -1399,7 +1488,7 @@ open_transfer_tab = (entry) ->
       return
 
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue /:Filt ^H:Hid "
     if sess.overwrite.apply_all
       hdr ..= " [OvrPolicy: #{OverwritePolicy.label sess.overwrite.apply_all} for all] "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
@@ -1407,8 +1496,11 @@ open_transfer_tab = (entry) ->
     -- Pane titles
     l_style = if sess.active_pane == "local" then "\x1b[1;33;44m" else "\x1b[37;40m"
     r_style = if sess.active_pane == "remote" then "\x1b[1;33;44m" else "\x1b[37;40m"
-    l_hdr = pad_right(" LOCAL: #{sess.local_cwd}", half - 1)
-    r_hdr = pad_right(" REMOTE: #{sess.remote_cwd}", cols - half)
+    -- sftp-11: a pane with an active filter or the hidden toggle shows it.
+    l_badge = PaneFilter.badge { pattern: sess.filter_local, show_hidden: sess.show_hidden }
+    r_badge = PaneFilter.badge { pattern: sess.filter_remote, show_hidden: sess.show_hidden }
+    l_hdr = pad_right((" LOCAL: #{sess.local_cwd}" .. l_badge), half - 1)
+    r_hdr = pad_right((" REMOTE: #{sess.remote_cwd}" .. r_badge), cols - half)
     table.insert buf, "#{l_style}#{l_hdr}\x1b[0m|#{r_style}#{r_hdr}\x1b[0m\r\n"
 
     -- Column header (sftp-07): ^/v marks the active sort column.
@@ -1488,6 +1580,10 @@ open_transfer_tab = (entry) ->
       " Go to Local Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
     elseif sess.prompt_mode == "goto_remote"
       " Go to Remote Path: #{sess.prompt_text}_   (Enter:Open  Esc:Cancel)"
+    elseif sess.prompt_mode == "filter"
+      fp = sess.filter_pane or sess.active_pane
+      fpu = if fp == "local" then "LOCAL" else "REMOTE"
+      " Filter #{fpu} pane: #{sess.prompt_text}_   (filters live  Enter:Keep  Esc:Clear)"
     elseif sess.prompt_mode == "overwrite"
       px = sess.pending_xfer
       ow_txt = OverwritePolicy.prompt_text {
@@ -1814,7 +1910,8 @@ open_transfer_tab = (entry) ->
             list = { { name: "..", is_dir: true, size: 0 } }
             for e in *(ev.entries or {})
               table.insert list, e
-            sess.remote_entries = psort.sort_entries list, sess.sort_col, sess.sort_desc
+            sess.remote_all = psort.sort_entries list, sess.sort_col, sess.sort_desc
+            apply_view "remote"
             if silent
               n = #sess.remote_entries
               sess.remote_sel = 1 if sess.remote_sel > n
@@ -1824,7 +1921,8 @@ open_transfer_tab = (entry) ->
               sess.remote_sel = 1
               sess.remote_scroll = 1
               reset_apply_all moved
-              sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
+              st = pane_status "remote"
+              sess.status = st or "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
         elseif ev.type == "transfer_done"
           ait = sess.queue.active_id
           if ait and (ev.op == "get" or ev.op == "put")
@@ -2005,6 +2103,64 @@ open_transfer_tab = (entry) ->
           sess.status = "Transfer cancelled."
         draw_tab!
         return
+      elseif sess.prompt_mode == "filter"
+        -- sftp-11: filter-as-you-type. Every keystroke narrows the pane view;
+        -- selections are index based, so each view change clears them and
+        -- rewinds the cursor (FileZilla-style live narrowing).
+        pane = sess.filter_pane or sess.active_pane
+        if bytes == "\x1b"
+          sess.prompt_mode = nil
+          sess.prompt_text = ""
+          if pane == "local"
+            sess.filter_local = ""
+          else
+            sess.filter_remote = ""
+          apply_view pane
+          if pane == "local"
+            SelectionModel.dir_changed sess.local_model
+            sess.local_sel = 1
+            sess.local_scroll = 1
+          else
+            SelectionModel.dir_changed sess.remote_model
+            sess.remote_sel = 1
+            sess.remote_scroll = 1
+          sess.status = "Filter cleared."
+        elseif bytes == "\r"
+          sess.prompt_mode = nil
+          sess.status = pane_status(pane) or "No filter set."
+        elseif bytes == "\x7f"
+          if #sess.prompt_text > 0
+            sess.prompt_text = sess.prompt_text\sub(1, #sess.prompt_text - 1)
+            if pane == "local"
+              sess.filter_local = sess.prompt_text
+            else
+              sess.filter_remote = sess.prompt_text
+            apply_view pane
+            if pane == "local"
+              SelectionModel.dir_changed sess.local_model
+              sess.local_sel = 1
+              sess.local_scroll = 1
+            else
+              SelectionModel.dir_changed sess.remote_model
+              sess.remote_sel = 1
+              sess.remote_scroll = 1
+        elseif #bytes >= 1 and bytes\byte(1) >= 32 and bytes\byte(1) ~= 127
+          sess.prompt_text ..= bytes
+          if pane == "local"
+            sess.filter_local = sess.prompt_text
+          else
+            sess.filter_remote = sess.prompt_text
+          apply_view pane
+          if pane == "local"
+            SelectionModel.dir_changed sess.local_model
+            sess.local_sel = 1
+            sess.local_scroll = 1
+          else
+            SelectionModel.dir_changed sess.remote_model
+            sess.remote_sel = 1
+            sess.remote_scroll = 1
+        draw_tab!
+        return
       elseif sess.prompt_mode
         if bytes == "\x1b"
           sess.prompt_mode = nil
@@ -2111,11 +2267,38 @@ open_transfer_tab = (entry) ->
           SelectionModel.select_all sess.local_model, #sess.local_entries
         else
           SelectionModel.select_all sess.remote_model, #sess.remote_entries
-      elseif bytes == "\x1b" -- Esc: clear the active pane's selection
-        if sess.active_pane == "local"
+      elseif bytes == "\x1b" -- Esc: clear the active pane's filter first, else its selection
+        pane = sess.active_pane
+        if (pane == "local" and sess.filter_local ~= "") or (pane == "remote" and sess.filter_remote ~= "")
+          if pane == "local"
+            sess.filter_local = ""
+          else
+            sess.filter_remote = ""
+          apply_view pane
+          if pane == "local"
+            SelectionModel.dir_changed sess.local_model
+          else
+            SelectionModel.dir_changed sess.remote_model
+          sess.status = "Filter cleared."
+        elseif pane == "local"
           SelectionModel.clear sess.local_model
         else
           SelectionModel.clear sess.remote_model
+      elseif bytes == "/" -- sftp-11: filter-as-you-type in the active pane
+        sess.filter_pane = sess.active_pane
+        sess.prompt_mode = "filter"
+        sess.prompt_text = if sess.active_pane == "local" then sess.filter_local else sess.filter_remote
+      elseif bytes == "\x08" -- sftp-11: Ctrl+H toggles hidden files in both panes
+        sess.show_hidden = not sess.show_hidden
+        apply_view "local"
+        apply_view "remote"
+        SelectionModel.dir_changed sess.local_model
+        SelectionModel.dir_changed sess.remote_model
+        st = pane_status sess.active_pane
+        if sess.show_hidden
+          sess.status = st or "Hidden files shown."
+        else
+          sess.status = st or "Hidden files hidden."
       elseif bytes == "\r" -- Enter
         if sess.active_pane == "local"
           e = sess.local_entries[sess.local_sel]
@@ -2201,8 +2384,10 @@ open_transfer_tab = (entry) ->
       elseif bytes == "n" or bytes == "N" or bytes == "s" or bytes == "S" or bytes == "t" or bytes == "T" or bytes == "p" or bytes == "P"
         colmap = { n: "name", s: "size", t: "modified", p: "perms" }
         sess.sort_col, sess.sort_desc = psort.toggle sess.sort_col, sess.sort_desc, colmap[bytes\lower!]
-        sess.local_entries = psort.sort_entries sess.local_entries, sess.sort_col, sess.sort_desc
-        sess.remote_entries = psort.sort_entries sess.remote_entries, sess.sort_col, sess.sort_desc
+        sess.local_all = psort.sort_entries sess.local_all, sess.sort_col, sess.sort_desc
+        sess.remote_all = psort.sort_entries sess.remote_all, sess.sort_col, sess.sort_desc
+        apply_view "local"
+        apply_view "remote"
         -- Selections are index based: re-sorting invalidates them.
         SelectionModel.dir_changed sess.local_model
         SelectionModel.dir_changed sess.remote_model
@@ -2503,4 +2688,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume, :Reconnect, :Sites }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :Reconnect, :Sites }
