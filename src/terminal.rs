@@ -45,6 +45,13 @@ pub struct TerminalSession {
     pub scroll_offset: usize,
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_cursor: Option<(usize, usize)>,
+    /// ssh-01: scrollback search state (matches live in virtual-row space:
+    /// 0..scrollback.len() are scrollback rows, then the visible grid rows).
+    pub search_open: bool,
+    pub search_query: String,
+    /// (virtual_row, col_start, col_end_exclusive) in cell coordinates.
+    pub search_matches: Vec<(usize, usize, usize)>,
+    pub search_current: usize,
     pub grid: Vec<Vec<TermCell>>,
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
@@ -124,6 +131,10 @@ impl TerminalSession {
             scroll_offset: 0,
             sel_anchor: None,
             sel_cursor: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_current: 0,
             grid: vec![vec![TermCell::default(); cols]; rows],
             scrollback: VecDeque::new(),
             alt_grid: None,
@@ -812,6 +823,144 @@ impl TerminalSession {
         self.sel_cursor = Some((row, last_col));
         true
     }
+
+    /// Virtual row index of a visible row under the current `scroll_offset`
+    /// (same space as `visible_row`'s internal virtual indexing).
+    pub fn visible_vrow(&self, vis_row: usize) -> usize {
+        let sb_len = self.scrollback.len();
+        let off = self.scroll_offset.min(sb_len);
+        sb_len - off + vis_row
+    }
+
+    /// Case-insensitive, non-overlapping cell-column spans of `query`
+    /// (already lowercased) within one terminal row. Wide chars widen the
+    /// span by their continuation cell; \0 continuations never split a match.
+    pub fn row_matches(cells: &[TermCell], query_lower: &str) -> Vec<(usize, usize)> {
+        if query_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut hay: Vec<char> = Vec::with_capacity(cells.len());
+        let mut cols: Vec<usize> = Vec::with_capacity(cells.len());
+        for (i, cell) in cells.iter().enumerate() {
+            if cell.ch == '\0' {
+                continue;
+            }
+            hay.push(cell.ch.to_lowercase().next().unwrap_or(cell.ch));
+            cols.push(i);
+        }
+        let q: Vec<char> = query_lower.chars().collect();
+        if q.is_empty() || hay.len() < q.len() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i + q.len() <= hay.len() {
+            if hay[i..i + q.len()] == q[..] {
+                let start = cols[i];
+                let last = cols[i + q.len() - 1];
+                let end = last + if is_wide_term_char(cells[last].ch) { 2 } else { 1 };
+                spans.push((start, end));
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+        spans
+    }
+
+    /// Recompute `search_matches` over scrollback + grid for `search_query`.
+    pub fn recompute_search(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let q = self
+            .search_query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>();
+        let sb_len = self.scrollback.len();
+        for (r, row) in self.scrollback.iter().enumerate() {
+            for (sc, ec) in Self::row_matches(row, &q) {
+                self.search_matches.push((r, sc, ec));
+            }
+        }
+        for (g, row) in self.grid.iter().enumerate() {
+            for (sc, ec) in Self::row_matches(row, &q) {
+                self.search_matches.push((sb_len + g, sc, ec));
+            }
+        }
+        self.search_current = self.search_current.min(self.search_matches.len().saturating_sub(1));
+    }
+
+    /// Scroll so `vrow` sits inside the viewport (only moves when outside).
+    pub fn scroll_to_virtual_row(&mut self, vrow: usize) {
+        let sb_len = self.scrollback.len();
+        let off = self.scroll_offset.min(sb_len);
+        let top = sb_len - off;
+        let bottom = top + self.rows.saturating_sub(1);
+        if (top..=bottom).contains(&vrow) {
+            self.scroll_offset = off;
+            return;
+        }
+        self.scroll_offset = if vrow < sb_len { sb_len - vrow } else { 0 };
+    }
+
+    /// Set the query, refresh matches, and jump the viewport to the first hit.
+    pub fn search_set_query(&mut self, query: String) {
+        self.search_query = query;
+        self.recompute_search();
+        if let Some(&(vrow, _, _)) = self.search_matches.first() {
+            self.search_current = 0;
+            self.scroll_to_virtual_row(vrow);
+        }
+    }
+
+    /// Move the current match by `delta` (wrapping) and scroll it into view.
+    pub fn search_goto(&mut self, delta: isize) -> Option<(usize, usize, usize)> {
+        let n = self.search_matches.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = self.search_current.min(n - 1);
+        let next = if delta >= 0 {
+            (cur + (delta as usize) % n) % n
+        } else {
+            (cur + n - ((-delta) as usize) % n) % n
+        };
+        self.search_current = next;
+        let m = self.search_matches[next];
+        self.scroll_to_virtual_row(m.0);
+        Some(m)
+    }
+
+    /// Match spans on a virtual row: ((col_start, col_end), is_current).
+    pub fn search_spans_at(&self, vrow: usize) -> Vec<((usize, usize), bool)> {
+        self.search_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, (r, _, _))| *r == vrow)
+            .map(|(i, (_, sc, ec))| ((*sc, *ec), i == self.search_current))
+            .collect()
+    }
+
+    pub fn search_status(&self) -> String {
+        if self.search_query.is_empty() {
+            "Type to find".to_string()
+        } else if self.search_matches.is_empty() {
+            "No results".to_string()
+        } else {
+            format!("{}/{}", self.search_current + 1, self.search_matches.len())
+        }
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_current = 0;
+    }
 }
 
 fn is_wide_term_char(ch: char) -> bool {
@@ -829,6 +978,129 @@ fn is_wide_term_char(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_cells(s: &str, cols: usize) -> Vec<TermCell> {
+        let mut cells: Vec<TermCell> = s
+            .chars()
+            .map(|ch| {
+                let wide = is_wide_term_char(ch);
+                let mut v = vec![TermCell { ch, ..TermCell::default() }];
+                if wide {
+                    v.push(TermCell { ch: '\0', ..TermCell::default() });
+                }
+                v
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect();
+        cells.truncate(cols);
+        cells.resize(cols, TermCell::default());
+        cells
+    }
+
+    #[test]
+    fn test_search_row_matches_case_insensitive_and_spans() {
+        let cells = row_cells("Error: one ERROR two", 32);
+        // single row, two case variants, non-overlapping
+        let hits = TerminalSession::row_matches(&cells, "error");
+        assert_eq!(hits, vec![(0, 5), (11, 16)]);
+        // multiple matches on one row + word boundary independent
+        let cells2 = row_cells("aaaa", 8);
+        assert_eq!(TerminalSession::row_matches(&cells2, "aa"), vec![(0, 2), (2, 4)]);
+        // empty query never matches; miss returns none
+        assert!(TerminalSession::row_matches(&cells, "").is_empty());
+        assert!(TerminalSession::row_matches(&cells, "zzz").is_empty());
+    }
+
+    #[test]
+    fn test_search_row_matches_wide_chars() {
+        // '한' occupies cells 0-1, '글' cells 2-3, then " test" from cell 4.
+        let cells = row_cells("한글 test", 12);
+        let hits = TerminalSession::row_matches(&cells, "글");
+        assert_eq!(hits, vec![(2, 4)], "wide match must cover its continuation cell");
+        let hits = TerminalSession::row_matches(&cells, "test");
+        assert_eq!(hits, vec![(5, 9)]);
+    }
+
+    #[test]
+    fn test_terminal_scrollback_search_and_navigation() {
+        let mut term = TerminalSession::new(1, "ssh", 20, 4);
+        term.write_bytes(b"alpha one\r\nbeta two\r\ngamma hey\r\nEND\r\nmore\r\nlast ONE ok\r\n");
+        // 6 output lines, 4-row grid: vrow 0-2 scrollback, vrow 3-6 grid.
+        assert_eq!(term.scrollback.len(), 3);
+        term.search_open = true;
+        term.search_set_query("one".into());
+        assert_eq!(term.search_matches.len(), 2);
+        assert_eq!(term.search_matches[0].0, 0);
+        assert_eq!(term.search_matches[1], (5, 5, 8));
+        // first hit pulled into view at the top of the viewport
+        assert_eq!(term.scroll_offset, 3);
+        assert_eq!(term.search_status(), "1/2");
+        // Enter -> next match in the grid: viewport snaps back to live rows.
+        let m = term.search_goto(1).unwrap();
+        assert_eq!(m.0, 5);
+        assert_eq!(term.scroll_offset, 0);
+        assert_eq!(term.search_status(), "2/2");
+        let vis2 = term.visible_row(2).unwrap().iter().map(|c| c.ch).collect::<String>();
+        assert!(vis2.starts_with("last ONE ok"));
+        // wrapping both directions
+        term.search_goto(1);
+        assert_eq!(term.search_current, 0);
+        term.search_goto(-1);
+        assert_eq!(term.search_current, 1);
+        // spans carry the current-match flag for rendering
+        let spans = term.search_spans_at(5);
+        assert_eq!(spans, vec![((5, 8), true)]);
+        assert_eq!(term.search_spans_at(0), vec![((6, 9), false)]);
+    }
+
+    #[test]
+    fn test_terminal_search_status_and_close() {
+        let mut term = TerminalSession::new(2, "s", 20, 4);
+        term.write_bytes(b"hello world\r\n");
+        term.search_open = true;
+        assert_eq!(term.search_status(), "Type to find");
+        term.search_set_query("world".into());
+        assert_eq!(term.search_status(), "1/1");
+        term.search_set_query("nope".into());
+        assert_eq!(term.search_status(), "No results");
+        assert!(term.search_goto(1).is_none());
+        assert!(term.search_goto(-1).is_none());
+        // backspace-to-empty clears matches; close resets everything
+        term.search_set_query(String::new());
+        assert!(term.search_matches.is_empty());
+        term.search_open = true;
+        term.search_set_query("hello".into());
+        term.close_search();
+        assert!(!term.search_open);
+        assert!(term.search_query.is_empty() && term.search_matches.is_empty());
+    }
+
+    #[test]
+    fn test_terminal_search_scroll_only_when_outside_view() {
+        let mut term = TerminalSession::new(3, "s", 20, 4);
+        term.write_bytes(b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9\r\n");
+        // 9 lines, rows=4 -> scrollback 6; vrows 0..9
+        assert_eq!(term.scrollback.len(), 6);
+        term.search_open = true;
+        term.search_set_query("l".into());
+        assert_eq!(term.search_matches.len(), 9);
+        // match at vrow 0 forces a scroll up
+        assert_eq!(term.scroll_offset, 6);
+        // jumping to a match already inside the viewport must not move it
+        let before = term.scroll_offset;
+        term.search_goto(1); // vrow 1 -> vis 1, still visible
+        assert_eq!(term.scroll_offset, before);
+        let vis1 = term.visible_row(1).unwrap().iter().map(|c| c.ch).collect::<String>();
+        assert!(vis1.starts_with('l'));
+        // grid matches land with offset 0 and stay visible at the bottom
+        term.search_goto(6);
+        assert_eq!(term.search_matches[term.search_current].0, 7);
+        assert_eq!(term.scroll_offset, 0);
+        // visible_vrow maps rendered rows into match space
+        assert_eq!(term.visible_vrow(0), 6);
+    }
 
     #[test]
     fn test_vt100_ansi_parsing_colors_and_alt_screen() {

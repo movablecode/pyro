@@ -2533,6 +2533,38 @@ fn render_terminal_to_frame(
             );
         }
 
+        // Search match highlights (ssh-01) — drawn over cell backgrounds,
+        // under the glyphs, so colored output stays readable through them.
+        if !term.search_matches.is_empty() {
+            let vrow = term.visible_vrow(row);
+            if term.search_spans_at(vrow).iter().any(|(s, _)| s.0 < cells.len() && s.1 > 0) {
+                for ((sc, ec), is_cur) in term.search_spans_at(vrow) {
+                    let sc = sc.min(cells.len().saturating_sub(1));
+                    let ec = ec.min(cells.len());
+                    if sc >= ec {
+                        continue;
+                    }
+                    let color = if is_cur {
+                        [1.0, 0.62, 0.04, 0.62]
+                    } else {
+                        [1.0, 0.8, 0.16, 0.36]
+                    };
+                    fill_rect(
+                        frame,
+                        bw,
+                        bh,
+                        &Rect {
+                            x: (tx0 + sc as f32 * cell_w) * s,
+                            y: row_y * s,
+                            w: ((ec - sc) as f32 * cell_w).ceil() * s,
+                            h: cell_h * s,
+                            color,
+                        },
+                    );
+                }
+            }
+        }
+
         // Cell text spans grouped by foreground color
         let mut col = 0;
         while col < cells.len() {
@@ -2683,6 +2715,64 @@ fn render_terminal_to_frame(
                 );
             }
         }
+    }
+
+    if term.search_open {
+        let bar_h = cell_h + 8.0;
+        let bar_y = (ty0 + term_h - bar_h - 2.0).max(ty0);
+        fill_rect(
+            frame,
+            bw,
+            bh,
+            &Rect {
+                x: (tx0 + 4.0) * s,
+                y: bar_y * s,
+                w: (term_w - 12.0).max(80.0) * s,
+                h: bar_h * s,
+                color: [0.05, 0.07, 0.11, 0.96],
+            },
+        );
+        fill_rect(
+            frame,
+            bw,
+            bh,
+            &Rect {
+                x: (tx0 + 4.0) * s,
+                y: bar_y * s,
+                w: (term_w - 12.0).max(80.0) * s,
+                h: 1.5_f32.max(1.0) * s,
+                color: [1.0, 0.82, 0.25, 0.85],
+            },
+        );
+        let label = if term.search_query.is_empty() {
+            "Find: _   Type to find   [Enter] next   [Shift+Enter] prev   [Ctrl+Shift+F] next   [Esc] close".to_string()
+        } else {
+            format!(
+                "Find: {}_   {}   [Enter] next   [Shift+Enter] prev   [Esc] close",
+                term.search_query,
+                term.search_status()
+            )
+        };
+        term_buffer.set_text(
+            font_system,
+            &label,
+            Attrs::new().family(Family::Name("Fira Code")),
+            Shaping::Advanced,
+        );
+        term_buffer.shape_until_scroll(font_system, false);
+        draw_text_buffer(
+            frame,
+            bw,
+            bh,
+            font_system,
+            swash_cache,
+            term_buffer,
+            (tx0 + 10.0) * s,
+            (bar_y + 5.0) * s,
+            s,
+            TextColor::rgb(255, 210, 90),
+            term_clip,
+        );
     }
 
     if !term.scrollback.is_empty() && term_h > 24.0 {
@@ -8657,6 +8747,70 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 return;
                             }
                         }
+                    }
+                    // ssh-01: scrollback search (Ctrl+Shift+F opens / finds next,
+                    // Shift+Enter finds previous, Esc closes). Keys go to the bar
+                    // while it is open, never to the remote shell.
+                    let search_open = self
+                        .workspace
+                        .borrow()
+                        .active_terminal()
+                        .map(|t| t.search_open)
+                        .unwrap_or(false);
+                    let is_find_chord = ctrl
+                        && shift
+                        && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
+                    if is_find_chord {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            if term.search_open {
+                                term.search_goto(1);
+                            } else {
+                                term.search_open = true;
+                                term.recompute_search();
+                                if let Some(&(vrow, _, _)) = term.search_matches.first() {
+                                    term.search_current = 0;
+                                    term.scroll_to_virtual_row(vrow);
+                                }
+                            }
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    if search_open {
+                        if let Some(term) = self.workspace.borrow_mut().active_terminal_mut() {
+                            match &event.logical_key {
+                                Key::Named(NamedKey::Escape) => term.close_search(),
+                                Key::Named(NamedKey::Enter) => {
+                                    term.search_goto(if shift { -1 } else { 1 });
+                                }
+                                Key::Named(NamedKey::Backspace) => {
+                                    let mut q: String = term.search_query.chars().collect();
+                                    q.pop();
+                                    term.search_set_query(q);
+                                }
+                                Key::Named(
+                                    NamedKey::Control
+                                    | NamedKey::Shift
+                                    | NamedKey::Alt
+                                    | NamedKey::Super,
+                                ) => {}
+                                _ => {
+                                    if !ctrl && !alt {
+                                        if let Some(ch) = event
+                                            .text
+                                            .as_deref()
+                                            .and_then(|t| t.chars().next())
+                                            .filter(|c| !c.is_control())
+                                        {
+                                            let q = format!("{}{}", term.search_query, ch);
+                                            term.search_set_query(q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.request_redraw();
+                        return;
                     }
                     if ctrl && shift {
                         if let Key::Character(c) = &event.logical_key {
