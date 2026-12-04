@@ -56,12 +56,17 @@ pub const TUI_TIMER_MAX_INTERVAL_MS: u64 = 60_000;
 
 /// One repeating main-VM TUI interval timer scheduled by the winit event loop.
 /// `due` uses the monotonic clock so wall-clock jumps cannot stall or burst it.
+/// `repeating` timers re-arm after firing; one-shots are dropped after one call.
+/// `tui_scoped` timers (pyro.tui.set_interval) are released when the TUI closes;
+/// app-scoped timers (pyro.timer.*) fire regardless of TUI state.
 struct TuiTimer {
     id: u32,
     plugin_id: String,
     interval: Duration,
     due: Instant,
     cb: RegistryKey,
+    repeating: bool,
+    tui_scoped: bool,
 }
 
 struct TermCallbacks {
@@ -749,6 +754,7 @@ impl LuaVm {
                 ssh = {{}},
                 sftp = {{}},
                 tui = {{}},
+                timer = {{}},
                 fs = {{}},
                 net = {{}},
                 bus = {{}},
@@ -2006,8 +2012,24 @@ impl LuaVm {
                         .and_then(|f| lua.create_registry_value(f).ok()),
                 };
                 // Reopen semantics: a fresh TUI session starts with no stale
-                // timers left over from a previously opened (or closed) one.
-                let stale: Vec<TuiTimer> = timers_c.borrow_mut().drain(..).collect();
+                // TUI-scoped timers left over from a previously opened (or
+                // closed) one. App-scoped pyro.timer.* timers survive: they
+                // belong to their plugin (e.g. an SFTP transfer tab), not to
+                // whichever TUI window happens to open next.
+                let stale: Vec<TuiTimer> = {
+                    let mut timers = timers_c.borrow_mut();
+                    let mut stale = Vec::new();
+                    let mut keep = Vec::new();
+                    for t in timers.drain(..) {
+                        if t.tui_scoped {
+                            stale.push(t);
+                        } else {
+                            keep.push(t);
+                        }
+                    }
+                    timers.extend(keep);
+                    stale
+                };
                 for t in stale {
                     let _ = lua.remove_registry_value(t.cb);
                 }
@@ -2120,6 +2142,8 @@ impl LuaVm {
                     interval: Duration::from_millis(clamped),
                     due: Instant::now() + Duration::from_millis(clamped),
                     cb: key,
+                    repeating: true,
+                    tui_scoped: true,
                 });
                 Ok(id)
             })?,
@@ -2140,6 +2164,39 @@ impl LuaVm {
                 Ok(removed)
             })?,
         )?;
+
+        // --- pyro.timer.after / every / cancel (app-scoped scheduling) ---
+        // Same monotonic machinery as pyro.tui.set_interval, but these timers
+        // keep firing when no TUI window is open: terminal-tab plugins (e.g. the
+        // SFTP transfer tab) need delayed reconnect attempts and keepalive
+        // ticks while only a term tab is on screen.
+        let timer_tbl: Table = pyro_tbl.get("timer")?;
+        for (name, repeating) in [("after", false), ("every", true)] {
+            let timers_c = self.tui_timers.clone();
+            let next_id_c = self.tui_timer_next_id.clone();
+            timer_tbl.set(
+                name,
+                self.lua.create_function(move |lua, (ms, cb): (u64, mlua::Function)| {
+                    let clamped = ms.clamp(TUI_TIMER_MIN_INTERVAL_MS, TUI_TIMER_MAX_INTERVAL_MS);
+                    let id = next_id_c.get();
+                    next_id_c.set(id.wrapping_add(1).max(1));
+                    let key = lua.create_registry_value(cb)?;
+                    let plugin_id = current_plugin_id(lua);
+                    timers_c.borrow_mut().push(TuiTimer {
+                        id,
+                        plugin_id,
+                        interval: Duration::from_millis(clamped),
+                        due: Instant::now() + Duration::from_millis(clamped),
+                        cb: key,
+                        repeating,
+                        tui_scoped: false,
+                    });
+                    Ok(id)
+                })?,
+            )?;
+        }
+        let clear_interval: mlua::Function = tui_tbl.get("clear_interval")?;
+        timer_tbl.set("cancel", clear_interval)?;
 
         // --- pyro.fs.* ---
         let fs_tbl: Table = pyro_tbl.get("fs")?;
@@ -3726,34 +3783,34 @@ impl LuaVm {
         self.tui_timers.borrow().iter().map(|t| t.due).min()
     }
 
-    /// Fires every due main-VM TUI interval timer and returns how many
-    /// callbacks ran. Contract:
-    /// - If the TUI is not active (closed via key, window close, or plugin
-    ///   code), all timers are released instead of fired — no stale callbacks
-    ///   survive a closed TUI; the next dispatch after close cleans up.
+    /// Fires every due main-VM timer and returns how many callbacks ran.
+    /// Contract:
+    /// - TUI-scoped timers (`pyro.tui.set_interval`) are released, not fired,
+    ///   when the TUI is not active — no stale callbacks survive a closed TUI.
+    /// - App-scoped timers (`pyro.timer.after/every`) fire regardless of TUI
+    ///   state; they end via one-shot fire, `pyro.timer.cancel`, or callback
+    ///   error.
     /// - Repeating timers reschedule from the fire instant on the monotonic
     ///   clock; missed ticks coalesce into one, never a catch-up burst.
+    ///   One-shots are dropped after a successful call.
     /// - A callback error is reported once (stderr + `pyro.alert`) and that
     ///   timer is cancelled; other timers keep running.
-    /// - Re-entrant `set_interval`/`clear_interval` from callbacks is safe.
+    /// - Re-entrant `set_interval`/`clear_interval`/`after`/`cancel` from
+    ///   callbacks is safe.
     pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<TuiState>>) -> usize {
         let now = Instant::now();
+        let tui_active = tui.borrow().active;
         let due: Vec<TuiTimer> = {
             let mut timers = self.tui_timers.borrow_mut();
             if timers.is_empty() {
                 return 0;
             }
-            if !tui.borrow().active {
-                for t in timers.drain(..) {
-                    let _ = self.lua.remove_registry_value(t.cb);
-                }
-                self.lua.expire_registry_values();
-                return 0;
-            }
             let mut due = Vec::new();
             let mut keep = Vec::new();
             for t in timers.drain(..) {
-                if t.due <= now {
+                if t.tui_scoped && !tui_active {
+                    let _ = self.lua.remove_registry_value(t.cb);
+                } else if t.due <= now {
                     due.push(t);
                 } else {
                     keep.push(t);
@@ -3768,7 +3825,7 @@ impl LuaVm {
         let mut fired = 0usize;
         for mut t in due {
             // The TUI may have closed inside an earlier callback this round.
-            if !tui.borrow().active {
+            if t.tui_scoped && !tui.borrow().active {
                 let _ = self.lua.remove_registry_value(t.cb);
                 continue;
             }
@@ -3787,9 +3844,12 @@ impl LuaVm {
                         }
                         // Stop on error: one report, then cancelled.
                         let _ = self.lua.remove_registry_value(t.cb);
-                    } else {
+                    } else if t.repeating {
                         t.due = Instant::now() + t.interval;
                         self.tui_timers.borrow_mut().push(t);
+                    } else {
+                        // One-shot (`pyro.timer.after`): done after a clean call.
+                        let _ = self.lua.remove_registry_value(t.cb);
                     }
                 }
                 Err(_) => {
@@ -5283,7 +5343,6 @@ mod tests {
                 local ms = require("moonscript.base")
                 local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@resume_test"))
                 local R = assert(fn().Resume, "plugin must export Resume")
-
                 -- fresh target: no partial to trust
                 local d = R.decide(100, nil)
                 assert(d.action == "start" and d.offset == 0 and d.remaining == 100, "fresh")
@@ -5336,6 +5395,98 @@ mod tests {
                 "#,
             )
             .call(tmp_dir.join("ftp_sftp_resume.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_reconnect_retry_backoff_policy() {
+        // sftp-09: keepalive + auto-reconnect use a pure retry/backoff policy
+        // inside the plugin (attempt cap, exponential capped delays, sticky
+        // giveup, reset on success/manual retry). Prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_recon_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_recon.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@recon_test"))
+                local K = assert(fn().Reconnect, "plugin must export Reconnect")
+
+                -- defaults: 3 attempts, 1s base, x2 growth, 30s cap
+                local st = K.new()
+                assert(st.max_attempts == 3 and st.base_ms == 1000, "defaults")
+                assert(st.factor == 2 and st.max_delay_ms == 30000, "growth defaults")
+                assert(st.attempts == 0 and K.can_retry(st), "fresh state retries")
+
+                -- retry sequence: attempts 1..3 with exponential backoff,
+                -- then a sticky giveup with no further attempts
+                local d1 = K.record_failure(st)
+                assert(d1.action == "retry" and d1.attempt == 1 and d1.delay_ms == 1000, "d1")
+                local d2 = K.record_failure(st)
+                assert(d2.action == "retry" and d2.attempt == 2 and d2.delay_ms == 2000, "d2")
+                local d3 = K.record_failure(st)
+                assert(d3.action == "retry" and d3.attempt == 3 and d3.delay_ms == 4000, "d3")
+                assert(not K.can_retry(st), "exhausted")
+                local d4 = K.record_failure(st)
+                assert(d4.action == "giveup" and d4.attempt == 3 and d4.delay_ms == 0, "d4 giveup")
+                assert(K.record_failure(st).action == "giveup", "giveup is sticky")
+
+                -- a successful connect / manual r resets the streak
+                K.reset(st)
+                assert(st.attempts == 0 and K.can_retry(st), "reset clears")
+                assert(K.record_failure(st).action == "retry", "retry after reset")
+
+                -- backoff curve: exponential, floored ms, capped, safe inputs
+                assert(K.delay_ms(st, 0) == 0 and K.delay_ms(st, -1) == 0, "non-positive attempt")
+                assert(K.delay_ms(st, 1) == 1000, "a1 = base")
+                assert(K.delay_ms(st, 2) == 2000 and K.delay_ms(st, 3) == 4000, "x2 growth")
+                assert(K.delay_ms(st, 6) == 30000, "capped at max_delay_ms")
+                assert(K.delay_ms(st, "x") == 0, "garbage attempt")
+                local cst = K.new({ base_ms = 750, factor = 3, max_delay_ms = 5000 })
+                assert(K.delay_ms(cst, 2) == 2250, "x3 growth")
+                assert(K.delay_ms(cst, 3) == 5000, "cap 5000")
+                local flat = K.new({ base_ms = 500, factor = 1 })
+                assert(K.delay_ms(flat, 5) == 500, "factor 1 stays flat")
+
+                -- max_attempts = 0 means never auto-reconnect (immediate giveup)
+                local off = K.new({ max_attempts = 0 })
+                assert(not K.can_retry(off), "zero attempts")
+                local dg = K.record_failure(off)
+                assert(dg.action == "giveup" and dg.attempt == 0 and dg.delay_ms == 0, "giveup at once")
+
+                -- garbage opts fall back to sane defaults, never crash
+                local g = K.new({ max_attempts = "x", base_ms = -5, factor = 0, max_delay_ms = -1 })
+                assert(g.max_attempts == 3 and g.base_ms == 0 and g.factor == 1, "garbage opts")
+                assert(K.delay_ms(g, 2) == 0, "zero base stays zero")
+                assert(K.delay_ms(nil, 2) == 0, "nil state never crashes")
+                assert(K.record_failure(nil).action == "giveup", "nil state gives up")
+
+                -- the exact status line the tab shows while retrying
+                local s2 = K.record_failure(K.new({ max_attempts = 3 }))
+                local d2s = K.record_failure({ max_attempts = 3, base_ms = 1000, factor = 2, max_delay_ms = 30000, attempts = 1, gave_up = false })
+                assert(K.status_text(s2) == "Reconnecting (1/3)...", K.status_text(s2))
+                assert(K.status_text(d2s) == "Reconnecting (2/3)...", K.status_text(d2s))
+                assert(type(K.status_text(nil)) == "string", "nil decision still a line")
+                local gt = K.giveup_text({ attempt = 3, max_attempts = 3 })
+                assert(gt:find("Disconnected after 3 reconnect attempt(s)", 1, true), gt)
+                assert(gt:find("Press r or F5", 1, true), "manual escape hatch stays")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_recon.moon").to_string_lossy().to_string())
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -6676,9 +6827,81 @@ pyro.bus.publish "live.ready", "PNT_UP"
         vm.release_plugin("tickplug");
         assert_eq!(vm.tui_timer_count(), 1);
 
-        // Reopening the TUI drops all remaining timers.
+        // Reopening the TUI drops all remaining TUI-scoped timers.
         vm.lua.load("pyro.tui.open({ cols = 30, rows = 10 })").exec().unwrap();
         assert_eq!(vm.tui_timer_count(), 0);
         assert!(tui.borrow().active);
+    }
+
+    #[test]
+    fn test_app_timer_after_fires_once_without_active_tui() {
+        // sftp-09: pyro.timer.after drives delayed reconnect attempts while
+        // only a terminal tab is on screen (TUI window closed): it must fire
+        // with no active TUI and must not repeat.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+        assert!(!tui.borrow().active);
+
+        vm.lua
+            .load(
+                r#"
+                fires = 0
+                aid = pyro.timer.after(20, function() fires = fires + 1 end)
+                assert(type(aid) == "number")
+            "#,
+            )
+            .exec()
+            .expect("pyro.timer.after must accept (ms, fn)");
+        assert_eq!(vm.tui_timer_count(), 1);
+        assert!(vm.next_tui_timer_due().is_some(), "event loop must arm a wake-up for it");
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1, "after fires with the TUI closed");
+        vm.lua.load("assert(fires == 1)").exec().unwrap();
+
+        // One-shot: consumed, never fires again.
+        assert_eq!(vm.tui_timer_count(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+        vm.lua.load("assert(fires == 1)").exec().unwrap();
+    }
+
+    #[test]
+    fn test_app_timer_every_repeats_and_survives_tui_reopen() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                ticks = 0
+                eid = pyro.timer.every(16, function() ticks = ticks + 1 end)
+                iid = pyro.tui.set_interval(16, function() end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(vm.tui_timer_count(), 2);
+
+        // TUI-scoped timers are released while the TUI is closed; the app
+        // timer keeps ticking (keepalive must survive a closed TUI window).
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        vm.lua.load("assert(ticks >= 1)").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 1, "the set_interval entry was released, every stays");
+
+        // Opening/reopening a TUI window must not drop the app-scoped timer.
+        vm.lua.load("pyro.tui.open({ cols = 24, rows = 8 })").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 1);
+
+        // pyro.timer.cancel stops it.
+        vm.lua.load("assert(pyro.timer.cancel(eid) == true)").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 0);
     }
 }

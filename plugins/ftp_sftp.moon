@@ -989,6 +989,75 @@ Resume =
     else
       " #{verb} '#{name}' - target already has all #{fmt_size(source_size)}. Re-copy? [y/N Esc:Cancel]"
 
+-- sftp-09: pure connection keepalive + auto-reconnect policy (unit-tested from
+-- Rust via mlua; no pyro.* calls so they run anywhere). The plugin feeds every
+-- dropped connection into record_failure and follows the returned decision:
+-- retry through pyro.timer.after(delay_ms), or give up to the manual prompt.
+recon_can_retry = (st) ->
+  st ~= nil and not st.gave_up and st.attempts < st.max_attempts
+
+-- Exponential backoff, floored to whole ms and capped: attempt 1 waits
+-- base_ms, attempt n waits base * factor^(n-1) ms, never over max_delay_ms.
+recon_delay_ms = (st, attempt) ->
+  return 0 unless st
+  n = math.floor(tonumber(attempt) or 0)
+  return 0 if n <= 0
+  d = st.base_ms
+  i = 1
+  while i < n and d < st.max_delay_ms
+    d = d * st.factor
+    i += 1
+  math.min(st.max_delay_ms, d)
+
+Reconnect =
+  DEFAULT_MAX_ATTEMPTS: 3
+  DEFAULT_BASE_MS: 1000
+  DEFAULT_FACTOR: 2
+  DEFAULT_MAX_DELAY_MS: 30000
+
+  -- Fresh policy state. opts: { max_attempts, base_ms, factor, max_delay_ms }.
+  new: (opts) ->
+    opts = opts or {}
+    max_attempts = math.max(0, math.floor(tonumber(opts.max_attempts) or 3))
+    base = math.max(0, math.floor(tonumber(opts.base_ms) or 1000))
+    factor = math.max(1, math.floor(tonumber(opts.factor) or 2))
+    cap = math.max(base, math.floor(tonumber(opts.max_delay_ms) or 30000))
+    { :max_attempts, base_ms: base, factor: factor, max_delay_ms: cap, attempts: 0, gave_up: false }
+
+  -- A successful connection (or a manual r/F5 retry) clears the streak.
+  reset: (st) ->
+    return st unless st
+    st.attempts = 0
+    st.gave_up = false
+    st
+
+  can_retry: recon_can_retry
+
+  delay_ms: recon_delay_ms
+
+  -- One more dropped connection: returns
+  --   { action: "retry",  attempt: n, max_attempts, delay_ms } or
+  --   { action: "giveup", attempt: n, max_attempts, delay_ms = 0 }
+  -- and advances the state ("giveup" is sticky until reset).
+  record_failure: (st) ->
+    unless st
+      return { action: "giveup", attempt: 0, max_attempts: 0, delay_ms: 0 }
+    if recon_can_retry st
+      st.attempts += 1
+      { action: "retry", attempt: st.attempts, max_attempts: st.max_attempts, delay_ms: recon_delay_ms(st, st.attempts) }
+    else
+      st.gave_up = true if st.attempts >= st.max_attempts
+      { action: "giveup", attempt: st.attempts, max_attempts: st.max_attempts, delay_ms: 0 }
+
+  -- Status line while an attempt is pending/in flight: "Reconnecting (2/3)...".
+  status_text: (decision) ->
+    return "Reconnecting..." unless decision
+    "Reconnecting (#{decision.attempt}/#{decision.max_attempts})..."
+
+  giveup_text: (decision) ->
+    n = decision and decision.attempt or 0
+    "Disconnected after #{n} reconnect attempt(s). Press r or F5 to reconnect."
+
 -- Dual-pane Tab Session Runner
 open_transfer_tab = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
@@ -1031,6 +1100,12 @@ open_transfer_tab = (entry) ->
     queue_view: false
     queue_sel: 1
     queue_scroll: 1
+    recon: Reconnect.new! -- sftp-09: pure retry/backoff policy state
+    recon_timer: nil -- pending pyro.timer.after id for the next attempt
+    keep_timer: nil -- repeating keepalive tick (pyro.timer.every)
+    keep_pending: false -- a keepalive list_dir is in flight (refresh silently)
+    was_connected: false -- auto-reconnect only arms after a real connection
+    user_closed: false -- tab closed by the user: never auto-reconnect
     status: "Connecting to #{proto}://#{entry.host}..."
 
   -- Queue plumbing: every get/put goes through the queue and one pump.
@@ -1537,6 +1612,26 @@ open_transfer_tab = (entry) ->
         return
     plan_ready mode, picked, trees
 
+  -- sftp-09: keepalive + auto-reconnect timers. A keepalive tick is a cheap
+  -- list_dir of the current dir: it keeps the FTP/SFTP control channel busy
+  -- so idle-timeout servers do not drop it, and only fires while idle so it
+  -- never queues behind (or delays) a real transfer.
+  stop_auto = ->
+    if sess.keep_timer
+      pyro.timer.cancel sess.keep_timer
+      sess.keep_timer = nil
+    if sess.recon_timer
+      pyro.timer.cancel sess.recon_timer
+      sess.recon_timer = nil
+    sess.keep_pending = false
+
+  start_keepalive = ->
+    return if sess.keep_timer
+    sess.keep_timer = pyro.timer.every 45000, ->
+      if sess.xfer_id and not sess.queue.active_id and not sess.scan and not sess.keep_pending
+        sess.keep_pending = true
+        pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+
   connect_remote = ->
     return if sess.xfer_id
     sess.status = "Connecting to #{entry.host}:#{entry.port}..."
@@ -1550,24 +1645,36 @@ open_transfer_tab = (entry) ->
       on_event: (ev) ->
         if ev.type == "connected"
           sess.remote_cwd = ev.cwd or "/"
+          Reconnect.reset sess.recon
+          sess.was_connected = true
           sess.status = "Connected (#{sess.remote_cwd}). Loading directory..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
+          start_keepalive! -- sftp-09: keep the control channel warm from here on
         elseif ev.type == "dir_listed"
           if sess.remote_collect and sess.remote_collect.feed(ev.path, ev.entries)
             -- A staged scan listing: keep the pane untouched, ask for the next dir.
             pump_remote_scan!
           else
+            -- A keepalive reply refreshes entries silently: no cursor/model
+            -- reset and no status change (sftp-09).
+            silent = sess.keep_pending
+            sess.keep_pending = false
             moved = (ev.path or sess.remote_cwd) ~= sess.remote_cwd
             sess.remote_cwd = ev.path or sess.remote_cwd
             list = { { name: "..", is_dir: true, size: 0 } }
             for e in *(ev.entries or {})
               table.insert list, e
             sess.remote_entries = psort.sort_entries list, sess.sort_col, sess.sort_desc
-            SelectionModel.dir_changed sess.remote_model
-            sess.remote_sel = 1
-            sess.remote_scroll = 1
-            reset_apply_all moved
-            sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
+            if silent
+              n = #sess.remote_entries
+              sess.remote_sel = 1 if sess.remote_sel > n
+              sess.remote_scroll = 1 if sess.remote_scroll > n
+            else
+              SelectionModel.dir_changed sess.remote_model
+              sess.remote_sel = 1
+              sess.remote_scroll = 1
+              reset_apply_all moved
+              sess.status = "Ready (#{#sess.remote_entries - 1} items in #{sess.remote_cwd})"
         elseif ev.type == "transfer_done"
           ait = sess.queue.active_id
           if ait and (ev.op == "get" or ev.op == "put")
@@ -1581,6 +1688,7 @@ open_transfer_tab = (entry) ->
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd if sess.xfer_id
         elseif ev.type == "error"
           cancel_scan! if sess.remote_collect and ev.op == "list_dir"
+          sess.keep_pending = false -- a dropped keepalive surfaces as this error
           sess.status = "Error (#{ev.op}): #{ev.message}"
           ait = sess.queue.active_id
           if ait and (ev.op == "get" or ev.op == "put")
@@ -1589,9 +1697,27 @@ open_transfer_tab = (entry) ->
         elseif ev.type == "closed"
           sess.xfer_id = nil
           cancel_scan!
+          sess.keep_pending = false
+          if sess.keep_timer
+            pyro.timer.cancel sess.keep_timer
+            sess.keep_timer = nil -- the channel is gone; ticks would bounce
           ait = sess.queue.active_id
           TransferQueue.fail sess.queue, ait, "disconnected" if ait
-          sess.status = "Disconnected. Press r or F5 to reconnect."
+          -- sftp-09: auto-reconnect on a dropped connection, exponential
+          -- backoff per the Reconnect policy, unless the user closed the tab
+          -- or the very first connect never succeeded (bad host/typo: manual).
+          dec = Reconnect.record_failure sess.recon
+          if not sess.user_closed and sess.was_connected and dec.action == "retry"
+            sess.status = Reconnect.status_text dec
+            delay = dec.delay_ms > 0 and dec.delay_ms or 16
+            sess.recon_timer = pyro.timer.after delay, ->
+              sess.recon_timer = nil
+              connect_remote! if not sess.xfer_id and not sess.user_closed
+          else
+            if sess.was_connected and dec.action == "giveup"
+              sess.status = Reconnect.giveup_text dec
+            else
+              sess.status = "Disconnected. Press r or F5 to reconnect."
         draw_tab!
     if not cid
       sess.status = "Connect failed: #{tostring err}"
@@ -1609,6 +1735,8 @@ open_transfer_tab = (entry) ->
       sess.rows = r
       draw_tab!
     on_close: (tid) ->
+      sess.user_closed = true -- sftp-09: a deliberate close never reconnects
+      stop_auto!
       if sess.xfer_id
         pyro.sftp.close sess.xfer_id
         sess.xfer_id = nil
@@ -1868,6 +1996,9 @@ open_transfer_tab = (entry) ->
           sess.status = "Refreshing #{sess.remote_cwd}..."
           pyro.sftp.list_dir sess.xfer_id, sess.remote_cwd
         else
+          -- sftp-09: a manual connect restarts the auto-reconnect policy
+          -- window from scratch (fresh 3 attempts if it drops again).
+          Reconnect.reset sess.recon
           connect_remote!
       elseif bytes == "g" or bytes == "G"
         if sess.active_pane == "local"
@@ -2178,4 +2309,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :Resume, :Reconnect }
