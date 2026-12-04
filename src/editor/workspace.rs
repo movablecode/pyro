@@ -832,7 +832,9 @@ impl Workspace {
     }
 }
 
-fn is_excluded(name: &str, patterns: &[String]) -> bool {
+/// Shared glob-style name exclusion (`*suffix`, `prefix*`, or exact, CI).
+/// Also drives the find-in-files ignore rules (ed-15a).
+pub fn is_excluded(name: &str, patterns: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
     patterns.iter().any(|pat| {
         let p = pat.to_ascii_lowercase();
