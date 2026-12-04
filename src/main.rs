@@ -4956,6 +4956,51 @@ impl PyroApp {
     }
 
     fn execute_command(&mut self, cmd: &str, event_loop: Option<&ActiveEventLoop>) -> bool {
+        // ed-09: large-file previews are view-only: refuse mutating editor
+        // commands (save/save_as are not listed; Buffer::save itself refuses
+        // with a "read-only preview ... use Save As" message).
+        if matches!(
+            cmd,
+            "undo"
+                | "redo"
+                | "soft_undo"
+                | "soft_redo"
+                | "cut"
+                | "paste"
+                | "paste_and_indent"
+                | "delete_line"
+                | "duplicate_line"
+                | "join_lines"
+                | "trim_trailing_whitespace"
+                | "toggle_comment"
+                | "indent_lines"
+                | "unindent_lines"
+                | "reindent_lines"
+                | "wrap_lines"
+                | "increment_number"
+                | "decrement_number"
+                | "to_uppercase"
+                | "to_lowercase"
+                | "sort_lines"
+                | "sort_lines_case_sensitive"
+                | "unique_lines"
+                | "reverse_lines"
+                | "to_title_case"
+                | "swap_case"
+                | "to_snake_case"
+                | "to_camel_case"
+                | "insert_line_below"
+                | "insert_line_above"
+                | "transpose"
+        ) && self
+            .workspace
+            .borrow()
+            .active_buffer()
+            .map_or(false, |b| b.is_read_only())
+        {
+            self.request_redraw();
+            return true;
+        }
         match cmd {
             "command_palette" => self.open_command_palette(),
             "goto_anything" => self.open_goto_anything(),
@@ -8580,6 +8625,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 if !handled_visual {
                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        // ed-09: a read-only large-file preview is view-only:
+                        // every mutation arm below is gated; navigation/find
+                        // and Save(As) still run (save refuses with a notice).
+                        let ro = buf.is_read_only();
                         match &event.logical_key {
                             Key::Named(NamedKey::Escape) => {
                                 if self.editor_fm.is_some() || self.tab_fm.is_some() || self.context_menu.is_some() {
@@ -8592,13 +8641,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     buf.clear_extra_cursors();
                                 }
                             }
-                            Key::Named(NamedKey::Enter) => { buf.insert_newline(); edited = true; }
-                            Key::Named(NamedKey::Backspace) if ctrl && shift => { buf.delete_to_line_start(); edited = true; }
-                            Key::Named(NamedKey::Delete) if ctrl && shift => { buf.delete_to_line_end(); edited = true; }
-                            Key::Named(NamedKey::Backspace) if ctrl => { buf.delete_word_left(); edited = true; }
-                            Key::Named(NamedKey::Delete) if ctrl => { buf.delete_word_right(); edited = true; }
-                            Key::Named(NamedKey::Backspace) => { buf.backspace(); edited = true; }
-                            Key::Named(NamedKey::Delete) => { buf.delete_forward(); edited = true; }
+                            Key::Named(NamedKey::Enter) if !ro => { buf.insert_newline(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if ctrl && shift && !ro => { buf.delete_to_line_start(); edited = true; }
+                            Key::Named(NamedKey::Delete) if ctrl && shift && !ro => { buf.delete_to_line_end(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if ctrl && !ro => { buf.delete_word_left(); edited = true; }
+                            Key::Named(NamedKey::Delete) if ctrl && !ro => { buf.delete_word_right(); edited = true; }
+                            Key::Named(NamedKey::Backspace) if !ro => { buf.backspace(); edited = true; }
+                            Key::Named(NamedKey::Delete) if !ro => { buf.delete_forward(); edited = true; }
                             Key::Named(NamedKey::ArrowLeft) if ctrl => buf.move_word_left(shift),
                             Key::Named(NamedKey::ArrowRight) if ctrl => buf.move_word_right(shift),
                             Key::Named(NamedKey::ArrowLeft) if alt && shift && !ctrl => {
@@ -8610,8 +8659,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             Key::Named(NamedKey::ArrowLeft) => buf.move_left(shift),
                             Key::Named(NamedKey::ArrowRight) => buf.move_right(shift),
-                            Key::Named(NamedKey::ArrowUp) if alt && !ctrl => { buf.move_lines_vertical(true); edited = true; }
-                            Key::Named(NamedKey::ArrowDown) if alt && !ctrl => { buf.move_lines_vertical(false); edited = true; }
+                            Key::Named(NamedKey::ArrowUp) if alt && !ctrl && !ro => { buf.move_lines_vertical(true); edited = true; }
+                            Key::Named(NamedKey::ArrowDown) if alt && !ctrl && !ro => { buf.move_lines_vertical(false); edited = true; }
                             Key::Named(NamedKey::ArrowUp) if ctrl && !alt => {
                                 buf.scroll_y = (buf.scroll_y - line_h).max(0.0);
                                 self.ensure_cursor_visible = false;
@@ -8631,12 +8680,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     buf.find_match(&self.last_search_query, !shift, false);
                                 }
                             }
-                            Key::Named(NamedKey::Space) => { buf.insert_str(" "); edited = true; }
-                            Key::Named(NamedKey::Tab) if shift => { buf.unindent(tab_size); edited = true; }
-                            Key::Named(NamedKey::Tab) => { buf.indent_or_insert_tab(tab_size); edited = true; }
+                            Key::Named(NamedKey::Space) if !ro => { buf.insert_str(" "); edited = true; }
+                            Key::Named(NamedKey::Tab) if shift && !ro => { buf.unindent(tab_size); edited = true; }
+                            Key::Named(NamedKey::Tab) if !ro => { buf.indent_or_insert_tab(tab_size); edited = true; }
                             _ => {
                                 if let Some(text) = &event.text {
-                                    if !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
+                                    if !ro && !ctrl && !alt && !text.chars().any(|ch| ch.is_control()) {
                                         buf.insert_typing_str(text);
                                         edited = true;
                                     }

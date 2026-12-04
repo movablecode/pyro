@@ -30,6 +30,96 @@ enum CharClass {
     Punctuation,
 }
 
+// ---------------------------------------------------------------- ed-09
+// Large files: opening a huge file must not freeze the UI thread, so past
+// the threshold we read only a bounded preview and mark the buffer
+// read-only (nothing is ever written back to the original file).
+
+/// Files larger than this open as a bounded read-only preview, not in full.
+pub const LARGE_FILE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+/// How many leading bytes a large-file preview reads.
+pub const LARGE_FILE_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// ed-09: how `from_file` should read a file of `total_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeFilePlan {
+    /// Read the whole file (the classic path).
+    Full,
+    /// Read only the first `preview_bytes` of a `total_bytes`-byte file.
+    Preview { preview_bytes: usize, total_bytes: u64 },
+}
+
+/// Pure decision: at/below the threshold read fully; above it, a preview
+/// (never larger than the file itself).
+pub fn large_file_plan(total_bytes: u64, threshold: u64, preview_bytes: u64) -> LargeFilePlan {
+    if total_bytes <= threshold {
+        LargeFilePlan::Full
+    } else {
+        LargeFilePlan::Preview {
+            preview_bytes: (preview_bytes.min(total_bytes)) as usize,
+            total_bytes,
+        }
+    }
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Human-readable notice for a truncated preview (tab tooltip / save error).
+pub fn preview_notice_text(total_bytes: u64, preview_bytes: usize) -> String {
+    format!(
+        "large file: showing first {} of {} (read-only)",
+        fmt_size(preview_bytes as u64),
+        fmt_size(total_bytes)
+    )
+}
+
+/// Drop a code point split by the preview cut: a partial UTF-8 sequence at
+/// the tail (max 3 continuation bytes back), or a lone half of a UTF-16
+/// code unit when the file carries a UTF-16 BOM. Pure and byte-exact so the
+/// preview always starts from clean bytes and decoding never invents a
+/// replacement character at the cut.
+pub fn trim_partial_char_tail(bytes: &mut Vec<u8>) {
+    let n = bytes.len();
+    if n == 0 {
+        return;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        if n % 2 == 1 {
+            bytes.pop();
+        }
+        return;
+    }
+    let mut i = n - 1;
+    let mut scanned = 0usize;
+    while scanned < 3 && i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+        scanned += 1;
+    }
+    let lead = bytes[i];
+    let need = if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        1 // invalid byte: lossy decode handles it; never trim further
+    };
+    if scanned + 1 < need {
+        bytes.truncate(i);
+    }
+}
+
 fn classify_char(ch: char) -> CharClass {
     if ch.is_whitespace() {
         CharClass::Whitespace
@@ -68,6 +158,11 @@ pub struct Buffer {
     /// (save never silently transcodes). The rope holds decoded text without
     /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
     pub encoding: Encoding,
+    /// ed-09: true while the buffer is a truncated preview of a file too
+    /// large to load fully. The original file is never written back.
+    pub read_only: bool,
+    /// Full size on disk when `read_only` (the preview shows less).
+    pub preview_total_bytes: Option<u64>,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -105,13 +200,40 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            read_only: false,
+            preview_total_bytes: None,
         }
     }
 
     pub fn from_file(id: usize, path: PathBuf) -> std::io::Result<Self> {
+        Self::from_file_with_policy(id, path, LARGE_FILE_THRESHOLD_BYTES, LARGE_FILE_PREVIEW_BYTES)
+    }
+
+    /// ed-09: policy-parameterized `from_file` (thresholds injectable so
+    /// tests exercise the preview path with tiny files).
+    pub fn from_file_with_policy(
+        id: usize,
+        path: PathBuf,
+        threshold: u64,
+        preview_bytes: u64,
+    ) -> std::io::Result<Self> {
         // ed-08: read raw bytes and detect the encoding (UTF-8 / UTF-8-BOM /
         // UTF-16LE/BE / EUC-KR / binary) instead of requiring valid UTF-8.
-        let bytes = std::fs::read(&path)?;
+        // ed-09: past `threshold` bytes only the preview is read, so opening
+        // a 100 MB file stays bounded (no UI freeze).
+        let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let (bytes, read_only, preview_total) = match large_file_plan(total, threshold, preview_bytes) {
+            LargeFilePlan::Full => (std::fs::read(&path)?, false, None),
+            LargeFilePlan::Preview { preview_bytes: cap, total_bytes } => {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                std::fs::File::open(&path)?
+                    .take(cap as u64)
+                    .read_to_end(&mut buf)?;
+                trim_partial_char_tail(&mut buf);
+                (buf, true, Some(total_bytes))
+            }
+        };
         let enc = encoding::detect(&bytes);
         if enc == Encoding::Unknown {
             // Keep the pre-ed-08 contract for undecodable binary files:
@@ -144,7 +266,15 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            read_only,
+            preview_total_bytes: preview_total,
         })
+    }
+
+    /// ed-09: read-only buffers (large-file previews) refuse every write
+    /// back to the original file.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     fn snapshot_cursor_state(&self) -> CursorSnapshot {
@@ -219,7 +349,10 @@ impl Buffer {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("untitled");
-        if self.dirty {
+        if self.read_only {
+            // ed-09: visible notice that this tab is a truncated preview.
+            format!("{name} [read-only]")
+        } else if self.dirty {
             format!("{name} *")
         } else {
             name.to_string()
@@ -3494,6 +3627,17 @@ impl Buffer {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
+        if self.read_only {
+            // ed-09: never write a truncated preview back over the original.
+            let total = self.preview_total_bytes.unwrap_or(0);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} — use Save As",
+                    preview_notice_text(total, self.rope.len_bytes())
+                ),
+            ));
+        }
         if let Some(path) = &self.path {
             // ed-08: re-encode to the buffer's encoding; a UTF-16/EUC-KR/BOM
             // file stays that way across saves unless converted explicitly.
@@ -3506,11 +3650,22 @@ impl Buffer {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
+        if self.read_only && self.path.as_deref() == Some(path.as_path()) {
+            // ed-09: Save As onto the original file would replace the full
+            // file with the preview; refuse like plain save does.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "read-only preview would overwrite the full file — pick another name",
+            ));
+        }
         let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
         std::fs::write(&path, bytes)?;
         self.path = Some(path);
         self.dirty = false;
         self.clean_undo_len = Some(self.undo_stack.len());
+        // ed-09: after Save As the buffer is a full (own) document again.
+        self.read_only = false;
+        self.preview_total_bytes = None;
         Ok(())
     }
 
@@ -6488,5 +6643,170 @@ mod tests {
         assert_eq!(buf.cycle_encoding(), Encoding::EucKr);
         assert_eq!(buf.cycle_encoding(), Encoding::Utf8);
         std::fs::remove_file(&p).ok();
+    }
+
+    // ---- ed-09: large files open as bounded read-only previews ----
+
+    fn ed09_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed09_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn large_file_plan_threshold_and_preview_cap() {
+        // at/below threshold: full read, even by 1 byte
+        assert_eq!(large_file_plan(100, 100, 10), LargeFilePlan::Full);
+        assert_eq!(large_file_plan(99, 100, 10), LargeFilePlan::Full);
+        assert_eq!(large_file_plan(0, 100, 10), LargeFilePlan::Full);
+        // above threshold: preview, capped by the requested size...
+        assert_eq!(
+            large_file_plan(1_000_000, 100, 10),
+            LargeFilePlan::Preview { preview_bytes: 10, total_bytes: 1_000_000 }
+        );
+        // ...and never larger than the file itself
+        assert_eq!(
+            large_file_plan(150, 100, 1000),
+            LargeFilePlan::Preview { preview_bytes: 150, total_bytes: 150 }
+        );
+    }
+
+    #[test]
+    fn trim_partial_char_tail_cases() {
+        let t = |b: &[u8]| {
+            let mut v = b.to_vec();
+            trim_partial_char_tail(&mut v);
+            v
+        };
+        assert_eq!(t(b""), b"");
+        assert_eq!(t(b"plain ascii"), b"plain ascii");
+        // complete multi-byte sequences stay
+        let ok = "한글🎉";
+        assert_eq!(t(ok.as_bytes()), ok.as_bytes());
+        // cut inside a 3-byte '한' (E A), and inside a 4-byte emoji
+        let han = "한".as_bytes();
+        assert_eq!(t(&han[0..2]), b"");
+        assert_eq!(t(&han[0..1]), b"");
+        let em = "🎉".as_bytes();
+        assert_eq!(t(&em[0..3]), b"");
+        // trailing partial drops only the tail, text before it survives
+        let mut v: Vec<u8> = Vec::new();
+        v.extend_from_slice(b"ab");
+        v.extend_from_slice(&han[0..2]);
+        trim_partial_char_tail(&mut v);
+        assert_eq!(v, b"ab");
+        // UTF-16 LE BOM: keep an even number of bytes
+        assert_eq!(t(&[0xFF, 0xFE, 0x12, 0x34, 0x56]), [0xFF, 0xFE, 0x12, 0x34]);
+        assert_eq!(t(&[0xFF, 0xFE, 0x12, 0x34]), [0xFF, 0xFE, 0x12, 0x34]);
+        // UTF-16 BE BOM likewise
+        assert_eq!(t(&[0xFE, 0xFF, 0x12]), [0xFE, 0xFF]);
+    }
+
+    #[test]
+    fn preview_notice_text_readable_sizes() {
+        assert_eq!(
+            preview_notice_text(100 * 1024 * 1024, 8 * 1024 * 1024),
+            "large file: showing first 8.0 MB of 100.0 MB (read-only)"
+        );
+        assert_eq!(
+            preview_notice_text(2048, 512),
+            "large file: showing first 512 B of 2.0 KB (read-only)"
+        );
+    }
+
+    #[test]
+    fn from_file_with_policy_previews_and_gates_writes() {
+        // 1000-byte ASCII file; threshold 512, preview 256.
+        let p = ed09_tmp("prev");
+        let content: String = (0..125).map(|i| format!("line{i:0>3}\n")).collect();
+        assert_eq!(content.len(), 1000);
+        std::fs::write(&p, content.as_bytes()).unwrap();
+
+        let mut buf = Buffer::from_file_with_policy(1, p.clone(), 512, 256).unwrap();
+        assert!(buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, Some(1000));
+        assert!(!buf.dirty, "a preview is not an edit");
+        assert_eq!(buf.rope.to_string(), &content[..256]);
+        assert!(buf.title().ends_with("[read-only]"), "title: {}", buf.title());
+
+        // plain save refuses and never touches the original file
+        let err = buf.save().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("use Save As"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
+
+        // Save As onto the SAME path would truncate the original: refuse
+        assert!(buf.save_as(p.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
+
+        // Save As elsewhere writes exactly the preview and frees the buffer
+        let q = ed09_tmp("saved");
+        buf.save_as(q.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), &content[..256]);
+        assert!(!buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, None);
+        assert!(buf.save().is_ok(), "after Save As, saving our own file works");
+        std::fs::remove_file(&p).ok();
+        std::fs::remove_file(&q).ok();
+    }
+
+    #[test]
+    fn from_file_with_policy_preview_never_splits_multibyte() {
+        // '한'/'글' are 3 bytes; preview 101 cuts mid-character on purpose.
+        let p = ed09_tmp("mb");
+        let content = "한글".repeat(200); // 2400 bytes
+        std::fs::write(&p, content.as_bytes()).unwrap();
+        let buf = Buffer::from_file_with_policy(1, p.clone(), 100, 101).unwrap();
+        let text = buf.rope.to_string();
+        assert!(!text.is_empty());
+        assert!(text.len() <= 101, "preview stays capped ({} bytes)", text.len());
+        assert!(content.starts_with(&text), "preview is a true prefix");
+        assert!(!text.chars().any(|c| c == '\u{FFFD}'), "no replacement char at the cut");
+        assert!(buf.is_read_only());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn from_file_default_policy_keeps_normal_files_editable() {
+        let p = ed09_tmp("small");
+        std::fs::write(&p, b"hello\n").unwrap();
+        let buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert!(!buf.is_read_only());
+        assert_eq!(buf.preview_total_bytes, None);
+        assert_eq!(buf.title(), p.file_name().unwrap().to_str().unwrap()); // no read-only marker
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// ed-09 benchmark: a 100 MB file must open in bounded time (the point
+    /// of the feature: no UI freeze). Timing test, ignored by default.
+    #[test]
+    #[ignore = "benchmark: writes a 100 MB temp file and measures open time"]
+    fn bench_open_100mb_file_is_bounded() {
+        use std::io::Write;
+        let p = ed09_tmp("100mb");
+        {
+            let mut f = std::io::BufWriter::with_capacity(
+                1 << 20,
+                std::fs::File::create(&p).unwrap(),
+            );
+            let line = "0123456789".repeat(10);
+            for _ in 0..1024 * 1024 {
+                f.write_all(line.as_bytes()).unwrap();
+                f.write_all(b"\n").unwrap();
+            }
+            f.flush().unwrap();
+        }
+        let total = std::fs::metadata(&p).unwrap().len();
+        assert!(total >= 100 * 1024 * 1024, "fixture is {total} bytes");
+        let started = std::time::Instant::now();
+        let buf = Buffer::from_file(1, p.clone()).unwrap();
+        let elapsed = started.elapsed();
+        std::fs::remove_file(&p).ok();
+        println!("opened {:.1} MB in {:.3?}", total as f64 / 1048576.0, elapsed);
+        assert!(buf.is_read_only(), "100 MB must open as a preview");
+        assert_eq!(buf.preview_total_bytes, Some(total));
+        assert_eq!(buf.rope.len_bytes(), LARGE_FILE_PREVIEW_BYTES as usize);
+        assert!(
+            elapsed.as_secs_f64() < 10.0,
+            "opening must not freeze the UI: {elapsed:?}"
+        );
     }
 }
