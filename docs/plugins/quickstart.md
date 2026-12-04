@@ -30,19 +30,23 @@ end)
 
 ## Adding a Virtual TUI Window
 
-You can open an interactive character-grid overlay using `pyro.tui`:
+You can open an interactive character-grid overlay using `pyro.tui`
+(a **Popup TUI** — see [TUI Kinds](/plugins/tui-kinds) for the two kinds):
 
 ```moonscript
 pyro.command "hello_pyro.popup", "Hello Pyro: Show TUI Box", ->
-  pyro.tui.open
-    title: " Hello Pyro "
-    cols: 44
-    rows: 10
-    on_render: ->
-      pyro.tui.clear 7, 1
-      pyro.tui.box 1, 1, 44, 10, 15, 1
-      pyro.tui.print 4, 4, "Press Esc or Q to close", 14, 1
-    on_key: (ev) ->
-      if ev.key == "Escape" or ev.char == "q"
-        pyro.tui.close!
+  render = ->
+    pyro.tui.clear 7, 1
+    pyro.tui.box 1, 1, 44, 10, 15, 1
+    pyro.tui.print 4, 4, "Press Esc or Q to close", 14, 1
+  pyro.tui.open { kind: "popup", title: " Hello Pyro ", cols: 44, rows: 10 }, (ev) ->
+    if ev.key == "Escape" or ev.text == "q"
+      pyro.tui.close!
+    else
+      render!
+  render!
 ```
+
+There is no `on_render` callback: the cell API paints a persistent grid, and
+pyro redraws after every key press — so draw once after `open` and again at
+the end of each `on_key`.

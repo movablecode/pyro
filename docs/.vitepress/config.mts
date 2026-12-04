@@ -104,6 +104,7 @@ export default defineConfig({
         {
           text: 'Guides',
           items: [
+            { text: 'TUI Kinds: Popup vs Workarea', link: '/plugins/tui-kinds' },
             { text: 'Built-in Plugin Walkthrough', link: '/plugins/examples' },
           ],
         },

@@ -4,7 +4,7 @@
 
 ## `pyro.term` (PTY Terminals)
 
-- `pyro.term.create(opts)` — Creates a new terminal session/tab.
+- `pyro.term.create(opts)` — Creates a new terminal session/tab — the legacy entry point for a **Workarea TUI** (tab-filling, `on_input` / `on_resize` / `on_close`); an alias of `pyro.tui.open { kind = "workarea", ... }`, see [TUI Kinds](/plugins/tui-kinds).
 - `pyro.term.write(id, data)` — Writes data/bytes to the terminal.
 - `pyro.term.set_title(id, title)` — Updates the terminal tab title.
 - `pyro.term.list()` — Lists active terminal sessions (`{ id, title, cols, rows }`).
