@@ -16,7 +16,7 @@ use super::workspace::SidebarItem;
 
 /// `file` lies strictly under `root` — on a component boundary, so the
 /// sibling `/a/bc/x.rs` is NOT under the root `/a/b`.
-fn is_strict_child(file: &Path, root: &Path) -> bool {
+pub fn is_strict_child(file: &Path, root: &Path) -> bool {
     file.strip_prefix(root)
         .is_ok_and(|rel| rel.components().next().is_some())
 }
