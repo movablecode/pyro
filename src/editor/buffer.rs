@@ -1,6 +1,7 @@
 use ropey::Rope;
 use std::path::PathBuf;
 
+use super::encoding::{self, Encoding, LineEnding};
 use super::search;
 
 #[derive(Clone, Debug)]
@@ -63,6 +64,10 @@ pub struct Buffer {
     /// line's selection is still clamped to its own length. Cleared by any
     /// plain caret op (`prepare_move`) and by `clear_extra_cursors` (Esc).
     column_sel: Option<((usize, usize), (usize, usize))>,
+    /// ed-08: encoding the buffer was read as and must be written back as
+    /// (save never silently transcodes). The rope holds decoded text without
+    /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
+    pub encoding: Encoding,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -88,6 +93,7 @@ impl Buffer {
             selection_anchor: None,
             extra_cursors: Vec::new(),
             column_sel: None,
+            encoding: Encoding::Utf8,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -103,7 +109,19 @@ impl Buffer {
     }
 
     pub fn from_file(id: usize, path: PathBuf) -> std::io::Result<Self> {
-        let content = std::fs::read_to_string(&path)?;
+        // ed-08: read raw bytes and detect the encoding (UTF-8 / UTF-8-BOM /
+        // UTF-16LE/BE / EUC-KR / binary) instead of requiring valid UTF-8.
+        let bytes = std::fs::read(&path)?;
+        let enc = encoding::detect(&bytes);
+        if enc == Encoding::Unknown {
+            // Keep the pre-ed-08 contract for undecodable binary files:
+            // refuse instead of opening a buffer whose save would corrupt it.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("binary or undecodable file: {}", path.display()),
+            ));
+        }
+        let content = encoding::decode(&bytes, enc);
         Ok(Self {
             id,
             path: Some(path),
@@ -114,6 +132,7 @@ impl Buffer {
             selection_anchor: None,
             extra_cursors: Vec::new(),
             column_sel: None,
+            encoding: enc,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -3476,7 +3495,10 @@ impl Buffer {
 
     pub fn save(&mut self) -> std::io::Result<()> {
         if let Some(path) = &self.path {
-            std::fs::write(path, self.rope.to_string())?;
+            // ed-08: re-encode to the buffer's encoding; a UTF-16/EUC-KR/BOM
+            // file stays that way across saves unless converted explicitly.
+            let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
+            std::fs::write(path, bytes)?;
             self.dirty = false;
             self.clean_undo_len = Some(self.undo_stack.len());
         }
@@ -3484,7 +3506,8 @@ impl Buffer {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
-        std::fs::write(&path, self.rope.to_string())?;
+        let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
+        std::fs::write(&path, bytes)?;
         self.path = Some(path);
         self.dirty = false;
         self.clean_undo_len = Some(self.undo_stack.len());
@@ -3547,23 +3570,48 @@ impl Buffer {
         self.cursor_col = col.min(max_col);
     }
 
-    pub fn has_crlf(&self) -> bool {
-        self.rope.chunks().any(|c| c.contains("\r\n"))
+    pub fn toggle_line_ending(&mut self) -> bool {
+        let cur = if self.has_crlf() { LineEnding::CrLf } else { LineEnding::Lf };
+        let next = if cur == LineEnding::CrLf { LineEnding::Lf } else { LineEnding::CrLf };
+        // Contract kept from pre-ed-08: returns the *new* ending (true = CRLF).
+        self.convert_line_ending(next);
+        next == LineEnding::CrLf
     }
 
-    pub fn toggle_line_ending(&mut self) -> bool {
-        let cur_crlf = self.has_crlf();
+    /// ed-08 conversion command: rewrite every newline to `target`.
+    /// Returns true when the text changed.
+    pub fn convert_line_ending(&mut self, target: LineEnding) -> bool {
         let text = self.rope.to_string();
-        let next = if cur_crlf {
-            text.replace("\r\n", "\n")
-        } else {
-            text.replace("\r\n", "\n").replace('\n', "\r\n")
-        };
+        let next = target.convert(&text);
+        if next == text {
+            return false;
+        }
         self.rope = Rope::from_str(&next);
         self.dirty = true;
         self.edit_version += 1;
         self.set_cursor_clamped(self.cursor_line, self.cursor_col);
-        !cur_crlf
+        true
+    }
+
+    /// ed-08 conversion command: change the *save-time* encoding target.
+    /// The text itself is untouched (already decoded); the difference appears
+    /// on the next save. Returns false when nothing changed.
+    pub fn set_encoding(&mut self, target: Encoding) -> bool {
+        if self.encoding == target {
+            return false;
+        }
+        self.encoding = target;
+        true
+    }
+
+    /// Status-bar click handler target: cycle the save encoding.
+    pub fn cycle_encoding(&mut self) -> Encoding {
+        self.encoding = self.encoding.next_in_cycle();
+        self.encoding
+    }
+
+    pub fn has_crlf(&self) -> bool {
+        self.rope.chunks().any(|c| c.contains("\r\n"))
     }
 
     pub fn char_idx_to_render_byte(&self, char_idx: usize) -> usize {
@@ -6324,5 +6372,121 @@ mod tests {
         // one undo step per paste (ed-03)
         assert!(buf.undo());
         assert_eq!(buf.rope.to_string(), "one X\ntwo X\nthree");
+    }
+
+    // ---- ed-08: encoding + line endings (fixture bytes) ----
+
+    fn ed08_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed08_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn test_from_file_utf8_bom_round_trip_byte_identical() {
+        let p = ed08_tmp("bom");
+        std::fs::write(&p, [0xEFu8, 0xBB, 0xBF].into_iter().chain("한글\r\n엔드".as_bytes().iter().copied()).collect::<Vec<u8>>()).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::Utf8Bom);
+        assert!(buf.get_line_text(0).unwrap().starts_with('한'), "BOM must not sit in the text");
+        assert_ne!(buf.rope.char(0), '\u{FEFF}');
+        assert!(buf.has_crlf());
+        assert_eq!(LineEnding::detect(&buf.rope.to_string()), LineEnding::CrLf);
+        buf.save().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap().as_slice(), {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice("한글\r\n엔드".as_bytes());
+            v
+        });
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_from_file_utf16le_never_silently_transcodes_on_save() {
+        let p = ed08_tmp("u16le");
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for u in "Pyro 한글\n".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::Utf16Le);
+        assert_eq!(buf.rope.to_string(), "Pyro 한글\n");
+        // Editing text then saving must still write UTF-16LE, not UTF-8.
+        buf.set_cursor_clamped(0, 4);
+        buf.insert_str("!");
+        buf.save().unwrap();
+        let saved = std::fs::read(&p).unwrap();
+        assert_eq!(&saved[..2], &[0xFF, 0xFE]);
+        let text = String::from_utf16_lossy(
+            &saved[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(text, "Pyro! 한글\n");
+        // Conversion command switches the save target; text is untouched.
+        assert!(buf.set_encoding(Encoding::Utf8));
+        assert_eq!(buf.rope.to_string(), "Pyro! 한글\n");
+        buf.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Pyro! 한글\n");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_from_file_euc_kr_round_trip_and_convert() {
+        // "한국어 시험\r\nPyro" in EUC-KR, CRLF (fixture bytes).
+        let p = ed08_tmp("euckr");
+        let fixture: Vec<u8> = vec![
+            0xC7, 0xD1, 0xB1, 0xB9, 0xBE, 0xEE, 0x20, 0xBD, 0xC3, 0xC7, 0xE8, 0x0D, 0x0A, 0x50, 0x79,
+            0x72, 0x6F,
+        ];
+        std::fs::write(&p, &fixture).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::EucKr);
+        assert_eq!(buf.rope.to_string(), "한국어 시험\r\nPyro");
+        buf.save().unwrap(); // clean save is byte-identical (EUC-KR table is bijective)
+        assert_eq!(std::fs::read(&p).unwrap(), fixture);
+        // Explicit convert EUC-KR -> UTF-8 changes bytes on disk, never silently.
+        assert!(buf.set_encoding(Encoding::Utf8));
+        buf.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "한국어 시험\r\nPyro");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_binary_file_refused_not_lossily_opened() {
+        let p = ed08_tmp("bin");
+        std::fs::write(&p, [0x00u8, 0xFF, 0x80, 0x41, 0xC7, 0x41]).unwrap();
+        let err = match Buffer::from_file(1, p.clone()) {
+            Ok(_) => panic!("binary file must not open as a text buffer"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_convert_line_ending_and_cycle_encoding() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\r\nc");
+        assert!(buf.convert_line_ending(LineEnding::CrLf));
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\nc"); // lone \n normalized, lone \r too
+        assert!(!buf.convert_line_ending(LineEnding::CrLf)); // no change -> false
+        assert!(buf.convert_line_ending(LineEnding::Lf));
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+        // cycle: Utf8 -> Utf8Bom only moves the save target (text + dirty untouched)
+        let p = ed08_tmp("cycle");
+        buf.dirty = false;
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf8Bom);
+        assert!(!buf.dirty);
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+        buf.path = Some(p.clone());
+        buf.save().unwrap();
+        let saved = std::fs::read(&p).unwrap();
+        assert_eq!(&saved[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf16Le);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf16Be);
+        assert_eq!(buf.cycle_encoding(), Encoding::EucKr);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf8);
+        std::fs::remove_file(&p).ok();
     }
 }

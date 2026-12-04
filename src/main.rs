@@ -777,6 +777,7 @@ impl GpuState {
         selection: Option<(usize, usize)>,
         selected_chars: usize,
         is_crlf: bool,
+        encoding_label: &str,
         bracket_bytes: Option<(usize, usize)>,
         extra_cursors: &[(usize, usize, Option<(usize, usize)>)],
         bookmarks: &std::collections::BTreeSet<usize>,
@@ -1485,6 +1486,7 @@ impl GpuState {
             String::new()
         };
         let eol_label = if is_crlf { "CRLF" } else { "LF" };
+        let enc_label = encoding_label;
         let wrap_label = if cfg.word_wrap { "Wrap" } else { "NoWrap" };
         let update_suffix = available_update
             .map(|tag| format!("   |   Update: {tag}"))
@@ -1506,13 +1508,14 @@ impl GpuState {
             )
         } else {
             format!(
-                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}{}",
+                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}   |   {}{}{}",
                 cursor_line + 1,
                 cursor_col + 1,
                 sel_info,
                 line_count,
                 cfg.tab_size,
                 eol_label,
+                enc_label,
                 wrap_label,
                 syntax_label,
                 update_suffix,
@@ -7475,6 +7478,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 buf.toggle_line_ending();
                             }
                             self.request_redraw();
+                        } else if hit_token("UTF-8 BOM")
+                            || hit_token("UTF-16LE")
+                            || hit_token("UTF-16BE")
+                            || hit_token("EUC-KR")
+                            || hit_token("UTF-8")
+                            || hit_token("BINARY")
+                        {
+                            // ed-08: clicking the encoding label converts the
+                            // save-time encoding (text itself never changes).
+                            if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                buf.cycle_encoding();
+                            }
+                            self.request_redraw();
                         } else if hit_token("NoWrap") || hit_token("   Wrap") {
                             {
                                 let mut cfg = self.config.borrow_mut();
@@ -8653,7 +8669,7 @@ impl PyroApp {
         let active_buf = ws.active_buffer();
         let file_path = active_buf.and_then(|b| b.path.as_deref());
         let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
-        let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
+        let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, encoding_label, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
             .map(|b| {
                 let lc = b.rope.len_lines();
                 let len_chars = b.rope.len_chars();
@@ -8663,6 +8679,7 @@ impl PyroApp {
                 let sel = b.selected_byte_range(self.ime_preedit.len(), render_cbyte);
                 let sel_chars = b.selected_range().map_or(0, |(s, e)| e - s);
                 let crlf = b.has_crlf();
+                let enc_label = b.encoding.label();
                 let b_bytes = if self.ime_preedit.is_empty() {
                     b.matching_bracket_pair().map(|(c1, c2)| {
                         (b.char_idx_to_render_byte(c1), b.char_idx_to_render_byte(c2))
@@ -8675,9 +8692,9 @@ impl PyroApp {
                     b.rope.line_to_char(b.cursor_line.min(lc.saturating_sub(1))),
                 );
                 let cbyte_in_line = render_cbyte.saturating_sub(line_start_b) + self.ime_preedit.len();
-                (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.scroll_y, b.scroll_x)
+                (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, enc_label, b_bytes, extra, b.scroll_y, b.scroll_x)
             })
-            .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, None, Vec::new(), 0.0, 0.0));
+            .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, "UTF-8", None, Vec::new(), 0.0, 0.0));
         let body_text = {
             let cfg = self.config.borrow();
             let need_text = self.gpu.as_ref().map_or(false, |g| {
@@ -8748,6 +8765,7 @@ impl PyroApp {
                 selection,
                 selected_chars,
                 is_crlf,
+                encoding_label,
                 bracket_bytes,
                 &extra_cursors,
                 bookmarks,
