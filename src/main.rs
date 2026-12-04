@@ -4964,7 +4964,7 @@ impl PyroApp {
             .workspace
             .borrow()
             .active_buffer()
-            .map(|b| b.extract_symbols())
+            .map(|b| b.extract_symbols_auto())
             .unwrap_or_default();
         let items: Vec<PaletteItem> = syms
             .into_iter()
@@ -7962,8 +7962,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     }
                                 }
                                 SearchMode::GotoLine => {
-                                    if let Ok(line_1) = sb.query.trim().parse::<usize>() {
-                                        goto_target = Some(line_1.saturating_sub(1));
+                                    let lc = self
+                                        .workspace
+                                        .borrow()
+                                        .active_buffer()
+                                        .map(|b| b.line_count())
+                                        .unwrap_or(1);
+                                    if let Some(target) =
+                                        editor::search::goto_line_target(&sb.query, lc)
+                                    {
+                                        goto_target = Some(target);
                                     }
                                     close_bar = true;
                                 }

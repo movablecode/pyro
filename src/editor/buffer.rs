@@ -4304,6 +4304,34 @@ impl Buffer {
         out
     }
 
+    /// ed-13: language-aware symbol outline for Goto Symbol. When the file's
+    /// extension maps to a known language, per-language regex rules decide the
+    /// symbols (comments stay out, `# heading` lines are not Python symbols);
+    /// otherwise falls back to the generic prefix scan above, so untitled and
+    /// unknown buffers keep the legacy behavior byte-for-byte.
+    pub fn extract_symbols_lang(&self, filename: Option<&str>) -> Vec<(usize, String)> {
+        match super::outline::lang_for_filename(filename) {
+            Some(lang) => super::outline::extract_outline(&self.rope.to_string(), lang),
+            None => self.extract_symbols(),
+        }
+    }
+
+    /// Goto Symbol against the buffer's own path (generic fallback when the
+    /// buffer is untitled or has an unknown extension).
+    pub fn extract_symbols_auto(&self) -> Vec<(usize, String)> {
+        self.extract_symbols_lang(
+            self.path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+        )
+    }
+
+    /// Number of rope lines; an empty buffer still has one line.
+    pub fn line_count(&self) -> usize {
+        self.rope.len_lines().max(1)
+    }
+
     /// Transposes the two characters around the cursor (Ctrl+T), or swaps two active selections.
     pub fn transpose(&mut self) -> bool {
         if self.extra_cursors.len() == 1 {
@@ -4972,6 +5000,60 @@ mod tests {
         buf.set_text(&big);
         let big_syms = buf.extract_symbols();
         assert_eq!(big_syms.len(), 100);
+    }
+
+    #[test]
+    fn ed13_extract_symbols_lang_is_language_scoped() {
+        // `# heading` lines are Markdown symbols, NOT Python ones; python
+        // comments must never surface as python symbols. The generic legacy
+        // scan (None filename) keeps its old behavior untouched.
+        let mut buf = Buffer::new(1);
+        buf.set_text("# Heading one\n# def commented_out():\n\ndef real():\n    pass\n\nclass C:\n    def m(self):\n        pass\n");
+        let py = buf.extract_symbols_lang(Some("app.py"));
+        assert_eq!(
+            py,
+            vec![
+                (3, "def real():".to_string()),
+                (6, "class C:".to_string()),
+                (7, "def m(self):".to_string()),
+            ]
+        );
+        let md = buf.extract_symbols_lang(Some("NOTES.MD"));
+        assert_eq!(
+            md,
+            vec![(0, "# Heading one".to_string()), (1, "# def commented_out():".to_string())]
+        );
+        // Unknown extension / untitled -> legacy generic prefix scan.
+        let legacy = buf.extract_symbols_lang(Some("weird.xyz"));
+        assert_eq!(legacy, buf.extract_symbols());
+        assert!(legacy.iter().any(|(_, s)| s == "# Heading one"));
+        assert!(buf.extract_symbols_lang(None).iter().any(|(_, s)| s == "class C:"));
+    }
+
+    #[test]
+    fn ed13_extract_symbols_auto_follows_buffer_path() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("# note\nfn alpha() {}\npub struct Beta;\n// fn ghost() {}\n");
+        // Untitled buffer: generic scan picks the Markdown heading too.
+        let generic = buf.extract_symbols_auto();
+        assert!(generic.iter().any(|(_, s)| s == "# note"));
+        buf.path = Some(std::path::PathBuf::from("/tmp/deep/dir/demo.rs"));
+        let rs = buf.extract_symbols_auto();
+        assert_eq!(
+            rs,
+            vec![(1, "fn alpha()".to_string()), (2, "pub struct Beta;".to_string())]
+        );
+    }
+
+    #[test]
+    fn ed13_line_count_never_zero() {
+        let buf = Buffer::new(1);
+        assert_eq!(buf.line_count(), 1); // empty buffer still has one line
+        let mut buf2 = Buffer::new(1);
+        buf2.set_text("a\nb\nc");
+        assert_eq!(buf2.line_count(), 3);
+        buf2.set_text("a\nb\n");
+        assert_eq!(buf2.line_count(), 3); // trailing newline keeps its phantom row
     }
 
     #[test]

@@ -183,6 +183,16 @@ pub fn pick_backward(matches: &[MatchRange], anchor: usize) -> Option<(usize, bo
 }
 
 /// "Replaced 3 occurrences" style feedback for replace-all (ed-04: show count).
+/// ed-13: Go-to-Line (Ctrl+G) target for the raw bar input. Digits-only
+/// input, 1-based like the UI; returns a 0-based line clamped into the
+/// buffer (`line_count` from `Buffer::line_count`). `None` = nothing to do
+/// (empty / non-numeric input; the bar just closes). `"0"` lands on the
+/// first line, matching the historical behavior.
+pub fn goto_line_target(query: &str, line_count: usize) -> Option<usize> {
+    let line_1 = query.trim().parse::<usize>().ok()?;
+    Some(line_1.saturating_sub(1).min(line_count.saturating_sub(1)))
+}
+
 pub fn replace_status(count: usize) -> String {
     match count {
         0 => "Nothing replaced".to_string(),
@@ -203,6 +213,35 @@ mod tests {
     fn ci(o: &mut SearchOptions) {
         o.case_sensitive = false; // default is already false; kept for readability
     }
+
+    // --- ed-13 Go to Line (Ctrl+G) pure target resolution ---
+
+    #[test]
+    fn goto_line_target_basic_and_whitespace() {
+        assert_eq!(goto_line_target("42", 100), Some(41));
+        assert_eq!(goto_line_target(" 7 ", 100), Some(6));
+        assert_eq!(goto_line_target("1", 100), Some(0));
+    }
+
+    #[test]
+    fn goto_line_target_clamps_and_rejects() {
+        // Past the end lands on the last line, not nowhere.
+        assert_eq!(goto_line_target("999999", 10), Some(9));
+        // "0" historically lands on the first line (no underflow).
+        assert_eq!(goto_line_target("0", 10), Some(0));
+        // Non-numeric / empty input closes the bar without moving.
+        assert_eq!(goto_line_target("", 10), None);
+        assert_eq!(goto_line_target("  ", 10), None);
+        assert_eq!(goto_line_target("abc", 10), None);
+        assert_eq!(goto_line_target("12x", 10), None);
+        assert_eq!(goto_line_target("-3", 10), None);
+    }
+
+    #[test]
+    fn goto_line_target_empty_buffer_single_line() {
+        assert_eq!(goto_line_target("5", 1), Some(0));
+    }
+
 
     fn starts(text: &str, query: &str, o: &SearchOptions) -> Vec<usize> {
         find_all(text, query, o).unwrap().into_iter().map(|m| m.start).collect()
