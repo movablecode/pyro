@@ -113,6 +113,22 @@ apply_filter = ->
     state.selected = #state.filtered if state.selected > #state.filtered
     state.selected = 1 if state.selected < 1
 
+-- ssh-03: pure disconnect-detection / reconnect layer (unit-tested from Rust
+-- via mlua). Notice text shown in the tab when the session drops, and which
+-- keystroke reconnects a disconnected tab. No pyro.* calls here on purpose.
+Disconnect =
+  -- Banner written into the terminal when the SSH session closes. `reason`
+  -- comes from the close event ("exited (exit status: 255)", "closed", ...);
+  -- nil/empty renders as "eof". Wrapped in CRLF + yellow, ready to write.
+  notice: (reason) ->
+    r = if reason and reason ~= "" then reason else "eof"
+    "\r\n\x1b[33m[pyro] SSH session closed (#{r}). Press [r] or [Enter] to reconnect.\x1b[0m\r\n"
+
+  -- Keys that reconnect a dropped session: r, R, or Enter ("\r"). Any other
+  -- byte (and nil) is a no-op while disconnected.
+  reconnect_key: (bytes) ->
+    bytes == "r" or bytes == "R" or bytes == "\r"
+
 connect_host = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
   label = if entry.name and entry.name ~= ""
@@ -179,22 +195,6 @@ connect_host = (entry) ->
         conn_id = nil
 
   start_ssh!
-
--- ssh-03: pure disconnect-detection / reconnect layer (unit-tested from Rust
--- via mlua). Notice text shown in the tab when the session drops, and which
--- keystroke reconnects a disconnected tab. No pyro.* calls here on purpose.
-Disconnect =
-  -- Banner written into the terminal when the SSH session closes. `reason`
-  -- comes from the close event ("exited (exit status: 255)", "closed", ...);
-  -- nil/empty renders as "eof". Wrapped in CRLF + yellow, ready to write.
-  notice: (reason) ->
-    r = if reason and reason ~= "" then reason else "eof"
-    "\r\n\x1b[33m[pyro] SSH session closed (#{r}). Press [r] or [Enter] to reconnect.\x1b[0m\r\n"
-
-  -- Keys that reconnect a dropped session: r, R, or Enter ("\r"). Any other
-  -- byte (and nil) is a no-op while disconnected.
-  reconnect_key: (bytes) ->
-    bytes == "r" or bytes == "R" or bytes == "\r"
 
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"

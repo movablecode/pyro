@@ -2,6 +2,30 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-04] — v0.5.114 (M1)
+
+Milestone M1: window-state memory, editor hardening and SSH terminal polish (`auto/win-01a/b`, `auto/ed-09`, `auto/ed-11..13`, `auto/ssh-01..03`).
+
+### Added — Window (`src/config.rs`, `src/main.rs`)
+- **Remember window position and size:** the main window restores its size, position and maximized state on start (saved on quit/relaunch/focus loss and, debounced at 500 ms, on move/resize/scale change); un-maximizing returns to the previous normal size. A malformed or missing state file falls back to the defaults.
+- **Never restore onto a lost display:** the saved placement is validated against the connected monitors first — a rearranged monitor is followed, a DPI change keeps the logical size, and an unplugged display (or less than 100x40 px of the title bar visible) centers the window on the primary monitor. Popup TUI windows open centered over the main window.
+
+### Added — Editor (`src/editor/*`, `src/main.rs`)
+- **Large files:** files over 32 MB open as a bounded read-only preview (first 8 MB, `[read-only]` tab); editing is refused and saving over the original is blocked, use Save As.
+- **External change detection:** clean buffers whose file changed on disk are reloaded silently; for a modified active buffer a Reload / Keep Mine prompt appears (a declined state never nags twice). Your own saves are never treated as external.
+- **Go to line / go to symbol:** `Ctrl+G` jumps to a line (clamped, 1-based); `Ctrl+R` symbol outline now uses per-language rules for Rust, Python, JS/TS, Lua, Go and Markdown (comments never show up as symbols).
+
+### Fixed — Editor
+- **Auto-indent / auto-close:** `Enter` and `Ctrl+Enter` keep CRLF line endings in CRLF files, the smart-bracket indent uses a single tab on tab-indented lines, and typing a closing bracket/quote with several carets hops over the existing one at every caret (one undo step).
+
+### Added — SSH terminal (`src/terminal.rs`, `src/main.rs`, `plugins/ssh_terminal.moon`)
+- **Scrollback search:** `Ctrl+Shift+F` opens a Find bar over the terminal tab; matches filter live and are highlighted (current match in orange), `Enter` / `Shift+Enter` move next/previous, `Esc` closes. Case-insensitive, never splits a wide (CJK) glyph, scrolls only when the match is off-screen.
+- **Bracketed paste:** pasting into the terminal honours the remote app's bracketed-paste mode, and a multi-line paste asks for confirmation first.
+- **Disconnect detection:** a dropped SSH session shows a yellow `Press [r] or [Enter] to reconnect` banner and reconnects on the key; the logic is a pure, tested layer. The helper is defined before `connect_host` so the close/input callbacks resolve it as a local (it was a nil global in the merged ssh-03 code).
+
+### Tests
+- 337 passing, 6 ignored (was 278 at v0.5.113): pure tests for window geometry/monitor fitting, large-file plan, external-change decision table, outline rules, CRLF/multi-caret auto-indent, terminal scrollback search and paste, SSH disconnect layer.
+
 ## [2026-12-04] — v0.5.113
 
 Interim release: integrates the first batch of the SFTP and editor hardening work (`auto/sftp-08..14`, `auto/ed-01..08`, `auto/ed-10`).

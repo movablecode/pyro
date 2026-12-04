@@ -6252,6 +6252,12 @@ mod tests {
                 assert(src:find("Disconnect.reconnect_key(bytes)", 1, true), "on_input gate")
                 assert(src:find("disconnected = false", 1, true), "reconnect resets flag")
                 assert(src:find("elseif disconnected and Disconnect.reconnect_key(bytes)", 1, true), "gate only when disconnected")
+                -- scope: moonscript only makes `Disconnect` a local from its
+                -- assignment on, so it must precede connect_host or the
+                -- callbacks above read a nil global when a session drops
+                local d_at = src:find("\nDisconnect =", 1, true)
+                local c_at = src:find("\nconnect_host = ", 1, true)
+                assert(d_at and c_at and d_at < c_at, "Disconnect must be defined before connect_host")
                 return "ok"
                 "#,
             )
