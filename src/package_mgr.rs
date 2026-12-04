@@ -1231,7 +1231,7 @@ mod tests {
     use crate::lua_vm::{register_moonscript_on, LuaVm};
     use crate::config::PyroConfig;
     use crate::editor::workspace::Workspace;
-    use crate::tui::TuiState;
+    use crate::tui::PopupTui;
     use ed25519_compact::{KeyPair, Seed};
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -1623,7 +1623,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
         assert!(vm.load_plugins_dir(&tmp).is_empty());
         assert!(vm.run_command("demo:ping").unwrap());

@@ -11,6 +11,31 @@ Move across files, symbols, lines, and edit history without touching the mouse.
 | `Ctrl+R` | **Goto Symbol** — jump to functions, structs, or headings in the current file |
 | `Ctrl+G` | **Go to Line** — jump directly to a line number |
 
+## Go to Line (`Ctrl+G`)
+
+Type a line number in the bar (digits only) and press `Enter`. Out-of-range
+numbers clamp to the first/last line; `Esc` closes without moving.
+
+## Goto Symbol (`Ctrl+R`)
+
+Opens a filtered outline of the current file — one entry per definition,
+jumped to with `Enter`. The outline uses real per-language rules, not one
+generic prefix scan:
+
+| File type | What shows up |
+| :--- | :--- |
+| `.rs` | `fn` / `struct` / `enum` / `union` / `trait` / `mod` / `type` (with `pub(crate)`, `async`, `unsafe`, `extern` prefixes), `impl` blocks, `macro_rules!` |
+| `.py` / `.pyi` | `def` / `class` / `async def`, including indented methods |
+| `.js` / `.jsx` / `.mjs` / `.cjs` / `.ts` / `.tsx` … | `function` / `class`, arrow-function assignments (`const handler = () =>`) |
+| `.lua` | `function` / `local function` / function assignments (`M:name`, `f = function`) |
+| `.go` | `func` (with receivers), `type` structs & interfaces |
+| `.md` | Headings `#` … `######` |
+
+Commented-out code never matches (`// fn fake` stays out of the list).
+Unknown or untitled files fall back to a generic indent-scan outline.
+Tip: inside **Goto Anything** (`Ctrl+P`), typing `@` switches to the current
+file's symbol list, and `file.ext:42` opens that file at the line.
+
 ## Jump History
 
 | Shortcut | Action |

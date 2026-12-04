@@ -5,7 +5,7 @@ use crate::pnt::{
 };
 use crate::sftp::{TransferConnectOpts, TransferEvent, TransferManager, TransferProtocol};
 use crate::ssh::{SshConnectOpts, SshEvent, SshManager};
-use crate::tui::TuiState;
+use crate::tui::{parse_tui_kind, PopupTui, TuiKind};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, String as LuaString, Table, Value as LuaValue};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -69,10 +69,81 @@ struct TuiTimer {
     tui_scoped: bool,
 }
 
-struct TermCallbacks {
+/// Callbacks a plugin registers for one **Workarea TUI** tab (tab-filling,
+/// `on_resize(cols, rows)`). Created at `pyro.term.create` — the legacy
+/// Workarea entry point — or its m2-07 alias `pyro.tui.open { kind = "workarea" }`.
+struct WorkareaTuiCallbacks {
     on_input: Option<RegistryKey>,
     on_resize: Option<RegistryKey>,
     on_close: Option<RegistryKey>,
+    /// m2-05: audit-table context id this Workarea TUI tab declared at
+    /// creation time; F1 shows exactly this context's keys.
+    context: Option<String>,
+}
+
+/// Open a **Workarea TUI** tab: parse the shared option table and register the
+/// plugin callbacks. One implementation behind both entry points —
+/// `pyro.term.create` (the legacy name, kept working) and
+/// `pyro.tui.open { kind = "workarea", ... }` (m2-07 alias) — so they cannot
+/// drift. Returns the new tab id. `on_resize(cols, rows)` fires through
+/// `emit_term_resize` whenever the tab's content area changes.
+fn open_workarea_tui(
+    lua: &Lua,
+    opts: Option<Table>,
+    ws_c: &Rc<RefCell<Workspace>>,
+    tcb_c: &Rc<RefCell<HashMap<usize, WorkareaTuiCallbacks>>>,
+) -> LuaResult<usize> {
+    let mut title = "Terminal".to_string();
+    let mut cols = 80usize;
+    let mut rows = 24usize;
+    let mut cb = WorkareaTuiCallbacks {
+        on_input: None,
+        on_resize: None,
+        on_close: None,
+        context: None,
+    };
+    if let Some(t) = opts {
+        // m2-07: this entry point IS the Workarea kind; a `kind` here must
+        // agree (a caller who writes kind = "popup" here means tui.open).
+        if let Ok(s) = t.get::<String>("kind") {
+            match parse_tui_kind(Some(&s)) {
+                Ok(TuiKind::Workarea) => {}
+                _ => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "pyro.term.create: kind must be \"workarea\" (got {s:?}; \"popup\" belongs to pyro.tui.open)"
+                    )))
+                }
+            }
+        }
+        if let Ok(s) = t.get::<String>("title") {
+            if !s.trim().is_empty() {
+                title = s;
+            }
+        }
+        if let Ok(c) = t.get::<usize>("cols") {
+            cols = c.max(10);
+        }
+        if let Ok(r) = t.get::<usize>("rows") {
+            rows = r.max(4);
+        }
+        if let Ok(f) = t.get::<Function>("on_input") {
+            cb.on_input = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_resize") {
+            cb.on_resize = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_close") {
+            cb.on_close = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(s) = t.get::<String>("context") {
+            if !s.trim().is_empty() {
+                cb.context = Some(s);
+            }
+        }
+    }
+    let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
+    tcb_c.borrow_mut().insert(term_id, cb);
+    Ok(term_id)
 }
 
 struct SshCallbacks {
@@ -104,7 +175,7 @@ pub struct LuaVm {
     pnt: Rc<RefCell<PntManager>>,
     bus_subs: Rc<RefCell<Vec<(u64, String, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
-    term_callbacks: Rc<RefCell<std::collections::HashMap<usize, TermCallbacks>>>,
+    workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
@@ -195,7 +266,7 @@ impl LuaVm {
         workspace: Rc<RefCell<Workspace>>,
         config: Rc<RefCell<PyroConfig>>,
         reload_syntax_flag: Rc<Cell<bool>>,
-        tui: Rc<RefCell<TuiState>>,
+        tui: Rc<RefCell<PopupTui>>,
     ) -> LuaResult<Self> {
         let budget = config.borrow().pnt.clone();
         Self::new_with_clock_and_budget(
@@ -212,7 +283,7 @@ impl LuaVm {
         workspace: Rc<RefCell<Workspace>>,
         config: Rc<RefCell<PyroConfig>>,
         reload_syntax_flag: Rc<Cell<bool>>,
-        tui: Rc<RefCell<TuiState>>,
+        tui: Rc<RefCell<PopupTui>>,
         clock: Arc<dyn crate::pnt::PntClock>,
         budget: crate::config::PntBudgetConfig,
     ) -> LuaResult<Self> {
@@ -231,7 +302,7 @@ impl LuaVm {
         )));
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
-        let term_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let workarea_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
@@ -253,7 +324,7 @@ impl LuaVm {
             pnt,
             bus_subs,
             next_sub_id,
-            term_callbacks,
+            workarea_callbacks,
             ssh_mgr,
             ssh_callbacks,
             xfer_mgr,
@@ -285,7 +356,7 @@ impl LuaVm {
 
     pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
         let cb_opt = self
-            .term_callbacks
+            .workarea_callbacks
             .borrow()
             .get(&term_id)
             .and_then(|c| c.on_input.as_ref())
@@ -301,7 +372,7 @@ impl LuaVm {
 
     pub fn emit_term_resize(&self, term_id: usize, cols: usize, rows: usize) {
         let cb_opt = self
-            .term_callbacks
+            .workarea_callbacks
             .borrow()
             .get(&term_id)
             .and_then(|c| c.on_resize.as_ref())
@@ -314,7 +385,7 @@ impl LuaVm {
     }
 
     pub fn emit_term_close(&self, term_id: usize) {
-        let cb = self.term_callbacks.borrow_mut().remove(&term_id);
+        let cb = self.workarea_callbacks.borrow_mut().remove(&term_id);
         if let Some(key) = cb.and_then(|c| c.on_close) {
             if let Ok(f) = self.lua.registry_value::<Function>(&key) {
                 if let Err(e) = f.call::<()>(term_id) {
@@ -733,7 +804,7 @@ impl LuaVm {
         workspace: Rc<RefCell<Workspace>>,
         config: Rc<RefCell<PyroConfig>>,
         reload_syntax_flag: Rc<Cell<bool>>,
-        tui: Rc<RefCell<TuiState>>,
+        tui: Rc<RefCell<PopupTui>>,
     ) -> LuaResult<()> {
         let ver = env!("CARGO_PKG_VERSION");
         let setup = format!(
@@ -1814,46 +1885,16 @@ impl LuaVm {
             })?,
         )?;
 
-        // pyro.term.* (VT100/ANSI terminal tab engine)
+        // pyro.term.* (VT100/ANSI terminal tab engine; its `create` is the
+        // legacy Workarea TUI entry point — alias of
+        // `pyro.tui.open { kind = "workarea", ... }`, m2-07).
         let term_tbl: Table = pyro_tbl.get("term")?;
         let ws_c = workspace.clone();
-        let tcb_c = self.term_callbacks.clone();
+        let tcb_c = self.workarea_callbacks.clone();
         term_tbl.set(
             "create",
             self.lua.create_function(move |lua, opts: Option<Table>| {
-                let mut title = "Terminal".to_string();
-                let mut cols = 80usize;
-                let mut rows = 24usize;
-                let mut cb = TermCallbacks {
-                    on_input: None,
-                    on_resize: None,
-                    on_close: None,
-                };
-                if let Some(t) = opts {
-                    if let Ok(s) = t.get::<String>("title") {
-                        if !s.trim().is_empty() {
-                            title = s;
-                        }
-                    }
-                    if let Ok(c) = t.get::<usize>("cols") {
-                        cols = c.max(10);
-                    }
-                    if let Ok(r) = t.get::<usize>("rows") {
-                        rows = r.max(4);
-                    }
-                    if let Ok(f) = t.get::<Function>("on_input") {
-                        cb.on_input = Some(lua.create_registry_value(f)?);
-                    }
-                    if let Ok(f) = t.get::<Function>("on_resize") {
-                        cb.on_resize = Some(lua.create_registry_value(f)?);
-                    }
-                    if let Ok(f) = t.get::<Function>("on_close") {
-                        cb.on_close = Some(lua.create_registry_value(f)?);
-                    }
-                }
-                let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
-                tcb_c.borrow_mut().insert(term_id, cb);
-                Ok(term_id)
+                open_workarea_tui(lua, opts, &ws_c, &tcb_c)
             })?,
         )?;
         let ws_c = workspace.clone();
@@ -1877,7 +1918,7 @@ impl LuaVm {
             })?,
         )?;
         let ws_c = workspace.clone();
-        let tcb_c = self.term_callbacks.clone();
+        let tcb_c = self.workarea_callbacks.clone();
         term_tbl.set(
             "close",
             self.lua.create_function(move |_, term_id: usize| {
@@ -1985,10 +2026,28 @@ impl LuaVm {
         let tui_tbl: Table = pyro_tbl.get("tui")?;
         let tui_c = tui.clone();
         let timers_c = self.tui_timers.clone();
+        // m2-07: `kind = "workarea"` routes through the shared Workarea TUI
+        // creator (same table parser as pyro.term.create).
+        let ws_wa = workspace.clone();
+        let tcb_wa = self.workarea_callbacks.clone();
         tui_tbl.set(
             "open",
-            self.lua.create_function(move |lua, (opts, cb): (Option<Table>, Option<mlua::Function>)| {
-                let cols = opts
+            self.lua.create_function(
+                move |lua, (opts, cb): (Option<Table>, Option<mlua::Function>)| -> LuaResult<LuaValue> {
+                    // m2-07: `kind` selects the TUI kind. Missing kind =
+                    // Popup TUI (every pre-m2-07 call), unknown kind = error.
+                    let kind_raw = opts.as_ref().and_then(|t| t.get::<String>("kind").ok());
+                    match parse_tui_kind(kind_raw.as_deref()) {
+                        Ok(TuiKind::Popup) => {}
+                        Ok(TuiKind::Workarea) => {
+                            let id = open_workarea_tui(lua, opts, &ws_wa, &tcb_wa)?;
+                            return Ok(LuaValue::Number(id as f64));
+                        }
+                        Err(e) => {
+                            return Err(mlua::Error::RuntimeError(format!("pyro.tui.open: {e}")))
+                        }
+                    }
+                    let cols = opts
                     .as_ref()
                     .and_then(|t| t.get::<usize>("cols").ok())
                     .unwrap_or(88);
@@ -2034,8 +2093,16 @@ impl LuaVm {
                     let _ = lua.remove_registry_value(t.cb);
                 }
                 tui_c.borrow_mut().open(cols, rows, is_window, title, key);
-                Ok(())
-            })?,
+                // m2-05: remember which audit-table context this popup TUI
+                // declared, so F1 shows its keys (set unconditionally: a
+                // popup opened without `context` clears any previous owner's).
+                tui_c.borrow_mut().context = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<String>("context").ok())
+                    .filter(|s| !s.trim().is_empty());
+                    Ok(LuaValue::Nil)
+                },
+            )?,
         )?;
         let tui_c = tui.clone();
         tui_tbl.set(
@@ -3738,7 +3805,7 @@ impl LuaVm {
 
     pub fn dispatch_tui_key(
         &self,
-        tui: &Rc<RefCell<TuiState>>,
+        tui: &Rc<RefCell<PopupTui>>,
         key: &str,
         text: Option<&str>,
         ctrl: bool,
@@ -3771,6 +3838,14 @@ impl LuaVm {
                 }
             }
         }
+    }
+
+    /// m2-05: The audit-table context id this Workarea TUI tab declared at
+    /// creation time — `pyro.term.create` or its alias
+    /// `pyro.tui.open { kind = "workarea" }` (F1 shows exactly that context's
+    /// keys).
+    pub fn term_context(&self, term_id: usize) -> Option<String> {
+        self.workarea_callbacks.borrow().get(&term_id).and_then(|c| c.context.clone())
     }
 
     /// Number of pending main-VM TUI interval timers (event loop / diagnostics).
@@ -3812,7 +3887,7 @@ impl LuaVm {
     ///   timer is cancelled; other timers keep running.
     /// - Re-entrant `set_interval`/`clear_interval`/`after`/`cancel` from
     ///   callbacks is safe.
-    pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<TuiState>>) -> usize {
+    pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<PopupTui>>) -> usize {
         let now = Instant::now();
         let tui_active = tui.borrow().active;
         let due: Vec<TuiTimer> = {
@@ -3899,7 +3974,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg_rc = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg_rc, reload_flag, tui).expect("LuaVm::new must succeed");
         let cfg = vm.load_config(DEFAULT_SETTINGS_MOON, true).expect("MoonScript settings must load");
         assert_eq!(cfg.tab_size, 4);
@@ -3919,7 +3994,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let nasty = "say \"hi\"\t\\nope\\\r\nsecond \u{1} line\n한글 \u{1F389} end";
@@ -3987,7 +4062,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -4019,7 +4094,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         assert!(!vm.is_pnt_active(), "PNT must not spawn until pyro.net/bus is used");
@@ -4082,7 +4157,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let code = format!(
@@ -4131,7 +4206,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -4211,11 +4286,146 @@ mod tests {
     }
 
     #[test]
+    fn test_tui_open_kind_workarea_is_the_term_create_alias() {
+        // m2-07: pyro.tui.open { kind = "workarea" } creates a Workarea TUI
+        // tab exactly like pyro.term.create: numeric id back, tab listed,
+        // on_resize/on_close dispatch, and the Popup TUI buffer stays shut.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let id: f64 = vm
+            .lua
+            .load(
+                r#"
+                id = pyro.tui.open({
+                    kind = "workarea",
+                    title = "sftp: transfer",
+                    cols = 120,
+                    rows = 40,
+                    on_resize = function(tid, c, r) resize_seen = c .. "x" .. r end,
+                    on_close = function(tid) closed_id = tid end,
+                })
+                return id
+            "#,
+            )
+            .eval()
+            .expect("kind=\"workarea\" must open a Workarea TUI tab");
+        assert!(id >= 1.0, "workarea open must return the tab id, got {id}");
+        assert!(!tui.borrow().active, "Workarea kind must not activate the Popup TUI buffer");
+        assert_eq!(ws.borrow().terminals.len(), 1);
+        assert_eq!(ws.borrow().terminals[0].title, "sftp: transfer");
+        assert_eq!((ws.borrow().terminals[0].cols, ws.borrow().terminals[0].rows), (120, 40));
+
+        // The alias registers the callbacks through the same wiring.
+        vm.emit_term_resize(id as usize, 100, 30);
+        let seen: String = vm.lua.load("return resize_seen").eval().unwrap();
+        assert_eq!(seen, "100x30");
+        // pyro.tui.close() closes only the Popup TUI; the tab survives.
+        vm.lua.load("pyro.tui.close()").exec().unwrap();
+        assert_eq!(ws.borrow().terminals.len(), 1);
+        // Closing the tab from the app side (the user's X / tab-close) fires
+        // on_close through the shared registry, then term.close drops the tab.
+        vm.emit_term_close(id as usize);
+        let closed: f64 = vm.lua.load("return closed_id").eval().unwrap();
+        assert_eq!(closed, id);
+        vm.lua
+            .load("assert(pyro.term.close ~= nil) pyro.term.close(id)")
+            .exec()
+            .unwrap();
+        assert_eq!(ws.borrow().terminals.len(), 0);
+    }
+
+    #[test]
+    fn test_tui_open_kind_popup_matches_kindless_calls() {
+        // m2-07 backward compat: kindless calls stay Popup TUI, return nil,
+        // and behave identically to the explicit kind = "popup" spelling.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                local r1 = pyro.tui.open({ cols = 30, rows = 12 })
+                assert(r1 == nil, "popup open must keep returning nil")
+                local c, r = pyro.tui.size()
+                assert(c == 30 and r == 12)
+                assert(#pyro.term.list() == 0, "popup must not create tabs")
+
+                local r2 = pyro.tui.open({ kind = "popup", cols = 40, rows = 14, window = true })
+                assert(r2 == nil)
+                local c2, r2h = pyro.tui.size()
+                assert(c2 == 40 and r2h == 14)
+                assert(#pyro.term.list() == 0)
+            "#,
+            )
+            .exec()
+            .expect("kindless and kind=\"popup\" opens must both behave as before");
+        assert!(tui.borrow().active);
+        assert!(tui.borrow().is_window, "window = true must still open the OS window");
+
+        // An explicit kind = "popup" is what the bundled plugins now pass.
+        let ok: bool = vm
+            .lua
+            .load("return pyro.tui.open({ kind = 'popup', cols = 22, rows = 11 }) == nil")
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn test_tui_open_kind_invalid_errors_without_side_effects() {
+        // m2-07: unknown kind = loud Lua error, never a silent Popup; and
+        // pyro.term.create rejects a kind that is not "workarea".
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.open, { kind = "work_area", cols = 30, rows = 10 })
+                assert(not ok, "unknown kind must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("unknown TUI kind"), "error text: {err}");
+        assert!(!tui.borrow().active, "a rejected open must not activate the Popup TUI");
+        assert_eq!(ws.borrow().terminals.len(), 0);
+
+        // Forbidden terminology is rejected too (runbook: never "modal"/"pane").
+        vm.lua
+            .load(
+                "assert(not pcall(pyro.tui.open, { kind = 'modal' }))",
+            )
+            .exec()
+            .unwrap();
+        // term.create only ever makes the Workarea kind.
+        let err2: String = vm
+            .lua
+            .load("local ok, msg = pcall(pyro.term.create, { kind = 'popup' }) assert(not ok) return tostring(msg)")
+            .eval()
+            .unwrap();
+        assert!(err2.contains("workarea"), "error text: {err2}");
+        assert_eq!(ws.borrow().terminals.len(), 0);
+    }
+
+    #[test]
     fn test_pyro_ssh_and_moon_plugin_load() {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ssh_plugin_{}", std::process::id()));
@@ -4289,7 +4499,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_plugin_{}", std::process::id()));
@@ -4320,7 +4530,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_bulk_{}", std::process::id()));
@@ -4451,7 +4661,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_sel_{}", std::process::id()));
@@ -4550,7 +4760,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_ovr_{}", std::process::id()));
@@ -4773,7 +4983,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_queue_{}", std::process::id()));
@@ -4913,7 +5123,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_recurse_{}", std::process::id()));
@@ -5117,7 +5327,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_ftp_recurse_dl_{}", std::process::id()));
@@ -5288,7 +5498,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
         assert!(vm.load_plugins_dir(&tmp).is_empty());
 
@@ -5385,7 +5595,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         // sftp-05b: recursive downloads recreate local dirs through pyro.fs.mkdir.
@@ -5418,7 +5628,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_resume_test_{}", std::process::id()));
@@ -5499,7 +5709,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_recon_test_{}", std::process::id()));
@@ -5584,6 +5794,299 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_e2e_mock_upload_download_resume_reconnect_overwrite() {
+        // m2-06: the whole file-transfer workflow against the in-process
+        // loopback FTP mock (no real network) through the real TransferManager
+        // and FtpClient: upload, the plugin's own OverwritePolicy prompt flow
+        // (ask -> O/S/R, with the mock as the source of truth for what landed),
+        // download, resume after a mid-transfer cut (cut is an error, the
+        // partial survives, REST resumes byte-exact), and auto-reconnect after
+        // a forced control drop driven by the plugin's Reconnect policy.
+        use crate::sftp::mock::MockFtp;
+        use crate::sftp::{TransferConnectOpts, TransferEvent, TransferManager, TransferProtocol};
+
+        fn drain_until(
+            mgr: &mut TransferManager,
+            tag: &str,
+            f: impl Fn(&TransferEvent) -> bool,
+        ) -> Vec<TransferEvent> {
+            let start = std::time::Instant::now();
+            let mut out = Vec::new();
+            loop {
+                for ev in mgr.drain_events() {
+                    let done = f(&ev);
+                    out.push(ev);
+                    if done {
+                        return out;
+                    }
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "m2-06 timeout waiting for {tag}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn err_in(evs: &[TransferEvent]) -> Option<String> {
+            evs.iter().find_map(|ev| match ev {
+                TransferEvent::Error { op, message, .. } => Some(format!("{op}: {message}")),
+                _ => None,
+            })
+        }
+        fn listed(mgr: &mut TransferManager, tag: &str) -> Vec<crate::sftp::RemoteEntry> {
+            let evs = drain_until(mgr, tag, |ev| matches!(ev, TransferEvent::DirListed { .. }));
+            match evs.into_iter().rev().find(|e| matches!(e, TransferEvent::DirListed { .. })) {
+                Some(TransferEvent::DirListed { entries, .. }) => entries,
+                _ => unreachable!(),
+            }
+        }
+        fn wait_done(mgr: &mut TransferManager, tag: &str) -> u64 {
+            let evs = drain_until(mgr, tag, |ev| {
+                matches!(ev, TransferEvent::TransferDone { .. } | TransferEvent::Error { .. })
+            });
+            if let Some(e) = err_in(&evs) {
+                panic!("m2-06 unexpected transfer error in {tag}: {e}");
+            }
+            match evs.last().unwrap() {
+                TransferEvent::TransferDone { bytes, .. } => *bytes,
+                ev => panic!("m2-06 expected TransferDone in {tag}, got {ev:?}"),
+            }
+        }
+        fn wait_err(mgr: &mut TransferManager, tag: &str, op_want: &str) -> String {
+            let evs = drain_until(mgr, tag, |ev| matches!(ev, TransferEvent::Error { op, .. } if op == op_want));
+            match evs.last().unwrap() {
+                TransferEvent::Error { message, .. } => message.clone(),
+                _ => unreachable!(),
+            }
+        }
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        // Load the plugin's REAL policy modules (same tables the transfer tab uses).
+        let plug_dir = std::env::temp_dir().join(format!("pyro_m206_plugin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plug_dir);
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        let plug_file = plug_dir.join("ftp_sftp.moon");
+        std::fs::write(&plug_file, include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let mods: Table = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@m2_06_e2e"))
+                local m = fn()
+                return { op = assert(m.OverwritePolicy, "OverwritePolicy export"), rc = assert(m.Reconnect, "Reconnect export") }
+                "#,
+            )
+            .call(plug_file.to_string_lossy().to_string())
+            .expect("ftp_sftp.moon exports must load");
+        let op: Table = mods.get("op").unwrap();
+        let rc: Table = mods.get("rc").unwrap();
+        let lua = &vm.lua;
+        let s = |x: &str| LuaValue::String(lua.create_string(x).unwrap());
+        let yes = |x: bool| LuaValue::Boolean(x);
+        let num = |x: i64| LuaValue::Number(x as f64);
+        let opts = |fields: Vec<(&str, LuaValue)>| {
+            let t = lua.create_table().unwrap();
+            for (k, v) in fields {
+                t.set(k, v).unwrap();
+            }
+            t
+        };
+        let call_f = |t: &Table, name: &str| -> Function {
+            t.get::<Function>(name).unwrap_or_else(|_| panic!("plugin export {name}"))
+        };
+        let resolve_f = call_f(&op, "resolve");
+        let new_state_f = call_f(&op, "new_state");
+        let key_f = call_f(&op, "key_policy");
+        let rc_new_f = call_f(&rc, "new");
+        let rc_fail_f = call_f(&rc, "record_failure");
+        let rc_status_f = call_f(&rc, "status_text");
+        let rc_reset_f = call_f(&rc, "reset");
+        let rc_can_f = call_f(&rc, "can_retry");
+
+        let tmp = std::env::temp_dir().join(format!("pyro_m206_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("a.txt");
+        std::fs::write(&src, vec![b'S'; 3000]).unwrap();
+        let ul_src = tmp.join("ul.bin");
+        std::fs::write(&ul_src, b"1234567890").unwrap();
+
+        let a1000 = vec![b'A'; 1000];
+        let mock = MockFtp::spawn(&[("/a.txt", &a1000)]);
+        let mut mgr = TransferManager::new();
+        let copts = || TransferConnectOpts {
+            protocol: TransferProtocol::Ftp,
+            host: "127.0.0.1".into(),
+            port: mock.port,
+            user: "u".into(),
+            password: "p".into(),
+            identity_file: None,
+        };
+        let connect = |mgr: &mut TransferManager| -> usize {
+            let id = mgr.connect(copts()).unwrap();
+            drain_until(mgr, "Connected", |ev| {
+                matches!(ev, TransferEvent::Connected { id: i, .. } if *i == id)
+            });
+            id
+        };
+
+        // ---- connect + listing feeds the prompt the same data the panes use ----
+        let id1 = connect(&mut mgr);
+        mgr.list_dir(id1, String::new()).unwrap();
+        let entries = listed(&mut mgr, "initial listing");
+        let a_size = entries.iter().find(|e| e.name == "a.txt").expect("a.txt listed").size;
+        assert_eq!(a_size, 1000);
+
+        // ---- upload with the overwrite prompt: ask first, then each policy ----
+        let state: Table = new_state_f.call(()).unwrap();
+        let conflict = opts(vec![
+            ("name", s("a.txt")),
+            ("exists", yes(true)),
+            ("src_size", num(3000)),
+            ("dst_size", num(a_size as i64)),
+        ]);
+        let d: Table = resolve_f.call((state.clone(), conflict.clone())).unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "ask", "a conflict with no policy opens the prompt");
+
+        // R => Rename: upload lands under the unique name, original untouched.
+        let k: String = key_f.call("R").unwrap();
+        assert_eq!(k, "rename");
+        let taken = lua.create_table().unwrap();
+        taken.set(1, "a.txt").unwrap();
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("rename")),
+                ("taken", LuaValue::Table(taken)),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "rename");
+        assert_eq!(d.get::<String>("name").unwrap(), "a (1).txt");
+        mgr.put(id1, src.to_string_lossy().into_owned(), "/a (1).txt".into(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "rename upload"), 3000);
+        assert_eq!(mock.file("/a (1).txt").unwrap(), vec![b'S'; 3000]);
+        assert_eq!(mock.file("/a.txt").unwrap(), a1000, "rename never touches the original");
+
+        // O => Overwrite: the server copy is replaced.
+        let k: String = key_f.call("O").unwrap();
+        assert_eq!(k, "overwrite");
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("overwrite")),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "overwrite");
+        mgr.put(id1, src.to_string_lossy().into_owned(), "/a.txt".into(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "overwrite upload"), 3000);
+        assert_eq!(mock.file("/a.txt").unwrap(), vec![b'S'; 3000]);
+
+        // S => Skip: the plugin must not issue a transfer at all; the mock's
+        // STOR count (exactly the two real uploads) proves it.
+        let k: String = key_f.call("S").unwrap();
+        assert_eq!(k, "skip");
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("skip")),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "skip");
+        assert_eq!(
+            mock.requests().iter().filter(|r| r.starts_with("STOR")).count(),
+            2,
+            "skip must not upload anything"
+        );
+        assert_eq!(mock.file("/a.txt").unwrap(), vec![b'S'; 3000], "skipped target stays as-is");
+
+        // ---- download ----
+        let dl = tmp.join("dl.txt");
+        mgr.get(id1, "/a.txt".into(), dl.to_string_lossy().into_owned(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "download"), 3000);
+        assert_eq!(std::fs::read(&dl).unwrap(), vec![b'S'; 3000]);
+
+        // ---- resume after a cut download: error, not a false success ----
+        mock.edit(|g| {
+            g.files.insert("/big.bin".into(), b"AAAABBBBCCCC".to_vec());
+            g.cut_retr_after = Some(5);
+        });
+        let dl2 = tmp.join("dl2.bin");
+        mgr.get(id1, "/big.bin".into(), dl2.to_string_lossy().into_owned(), None).unwrap();
+        let msg = wait_err(&mut mgr, "cut download reported", "get");
+        assert!(msg.contains("cut"), "a truncated download must report a cut, got: {msg}");
+        assert_eq!(std::fs::read(&dl2).unwrap(), b"AAAAB", "the partial copy survives the cut");
+
+        // The plugin's Reconnect policy drives the recovery: retry with backoff.
+        let rc_state: Table = rc_new_f.call(()).unwrap();
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!(dec.get::<String>("action").unwrap(), "retry");
+        assert_eq!(dec.get::<i64>("attempt").unwrap(), 1);
+        assert_eq!(dec.get::<i64>("delay_ms").unwrap(), 1000);
+        let status: String = rc_status_f.call((dec,)).unwrap();
+        assert_eq!(status, "Reconnecting (1/3)...");
+        // (The tab would wait delay_ms via pyro.timer.after; the test reconnects now.)
+        let id2 = connect(&mut mgr);
+        mgr.list_dir(id2, String::new()).unwrap();
+        listed(&mut mgr, "listing after reconnect");
+        let off = std::fs::metadata(&dl2).unwrap().len();
+        assert_eq!(off, 5);
+        mgr.get(id2, "/big.bin".into(), dl2.to_string_lossy().into_owned(), Some(off)).unwrap();
+        assert_eq!(wait_done(&mut mgr, "resumed download"), 7, "only the missing tail is fetched");
+        assert_eq!(std::fs::read(&dl2).unwrap(), b"AAAABBBBCCCC", "resumed byte-exact");
+        assert!(mock.requests().iter().any(|r| r == "REST 5"), "resume sent REST 5");
+        rc_reset_f.call::<()>((rc_state.clone(),)).unwrap();
+        let can: bool = rc_can_f.call((rc_state.clone(),)).unwrap();
+        assert!(can, "reset clears the streak");
+
+        // ---- resume after a cut upload: remote partial from the listing ----
+        mock.edit(|g| {
+            g.files.insert("/up.bin".into(), b"ZZ".to_vec());
+            g.cut_stor_after = Some(4);
+        });
+        mgr.put(id2, ul_src.to_string_lossy().into_owned(), "/up.bin".into(), None).unwrap();
+        let msg = wait_err(&mut mgr, "cut upload reported", "put");
+        assert!(msg.contains("cut"), "a truncated upload must report a cut, got: {msg}");
+        // A fresh failure after a reset restarts the streak at attempt 1.
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!((dec.get::<String>("action").unwrap(), dec.get::<i64>("attempt").unwrap()), ("retry".to_string(), 1));
+        let id3 = connect(&mut mgr);
+        mgr.list_dir(id3, String::new()).unwrap();
+        let entries = listed(&mut mgr, "listing after upload cut");
+        let up_size = entries.iter().find(|e| e.name == "up.bin").expect("up.bin listed").size;
+        assert_eq!(up_size, 4, "the re-listing exposes the stored partial for resume_from");
+        mgr.put(id3, ul_src.to_string_lossy().into_owned(), "/up.bin".into(), Some(up_size)).unwrap();
+        assert_eq!(wait_done(&mut mgr, "resumed upload"), 6, "upload resumes at the remote size");
+        assert_eq!(mock.file("/up.bin").unwrap(), b"1234567890", "resumed upload byte-exact");
+        assert!(mock.requests().iter().any(|r| r == "REST 4"), "resumed upload sent REST 4");
+        rc_reset_f.call::<()>((rc_state.clone(),)).unwrap();
+
+        // ---- forced drop + auto-reconnect: answered command, hard drop, retry ----
+        mgr.list_dir(id3, String::new()).unwrap();
+        listed(&mut mgr, "listing before forced drop");
+        mock.edit(|g| g.kill_after_commands = 0); // next command: control gone, no reply
+        mgr.list_dir(id3, String::new()).unwrap();
+        let msg = wait_err(&mut mgr, "forced drop reported", "list");
+        assert!(msg.contains("closed") || msg.contains("read error"), "drop must surface an error, got: {msg}");
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!(dec.get::<String>("action").unwrap(), "retry");
+        let status: String = rc_status_f.call((dec,)).unwrap();
+        assert_eq!(status, "Reconnecting (1/3)...");
+        mock.edit(|g| g.kill_after_commands = -1); // server healthy again
+        let id4 = connect(&mut mgr);
+        mgr.list_dir(id4, String::new()).unwrap();
+        let entries = listed(&mut mgr, "listing after auto-reconnect");
+        assert!(entries.iter().any(|e| e.name == "a.txt"), "the reconnected session is usable");
+        rc_reset_f.call::<()>((rc_state,)).unwrap();
+        assert!(mock.requests().iter().any(|r| r.starts_with("USER")));
+
+        for id in [id1, id2, id3, id4] {
+            mgr.close(id);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&plug_dir);
+    }
+
+    #[test]
     fn test_ftp_sftp_site_quick_connect_and_last_dir() {
         // sftp-10: the Site Manager's pure layer (Sites) — quick-connect string
         // parsing, per-site last-used-directory tracking, site lookup, and the
@@ -5591,7 +6094,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_site_test_{}", std::process::id()));
@@ -5701,7 +6204,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_filter_test_{}", std::process::id()));
@@ -5825,7 +6328,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_remote_edit_test_{}", std::process::id()));
@@ -5933,7 +6436,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_transfer_log_test_{}", std::process::id()));
@@ -6046,7 +6549,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_compare_test_{}", std::process::id()));
@@ -6204,7 +6707,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_disc_test_{}", std::process::id()));
@@ -6286,7 +6789,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -6351,7 +6854,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let connect_script = format!(
@@ -6429,7 +6932,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let cycle_script = format!(
@@ -6510,7 +7013,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -6588,7 +7091,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -6670,7 +7173,7 @@ mod tests {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -6756,7 +7259,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         let errs = vm.load_plugins_dir(&tmp_dir);
@@ -6789,7 +7292,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -6921,7 +7424,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
         let errs = vm.load_plugins_dir(&tmp_dir);
         assert!(errs.is_empty(), "load errors: {errs:?}");
@@ -6985,7 +7488,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
             let ws = Rc::new(RefCell::new(Workspace::new(None)));
             let cfg = Rc::new(RefCell::new(PyroConfig::default()));
             let reload_flag = Rc::new(Cell::new(false));
-            let tui = Rc::new(RefCell::new(TuiState::new()));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
             LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed")
         };
 
@@ -7129,7 +7632,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
         assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
 
@@ -7204,7 +7707,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
 
         vm.lua
@@ -7250,7 +7753,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).unwrap();
         assert!(vm.load_plugins_dir(&tmp).is_empty());
 
@@ -7299,7 +7802,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
         assert!(vm.load_plugins_dir(&tmp).is_empty());
 
@@ -7375,7 +7878,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
         vm.emit_event("on_key", Some("a"));
         assert!(!vm.run_command("nonexistent.cmd").unwrap());
@@ -7413,7 +7916,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).unwrap();
         assert!(vm.load_plugins_dir(&tmp).is_empty());
 
@@ -7439,7 +7942,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -7480,7 +7983,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -7522,7 +8025,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -7552,7 +8055,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -7581,7 +8084,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua
@@ -7616,7 +8119,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
         assert!(!tui.borrow().active);
 
@@ -7649,7 +8152,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
         vm.lua

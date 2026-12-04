@@ -176,7 +176,7 @@ render = ->
 
   -- Footer shortcut bar
   pyro.tui.fill 1, rows - 1, cols - 2, 1, " ", C.LGRAY, C.BLACK
-  help = "Enter:Open  Bksp:Up  Tab:Drive  Space:PickDir  .:Hidden  Esc:Close"
+  help = "Enter:Open  Bksp:Up  Tab:Drive  Space:PickDir  Ctrl+H:Hidden  Esc:Close"
   help = help\sub(1, cols - 4) if #help > cols - 4
   pyro.tui.print 2, rows - 1, help, C.LGRAY, C.BLACK
 
@@ -252,13 +252,16 @@ on_key = (ev) ->
         finish_select target
         return
     else
-      if ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
-        if ev.text == "." and state.filter == ""
-          state.show_hidden = not state.show_hidden
-          apply_filter!
-        else
-          state.filter ..= ev.text
-          apply_filter!
+      if ev.ctrl and ev.text and ev.text\lower! == "h"
+        -- m2-02: Ctrl+H toggles hidden files, the same key the SFTP panes use.
+        -- "." used to do this while the filter was empty, which made it
+        -- impossible to filter for names starting with a dot (two actions on
+        -- one key in one context); "." now always types into the filter.
+        state.show_hidden = not state.show_hidden
+        apply_filter!
+      elseif ev.text and #ev.text > 0 and not ev.ctrl and not ev.alt
+        state.filter ..= ev.text
+        apply_filter!
   render!
 
 M.open = (opts) ->
@@ -279,7 +282,9 @@ M.open = (opts) ->
 
   load_dir start
   state.open = true
-  pyro.tui.open { cols: state.cols, rows: state.rows, window: opts.window or false, title: state.title\gsub("^%s+", "")\gsub("%s+$", "") }, on_key
+  -- m2-05: F1 shows this selector's rows while it owns the keyboard.
+  -- m2-07: explicit TUI kind — fixed grid Popup TUI.
+  pyro.tui.open { kind: "popup", cols: state.cols, rows: state.rows, window: opts.window or false, context: "popup.term_file_selector", title: state.title\gsub("^%s+", "")\gsub("%s+$", "") }, on_key
   render!
 
 pyro.command "open", (-> M.open { mode: "file" }), "MDIR: Open File (TUI Selector)"

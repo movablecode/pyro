@@ -14,8 +14,11 @@
 | `Ctrl+Shift+L` | **Split selection into lines** (places a cursor on every selected line) |
 | `Alt+Shift+Up` / `Alt+Shift+Down` | Add column cursor above / below |
 | `Ctrl+Click` | Add or remove a cursor at the clicked position |
+| `Esc` | Drop all extra cursors — back to a single caret (also leaves column-selection mode) |
 
-Once multiple cursors are active, typing, deletion, word navigation, and clipboard actions apply simultaneously to all cursors.
+Once multiple cursors are active, typing, deletion, word navigation, and clipboard actions apply simultaneously to all cursors. Every multi-caret edit is **one atomic undo step**.
+
+For rectangular edits see [Caret & Selection — Column (box) selection](/manual/editing/caret-and-selection#column-box-selection).
 
 ## Smart Selection Expansion
 

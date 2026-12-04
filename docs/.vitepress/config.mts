@@ -42,9 +42,26 @@ export default defineConfig({
         {
           text: 'Editing & Navigation',
           items: [
+            { text: 'Caret & Selection', link: '/manual/editing/caret-and-selection' },
             { text: 'Multi-Cursor & Selection', link: '/manual/editing/multi-cursor' },
+            { text: 'Editing Essentials', link: '/manual/editing/editing-essentials' },
             { text: 'Quick Navigation', link: '/manual/editing/navigation' },
             { text: 'Search, Replace & Wrap', link: '/manual/editing/search-and-wrap' },
+            { text: 'Files, Encodings & Session', link: '/manual/editing/files-encodings-session' },
+          ],
+        },
+        {
+          text: 'FTP / SFTP Client',
+          items: [
+            { text: 'Setup & Sites', link: '/manual/sftp/setup' },
+            { text: 'Panes & File Operations', link: '/manual/sftp/panes' },
+            { text: 'Transfers, Queue & Log', link: '/manual/sftp/transfers' },
+          ],
+        },
+        {
+          text: 'SSH Terminal',
+          items: [
+            { text: 'Connect, Search, Paste & Reconnect', link: '/manual/ssh/terminal' },
           ],
         },
         {
@@ -87,6 +104,7 @@ export default defineConfig({
         {
           text: 'Guides',
           items: [
+            { text: 'TUI Kinds: Popup vs Workarea', link: '/plugins/tui-kinds' },
             { text: 'Built-in Plugin Walkthrough', link: '/plugins/examples' },
           ],
         },

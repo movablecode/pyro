@@ -2496,8 +2496,12 @@ open_transfer_tab = (entry) ->
       pump_queue!
     draw_tab!
 
-  sess.term_id = pyro.term.create
+  sess.term_id = pyro.tui.open
+    -- m2-07: explicit TUI kind — Workarea TUI (fills this tab, on_resize).
+    kind: "workarea"
     title: "#{proto}: #{label}"
+    -- m2-05: F1 in this tab shows the audit table's Transfer Tab rows.
+    context: "workarea.ftp_sftp.transfer"
     cols: 100
     rows: 30
     on_resize: (tid, c, r) ->
@@ -3262,6 +3266,10 @@ open_ui = ->
   apply_filter!
   ui.open = true
   pyro.tui.open
+    -- m2-07: explicit TUI kind — fixed grid Popup TUI.
+    kind: "popup"
+    -- m2-05: the keys the F1 dialog shows while this popup owns the keyboard.
+    context: "popup.ftp_sftp.sites"
     cols: ui.cols
     rows: ui.rows
     window: false

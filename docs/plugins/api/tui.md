@@ -2,9 +2,17 @@
 
 `pyro.tui` lets plugins render DOS / Turbo Pascal-inspired character-grid interfaces inside `pyro` overlays or independent tool windows.
 
+> **Two TUI kinds.** `pyro.tui.open { kind = "popup" }` opens a fixed-grid
+> **Popup TUI** (its own OS window or a centered overlay; the default when no
+> `kind` is passed). `kind = "workarea"` opens a tab-filling **Workarea TUI**
+> with `on_input` / `on_resize` / `on_close` (the alias of `pyro.term.create`).
+> The `pyro.tui.*` draw calls below paint the Popup TUI grid; a Workarea TUI
+> draws via `pyro.term.write`. See [TUI Kinds](/plugins/tui-kinds) for the
+> full comparison and minimal examples of each.
+
 ## Methods
 
-- `pyro.tui.open(opts)` — Opens a TUI window/overlay with options (`title`, `cols`, `rows`, `on_render`, `on_key`, etc.).
+- `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
 - `pyro.tui.close()` — Closes the active TUI window.
 - `pyro.tui.size()` — Returns the current `{ cols, rows }` dimensions.
 - `pyro.tui.clear(fg, bg)` — Clears the TUI buffer with foreground/background color indices (`0..15`).
