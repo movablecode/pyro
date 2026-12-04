@@ -75,57 +75,92 @@ fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<regex::Regex, Stri
         .map_err(|e| e.to_string())
 }
 
+/// A query compiled once to match many strings (ed-15a find-in-files
+/// engine). Literal matching mirrors `find_all` exactly (char indices,
+/// 1:1 case fold, word boundaries); regex matching compiles once and
+/// reuses the build across every line.
+#[derive(Debug, Clone)]
+pub struct LineMatcher {
+    /// Literal needle, case-folded when case-insensitive.
+    needle: Vec<char>,
+    /// Case-insensitive literal: fold the haystack too so both sides compare.
+    fold_haystack: bool,
+    whole_word: bool,
+    rx: Option<regex::Regex>,
+}
+
+impl LineMatcher {
+    /// Err(human message) when `opts.regex` and the pattern is invalid.
+    pub fn new(query: &str, opts: SearchOptions) -> Result<Self, String> {
+        if opts.regex {
+            let re = build_regex(query, &opts)?;
+            Ok(Self { needle: Vec::new(), fold_haystack: false, whole_word: false, rx: Some(re) })
+        } else {
+            let q: Vec<char> = query.chars().collect();
+            let needle = if opts.case_sensitive {
+                q
+            } else {
+                q.iter().map(|&c| fold_char(c)).collect()
+            };
+            Ok(Self { needle, fold_haystack: !opts.case_sensitive, whole_word: opts.whole_word, rx: None })
+        }
+    }
+
+    /// All non-overlapping matches in one line, char indices, in order.
+    /// An empty needle never matches (same guard as `find_all`).
+    pub fn find_in_line(&self, text: &str) -> Vec<MatchRange> {
+        let mut out = Vec::new();
+        if let Some(re) = &self.rx {
+            let mut prev_byte = 0_usize;
+            let mut base_chars = 0_usize;
+            for m in re.find_iter(text) {
+                if m.start() == m.end() {
+                    continue; // empty match: never useful for find/replace-all
+                }
+                base_chars += text[prev_byte..m.start()].chars().count();
+                prev_byte = m.start();
+                let start = base_chars;
+                let end = start + m.as_str().chars().count();
+                out.push(MatchRange { start, end });
+            }
+            return out;
+        }
+        if self.needle.is_empty() {
+            return out;
+        }
+        let raw: Vec<char> = text.chars().collect();
+        let hay: Vec<char> = if self.fold_haystack {
+            raw.iter().map(|&c| fold_char(c)).collect()
+        } else {
+            raw
+        };
+        let mut i = 0_usize;
+        while i + self.needle.len() <= hay.len() {
+            if hay[i..i + self.needle.len()] == self.needle[..] {
+                let end = i + self.needle.len();
+                // Folding preserves alphanumeric-ness in practice; word checks
+                // on the folded text match the checks on the original.
+                let left_ok = i == 0 || !is_word_char(hay[i - 1]);
+                let right_ok = end == hay.len() || !is_word_char(hay[end]);
+                if !self.whole_word || (left_ok && right_ok) {
+                    out.push(MatchRange { start: i, end });
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+}
+
 /// All non-overlapping matches of `query` in `text`, in order.
 /// Err(human message) when `opts.regex` and the pattern is invalid.
 pub fn find_all(text: &str, query: &str, opts: &SearchOptions) -> Result<Vec<MatchRange>, String> {
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    if opts.regex {
-        let re = build_regex(query, opts)?;
-        let mut out = Vec::new();
-        let mut prev_byte = 0_usize;
-        let mut base_chars = 0_usize;
-        for m in re.find_iter(text) {
-            if m.start() == m.end() {
-                continue; // empty match: never useful for find/replace-all
-            }
-            base_chars += text[prev_byte..m.start()].chars().count();
-            prev_byte = m.start();
-            let start = base_chars;
-            let end = start + m.as_str().chars().count();
-            out.push(MatchRange { start, end });
-        }
-        return Ok(out);
-    }
-    let raw: Vec<char> = text.chars().collect();
-    let q_raw: Vec<char> = query.chars().collect();
-    let (hay, needle): (Vec<char>, Vec<char>) = if opts.case_sensitive {
-        (raw, q_raw)
-    } else {
-        (raw.iter().map(|&c| fold_char(c)).collect(), q_raw.iter().map(|&c| fold_char(c)).collect())
-    };
-    let mut out = Vec::new();
-    if needle.is_empty() {
-        return Ok(out);
-    }
-    let mut i = 0_usize;
-    while i + needle.len() <= hay.len() {
-        if hay[i..i + needle.len()] == needle[..] {
-            let end = i + needle.len();
-            // Folding preserves alphanumeric-ness in practice; word checks
-            // on the folded text match the checks on the original.
-            let left_ok = i == 0 || !is_word_char(hay[i - 1]);
-            let right_ok = end == hay.len() || !is_word_char(hay[end]);
-            if !opts.whole_word || (left_ok && right_ok) {
-                out.push(MatchRange { start: i, end });
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(out)
+    Ok(LineMatcher::new(query, *opts)?.find_in_line(text))
 }
 
 /// Matches paired with their replacement text. Regex replacements expand
@@ -215,6 +250,46 @@ mod tests {
     }
 
     // --- ed-13 Go to Line (Ctrl+G) pure target resolution ---
+
+    // --- ed-15a LineMatcher: compiled once, identical to find_all ---
+
+    #[test]
+    fn line_matcher_matches_find_all_across_options() {
+        let lines = [
+            "random rand randy RAND",
+            "let x = find_it(); // find_it again",
+            "\u{ac00}\u{ac01} x\u{b54c}y \u{d55c}\u{ae00}",
+            "block lock flocked",
+            "",
+        ];
+        let cases: Vec<(&str, SearchOptions)> = vec![
+            ("rand", SearchOptions::literal(false)),
+            ("rand", SearchOptions::literal(true)),
+            ("rand", SearchOptions { whole_word: true, ..SearchOptions::literal(false) }),
+            ("RAND", SearchOptions { whole_word: true, ..SearchOptions::literal(false) }),
+            ("x.y", SearchOptions { regex: true, ..SearchOptions::default() }),
+            ("rand|lock", SearchOptions { regex: true, whole_word: true, ..SearchOptions::default() }),
+            ("\u{ac01} x", SearchOptions::literal(false)),
+        ];
+        for (q, o) in cases {
+            let m = LineMatcher::new(q, o).unwrap();
+            for line in lines {
+                assert_eq!(
+                    m.find_in_line(line),
+                    find_all(line, q, &o).unwrap(),
+                    "LineMatcher/find_all differ for {q:?} on {line:?}"
+                );
+            }
+            // A multi-line scan line-by-line equals one find_all on the text.
+        }
+        assert!(LineMatcher::new("([", SearchOptions { regex: true, ..SearchOptions::default() }).is_err());
+    }
+
+    #[test]
+    fn line_matcher_empty_query_never_matches() {
+        let m = LineMatcher::new("", SearchOptions::default()).unwrap();
+        assert!(m.find_in_line("anything").is_empty());
+    }
 
     #[test]
     fn goto_line_target_basic_and_whitespace() {

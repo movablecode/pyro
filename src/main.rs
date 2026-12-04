@@ -3667,60 +3667,36 @@ impl CommandPalette {
     }
 }
 
-fn contains_ascii_ci(hay: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_ascii() {
-        let nb = needle_lower.as_bytes();
-        if nb.is_empty() {
-            return true;
-        }
-        hay.as_bytes()
-            .windows(nb.len())
-            .any(|w| w.eq_ignore_ascii_case(nb))
-    } else {
-        hay.to_ascii_lowercase().contains(needle_lower)
-    }
-}
-
+/// ed-15a: thin adapter over the pure find-in-files engine — the palette
+/// already holds the project file list, so this maps it to (rel, path)
+/// pairs, runs a case-insensitive literal scan, and turns `Hit`s back into
+/// palette rows (`id = path|line`, label `rel:line: snippet`).
 fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -> Vec<PaletteItem> {
     let q = raw_q.trim();
     if q.len() < 2 {
         return Vec::new();
     }
-    let q_lower = q.to_ascii_lowercase();
-    let mut hits = Vec::new();
-    for item in files {
-        if hits.len() >= max_hits {
-            break;
-        }
-        let path = Path::new(&item.id);
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() > 1_048_576 {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        if bytes[..bytes.len().min(512)].contains(&0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        for (idx, line) in text.lines().enumerate() {
-            if contains_ascii_ci(line, &q_lower) {
-                let trimmed = line.trim();
-                let snippet: String = trimmed.chars().take(72).collect();
-                hits.push(PaletteItem {
-                    id: format!("{}|{}", item.id, idx + 1),
-                    label: format!("{}:{}: {}", item.label, idx + 1, snippet),
-                });
-                if hits.len() >= max_hits {
-                    break;
-                }
-            }
-        }
-    }
-    hits
+    let list: Vec<(String, std::path::PathBuf)> = files
+        .iter()
+        .map(|item| (item.label.clone(), std::path::PathBuf::from(&item.id)))
+        .collect();
+    let opts = editor::find_files::FindOptions {
+        max_results: max_hits,
+        ..editor::find_files::FindOptions::literal(q)
+    };
+    editor::find_files::search_files(&list, &opts)
+        .hits
+        .into_iter()
+        .map(|h| PaletteItem {
+            id: format!("{}|{}", h.path.display(), h.line),
+            label: format!(
+                "{}:{}: {}",
+                h.rel_path,
+                h.line,
+                h.snippet.chars().take(72).collect::<String>()
+            ),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
