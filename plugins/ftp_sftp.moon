@@ -564,6 +564,74 @@ TransferQueue.line_text = (q, it) ->
   else
     "#{base}  #{TransferQueue.fmt_bytes it.size}"
 
+-- Transfer Log (sftp-13): append-only, capacity-capped ring of timestamped
+-- transfer events (queued / done / failed / cancelled). Pure: callers pass
+-- `time` (epoch seconds) so tests are deterministic. Failed entries carry the
+-- error reason and line_text always shows it. Timestamps render UTC, matching
+-- the pane's modified column (psort.mod_text).
+export TransferLog = {}
+
+TransferLog.DEFAULT_CAPACITY = 200
+TransferLog.fmt_bytes = TransferQueue.fmt_bytes
+
+TransferLog.new = (capacity) ->
+  { entries: {}, capacity: math.max(tonumber(capacity) or TransferLog.DEFAULT_CAPACITY, 1), next_id: 1 }
+
+TransferLog.fmt_time = (t) ->
+  t = tonumber(t)
+  return "--:--:--" unless t and t > 0
+  os.date "!%H:%M:%S", t
+
+-- spec: { time, kind, name, size, status, error }. Returns the entry.
+TransferLog.record = (log, spec) ->
+  s = spec or {}
+  entry = {
+    id: log.next_id
+    time: tonumber(s.time) or 0
+    kind: s.kind or "upload"
+    name: s.name or ""
+    size: tonumber(s.size) or 0
+    status: s.status or "queued"
+    error: s.error
+  }
+  log.next_id += 1
+  table.insert log.entries, entry
+  while #log.entries > log.capacity
+    table.remove log.entries, 1
+  entry
+
+-- Last n entries (<= n), oldest first; the panel renders this tail.
+TransferLog.tail = (log, n) ->
+  n = math.max(tonumber(n) or 0, 0)
+  out = {}
+  len = #log.entries
+  for i = math.max(1, len - n + 1), len
+    table.insert out, log.entries[i]
+  out
+
+TransferLog.line_text = (e) ->
+  return "" unless e
+  ts = TransferLog.fmt_time e.time
+  arrow = if e.kind == "download" then "v" else "^"
+  if e.status == "failed"
+    "[#{ts}] #{arrow} #{e.name} FAILED: #{e.error or "error"}"
+  elseif e.status == "done"
+    "[#{ts}] #{arrow} #{e.name} done (#{TransferLog.fmt_bytes e.size})"
+  elseif e.status == "cancelled"
+    "[#{ts}] #{arrow} #{e.name} cancelled"
+  else
+    "[#{ts}] #{arrow} #{e.name} queued (#{TransferLog.fmt_bytes e.size})"
+
+TransferLog.summary = (log) ->
+  done = 0
+  failed = 0
+  for e in *log.entries
+    if e.status == "done"
+      done += 1
+    elseif e.status == "failed"
+      failed += 1
+  "#{#log.entries} events | #{done} done, #{failed} failed | cap #{log.capacity}"
+
 -- Pure recursive directory-transfer helpers (sftp-05a): no pyro.* calls, unit tested.
 -- collect_tree() gathers a nested tree from any list_fn; build() turns a tree into
 -- an ordered op list that recreates the relative tree at the destination:
@@ -1382,6 +1450,10 @@ open_transfer_tab = (entry) ->
     queue_view: false
     queue_sel: 1
     queue_scroll: 1
+    tlog: TransferLog.new! -- sftp-13: timestamped transfer event log
+    log_view: false
+    log_sel: 1
+    log_scroll: 1
     recon: Reconnect.new! -- sftp-09: pure retry/backoff policy state
     recon_timer: nil -- pending pyro.timer.after id for the next attempt
     keep_timer: nil -- repeating keepalive tick (pyro.timer.every)
@@ -1416,8 +1488,18 @@ open_transfer_tab = (entry) ->
         "[queue ##{it.id}] Uploading #{it.name} -> #{it.dest}..."
       pyro.sftp.put sess.xfer_id, it.src, it.dest, it.resume_from
 
+  -- sftp-13: every queue transition lands in the timestamped transfer log;
+  -- while the log panel is open the cursor follows the newest line.
+  log_transfer = (status, spec) ->
+    TransferLog.record sess.tlog, {
+      time: os.time!, kind: spec.kind, name: spec.name, size: spec.size, :status, error: spec.error
+    }
+    sess.log_sel = #sess.tlog.entries if sess.log_view
+    nil
+
   enqueue_transfer = (kind, name, src, dest, size, resume_from) ->
-    TransferQueue.enqueue sess.queue, { :kind, :name, :src, :dest, size: size or 0, resume_from: resume_from }
+    it = TransferQueue.enqueue sess.queue, { :kind, :name, :src, :dest, size: size or 0, resume_from: resume_from }
+    log_transfer "queued", { :kind, :name, size: it.size }
     sess.queue_sel = #sess.queue.items
     pump_queue!
 
@@ -1574,8 +1656,44 @@ open_transfer_tab = (entry) ->
       pyro.term.write sess.term_id, table.concat(buf)
       return
 
+    -- Transfer Log view (sftp-13): timestamped events, failed lines show reason.
+    if sess.log_view
+      hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Transfer Log  Up/Dn:Scroll c:Clear l:Back "
+      table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
+      table.insert buf, "\x1b[1;36m" .. pad_right(" " .. TransferLog.summary(sess.tlog), cols) .. "\x1b[0m\r\n"
+      n = #sess.tlog.entries
+      sess.log_sel = 1 if sess.log_sel < 1
+      sess.log_sel = math.max 1, n if sess.log_sel > n
+      if sess.log_sel < sess.log_scroll
+        sess.log_scroll = sess.log_sel
+      elseif sess.log_sel >= sess.log_scroll + list_h
+        sess.log_scroll = sess.log_sel - list_h + 1
+      for i = 0, list_h - 1
+        li = sess.log_scroll + i
+        e = sess.tlog.entries[li]
+        if e
+          txt = pad_right(" " .. TransferLog.line_text(e), cols - 1)
+          col = if li == sess.log_sel
+            "\x1b[30;46m"
+          elseif e.status == "failed"
+            "\x1b[31m"
+          elseif e.status == "done"
+            "\x1b[32m"
+          elseif e.status == "cancelled"
+            "\x1b[90m"
+          else
+            "\x1b[37m"
+          table.insert buf, "#{col}#{txt}\x1b[0m\r\n"
+        else
+          table.insert buf, string.rep(" ", cols - 1) .. "\x1b[K\r\n"
+      table.insert buf, "\x1b[36m" .. string.rep("-", cols) .. "\x1b[0m\r\n"
+      empty_note = if n == 0 then "No transfers logged yet. " else ""
+      table.insert buf, "\x1b[1;32m" .. pad_right(" #{empty_note}#{sess.status}", cols) .. "\x1b[0m\x1b[K"
+      pyro.term.write sess.term_id, table.concat(buf)
+      return
+
     -- Header bar
-    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open e:Edit m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue /:Filt ^H:Hid "
+    hdr = " [#{proto\upper!}] #{label} (#{entry.host}:#{entry.port}) | Tab:Pane u:Up d:Dn g:Go o:Open e:Edit m:Mkdir F2/f:Ren c:ChMod Del:Rm r:Ref n/s/t/p:Sort Spc/Ctrl+T:Sel Ctrl+A:All q:Queue l:Log /:Filt ^H:Hid "
     if sess.overwrite.apply_all
       hdr ..= " [OvrPolicy: #{OverwritePolicy.label sess.overwrite.apply_all} for all] "
     table.insert buf, "\x1b[1;37;44m" .. pad_right(hdr, cols) .. "\x1b[0m\r\n"
@@ -2088,6 +2206,11 @@ open_transfer_tab = (entry) ->
           ait_item = ait and TransferQueue.find(sess.queue, ait) or nil
           if ait and (ev.op == "get" or ev.op == "put")
             TransferQueue.complete sess.queue, ait, tonumber(ev.bytes) or 0
+            log_transfer "done", {
+              kind: if ev.op == "get" then "download" else "upload"
+              name: ait_item and ait_item.name or tostring(ev.path or "")
+              size: ait_item and ait_item.size or tonumber(ev.bytes) or 0
+            }
             pump_queue!
           sess.status = "Done: #{ev.op} #{ev.path} (#{ev.bytes} bytes)"
           -- sftp-12: an edit-fetch that just landed opens in the editor; a
@@ -2128,7 +2251,14 @@ open_transfer_tab = (entry) ->
           sess.status = "Error (#{ev.op}): #{ev.message}"
           ait = sess.queue.active_id
           if ait and (ev.op == "get" or ev.op == "put")
+            fit = TransferQueue.find sess.queue, ait
             TransferQueue.fail sess.queue, ait, ev.message
+            log_transfer "failed", {
+              kind: if ev.op == "get" then "download" else "upload"
+              name: fit and fit.name or tostring(ev.path or "")
+              size: fit and fit.size or 0
+              error: tostring(ev.message or "error")
+            }
             pump_queue! -- keep the queue moving past a failed item (FileZilla-style)
         elseif ev.type == "closed"
           sess.xfer_id = nil
@@ -2140,7 +2270,15 @@ open_transfer_tab = (entry) ->
             pyro.timer.cancel sess.keep_timer
             sess.keep_timer = nil -- the channel is gone; ticks would bounce
           ait = sess.queue.active_id
-          TransferQueue.fail sess.queue, ait, "disconnected" if ait
+          if ait
+            dit = TransferQueue.find sess.queue, ait
+            TransferQueue.fail sess.queue, ait, "disconnected"
+            log_transfer "failed", {
+              kind: dit and dit.kind or "download"
+              name: dit and dit.name or "transfer"
+              size: dit and dit.size or 0
+              error: "disconnected"
+            }
           -- sftp-09: auto-reconnect on a dropped connection, exponential
           -- backoff per the Reconnect policy, unless the user closed the tab
           -- or the very first connect never succeeded (bad host/typo: manual).
@@ -2179,6 +2317,22 @@ open_transfer_tab = (entry) ->
         pyro.sftp.close sess.xfer_id
         sess.xfer_id = nil
     on_input: (tid, bytes) ->
+      if sess.log_view
+        ln = #sess.tlog.entries
+        if bytes == "\x1b[A"
+          sess.log_sel -= 1 if sess.log_sel > 1
+        elseif bytes == "\x1b[B"
+          sess.log_sel += 1 if sess.log_sel < ln
+        elseif bytes == "c" or bytes == "C"
+          sess.tlog = TransferLog.new!
+          sess.log_sel = 1
+          sess.log_scroll = 1
+          sess.status = "Transfer log cleared."
+        elseif bytes == "l" or bytes == "L" or bytes == "q" or bytes == "Q" or bytes == "\x1b"
+          sess.log_view = false
+          sess.status = TransferLog.summary sess.tlog
+        draw_tab!
+        return
       if sess.queue_view
         if bytes == "\x1b[A"
           sess.queue_sel -= 1 if sess.queue_sel > 1
@@ -2188,6 +2342,8 @@ open_transfer_tab = (entry) ->
           it = sess.queue.items[sess.queue_sel]
           if it
             res = TransferQueue.cancel sess.queue, it.id
+            if res
+              log_transfer "cancelled", kind: it.kind, name: it.name, size: it.size
             if res == "abort"
               -- The bundled sftp worker has no abort; the item is dropped and
               -- its late transfer_done/error event is ignored (no active id).
@@ -2197,7 +2353,10 @@ open_transfer_tab = (entry) ->
             else
               sess.status = "##{it.id} already #{it.state}; nothing to cancel."
         elseif bytes == "c" or bytes == "C"
+          victims = [it for it in *sess.queue.items when it.state == "queued" or it.state == "active"]
           aborted = TransferQueue.cancel_all sess.queue
+          for it in *victims
+            log_transfer "cancelled", kind: it.kind, name: it.name, size: it.size
           sess.status = if aborted then "Queue cleared; active item dropped." else "Queue cleared."
         elseif bytes == "t" or bytes == "T"
           n = TransferQueue.retry_failed sess.queue
@@ -2415,6 +2574,10 @@ open_transfer_tab = (entry) ->
         sess.queue_view = true
         sess.queue_sel = math.max 1, #sess.queue.items
         sess.queue_scroll = 1
+      elseif bytes == "l" or bytes == "L" -- Transfer Log view (sftp-13)
+        sess.log_view = true
+        sess.log_sel = math.max 1, #sess.tlog.entries
+        sess.log_scroll = 1
       elseif bytes == "\x1b[A" -- Up
         if sess.active_pane == "local"
           sess.local_sel -= 1 if sess.local_sel > 1
@@ -2912,4 +3075,4 @@ on_deactivate = ->
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :TransferLog, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites }

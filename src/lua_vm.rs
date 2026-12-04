@@ -5850,6 +5850,119 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_transfer_log_panel_timestamps_and_errors() {
+        // sftp-13: transfer log panel with timestamps; failed lines show the
+        // error reason. Prove the pure TransferLog module (timestamps, ring
+        // capacity, line/summary formatting) through mlua, plus the panel wiring.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_transfer_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_log.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@transfer_log_test"))
+                local K = assert(fn().TransferLog, "plugin must export TransferLog")
+
+                -- timestamps: UTC HH:MM:SS, deterministic from epoch seconds
+                assert(K.fmt_time(0) == "--:--:--", "zero -> placeholder")
+                assert(K.fmt_time(nil) == "--:--:--", "nil -> placeholder")
+                assert(K.fmt_time(-5) == "--:--:--", "negative -> placeholder")
+                assert(K.fmt_time(10) == "00:00:10", "10s")
+                assert(K.fmt_time(3661) == "01:01:01", "1h1m1s")
+                assert(K.fmt_time(86399) == "23:59:59", "last second of day")
+                assert(K.fmt_time(90061) == "01:01:01", "next day wraps the clock")
+
+                -- new: default + clamped capacity
+                local log = K.new()
+                assert(log.capacity == K.DEFAULT_CAPACITY and log.capacity >= 50, "default cap")
+                assert(#log.entries == 0 and log.next_id == 1, "empty log")
+                assert(K.new(0).capacity == 1 and K.new(-3).capacity == 1, "cap clamped to 1")
+                assert(K.new("7").capacity == 7, "string cap")
+
+                -- record: defaults, ids, retained error reason
+                local e1 = K.record(log, { time = 100, name = "a.bin", size = 2048, status = "done" })
+                assert(e1.id == 1 and e1.kind == "upload" and e1.status == "done", "defaults")
+                assert(e1.time == 100 and e1.size == 2048 and e1.error == nil, "fields")
+                local e2 = K.record(log, { time = 110, kind = "download", name = "b.log", status = "failed", error = "Permission denied" })
+                assert(e2.id == 2 and e2.kind == "download" and e2.error == "Permission denied", "failed entry keeps reason")
+                assert(log.next_id == 3, "ids advance")
+                assert(K.record(log, nil).id == 3, "nil spec still records")
+
+                -- line_text: timestamped; failed line shows the error reason
+                local l1 = K.line_text(e1)
+                assert(l1:find("^%[00:01:40%]", 1), "bracketed UTC time, got: " .. l1)
+                assert(l1:find(" a.bin done %(2.0 KB%)", 1), "done + size, got: " .. l1)
+                assert(l1:find("] ^ ", 1, true), "upload arrow")
+                local l2 = K.line_text(e2)
+                assert(l2:find("FAILED: Permission denied", 1, true), "failed shows reason, got: " .. l2)
+                assert(l2:find(" v b%.log", 1), "download arrow")
+                local l3 = K.line_text({ time = 0, name = "x", status = "failed" })
+                assert(l3:find("FAILED: error", 1, true) and l3:find("%[%-%-:%-%-:%-%-", 1), "no reason -> generic, no time -> placeholder")
+                local l4 = K.line_text({ time = 1, kind = "download", name = "y.bin", size = 512, status = "queued" })
+                assert(l4:find("queued (512 B)", 1, true), "queued shows planned size")
+                local l5 = K.line_text({ time = 1, name = "z", status = "cancelled" })
+                assert(l5:find("cancelled", 1, true) and not l5:find("FAILED", 1, true), "cancelled line")
+                assert(K.line_text(nil) == "", "nil line is empty")
+                assert(K.fmt_bytes(1024) == "1.0 KB", "fmt_bytes shared with queue")
+
+                -- ring capacity: oldest entries drop off, newest survive
+                local small = K.new(3)
+                for i = 1, 5 do K.record(small, { time = i, name = "f" .. i, status = "done" }) end
+                assert(#small.entries == 3, "capped at 3")
+                assert(small.entries[1].name == "f3" and small.entries[3].name == "f5", "newest kept")
+                assert(small.entries[1].id == 3 and small.next_id == 6, "ids keep counting")
+
+                -- tail: newest n, oldest first
+                local t = K.tail(small, 2)
+                assert(#t == 2 and t[1].name == "f4" and t[2].name == "f5", "tail order")
+                assert(#K.tail(small, 99) == 3, "tail clamps")
+                assert(#K.tail(small, 0) == 0 and #K.tail(K.new(), 5) == 0, "empty tails")
+
+                -- summary counts for the panel header
+                local s = K.new()
+                K.record(s, { time = 1, status = "queued" })
+                K.record(s, { time = 2, status = "done" })
+                K.record(s, { time = 3, status = "failed", error = "Net" })
+                K.record(s, { time = 4, status = "done" })
+                local sum = K.summary(s)
+                assert(sum:find("4 events", 1, true) and sum:find("2 done", 1, true) and sum:find("1 failed", 1, true), "summary: " .. sum)
+
+                -- panel wiring: l opens the log view, transitions are recorded,
+                -- the failure reason reaches the line via ev.message
+                assert(src:find('bytes == "l" or bytes == "L" -- Transfer Log view', 1, true), "l opens log")
+                assert(src:find('sess.log_view = true', 1, true), "log_view set")
+                assert(src:find('Transfer Log  Up/Dn:Scroll c:Clear l:Back', 1, true), "log header keys")
+                assert(src:find('l:Log', 1, true), "main header advertises l:Log")
+                assert(src:find('log_transfer "queued"', 1, true), "queued recorded")
+                assert(src:find('log_transfer "done"', 1, true), "done recorded")
+                assert(src:find('log_transfer "failed"', 1, true), "failed recorded")
+                assert(src:find('log_transfer "cancelled"', 1, true), "cancelled recorded")
+                assert(src:find('error: tostring(ev.message or "error")', 1, true), "error reason captured")
+                assert(src:find('error: "disconnected"', 1, true), "drop reason captured")
+                assert(src:find('TransferLog.line_text(e)', 1, true), "panel renders lines")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_log.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
