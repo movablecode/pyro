@@ -1591,7 +1591,23 @@ impl GpuState {
                 PaletteMode::ColorSchemes => format!("Color Scheme: {}|", pal.query),
                 PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
                 PaletteMode::RenameTab(_) => format!("Rename Tab: {}|", pal.query),
-                PaletteMode::FindInFiles => format!("Find in Files: {}|", pal.query),
+                PaletteMode::FindInFiles | PaletteMode::ReplaceInFiles => {
+                    let prefix = if pal.mode == PaletteMode::FindInFiles {
+                        "Find in Files"
+                    } else {
+                        "Replace in Files"
+                    };
+                    match &pal.header {
+                        // ed-15b2: results header rides on the input line so
+                        // the count is visible while every row still is.
+                        Some(h) => format!("{prefix}: {}|   {h}", pal.query),
+                        None => format!("{prefix}: {}|", pal.query),
+                    }
+                }
+                PaletteMode::ReplaceWith => match &pal.header {
+                    Some(h) => format!("{h}{}|", pal.query),
+                    None => format!("Replace with: {}|", pal.query),
+                },
                 PaletteMode::BusGrants => format!("Revoke Bus Grant: {}|", pal.query),
                 PaletteMode::PackageInstall => format!("Install Plugin: {}|", pal.query),
                 PaletteMode::PackageUpdate => format!("Update Plugin: {}|", pal.query),
@@ -1741,13 +1757,14 @@ impl GpuState {
             let is_perm_prompt = m_dlg.permission_prompt.is_some();
             let is_reload_prompt = m_dlg.reload_prompt.is_some();
             let is_paste_prompt = m_dlg.paste_prompt.is_some();
+            let is_replace_prompt = m_dlg.replace_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1769,7 +1786,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && !is_replace_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1880,13 +1897,15 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt {
                 let (lbl_ok, lbl_cancel) = if is_perm_prompt {
                     ("Allow", "Deny")
                 } else if is_reload_prompt {
                     ("Reload", "Keep Mine")
                 } else if is_paste_prompt {
                     ("Paste", "Cancel")
+                } else if is_replace_prompt {
+                    ("Replace", "Cancel")
                 } else {
                     ("Update Now", "Later")
                 };
@@ -2857,6 +2876,13 @@ enum CloseChoice {
     Cancel,
 }
 
+/// ed-15b2: a planned Replace in Files waiting on its confirm-modal answer.
+struct ReplacePrompt {
+    plan: editor::find_files::ReplacePlan,
+    opts: editor::find_files::FindOptions,
+    replacement: String,
+}
+
 struct ModalDialog {
     title: String,
     body: String,
@@ -2872,6 +2898,9 @@ struct ModalDialog {
     /// ssh-02: (terminal id, clipboard text) awaiting a multi-line paste
     /// confirmation before it is sent to the shell.
     paste_prompt: Option<(usize, String)>,
+    /// ed-15b2: a planned Replace in Files awaiting its [y/N] answer; the
+    /// plan is boxed so no dialog pays for it unless one is open.
+    replace_prompt: Option<Box<ReplacePrompt>>,
     progress: Option<f32>,
     /// m2-05: the F1 context help dialog. Unlike the prompts above it has no
     /// answer to deliver - and while it is open it owns the keyboard even
@@ -2893,8 +2922,29 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: None,
             paste_prompt: None,
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
+        }
+    }
+
+    /// ed-15b2: the destructive-op confirm for Replace in Files. The body is
+    /// the engine's own confirm text (count + size + target) plus the
+    /// affected-file list; answering No writes nothing.
+    fn replace_confirm(
+        plan: editor::find_files::ReplacePlan,
+        opts: editor::find_files::FindOptions,
+        replacement: String,
+        target: String,
+    ) -> Self {
+        let body = format!(
+            "{}\n\n{}\n\nEnter/Replace writes the files. Esc/Cancel changes nothing.",
+            plan.confirm_text(&target),
+            plan.file_list_text(6)
+        );
+        Self {
+            replace_prompt: Some(Box::new(ReplacePrompt { plan, opts, replacement })),
+            ..Self::new("Replace in Files", body)
         }
     }
 
@@ -2921,6 +2971,7 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: None,
             paste_prompt: None,
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -2944,6 +2995,7 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: Some(buffer_id),
             paste_prompt: None,
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -2965,6 +3017,7 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: None,
             paste_prompt: Some((term_id, text.to_string())),
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3002,6 +3055,7 @@ impl ModalDialog {
             permission_prompt: Some(req),
             reload_prompt: None,
             paste_prompt: None,
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3022,6 +3076,7 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: None,
             paste_prompt: None,
+            replace_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3040,6 +3095,7 @@ impl ModalDialog {
             permission_prompt: None,
             reload_prompt: None,
             paste_prompt: None,
+            replace_prompt: None,
             progress: Some(0.0),
             help_dialog: false,
         }
@@ -3555,6 +3611,12 @@ enum PaletteMode {
     UiThemes,
     RenameTab(usize),
     FindInFiles,
+    /// ed-15b2: same live results list as FindInFiles, but Enter starts the
+    /// Replace in Files flow instead of jumping to a hit.
+    ReplaceInFiles,
+    /// ed-15b2: second step of the Replace in Files flow — type the
+    /// replacement text; Enter plans the replace and opens the confirm modal.
+    ReplaceWith,
     BusGrants,
     PackageInstall,
     PackageUpdate,
@@ -3570,6 +3632,10 @@ struct CommandPalette {
     /// ed-14: MRU snapshot (separator-normalized paths, most-recent first),
     /// set for Files mode; ranks matching/passed files up.
     recent: Vec<String>,
+    /// ed-15b2: extra prompt text. For Find/Replace-in-Files it carries the
+    /// results header ("12 hits in 3 files"); for ReplaceWith it is the
+    /// prompt itself ("Replace "foo" with: ").
+    header: Option<String>,
 }
 
 fn parse_goto_file_query(raw: &str) -> (&str, Option<usize>) {
@@ -3595,6 +3661,7 @@ impl CommandPalette {
             all_items,
             filtered,
             recent: Vec::new(),
+            header: None,
         }
     }
 
@@ -3612,8 +3679,14 @@ impl CommandPalette {
 
     fn refilter(&mut self) {
         let raw_q = self.query.trim();
-        if self.mode == PaletteMode::FindInFiles {
-            self.filtered = search_files_for_query(&self.all_items, raw_q, 120);
+        // ReplaceWith carries its prompt in `header`; keep it while filtering.
+        if self.mode != PaletteMode::ReplaceWith {
+            self.header = None;
+        }
+        if self.mode == PaletteMode::FindInFiles || self.mode == PaletteMode::ReplaceInFiles {
+            let (items, header) = search_files_for_query(&self.all_items, raw_q, 120);
+            self.filtered = items;
+            self.header = header;
             if self.selected >= self.filtered.len() {
                 self.selected = 0;
             }
@@ -3671,10 +3744,14 @@ impl CommandPalette {
 /// already holds the project file list, so this maps it to (rel, path)
 /// pairs, runs a case-insensitive literal scan, and turns `Hit`s back into
 /// palette rows (`id = path|line`, label `rel:line: snippet`).
-fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -> Vec<PaletteItem> {
+fn search_files_for_query(
+    files: &[PaletteItem],
+    raw_q: &str,
+    max_hits: usize,
+) -> (Vec<PaletteItem>, Option<String>) {
     let q = raw_q.trim();
     if q.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let list: Vec<(String, std::path::PathBuf)> = files
         .iter()
@@ -3684,7 +3761,15 @@ fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -
         max_results: max_hits,
         ..editor::find_files::FindOptions::literal(q)
     };
-    editor::find_files::search_files(&list, &opts)
+    let results = editor::find_files::search_files(&list, &opts);
+    // ed-15b2: the engine's counts become the results header shown next to
+    // the input ("12 hits in 3 files"); truncation and bad regex surface
+    // there too, so the list can never be mistaken for the whole picture.
+    let mut header = results.summary_text();
+    if results.truncated {
+        header.push_str(" (more matches — refine)");
+    }
+    let items = results
         .hits
         .into_iter()
         .map(|h| PaletteItem {
@@ -3696,7 +3781,42 @@ fn search_files_for_query(files: &[PaletteItem], raw_q: &str, max_hits: usize) -
                 h.snippet.chars().take(72).collect::<String>()
             ),
         })
-        .collect()
+        .collect();
+    (items, Some(header))
+}
+
+/// ed-15b2: which open buffers silently reload after Replace in Files rewrote
+/// files on disk — clean buffers holding one of the written paths, never a
+/// dirty one (unsaved user work always wins; the ed-12 focus sweep still
+/// offers Reload/Keep Mine for those). Path matching is exact, so a path
+/// spelling mismatch is a safe no-op rather than a wrong reload.
+fn should_reload_after_replace(
+    dirty: bool,
+    buffer_path: Option<&std::path::Path>,
+    written: &[std::path::PathBuf],
+) -> bool {
+    !dirty && matches!(buffer_path, Some(p) if written.iter().any(|w| w == p))
+}
+
+/// ed-15b2: post-apply summary dialog body, split from the side-effecting
+/// apply path so the wording decisions are testable without touching files.
+fn replace_summary_body(summary: &editor::find_files::ApplySummary, reloaded: usize) -> String {
+    let mut body = summary.status_text();
+    if summary.files_skipped > 0 {
+        body.push_str(&format!(
+            "\n{} file(s) skipped (changed since planning).",
+            summary.files_skipped
+        ));
+    }
+    if summary.files_errored > 0 {
+        body.push_str(&format!("\n{} file(s) could not be written.", summary.files_errored));
+    }
+    if summary.files_changed > 0 {
+        body.push_str(&format!(
+            "\n{reloaded} open buffer(s) reloaded from disk; buffers with unsaved edits keep their text."
+        ));
+    }
+    body
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3780,6 +3900,9 @@ struct PyroApp {
     previous_theme_backup: Option<(String, String)>,
     search_bar: Option<SearchBar>,
     last_search_query: String,
+    /// ed-15b2: search term captured when the Replace in Files query palette
+    /// submits; consumed by the replace-with palette's Enter handler.
+    pending_replace_query: String,
     context_menu: Option<SidebarContextMenu>,
     tab_fm: Option<TabFloatingMenu>,
     hover_tab_fm: Option<usize>,
@@ -3943,6 +4066,7 @@ impl PyroApp {
             previous_theme_backup: None,
             search_bar: None,
             last_search_query: String::new(),
+            pending_replace_query: String::new(),
             context_menu: None,
             tab_fm: None,
             hover_tab_fm: None,
@@ -5107,6 +5231,7 @@ impl PyroApp {
             PaletteItem { id: "insert_line_above".into(), label: "Edit: Insert Line Above (Ctrl+Shift+Enter)".into() },
             PaletteItem { id: "find".into(), label: "Find: Find in File (Ctrl+F)".into() },
             PaletteItem { id: "find_in_files".into(), label: "Find: Find in Files (Ctrl+Shift+F)".into() },
+            PaletteItem { id: "replace_in_files".into(), label: "Find: Replace in Files".into() },
             PaletteItem { id: "replace".into(), label: "Find: Find & Replace (Ctrl+H)".into() },
             PaletteItem { id: "goto_line".into(), label: "Find: Go to Line... (Ctrl+G)".into() },
             PaletteItem { id: "select_word".into(), label: "Edit: Add Next Occurrence / Select Word (Ctrl+D)".into() },
@@ -5274,31 +5399,151 @@ impl PyroApp {
     }
 
     fn open_find_in_files_palette(&mut self) {
-        let mut files: Vec<PaletteItem> = {
-            let ws = self.workspace.borrow();
-            let mut list: Vec<PaletteItem> = ws
-                .collect_project_files(1500)
-                .into_iter()
-                .map(|(rel, p)| PaletteItem {
-                    id: p.to_string_lossy().into_owned(),
-                    label: rel,
-                })
-                .collect();
-            if list.is_empty() {
-                for b in &ws.buffers {
-                    if let Some(p) = &b.path {
-                        list.push(PaletteItem {
-                            id: p.to_string_lossy().into_owned(),
-                            label: b.title(),
-                        });
-                    }
-                }
-            }
-            list
-        };
-        let mut pal = CommandPalette::new(std::mem::take(&mut files), PaletteMode::FindInFiles);
+        let mut pal = CommandPalette::new(self.project_search_files(), PaletteMode::FindInFiles);
         pal.filtered.clear();
         self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    /// ed-15b2: Replace in Files shares the find palette's search step — the
+    /// only difference is what Enter does (replace flow instead of jump).
+    fn open_replace_in_files_palette(&mut self) {
+        self.pending_replace_query = String::new();
+        let mut pal = CommandPalette::new(self.project_search_files(), PaletteMode::ReplaceInFiles);
+        pal.filtered.clear();
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    /// The project file list `(rel_path, absolute_path)` both in-files
+    /// palettes search — the same 1500-file snapshot for every step, so the
+    /// plan the confirm modal shows matches the list the user searched.
+    fn project_search_files(&self) -> Vec<PaletteItem> {
+        let ws = self.workspace.borrow();
+        let mut list: Vec<PaletteItem> = ws
+            .collect_project_files(1500)
+            .into_iter()
+            .map(|(rel, p)| PaletteItem {
+                id: p.to_string_lossy().into_owned(),
+                label: rel,
+            })
+            .collect();
+        if list.is_empty() {
+            for b in &ws.buffers {
+                if let Some(p) = &b.path {
+                    list.push(PaletteItem {
+                        id: p.to_string_lossy().into_owned(),
+                        label: b.title(),
+                    });
+                }
+            }
+        }
+        list
+    }
+
+    /// ed-15b2 step 2: swap the query palette for the replace-with palette.
+    /// A too-short search term never starts a replace.
+    fn begin_replace_in_files(&mut self, query: &str) {
+        let q = query.trim();
+        if q.chars().count() < 2 {
+            self.modal = Some(ModalDialog::new(
+                "Replace in Files",
+                "Type at least 2 characters to search before replacing.",
+            ));
+            self.request_redraw();
+            return;
+        }
+        self.pending_replace_query = q.to_string();
+        let mut pal = CommandPalette::new(Vec::new(), PaletteMode::ReplaceWith);
+        pal.filtered.clear();
+        // The header doubles as the prompt for this mode (see input_line).
+        pal.header = Some(format!("Replace {q:?} with: "));
+        self.palette = Some(pal);
+        self.request_redraw();
+    }
+
+    /// ed-15b2 step 3: plan the replace over the same file list the search
+    /// used and ask before writing anything. An empty plan never reaches a
+    /// confirm modal — there is nothing to confirm.
+    fn open_replace_confirm(&mut self, replacement: &str) {
+        let query = std::mem::take(&mut self.pending_replace_query);
+        let opts = editor::find_files::FindOptions::literal(&query);
+        let files: Vec<(String, std::path::PathBuf)> = self
+            .project_search_files()
+            .into_iter()
+            .map(|i| (i.label, std::path::PathBuf::from(i.id)))
+            .collect();
+        let plan = editor::find_files::plan_replacements_in_files(&files, &opts, replacement);
+        if let Some(err) = &plan.invalid_regex {
+            self.modal = Some(ModalDialog::new(
+                "Replace in Files",
+                format!("Invalid regex: {err}"),
+            ));
+            self.request_redraw();
+            return;
+        }
+        if plan.is_empty() {
+            self.modal = Some(ModalDialog::new(
+                "Replace in Files",
+                format!(
+                    "No matches for {:?} in {} file{}.",
+                    query,
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" }
+                ),
+            ));
+            self.request_redraw();
+            return;
+        }
+        let target = self
+            .workspace
+            .borrow()
+            .project_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "the open buffers".to_string());
+        self.modal = Some(ModalDialog::replace_confirm(
+            plan,
+            opts,
+            replacement.to_string(),
+            target,
+        ));
+        self.request_redraw();
+    }
+
+    /// ed-15b2 step 4: apply (or drop). Nothing is ever written without an
+    /// accepted confirm modal; the result summary says what actually changed.
+    fn resolve_replace_modal(&mut self, accept: bool) {
+        let Some(prompt) = self.modal.as_mut().and_then(|m| m.replace_prompt.take()) else {
+            self.modal = None;
+            self.modal_dragging = false;
+            self.request_redraw();
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if !accept {
+            self.request_redraw();
+            return;
+        }
+        let ReplacePrompt { plan, opts, replacement } = *prompt;
+        let s = editor::find_files::apply_replacements(&plan, &opts, &replacement);
+        // ed-15b2: clean buffers showing a rewritten file reload immediately;
+        // dirty ones are left alone and still surface the ed-12 prompt later.
+        let mut reloaded = 0usize;
+        if s.files_changed > 0 {
+            let written: Vec<std::path::PathBuf> = plan.files.iter().map(|f| f.path.clone()).collect();
+            let mut ws = self.workspace.borrow_mut();
+            for b in ws.buffers.iter_mut() {
+                if should_reload_after_replace(b.dirty, b.path.as_deref(), &written)
+                    && b.reload_from_disk().is_ok()
+                {
+                    reloaded += 1;
+                }
+            }
+            drop(ws);
+        }
+        self.modal = Some(ModalDialog::new("Replace in Files", replace_summary_body(&s, reloaded)));
         self.request_redraw();
     }
 
@@ -5480,6 +5725,9 @@ impl PyroApp {
             }
             "find_in_files" => {
                 self.open_find_in_files_palette();
+            }
+            "replace_in_files" => {
+                self.open_replace_in_files_palette();
             }
             "replace" => {
                 let init_query = self
@@ -7761,6 +8009,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             return;
                         }
+                        if self.modal.as_ref().is_some_and(|m| m.replace_prompt.is_some()) {
+                            // ed-15b2: [Replace] [Cancel], same slots as Reload/Keep Mine.
+                            let yes_x = bx + box_w - 202.0;
+                            let cancel_x = bx + box_w - 88.0;
+                            if lx >= yes_x && lx <= yes_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_replace_modal(true);
+                            } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_replace_modal(false);
+                            }
+                            return;
+                        }
                         if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
                             // ssh-02: [Paste] [Cancel], same slots as Reload/Keep Mine.
                             let paste_x = bx + box_w - 202.0;
@@ -8514,6 +8773,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.request_redraw();
                                 return;
                             }
+                            if mode == PaletteMode::ReplaceInFiles {
+                                // ed-15b2: Enter on the search step moves to
+                                // typing the replacement, whatever row is lit.
+                                self.begin_replace_in_files(&raw_query);
+                                return;
+                            }
+                            if mode == PaletteMode::ReplaceWith {
+                                self.open_replace_confirm(&raw_query);
+                                return;
+                            }
                             if mode == PaletteMode::Files {
                                 let (file_q, line_opt) = parse_goto_file_query(&raw_query);
                                 if file_q.is_empty() {
@@ -8557,6 +8826,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if let Some(cmd_id) = chosen {
                                 match mode {
                                     PaletteMode::Files | PaletteMode::RenameTab(_) => {}
+                                    // ed-15b2: handled above on Enter; a row
+                                    // choice here carries no further action.
+                                    PaletteMode::ReplaceInFiles | PaletteMode::ReplaceWith => {}
                                     PaletteMode::FindInFiles => {
                                         if let Some((path_s, line_s)) = cmd_id.rsplit_once('|') {
                                             if let Ok(line_1) = line_s.parse::<usize>() {
@@ -8811,6 +9083,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                                 "y" => self.resolve_reload_modal(true),
                                 "n" => self.resolve_reload_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.replace_prompt.is_some()) {
+                        // ed-15b2: Replace in Files [y/N]; default answer No.
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_replace_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_replace_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_replace_modal(true),
+                                "n" => self.resolve_replace_modal(false),
                                 _ => {}
                             },
                             _ => {}
@@ -10833,11 +11119,67 @@ mod tests {
             PaletteItem { id: f1.to_string_lossy().into_owned(), label: "a.rs".into() },
             PaletteItem { id: f2.to_string_lossy().into_owned(), label: "b.bin".into() },
         ];
-        let hits = search_files_for_query(&files, "PYRO_FIND_TARGET", 50);
+        let (hits, header) = search_files_for_query(&files, "PYRO_FIND_TARGET", 50);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].label.contains("a.rs:2:"));
         assert!(hits[0].id.ends_with("|2"));
+        // ed-15b2: the results header carries the same counts the list does.
+        assert_eq!(header.as_deref(), Some("1 hit in 1 file"));
+    }
+
+    #[test]
+    fn test_find_in_files_results_header() {
+        let tmp = std::env::temp_dir().join(format!("pyro_find_header_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::fs::write(tmp.join("a.rs"), "pyro_hdr one\npyro_hdr two\n").unwrap();
+        std::fs::write(tmp.join("b.rs"), "x pyro_hdr y\n").unwrap();
+        let files = vec![
+            PaletteItem { id: tmp.join("a.rs").to_string_lossy().into_owned(), label: "a.rs".into() },
+            PaletteItem { id: tmp.join("b.rs").to_string_lossy().into_owned(), label: "b.rs".into() },
+        ];
+        let (hits, header) = search_files_for_query(&files, "pyro_hdr", 50);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(header.as_deref(), Some("3 hits in 2 files"));
+        // Short queries search nothing and show no header ("No results" for
+        // an empty query would be noise while the box is still empty).
+        let (none_hits, none_header) = search_files_for_query(&files, "p", 50);
+        assert!(none_hits.is_empty());
+        assert_eq!(none_header, None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_should_reload_after_replace() {
+        use std::path::PathBuf;
+        let written = vec![PathBuf::from("/p/a.rs"), PathBuf::from("/p/b.rs")];
+        // Clean buffer over a rewritten file: reload.
+        assert!(should_reload_after_replace(false, Some(&PathBuf::from("/p/a.rs")), &written));
+        // Dirty buffer: never silently revert unsaved work (ed-12 handles it).
+        assert!(!should_reload_after_replace(true, Some(&PathBuf::from("/p/a.rs")), &written));
+        // Clean but the file was not replaced / untitled buffer: no-op.
+        assert!(!should_reload_after_replace(false, Some(&PathBuf::from("/p/c.rs")), &written));
+        assert!(!should_reload_after_replace(false, None, &written));
+        // Exact path matching: a relative spelling never matches (safe no-op).
+        assert!(!should_reload_after_replace(false, Some(&PathBuf::from("a.rs")), &written));
+    }
+
+    #[test]
+    fn test_replace_summary_body() {
+        use editor::find_files::ApplySummary;
+        let s = ApplySummary { files_changed: 2, replacements: 7, files_skipped: 1, files_errored: 0 };
+        let body = replace_summary_body(&s, 1);
+        assert!(body.starts_with("Replaced 7 occurrences in 2 files"));
+        assert!(body.contains("1 file(s) skipped (changed since planning)."));
+        assert!(!body.contains("could not be written"));
+        assert!(body.contains("1 open buffer(s) reloaded from disk"));
+        // Nothing changed: no reload notice, whatever the reload count says.
+        assert_eq!(replace_summary_body(&ApplySummary::default(), 3), "Nothing replaced");
+        // Write errors surface only when they happened.
+        let err = ApplySummary { files_changed: 1, replacements: 1, files_skipped: 0, files_errored: 2 };
+        let body = replace_summary_body(&err, 0);
+        assert!(body.contains("2 file(s) could not be written."));
+        assert!(body.contains("0 open buffer(s) reloaded from disk"));
     }
 
     #[test]
