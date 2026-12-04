@@ -116,6 +116,25 @@ impl TuiState {
         self.active = true;
     }
 
+    /// m2-01c: the character grid exactly as a plugin painted it — one line
+    /// per row, `\0` wide-glyph spacers rendered as blanks, trailing blanks
+    /// trimmed. Box/line primitives are vector overlays in the real renderer
+    /// (see `paint_tui` in main.rs), so they intentionally contribute no
+    /// characters here. Harness-only capture; production draws from `cells`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn screen_text(&self) -> String {
+        (0..self.rows)
+            .map(|row| {
+                let line: String = self.cells[row * self.cols..(row + 1) * self.cols]
+                    .iter()
+                    .map(|c| if c.ch == '\0' { ' ' } else { c.ch })
+                    .collect();
+                line.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn close(&mut self) {
         self.active = false;
         if self.is_window {

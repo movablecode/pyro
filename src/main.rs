@@ -6376,26 +6376,9 @@ impl PyroApp {
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
-        let (key_name, text_opt): (&str, Option<&str>) = match key {
-            Key::Named(NamedKey::Escape) => ("Escape", None),
-            Key::Named(NamedKey::ArrowUp) => ("Up", None),
-            Key::Named(NamedKey::ArrowDown) => ("Down", None),
-            Key::Named(NamedKey::ArrowLeft) => ("Left", None),
-            Key::Named(NamedKey::ArrowRight) => ("Right", None),
-            Key::Named(NamedKey::Enter) => ("Enter", None),
-            Key::Named(NamedKey::Backspace) => ("Backspace", None),
-            Key::Named(NamedKey::Tab) => ("Tab", None),
-            Key::Named(NamedKey::PageUp) => ("PageUp", None),
-            Key::Named(NamedKey::PageDown) => ("PageDown", None),
-            Key::Named(NamedKey::Home) => ("Home", None),
-            Key::Named(NamedKey::End) => ("End", None),
-            Key::Named(NamedKey::Space) => ("Space", Some(" ")),
-            Key::Character(c) if ctrl || alt => ("Char", Some(c.as_str())),
-            _ => {
-                let txt = text.filter(|t| !t.chars().any(|c| c.is_control()));
-                ("Char", txt)
-            }
-        };
+        // m2-01c: route the winit press through the shared popup key-event
+        // shaper, then the shared `dispatch_tui_key` entry (harness parity).
+        let (key_name, text_opt) = tui_key_event_fields(key, text, ctrl, alt);
         self.lua_vm.dispatch_tui_key(&self.tui, key_name, text_opt, ctrl, shift, alt);
         self.flush_lua_effects();
         self.sync_tui_window(Some(event_loop));
@@ -9650,6 +9633,44 @@ fn format_key_chord(ctrl: bool, shift: bool, alt: bool, key: &Key) -> Option<Str
     }
     parts.push(&key_name);
     Some(parts.join("+"))
+}
+
+/// m2-01c: shape a winit key press into the fields the app hands to the shared
+/// Popup TUI dispatch entry `LuaVm::dispatch_tui_key` (a plugin popup's
+/// `on_key(ev)` event). Extracted verbatim from `PyroApp::handle_tui_key` so
+/// the app's winit handler and the key-input harness feed Popup TUIs through
+/// ONE spelling; pinned by `harness::tests::test_syn_tui_event_matches_app_handler`.
+///
+/// Contract (identical to the old inline match): named navigation keys keep
+/// their popup name, `Space` carries a single space, Ctrl/Alt character chords
+/// report `Char` with the logical character, and everything else falls through
+/// to `Char` with the printable text (control characters dropped).
+pub fn tui_key_event_fields<'a>(
+    key: &'a Key,
+    text: Option<&'a str>,
+    ctrl: bool,
+    alt: bool,
+) -> (&'static str, Option<&'a str>) {
+    match key {
+        Key::Named(NamedKey::Escape) => ("Escape", None),
+        Key::Named(NamedKey::ArrowUp) => ("Up", None),
+        Key::Named(NamedKey::ArrowDown) => ("Down", None),
+        Key::Named(NamedKey::ArrowLeft) => ("Left", None),
+        Key::Named(NamedKey::ArrowRight) => ("Right", None),
+        Key::Named(NamedKey::Enter) => ("Enter", None),
+        Key::Named(NamedKey::Backspace) => ("Backspace", None),
+        Key::Named(NamedKey::Tab) => ("Tab", None),
+        Key::Named(NamedKey::PageUp) => ("PageUp", None),
+        Key::Named(NamedKey::PageDown) => ("PageDown", None),
+        Key::Named(NamedKey::Home) => ("Home", None),
+        Key::Named(NamedKey::End) => ("End", None),
+        Key::Named(NamedKey::Space) => ("Space", Some(" ")),
+        Key::Character(c) if ctrl || alt => ("Char", Some(c.as_str())),
+        _ => {
+            let txt = text.filter(|t| !t.chars().any(|c| c.is_control()));
+            ("Char", txt)
+        }
+    }
 }
 
 fn main() {

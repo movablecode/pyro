@@ -395,6 +395,121 @@ pub enum KeyOutcome {
     Ignored,
 }
 
+// --- m2-01c: Popup TUI harness ------------------------------------------
+
+/// The winit `Key` a synthetic press corresponds to. Single source of truth
+/// for both the m2-01a chord parity tests and the m2-01c Popup TUI harness,
+/// so a synthetic press feeds the editor and the popup through the very same
+/// winit values the app's event loop delivers.
+pub fn syn_to_winit_key(ev: &SynKey) -> winit::keyboard::Key {
+    use winit::keyboard::{Key as WKey, NamedKey as WNamed};
+    match ev.kind {
+        SynKind::Char(c) => WKey::Character(c.to_string().into()),
+        SynKind::Named(n) => WKey::Named(match n {
+            SynNamed::Space => WNamed::Space,
+            SynNamed::Tab => WNamed::Tab,
+            SynNamed::Home => WNamed::Home,
+            SynNamed::End => WNamed::End,
+            SynNamed::PageUp => WNamed::PageUp,
+            SynNamed::PageDown => WNamed::PageDown,
+            SynNamed::Enter => WNamed::Enter,
+            SynNamed::Escape => WNamed::Escape,
+            SynNamed::Backspace => WNamed::Backspace,
+            SynNamed::Delete => WNamed::Delete,
+            SynNamed::Up => WNamed::ArrowUp,
+            SynNamed::Down => WNamed::ArrowDown,
+            SynNamed::Left => WNamed::ArrowLeft,
+            SynNamed::Right => WNamed::ArrowRight,
+            SynNamed::F1 => WNamed::F1,
+            SynNamed::F2 => WNamed::F2,
+            SynNamed::F3 => WNamed::F3,
+            SynNamed::F4 => WNamed::F4,
+            SynNamed::F5 => WNamed::F5,
+            SynNamed::F6 => WNamed::F6,
+            SynNamed::F7 => WNamed::F7,
+            SynNamed::F8 => WNamed::F8,
+            SynNamed::F9 => WNamed::F9,
+            SynNamed::F10 => WNamed::F10,
+            SynNamed::F11 => WNamed::F11,
+            SynNamed::F12 => WNamed::F12,
+        }),
+    }
+}
+
+/// The `text` winit reports for a synthetic press: characters carry their
+/// produced string (Shift applied to ASCII letters, like a real keypress),
+/// named keys carry none. The app's popup shaper matches named keys before
+/// consulting `text` and drops control characters in its fallback, so plain
+/// characters are all that can differ between passes.
+pub fn syn_winit_text(ev: &SynKey) -> Option<String> {
+    match ev.kind {
+        SynKind::Char(c) => Some(if ev.shift && c.is_ascii_lowercase() {
+            c.to_ascii_uppercase().to_string()
+        } else {
+            c.to_string()
+        }),
+        SynKind::Named(_) => None,
+    }
+}
+
+/// Headless Popup TUI flow. A plugin opens through the real Lua VM
+/// (`pyro.tui.open`), synthetic presses travel the app's exact two steps
+/// (`tui_key_event_fields` -> `LuaVm::dispatch_tui_key` -> the plugin's
+/// `on_key(ev)`), and what the plugin painted is captured as text via
+/// `TuiState::screen_text`. App-window effects a real popup needs (opening a
+/// winit popup window, redraw flushing) are intentionally out of scope; the
+/// plugin logic under test lives entirely in the Lua VM + `TuiState`.
+pub struct PopupHarness {
+    pub vm: crate::lua_vm::LuaVm,
+    pub tui: std::rc::Rc<std::cell::RefCell<crate::tui::TuiState>>,
+}
+
+impl PopupHarness {
+    pub fn new() -> mlua::Result<Self> {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        let ws = Rc::new(RefCell::new(crate::editor::workspace::Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(crate::config::PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(crate::tui::TuiState::new()));
+        let vm = crate::lua_vm::LuaVm::new(ws, cfg, reload_flag, tui.clone())?;
+        Ok(PopupHarness { vm, tui })
+    }
+
+    /// Run plugin source - the chunk that calls `pyro.tui.open(...)`.
+    pub fn run_lua(&self, src: &str) -> mlua::Result<()> {
+        self.vm.lua.load(src).exec()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.tui.borrow().active
+    }
+
+    /// Feed one synthetic press into the open popup's `on_key` callback via
+    /// the same shaper + dispatch entry the app's winit handler uses. Returns
+    /// the shaped `(key_name, text)` the plugin's event table receives.
+    pub fn key(&self, ev: &SynKey) -> (&'static str, Option<String>) {
+        let wkey = syn_to_winit_key(ev);
+        let text = syn_winit_text(ev);
+        let (name, txt) = crate::tui_key_event_fields(&wkey, text.as_deref(), ev.ctrl, ev.alt);
+        self.vm
+            .dispatch_tui_key(&self.tui, name, txt, ev.ctrl, ev.shift, ev.alt);
+        (name, txt.map(str::to_owned))
+    }
+
+    /// `key()` with the ergonomics tests like: `key_chord("ctrl+g")`.
+    pub fn key_chord(&self, s: &str) -> (&'static str, Option<String>) {
+        let ev = SynKey::parse(s).expect("popup harness: parseable key spec");
+        self.key(&ev)
+    }
+
+    /// The plugin-painted grid as text (rows joined by '\n', trailing blanks
+    /// trimmed); see `TuiState::screen_text`.
+    pub fn screen(&self) -> String {
+        self.tui.borrow().screen_text()
+    }
+}
+
 /// A headless editor driven by synthetic key events.
 pub struct EditorHarness {
     pub buf: Buffer,
@@ -489,37 +604,7 @@ mod tests {
     use winit::keyboard::{Key as WKey, NamedKey as WNamed};
 
     fn syn_to_winit(ev: &SynKey) -> WKey {
-        match ev.kind {
-            SynKind::Char(c) => WKey::Character(c.to_string().into()),
-            SynKind::Named(n) => WKey::Named(match n {
-                SynNamed::Space => WNamed::Space,
-                SynNamed::Tab => WNamed::Tab,
-                SynNamed::Home => WNamed::Home,
-                SynNamed::End => WNamed::End,
-                SynNamed::PageUp => WNamed::PageUp,
-                SynNamed::PageDown => WNamed::PageDown,
-                SynNamed::Enter => WNamed::Enter,
-                SynNamed::Escape => WNamed::Escape,
-                SynNamed::Backspace => WNamed::Backspace,
-                SynNamed::Delete => WNamed::Delete,
-                SynNamed::Up => WNamed::ArrowUp,
-                SynNamed::Down => WNamed::ArrowDown,
-                SynNamed::Left => WNamed::ArrowLeft,
-                SynNamed::Right => WNamed::ArrowRight,
-                SynNamed::F1 => WNamed::F1,
-                SynNamed::F2 => WNamed::F2,
-                SynNamed::F3 => WNamed::F3,
-                SynNamed::F4 => WNamed::F4,
-                SynNamed::F5 => WNamed::F5,
-                SynNamed::F6 => WNamed::F6,
-                SynNamed::F7 => WNamed::F7,
-                SynNamed::F8 => WNamed::F8,
-                SynNamed::F9 => WNamed::F9,
-                SynNamed::F10 => WNamed::F10,
-                SynNamed::F11 => WNamed::F11,
-                SynNamed::F12 => WNamed::F12,
-            }),
-        }
+        syn_to_winit_key(ev)
     }
 
     #[test]
@@ -692,5 +777,171 @@ mod tests {
         h.key(&SynKey::char('x'));
         h.type_text("(t");
         assert_eq!(h.text(), "ax(t)", "auto-pair comes from the real typing path");
+    }
+
+    #[test]
+    fn test_flow_popup_open_keys_close_via_harness() {
+        // PROOF FLOW 2 (m2-01c): a Lua plugin Popup TUI opens, takes keys,
+        // and closes through synthetic events on the real Lua VM + dispatch.
+        let h = PopupHarness::new().expect("popup TUI harness");
+        h.run_lua(
+            r#"
+            hits = 0
+            last = "none"
+            pyro.tui.open({ cols = 40, rows = 10, window = false, title = "counter" }, function(ev)
+                if ev.key == "Escape" then pyro.tui.close() return end
+                hits = hits + 1
+                if ev.key == "Char" then last = "char:" .. (ev.text or "?") end
+                if ev.ctrl then last = last .. "+ctrl" end
+                pyro.tui.clear(7, 1)
+                pyro.tui.print(1, 1, "hits=" .. hits, 7, 1)
+                pyro.tui.print(1, 2, "last=" .. last, 7, 1)
+            end)
+        "#,
+        )
+        .expect("popup plugin script must run");
+        assert!(h.is_open(), "pyro.tui.open must activate the Popup TUI");
+        assert!(h.screen().trim().is_empty(), "fresh TUI is blank before the first key");
+
+        assert_eq!(h.key_chord("a"), ("Char", Some("a".into())));
+        let s = h.screen();
+        assert!(s.contains("hits=1") && s.contains("last=char:a"), "{s}");
+
+        assert_eq!(h.key_chord("b"), ("Char", Some("b".into())));
+        assert!(h.screen().contains("hits=2"));
+
+        // Named navigation keys reach the plugin with popup spellings.
+        assert_eq!(h.key_chord("down"), ("Down", None));
+        let s = h.screen();
+        assert!(s.contains("hits=3") && s.contains("last=char:b"), "{s}");
+
+        // Modifier state reaches the plugin's event table.
+        assert_eq!(h.key_chord("ctrl+n"), ("Char", Some("n".into())));
+        assert!(h.screen().contains("last=char:n+ctrl"), "{}", h.screen());
+
+        // Escape closes: the plugin receives nothing afterwards, keys no-op.
+        assert_eq!(h.key_chord("escape"), ("Escape", None));
+        assert!(!h.is_open(), "pyro.tui.close must deactivate the Popup TUI");
+        assert_eq!(h.key_chord("c"), ("Char", Some("c".into())));
+        assert!(!h.is_open());
+        assert!(h.screen().contains("hits=4"), "keys after close must no-op");
+
+        // A plugin re-open starts a fresh session (new state, new callback).
+        h.run_lua(
+            r#"
+            hits = 0
+            pyro.tui.open({ cols = 30, rows = 10 }, function(ev)
+                hits = hits + 1
+                pyro.tui.clear(7, 1)
+                pyro.tui.print(1, 1, "hits=" .. hits, 7, 1)
+            end)
+        "#,
+        )
+        .expect("re-open must run");
+        assert!(h.is_open());
+        h.key_chord("x");
+        assert!(
+            h.screen().contains("hits=1"),
+            "re-opened TUI must start fresh: {}",
+            h.screen()
+        );
+    }
+
+    #[test]
+    fn test_syn_tui_event_matches_app_handler() {
+        // The harness must shape popup key events exactly like the app's
+        // winit handler (the inline match as of m2-01c, reproduced here as an
+        // INDEPENDENT copy pinning the app's contract; main.rs now routes
+        // through the shared `tui_key_event_fields`) - same key names, same
+        // text, and the Lua event table must carry the same modifier flags.
+        fn app_contract(
+            wkey: &WKey,
+            text: Option<&str>,
+            ctrl: bool,
+            alt: bool,
+        ) -> (&'static str, Option<String>) {
+            let (name, t): (&'static str, Option<&str>) = match wkey {
+                WKey::Named(WNamed::Escape) => ("Escape", None),
+                WKey::Named(WNamed::ArrowUp) => ("Up", None),
+                WKey::Named(WNamed::ArrowDown) => ("Down", None),
+                WKey::Named(WNamed::ArrowLeft) => ("Left", None),
+                WKey::Named(WNamed::ArrowRight) => ("Right", None),
+                WKey::Named(WNamed::Enter) => ("Enter", None),
+                WKey::Named(WNamed::Backspace) => ("Backspace", None),
+                WKey::Named(WNamed::Tab) => ("Tab", None),
+                WKey::Named(WNamed::PageUp) => ("PageUp", None),
+                WKey::Named(WNamed::PageDown) => ("PageDown", None),
+                WKey::Named(WNamed::Home) => ("Home", None),
+                WKey::Named(WNamed::End) => ("End", None),
+                WKey::Named(WNamed::Space) => ("Space", Some(" ")),
+                WKey::Character(c) if ctrl || alt => ("Char", Some(c.as_str())),
+                _ => {
+                    let txt = text.filter(|t| !t.chars().any(char::is_control));
+                    ("Char", txt)
+                }
+            };
+            (name, t.map(str::to_owned))
+        }
+
+        let h = PopupHarness::new().expect("popup TUI harness");
+        // The plugin mirrors its event table into a global, so the test checks
+        // what Lua actually received, not just what Rust handed to dispatch.
+        h.run_lua(
+            r#"
+            seen = {}
+            pyro.tui.open({ cols = 40, rows = 10 }, function(ev)
+                seen.key = ev.key
+                seen.text = ev.text
+                seen.ctrl = ev.ctrl
+                seen.shift = ev.shift
+                seen.alt = ev.alt
+            end)
+        "#,
+        )
+        .expect("mirror plugin script");
+
+        let cases: Vec<SynKey> = vec![
+            SynKey::parse("escape").unwrap(),
+            SynKey::parse("up").unwrap(),
+            SynKey::parse("down").unwrap(),
+            SynKey::parse("left").unwrap(),
+            SynKey::parse("right").unwrap(),
+            SynKey::parse("enter").unwrap(),
+            SynKey::parse("backspace").unwrap(),
+            SynKey::parse("tab").unwrap(),
+            SynKey::parse("pageup").unwrap(),
+            SynKey::parse("pagedown").unwrap(),
+            SynKey::parse("home").unwrap(),
+            SynKey::parse("end").unwrap(),
+            SynKey::parse("space").unwrap(),
+            SynKey::parse("delete").unwrap(), // no popup name: Char with no text
+            SynKey::parse("f5").unwrap(),     // same for function keys
+            SynKey::char('a').with(false, false, false),
+            SynKey::char('a').with(false, true, false), // shift+a types 'A'
+            SynKey::char('k').with(true, true, false), // ctrl branch reports the logical char
+            SynKey::char('x').with(false, false, true),
+            SynKey::char('/').with(true, false, false),
+        ];
+        for ev in cases {
+            let wkey = syn_to_winit(&ev);
+            let text = syn_winit_text(&ev);
+            let expected = app_contract(&wkey, text.as_deref(), ev.ctrl, ev.alt);
+            let shaped = h.key(&ev);
+            assert_eq!(shaped, expected, "popup shaping parity for {ev:?}");
+
+            let lua: (String, Option<String>, bool, bool, bool) = h
+                .vm
+                .lua
+                .load("return seen.key, seen.text, seen.ctrl, seen.shift, seen.alt")
+                .eval()
+                .expect("read event mirror back from Lua");
+            assert_eq!(lua.0, shaped.0, "ev.key for {ev:?}");
+            assert_eq!(lua.1, shaped.1, "ev.text for {ev:?}");
+            assert_eq!(
+                (lua.2, lua.3, lua.4),
+                (ev.ctrl, ev.shift, ev.alt),
+                "modifier flags for {ev:?}"
+            );
+        }
     }
 }
