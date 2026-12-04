@@ -1093,6 +1093,60 @@ impl Buffer {
             _ => None,
         };
         if !self.extra_cursors.is_empty() {
+            // ed-11: overtype at ALL carets. Typing a closing bracket/quote
+            // used to fall through to a plain insert whenever extra cursors
+            // existed, so `)` typed at `f(x|)` x N produced `f(x))` everywhere
+            // instead of hopping over the existing closer like the single-
+            // caret path does. Same rule per caret: a bare caret with the
+            // typed closer right after it hops; every other caret gets the
+            // character plain (replacing any selection), like insert_str.
+            if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`') {
+                let len = self.rope.len_chars();
+                let mut list = self.all_cursors_sorted();
+                let any_hop = list.iter().any(|(c, a, _)| {
+                    a.map_or(true, |anc| anc == *c) && *c < len && self.rope.char(*c) == ch
+                });
+                if any_hop {
+                    let gid = self.alloc_group_id(LastEditKind::None);
+                    let before_cursor = (self.cursor_line, self.cursor_col);
+                    let before_anchor = self.selection_anchor;
+                    let ch_s = ch.to_string();
+                    for i in (0..list.len()).rev() {
+                        let (c, a, _) = list[i];
+                        let has_sel = a.map_or(false, |anc| anc != c);
+                        if !has_sel && c < len && self.rope.char(c) == ch {
+                            list[i].0 = c + 1;
+                            list[i].1 = None;
+                        } else {
+                            let (ds, de) = a.map_or((c, c), |anc| (anc.min(c), anc.max(c)));
+                            let removed = if ds < de {
+                                let s = self.rope.slice(ds..de).to_string();
+                                self.rope.remove(ds..de);
+                                s
+                            } else {
+                                String::new()
+                            };
+                            self.rope.insert(ds, &ch_s);
+                            self.push_undo_entry(ds, removed, ch_s.clone(), before_cursor, before_anchor, gid);
+                            list[i].0 = ds + 1;
+                            list[i].1 = None;
+                            let delta = 1isize - (de - ds) as isize;
+                            for item in list.iter_mut().skip(i + 1) {
+                                item.0 = (item.0 as isize + delta).max(0) as usize;
+                                if let Some(ap) = item.1 {
+                                    item.1 = Some((ap as isize + delta).max(0) as usize);
+                                }
+                            }
+                        }
+                    }
+                    self.apply_cursors_list(list);
+                    if let Some(last) = self.undo_stack.last_mut() {
+                        last.after_cursor = (self.cursor_line, self.cursor_col);
+                        last.after_anchor = self.selection_anchor;
+                    }
+                    return;
+                }
+            }
             if let Some((open_c, close_c)) = pair {
                 // ed-06: typing at all carets runs the SAME auto-close rule at
                 // every caret, judged in that caret's own context: a selection is
@@ -1223,21 +1277,51 @@ impl Buffer {
         prev_ok && next_ok
     }
 
-    fn smart_newline_payload(&self, pos: usize, indent: &str) -> (String, usize) {
+    /// ed-11: line ending for a newline inserted around `line`. A new line
+    /// inherits its line's own terminator; a line without one (last line,
+    /// no trailing newline) falls back to the ending of the buffer's first
+    /// newline (the same detect-by-first-newline rule ed-08 uses), else LF.
+    /// Keeps CRLF files CRLF when Enter/Ctrl+Enter splits them.
+    fn eol_after_line(&self, line: usize) -> &'static str {
+        let slice = self.rope.lines_at(line).next();
+        if let Some(l) = slice {
+            let n = l.len_chars();
+            if n > 0 && l.char(n - 1) == '\n' {
+                return if n > 1 && l.char(n - 2) == '\r' { "\r\n" } else { "\n" };
+            }
+        }
+        self.first_newline_eol()
+    }
+
+    fn first_newline_eol(&self) -> &'static str {
+        for (i, c) in self.rope.chars().enumerate() {
+            if c == '\n' {
+                return if i > 0 && self.rope.char(i - 1) == '\r' { "\r\n" } else { "\n" };
+            }
+        }
+        "\n"
+    }
+
+    fn smart_newline_payload(&self, pos: usize, indent: &str, eol: &str) -> (String, usize) {
         let prev = pos.checked_sub(1).map(|i| self.rope.char(i));
         let next = (pos < self.rope.len_chars()).then(|| self.rope.char(pos));
         let indent_chars = indent.chars().count();
+        // ed-11: the extra indent level after an opening `{` uses one tab on
+        // tab-indented lines (was: always four spaces after tabs too).
+        let bump = if indent.contains('\t') { "\t" } else { "    " };
+        let eol_chars = eol.chars().count();
+        let bump_chars = bump.chars().count();
         match (prev, next) {
             (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']')) => {
-                (format!("\n{indent}    \n{indent}"), 1 + indent_chars + 4)
+                (format!("{eol}{indent}{bump}{eol}{indent}"), eol_chars + indent_chars + bump_chars)
             }
             (Some('{'), _) => {
-                let ins = format!("\n{indent}    ");
+                let ins = format!("{eol}{indent}{bump}");
                 let c_off = ins.chars().count();
                 (ins, c_off)
             }
             _ => {
-                let ins = format!("\n{indent}");
+                let ins = format!("{eol}{indent}");
                 let c_off = ins.chars().count();
                 (ins, c_off)
             }
@@ -1269,7 +1353,8 @@ impl Buffer {
                 } else {
                     String::new()
                 };
-                let (inserted, cur_off) = self.smart_newline_payload(ds, &indent);
+                let eol = self.eol_after_line(line_i);
+                let (inserted, cur_off) = self.smart_newline_payload(ds, &indent, eol);
                 self.rope.insert(ds, &inserted);
                 self.dirty = true;
                 self.push_undo_entry(ds, removed, inserted.clone(), before_cursor, before_anchor, gid);
@@ -1297,7 +1382,8 @@ impl Buffer {
             .take_while(|&c| c == ' ' || c == '\t')
             .collect();
         let idx = self.cursor_char_idx();
-        let (inserted, cur_off) = self.smart_newline_payload(idx, &indent);
+        let eol = self.eol_after_line(self.cursor_line);
+        let (inserted, cur_off) = self.smart_newline_payload(idx, &indent, eol);
         self.rope.insert(idx, &inserted);
         self.set_cursor_from_char_idx(idx + cur_off);
         self.dirty = true;
@@ -3190,14 +3276,16 @@ impl Buffer {
                 let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
                 let indent_len = indent.chars().count();
                 let insert_pos = self.rope.line_to_char(*l) + self.line_len_chars(*l);
-                let inserted = format!("\n{indent}");
+                // ed-11: keep the line's own ending (CRLF files stay CRLF).
+                let eol = self.eol_after_line(*l);
+                let inserted = format!("{eol}{indent}");
                 let ins_chars = inserted.chars().count();
                 self.rope.insert(insert_pos, &inserted);
                 self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
                 for c in &mut new_cursors {
                     c.0 += ins_chars;
                 }
-                new_cursors.push((insert_pos + 1 + indent_len, None, *is_p));
+                new_cursors.push((insert_pos + eol.chars().count() + indent_len, None, *is_p));
             }
             new_cursors.reverse();
             self.apply_cursors_list(new_cursors);
@@ -3214,7 +3302,8 @@ impl Buffer {
         let line_text = self.get_line_text(line_idx).unwrap_or_default();
         let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
         let insert_pos = self.rope.line_to_char(line_idx) + self.line_len_chars(line_idx);
-        let inserted = format!("\n{indent}");
+        let eol = self.eol_after_line(line_idx);
+        let inserted = format!("{eol}{indent}");
         self.rope.insert(insert_pos, &inserted);
         self.selection_anchor = None;
         self.cursor_line = line_idx + 1;
@@ -3245,7 +3334,8 @@ impl Buffer {
                 let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
                 let indent_len = indent.chars().count();
                 let insert_pos = self.rope.line_to_char(*l);
-                let inserted = format!("{indent}\n");
+                let eol = self.eol_after_line(*l);
+                let inserted = format!("{indent}{eol}");
                 let ins_chars = inserted.chars().count();
                 self.rope.insert(insert_pos, &inserted);
                 self.push_undo_entry(insert_pos, String::new(), inserted, before_cursor, before_anchor, gid);
@@ -3269,7 +3359,8 @@ impl Buffer {
         let line_text = self.get_line_text(line_idx).unwrap_or_default();
         let indent: String = line_text.chars().take_while(|&c| c == ' ' || c == '\t').collect();
         let insert_pos = self.rope.line_to_char(line_idx);
-        let inserted = format!("{indent}\n");
+        let eol = self.eol_after_line(line_idx);
+        let inserted = format!("{indent}{eol}");
         self.rope.insert(insert_pos, &inserted);
         self.selection_anchor = None;
         self.cursor_line = line_idx;
@@ -6808,5 +6899,121 @@ mod tests {
             elapsed.as_secs_f64() < 10.0,
             "opening must not freeze the UI: {elapsed:?}"
         );
+    }
+
+    // ---- ed-11: auto-indent on Enter / auto-close & overtype ----
+
+    #[test]
+    fn ed11_enter_keeps_crlf_line_endings() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("alpha\r\nbeta\r\n");
+        buf.set_cursor_clamped(0, 2); // al|pha
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "al\r\npha\r\nbeta\r\n");
+
+        // Ctrl+Enter below/above keeps the CRLF endings too.
+        buf.set_text("x = 1\r\ny = 2\r\n");
+        buf.set_cursor_clamped(0, 5);
+        buf.insert_line_below();
+        assert_eq!(buf.rope.to_string(), "x = 1\r\n\r\ny = 2\r\n");
+        buf.set_cursor_clamped(1, 0);
+        buf.insert_line_above();
+        assert_eq!(buf.rope.to_string(), "x = 1\r\n\r\n\r\ny = 2\r\n");
+    }
+
+    #[test]
+    fn ed11_enter_on_last_line_falls_back_to_first_newline_eol() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\r\nb");
+        buf.set_cursor_clamped(1, 1);
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\n");
+
+        let mut lf = Buffer::new(2);
+        lf.set_text("a\nb");
+        lf.set_cursor_clamped(1, 1);
+        lf.insert_newline();
+        assert_eq!(lf.rope.to_string(), "a\nb\n");
+
+        // A buffer with no newline anywhere inserts a plain LF.
+        let mut one = Buffer::new(3);
+        one.set_text("hello");
+        one.set_cursor_clamped(0, 5);
+        one.insert_newline();
+        assert_eq!(one.rope.to_string(), "hello\n");
+    }
+
+    #[test]
+    fn ed11_multi_caret_enter_keeps_crlf_and_indent() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("    aa\r\n    bb\r\n");
+        buf.set_cursor_clamped(0, 6);
+        buf.add_cursor_at_line_byte(1, 6);
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "    aa\r\n    \r\n    bb\r\n    \r\n");
+        assert_eq!(buf.cursor_count(), 2);
+    }
+
+    #[test]
+    fn ed11_smart_bracket_newline_bump_follows_indent_style() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("\t{}\n");
+        buf.set_cursor_clamped(0, 2); // \t{|}
+        buf.insert_newline();
+        // Tab-indented line: the inner line gets ONE MORE TAB, not tab+4 spaces.
+        assert_eq!(buf.rope.to_string(), "\t{\n\t\t\n\t}\n");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 2));
+
+        // Space-indented bump stays 4 spaces (contract of the old tests).
+        let mut sp = Buffer::new(2);
+        sp.set_text("  {}");
+        sp.set_cursor_clamped(0, 3);
+        sp.insert_newline();
+        assert_eq!(sp.rope.to_string(), "  {\n      \n  }");
+        assert_eq!((sp.cursor_line, sp.cursor_col), (1, 6));
+
+        // Plain Enter on a tab-indented line just copies the indent.
+        let mut pl = Buffer::new(3);
+        pl.set_text("\tfoo();");
+        pl.set_cursor_clamped(0, 7);
+        pl.insert_newline();
+        assert_eq!(pl.rope.to_string(), "\tfoo();\n\t");
+        assert_eq!((pl.cursor_line, pl.cursor_col), (1, 1));
+    }
+
+    #[test]
+    fn ed11_overtype_closing_at_all_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("f(a) g(b)");
+        buf.set_cursor_clamped(0, 3);
+        buf.add_cursor_at_line_byte(0, 8);
+        assert_eq!(buf.cursor_count(), 2);
+        buf.insert_typing_str(")");
+        // Text untouched: both carets hopped over the existing ')'.
+        assert_eq!(buf.rope.to_string(), "f(a) g(b)");
+        assert_eq!(caret_points(&buf), vec![4, 9]);
+
+        // Quotes hop the same way.
+        let mut q = Buffer::new(2);
+        q.set_text("\"a\" \"b\"");
+        q.set_cursor_clamped(0, 2);
+        q.add_cursor_at_line_byte(0, 6);
+        q.insert_typing_str("\"");
+        assert_eq!(q.rope.to_string(), "\"a\" \"b\"");
+        assert_eq!(caret_points(&q), vec![3, 7]);
+    }
+
+    #[test]
+    fn ed11_overtype_mixed_hop_and_plain_insert_is_undoable() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("z(y) w");
+        buf.set_cursor_clamped(0, 3); // before ')' -> hop
+        buf.add_cursor_at_line_byte(0, 6); // end of text -> plain insert
+        buf.insert_typing_str(")");
+        assert_eq!(buf.rope.to_string(), "z(y) w)");
+        assert_eq!(caret_points(&buf), vec![4, 7]);
+        // The inserted character is a normal undoable edit; the hop is not.
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "z(y) w");
     }
 }
