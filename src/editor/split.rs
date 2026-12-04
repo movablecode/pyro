@@ -184,6 +184,50 @@ impl SplitLayout {
         out
     }
 
+    /// Divider bars for the same container as `rects`: one `thickness`-px
+    /// bar per split node, sitting on the child boundary (the bar occupies
+    /// the last `thickness` pixels of the FIRST child's side, so it never
+    /// eats the second child's first pixel). Parent bars come before their
+    /// children's. Coordinates are container-relative `(x, y, w, h)`; empty
+    /// for a single pane. Bars too thin for their container are dropped
+    /// (tiny windows never underflow).
+    pub fn dividers(&self, w: u32, h: u32, thickness: u32) -> Vec<(u32, u32, u32, u32)> {
+        fn walk(
+            node: &Node,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            t: u32,
+            out: &mut Vec<(u32, u32, u32, u32)>,
+        ) {
+            if let Node::Split { direction, first_pct, first, second } = node {
+                let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                match direction {
+                    Direction::LeftRight => {
+                        let tc = t.min(fw).min(w - fw);
+                        if tc > 0 {
+                            out.push((x + fw - tc, y, tc, h));
+                        }
+                        walk(first, x, y, fw, h, t, out);
+                        walk(second, x + fw, y, w - fw, h, t, out);
+                    }
+                    Direction::TopBottom => {
+                        let tc = t.min(fh).min(h - fh);
+                        if tc > 0 {
+                            out.push((x, y + fh - tc, w, tc));
+                        }
+                        walk(first, x, y, w, fh, t, out);
+                        walk(second, x, y + fh, w, h - fh, t, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, 0, 0, w, h, thickness, &mut out);
+        out
+    }
+
     /// Pane under a container point; None outside the container. A point
     /// exactly on a divider belongs to the second side.
     pub fn pane_at(&self, x: u32, y: u32, w: u32, h: u32) -> Option<u32> {
@@ -352,7 +396,7 @@ fn find_pct<'a>(node: &'a mut Node, pane: u32) -> Option<(&'a mut u32, bool)> {
 // ---- per-pane view state ------------------------------------------------
 
 /// One pane's view into a buffer: independent caret/selection/scroll.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PaneView {
     pub cursor_line: usize,
     pub cursor_col: usize,
@@ -361,6 +405,11 @@ pub struct PaneView {
     pub scroll_col: usize,
     /// Sticky column for up/down movement across short lines (ed-01 note).
     pub preferred_col: Option<usize>,
+    /// ed-17b1: pixel scroll as the renderer keeps it on the Buffer; per
+    /// pane so split panes scroll independently. `capture`/`apply` carry it
+    /// along with the caret.
+    pub scroll_y: f32,
+    pub scroll_x: f32,
 }
 
 impl PaneView {
@@ -368,18 +417,22 @@ impl PaneView {
         Self::default()
     }
 
-    /// Take the caret/selection out of the buffer (leaving the pane).
+    /// Take the caret/selection/scroll out of the buffer (leaving the pane).
     pub fn capture(&mut self, buf: &Buffer) {
         self.cursor_line = buf.cursor_line;
         self.cursor_col = buf.cursor_col;
         self.selection_anchor = buf.selection_anchor;
+        self.scroll_y = buf.scroll_y;
+        self.scroll_x = buf.scroll_x;
     }
 
-    /// Put this pane's caret/selection into the buffer (entering the pane).
+    /// Put this pane's caret/selection/scroll into the buffer (entering the pane).
     pub fn apply(&self, buf: &mut Buffer) {
         buf.cursor_line = self.cursor_line;
         buf.cursor_col = self.cursor_col;
         buf.selection_anchor = self.selection_anchor;
+        buf.scroll_y = self.scroll_y;
+        buf.scroll_x = self.scroll_x;
     }
 
     /// Clamp caret/scroll to a buffer with `total_lines` shown in a
@@ -623,6 +676,48 @@ mod tests {
         assert_eq!(sv.close(0), None); // last pane closes the split view
         assert_eq!(sv.view(0), None);
         assert!(sv.active_view().is_none());
+    }
+
+    #[test]
+    fn dividers_sit_on_the_boundaries() {
+        // LR 100 wide: rects boundary at x=50, so the 1px bar is the last
+        // pixel of the first pane (matches rects(), not a float midpoint).
+        let l = split2(Direction::LeftRight);
+        assert_eq!(l.dividers(100, 50, 1), vec![(49, 0, 1, 50)]);
+        // TB 50 tall, 3px bar: fh = 25 -> occupies rows 22..25.
+        let l = split2(Direction::TopBottom);
+        assert_eq!(l.dividers(100, 50, 3), vec![(0, 22, 100, 3)]);
+        // A single pane has no dividers at all.
+        assert_eq!(SplitLayout::new().dividers(100, 50, 1), Vec::new());
+        // Nested: outer LR + inner TB inside the second child; parent bar
+        // first, child bar spans only the child's container.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        assert_eq!(l.dividers(100, 50, 1), vec![(49, 0, 1, 50), (50, 24, 50, 1)]);
+        // Tiny containers: thickness clamps to the narrower side, and a
+        // 1px container simply has no room for a bar.
+        assert_eq!(split2(Direction::LeftRight).dividers(2, 50, 4), vec![(0, 0, 1, 50)]);
+        assert_eq!(split2(Direction::LeftRight).dividers(1, 50, 4), Vec::new());
+        assert_eq!(split2(Direction::LeftRight).dividers(0, 0, 1), Vec::new());
+    }
+
+    #[test]
+    fn views_carry_pixel_scroll_per_pane() {
+        let mut sv = SplitViews::new(7);
+        let mut buf = Buffer::new(7);
+        buf.scroll_y = 120.0;
+        buf.scroll_x = 30.0;
+        sv.active_view_mut().unwrap().capture(&buf);
+        let p1 = sv.split(0, Direction::LeftRight).unwrap(); // inherits pane 0's spot
+        assert_eq!((sv.view(p1).unwrap().scroll_y, sv.view(p1).unwrap().scroll_x), (120.0, 30.0));
+        sv.layout.set_active(p1);
+        sv.active_view_mut().unwrap().apply(&mut buf);
+        buf.scroll_y = 40.0; // pane 1 scrolls away on its own
+        sv.active_view_mut().unwrap().capture(&buf);
+        sv.layout.set_active(0);
+        sv.active_view_mut().unwrap().apply(&mut buf);
+        assert_eq!((buf.scroll_y, buf.scroll_x), (120.0, 30.0));
+        assert_eq!((sv.view(p1).unwrap().scroll_y, sv.view(p1).unwrap().scroll_x), (40.0, 30.0));
     }
 
     #[test]
