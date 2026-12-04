@@ -456,12 +456,12 @@ pub fn syn_winit_text(ev: &SynKey) -> Option<String> {
 /// (`pyro.tui.open`), synthetic presses travel the app's exact two steps
 /// (`tui_key_event_fields` -> `LuaVm::dispatch_tui_key` -> the plugin's
 /// `on_key(ev)`), and what the plugin painted is captured as text via
-/// `TuiState::screen_text`. App-window effects a real popup needs (opening a
+/// `PopupTui::screen_text`. App-window effects a real popup needs (opening a
 /// winit popup window, redraw flushing) are intentionally out of scope; the
-/// plugin logic under test lives entirely in the Lua VM + `TuiState`.
+/// plugin logic under test lives entirely in the Lua VM + `PopupTui`.
 pub struct PopupHarness {
     pub vm: crate::lua_vm::LuaVm,
-    pub tui: std::rc::Rc<std::cell::RefCell<crate::tui::TuiState>>,
+    pub tui: std::rc::Rc<std::cell::RefCell<crate::tui::PopupTui>>,
 }
 
 impl PopupHarness {
@@ -471,7 +471,7 @@ impl PopupHarness {
         let ws = Rc::new(RefCell::new(crate::editor::workspace::Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(crate::config::PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(crate::tui::TuiState::new()));
+        let tui = Rc::new(RefCell::new(crate::tui::PopupTui::new()));
         let vm = crate::lua_vm::LuaVm::new(ws, cfg, reload_flag, tui.clone())?;
         Ok(PopupHarness { vm, tui })
     }
@@ -504,7 +504,7 @@ impl PopupHarness {
     }
 
     /// The plugin-painted grid as text (rows joined by '\n', trailing blanks
-    /// trimmed); see `TuiState::screen_text`.
+    /// trimmed); see `PopupTui::screen_text`.
     pub fn screen(&self) -> String {
         self.tui.borrow().screen_text()
     }

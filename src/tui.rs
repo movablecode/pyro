@@ -22,6 +22,45 @@ pub fn dos_color(idx: u8) -> [u8; 3] {
     }
 }
 
+/// m2-07: the two TUI kinds the plugin API speaks about. A **Popup TUI** is a
+/// fixed `cols` x `rows` grid shown in its own OS window (or as an overlay
+/// when `window = false`); a **Workarea TUI** fills a tab's content area and
+/// follows it through `on_resize(cols, rows)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiKind {
+    Popup,
+    Workarea,
+}
+
+impl TuiKind {
+    #[cfg_attr(not(test), allow(dead_code))] // spelling proof for the API/docs
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::Workarea => "workarea",
+        }
+    }
+}
+
+/// m2-07: parse the `kind` option of `pyro.tui.open` / `pyro.term.create`.
+/// Backward compatibility is the contract here: no `kind`, an empty string, or
+/// a non-string value all mean Popup TUI, exactly like every call written
+/// before m2-07. Only the two documented spellings (case- and
+/// whitespace-insensitive) are accepted; anything else is an error rather than
+/// a silent Popup, so a typo like `kind = "work_area"` surfaces immediately.
+pub fn parse_tui_kind(raw: Option<&str>) -> Result<TuiKind, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(TuiKind::Popup),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "popup" => Ok(TuiKind::Popup),
+            "workarea" => Ok(TuiKind::Workarea),
+            other => Err(format!(
+                "unknown TUI kind {other:?} (expected \"popup\" or \"workarea\")"
+            )),
+        },
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TuiCell {
     pub ch: char,
@@ -61,8 +100,11 @@ pub struct TuiLine {
     pub double_line: bool,
 }
 
-/// Virtual character-cell TUI screen buffer for DOS/Bloomberg-style plugins.
-pub struct TuiState {
+/// Virtual character-cell screen buffer of a **Popup TUI** (fixed cols x rows,
+/// own OS window or embedded overlay) for DOS/Bloomberg-style plugins.
+/// The tab-filling **Workarea TUI** kind lives on the terminal-tab engine
+/// (`open_terminal_tab` in `editor/workspace.rs`), not in this buffer.
+pub struct PopupTui {
     pub active: bool,
     pub is_window: bool,
     pub window_title: String,
@@ -80,7 +122,7 @@ pub struct TuiState {
     pub on_key_cb: Option<RegistryKey>,
 }
 
-impl TuiState {
+impl PopupTui {
     pub fn new() -> Self {
         let cols = 84;
         let rows = 26;
@@ -249,4 +291,40 @@ pub fn is_wide_char(ch: char) -> bool {
         || (0xAC00..=0xD7AF).contains(&c)
         || (0xF900..=0xFAFF).contains(&c)
         || (0xFF01..=0xFF60).contains(&c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tui_kind_defaults_to_popup_for_old_calls() {
+        // m2-07 backward compat: everything a pre-m2-07 plugin could pass.
+        assert_eq!(parse_tui_kind(None), Ok(TuiKind::Popup));
+        assert_eq!(parse_tui_kind(Some("")), Ok(TuiKind::Popup));
+        assert_eq!(parse_tui_kind(Some("   ")), Ok(TuiKind::Popup));
+        // Explicit spellings, case- and whitespace-insensitive.
+        assert_eq!(parse_tui_kind(Some("popup")), Ok(TuiKind::Popup));
+        assert_eq!(parse_tui_kind(Some(" workarea ")), Ok(TuiKind::Workarea));
+        assert_eq!(parse_tui_kind(Some("Popup")), Ok(TuiKind::Popup));
+        assert_eq!(parse_tui_kind(Some("WORKAREA")), Ok(TuiKind::Workarea));
+    }
+
+    #[test]
+    fn parse_tui_kind_rejects_unknown_kinds() {
+        // A typo must error, not silently open the wrong kind.
+        for bad in ["modal", "pane", "window", "work_area", "wordarea"] {
+            let err = parse_tui_kind(Some(bad)).unwrap_err();
+            assert!(err.contains("unknown TUI kind"), "{bad}: {err}");
+        }
+        // The forbidden terminology (runbook) is rejected too.
+        assert!(parse_tui_kind(Some("modal")).is_err());
+    }
+
+    #[test]
+    fn tui_kind_as_str_round_trips_through_parse() {
+        for kind in [TuiKind::Popup, TuiKind::Workarea] {
+            assert_eq!(parse_tui_kind(Some(kind.as_str())), Ok(kind));
+        }
+    }
 }

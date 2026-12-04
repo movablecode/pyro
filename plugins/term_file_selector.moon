@@ -283,7 +283,8 @@ M.open = (opts) ->
   load_dir start
   state.open = true
   -- m2-05: F1 shows this selector's rows while it owns the keyboard.
-  pyro.tui.open { cols: state.cols, rows: state.rows, window: opts.window or false, context: "popup.term_file_selector", title: state.title\gsub("^%s+", "")\gsub("%s+$", "") }, on_key
+  -- m2-07: explicit TUI kind — fixed grid Popup TUI.
+  pyro.tui.open { kind: "popup", cols: state.cols, rows: state.rows, window: opts.window or false, context: "popup.term_file_selector", title: state.title\gsub("^%s+", "")\gsub("%s+$", "") }, on_key
   render!
 
 pyro.command "open", (-> M.open { mode: "file" }), "MDIR: Open File (TUI Selector)"

@@ -62,7 +62,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{IncrementalHighlightCache, SyntaxEngine};
 use theme::{discover_color_schemes, discover_ui_themes, ensure_default_themes, UiTheme};
-use tui::{dos_color, is_wide_char, TuiState};
+use tui::{dos_color, is_wide_char, PopupTui};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -803,7 +803,7 @@ impl GpuState {
         hover_tab_fm: Option<usize>,
         editor_fm: Option<&EditorFloatingMenu>,
         hover_editor_fm: Option<usize>,
-        tui: &TuiState,
+        tui: &PopupTui,
         active_terminal: Option<&TerminalSession>,
         ime_preedit: &str,
         screenshot_out: Option<&Path>,
@@ -2282,7 +2282,7 @@ fn render_tui_to_frame(
     ty0: f32,
     cell_w: f32,
     cell_h: f32,
-    tui: &TuiState,
+    tui: &PopupTui,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     tui_buffer: &mut TextBuffer,
@@ -3761,7 +3761,7 @@ struct PyroApp {
     hover_tab_fm: Option<usize>,
     editor_fm: Option<EditorFloatingMenu>,
     hover_editor_fm: Option<usize>,
-    tui: Rc<RefCell<TuiState>>,
+    tui: Rc<RefCell<PopupTui>>,
     tui_window: Option<TuiWindow>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
@@ -3788,7 +3788,7 @@ impl PyroApp {
 
         let config = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_syntax_flag = Rc::new(Cell::new(false));
-        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
         let lua_vm = LuaVm::new(
             workspace.clone(),
             config.clone(),

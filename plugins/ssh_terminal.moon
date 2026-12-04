@@ -178,7 +178,9 @@ connect_host = (entry) ->
     else
       conn_id = cid
 
-  term_id = pyro.term.create
+  term_id = pyro.tui.open
+    -- m2-07: explicit TUI kind — Workarea TUI (fills this tab, on_resize).
+    kind: "workarea"
     title: "ssh: #{label}"
     -- m2-05: F1 in this tab shows the audit table's SSH Terminal rows.
     context: "workarea.ssh_terminal"
@@ -460,6 +462,8 @@ open_ui = (mode) ->
   apply_filter!
   state.open = true
   pyro.tui.open
+    -- m2-07: explicit TUI kind — fixed grid Popup TUI.
+    kind: "popup"
     -- m2-05: the keys the F1 dialog shows while this popup owns the keyboard.
     context: "popup.ssh_terminal.list"
     cols: state.cols
