@@ -7375,14 +7375,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     .as_ref()
                     .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
                 {
-                    let extend = self.modifiers.shift_key();
-                    let col_box = extend && self.modifiers.alt_key();
-                    let add_cursor = self.modifiers.control_key() && !extend;
+                    let shift = self.modifiers.shift_key();
+                    let ctrl_mod = self.modifiers.control_key();
+                    let alt_mod = self.modifiers.alt_key();
+                    // Modifier presses never build on the previous click.
+                    let plain_press =
+                        editor_click_action(shift, ctrl_mod, alt_mod, 1)
+                            == EditorClickAction::MoveCaret { extend: false };
                     let now = std::time::Instant::now();
                     let click_count = match self.last_editor_click {
                         Some((prev_t, prev_l, prev_b, prev_cnt))
-                            if !extend
-                                && !add_cursor
+                            if plain_press
                                 && now.duration_since(prev_t).as_millis() <= CLICK_REPEAT_WINDOW_MS
                                 && prev_l == line
                                 && prev_b == byte_in_line =>
@@ -7391,27 +7394,36 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         _ => 1,
                     };
+                    let action = editor_click_action(shift, ctrl_mod, alt_mod, click_count);
                     self.last_editor_click = Some((now, line, byte_in_line, click_count));
                     {
                         let mut ws = self.workspace.borrow_mut();
                         if let Some(buf) = ws.active_buffer_mut() {
-                            if col_box {
-                                let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
-                                self.column_drag_anchor = Some((tl, tc));
-                                buf.select_column_box(tl, tc, tl, tc);
-                            } else if add_cursor {
-                                buf.add_cursor_at_line_byte(line, byte_in_line);
-                            } else {
-                                buf.move_to_line_byte(line, byte_in_line, extend);
-                                if click_count == 2 {
+                            match action {
+                                EditorClickAction::ColumnBox => {
+                                    let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
+                                    self.column_drag_anchor = Some((tl, tc));
+                                    buf.select_column_box(tl, tc, tl, tc);
+                                }
+                                EditorClickAction::AddCaret => {
+                                    buf.add_cursor_at_line_byte(line, byte_in_line)
+                                }
+                                EditorClickAction::MoveCaret { extend } => {
+                                    buf.move_to_line_byte(line, byte_in_line, extend)
+                                }
+                                EditorClickAction::SelectWord => {
+                                    buf.move_to_line_byte(line, byte_in_line, false);
                                     buf.select_word_at_cursor();
-                                } else if click_count == 3 {
+                                }
+                                EditorClickAction::SelectLine => {
+                                    buf.move_to_line_byte(line, byte_in_line, false);
                                     buf.select_line_at_cursor();
                                 }
                             }
                         }
                     }
-                    self.mouse_dragging = click_count == 1 && !add_cursor && !col_box;
+                    self.mouse_dragging =
+                        matches!(action, EditorClickAction::MoveCaret { .. }) && click_count == 1;
                     self.ensure_cursor_visible = true;
                     self.request_redraw();
                 } else {
@@ -8839,6 +8851,39 @@ fn next_click_count(prev_count: Option<u8>, same_spot: bool) -> u8 {
     }
 }
 
+/// What an editor mouse-press does, given the modifier state and the click count
+/// (ed-06 wiring contract). Kept pure so the multi-cursor / box-select / word-and-
+/// line-click rules are unit-testable without a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorClickAction {
+    /// Alt+Shift: start a column (box) drag.
+    ColumnBox,
+    /// Ctrl+Click: add another caret here.
+    AddCaret,
+    /// Plain press, or Shift+press to extend the selection.
+    MoveCaret { extend: bool },
+    /// Second click in the repeat window: select the word.
+    SelectWord,
+    /// Third click in the repeat window: select the line.
+    SelectLine,
+}
+
+fn editor_click_action(shift: bool, ctrl: bool, alt: bool, click_count: u8) -> EditorClickAction {
+    if shift && alt {
+        EditorClickAction::ColumnBox
+    } else if ctrl && !shift {
+        EditorClickAction::AddCaret
+    } else if shift {
+        EditorClickAction::MoveCaret { extend: true }
+    } else {
+        match click_count {
+            2 => EditorClickAction::SelectWord,
+            3 => EditorClickAction::SelectLine,
+            _ => EditorClickAction::MoveCaret { extend: false },
+        }
+    }
+}
+
 fn format_key_chord(ctrl: bool, shift: bool, alt: bool, key: &Key) -> Option<String> {
     let mut is_fn_key = false;
     let key_name = match key {
@@ -9630,6 +9675,65 @@ mod tests {
         assert_eq!(kb.get("alt+up"), None);
         assert_eq!(kb.get("alt+down"), None);
         assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+    }
+
+    #[test]
+    fn test_multi_cursor_key_chord_wiring() {
+        // ed-06 wiring contract: add-next-occurrence / skip / select-all have their
+        // default chords, the shipped keybindings file agrees, the chord builder
+        // produces those exact keys, and Esc stays unbound so the editor owns it
+        // for the "back to one caret" collapse.
+        let kb = config::default_keybindings_map();
+        for (chord, want) in [
+            ("ctrl+d", "select_word"),
+            ("ctrl+k ctrl+d", "skip_and_select_next"),
+            ("alt+f3", "select_all_occurrences"),
+            ("alt+shift+up", "add_cursor_up"),
+            ("alt+shift+down", "add_cursor_down"),
+            ("ctrl+alt+up", "add_cursor_up"),
+            ("ctrl+alt+down", "add_cursor_down"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("d".into())).as_deref(),
+            Some("ctrl+d")
+        );
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowUp)).as_deref(),
+            Some("alt+shift+up")
+        );
+        // Esc must not be swallowed by the key map (the editor collapses carets with it)
+        assert_eq!(kb.get("escape"), None);
+    }
+
+    #[test]
+    fn test_editor_click_action_rules() {
+        use EditorClickAction::*;
+        // plain press places the caret; in the repeat window the 2nd/3rd click
+        // escalates to word/line selection (the counter itself is ed-02's)
+        assert_eq!(editor_click_action(false, false, false, 1), MoveCaret { extend: false });
+        assert_eq!(editor_click_action(false, false, false, 2), SelectWord);
+        assert_eq!(editor_click_action(false, false, false, 3), SelectLine);
+        // Ctrl+Click ALWAYS adds a caret: it never moves the only caret and never
+        // turns into a word/line selection on a rapid second click
+        assert_eq!(editor_click_action(false, true, false, 1), AddCaret);
+        assert_eq!(editor_click_action(false, true, false, 2), AddCaret);
+        assert_eq!(editor_click_action(false, true, false, 3), AddCaret);
+        // Shift extends, and Ctrl+Shift does not hijack it into a new caret; while
+        // extending, a rapid repeat click must stay a plain extend press
+        assert_eq!(editor_click_action(true, false, false, 1), MoveCaret { extend: true });
+        assert_eq!(editor_click_action(true, false, false, 2), MoveCaret { extend: true });
+        assert_eq!(editor_click_action(true, true, false, 3), MoveCaret { extend: true });
+        // Alt+Shift drags a column box (ed-07) and wins over Ctrl
+        assert_eq!(editor_click_action(true, false, true, 1), ColumnBox);
+        assert_eq!(editor_click_action(true, true, true, 2), ColumnBox);
+        // Alt alone is not a modifier binding yet: behaves as a plain press
+        assert_eq!(editor_click_action(false, false, true, 1), MoveCaret { extend: false });
     }
 
     #[test]

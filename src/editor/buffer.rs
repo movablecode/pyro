@@ -322,6 +322,21 @@ impl Buffer {
         let col_chars = line_str[..clamped_byte].chars().count();
         let new_idx = self.rope.line_to_char(target_line) + col_chars;
         let mut list = self.all_cursors_sorted();
+        // ed-06: Ctrl+Click on a spot that already holds a bare cursor removes it
+        // (Sublime toggle, and what the manual documents). The last remaining
+        // cursor can never be clicked away; removing the primary one hands primary
+        // status to the topmost survivor.
+        if let Some(pos) = list
+            .iter()
+            .position(|&(c, a, _)| !a.is_some_and(|anc| anc != c) && c == new_idx)
+        {
+            if list.len() == 1 {
+                return;
+            }
+            list.remove(pos);
+            self.apply_cursors_list(list);
+            return;
+        }
         list.push((new_idx, None, false));
         list.sort_by_key(|&(c, a, _)| a.map_or(c, |anc| anc.min(c)));
         self.apply_cursors_list(list);
@@ -729,11 +744,18 @@ impl Buffer {
         Some(text)
     }
 
-    fn insert_multi_cursor_with<F>(&mut self, mut text_for_cursor: F)
+    /// True when any caret (primary or extra) currently holds a selection.
+    fn any_selection(&self) -> bool {
+        self.all_cursors_sorted()
+            .iter()
+            .any(|&(c, a, _)| a.is_some_and(|anc| anc != c))
+    }
+
+    fn insert_multi_cursor_with<F>(&mut self, kind: LastEditKind, mut text_for_cursor: F)
     where
         F: FnMut(usize) -> String,
     {
-        let gid = self.alloc_group_id(LastEditKind::None);
+        let gid = self.alloc_group_id(kind);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
         let mut list = self.all_cursors_sorted();
@@ -785,7 +807,8 @@ impl Buffer {
                 .collect();
             let cursor_count = 1 + self.extra_cursors.len();
             if lines.len() == cursor_count {
-                self.insert_multi_cursor_with(|i| lines[i].to_string());
+                // one undo step per paste (ed-03): never group a paste with typing
+                self.insert_multi_cursor_with(LastEditKind::None, |i| lines[i].to_string());
                 return;
             }
         }
@@ -853,7 +876,16 @@ impl Buffer {
             return;
         }
         if !self.extra_cursors.is_empty() {
-            self.insert_multi_cursor_with(|_| s.to_string());
+            // ed-06: typing at all carets groups exactly like single-caret typing
+            // (a typed word is one undo step); replacements and pastes stay alone.
+            let is_single_word_char = s.chars().count() == 1
+                && s.chars().next().map_or(false, |c| !c.is_whitespace());
+            let kind = if is_single_word_char && !self.any_selection() {
+                LastEditKind::InsertWordChar
+            } else {
+                LastEditKind::None
+            };
+            self.insert_multi_cursor_with(kind, |_| s.to_string());
             return;
         }
         let is_single_word_char = s.chars().count() == 1
@@ -895,19 +927,23 @@ impl Buffer {
         };
         if !self.extra_cursors.is_empty() {
             if let Some((open_c, close_c)) = pair {
+                // ed-06: typing at all carets runs the SAME auto-close rule at
+                // every caret, judged in that caret's own context: a selection is
+                // surrounded, a bare caret in a pair-friendly spot gets `()`, and
+                // anywhere else the typed character lands plain. (Was: the context
+                // was judged only at the primary caret and applied everywhere, and
+                // bare carets got nothing at all whenever another caret held a
+                // selection - the typed character silently vanished there.)
+                let gid = self.alloc_group_id(LastEditKind::None);
+                let before_cursor = (self.cursor_line, self.cursor_col);
+                let before_anchor = self.selection_anchor;
+                let open_s = open_c.to_string();
+                let close_s = close_c.to_string();
+                let pair_s = format!("{open_c}{close_c}");
                 let mut list = self.all_cursors_sorted();
-                let any_sel = list.iter().any(|&(c, a, _)| a.is_some_and(|anc| anc != c));
-                if any_sel {
-                    let gid = self.alloc_group_id(LastEditKind::None);
-                    let before_cursor = (self.cursor_line, self.cursor_col);
-                    let before_anchor = self.selection_anchor;
-                    let open_s = open_c.to_string();
-                    let close_s = close_c.to_string();
-                    for i in (0..list.len()).rev() {
-                        let (c, a, _) = list[i];
-                        let Some(anc) = a.filter(|&anc| anc != c) else {
-                            continue;
-                        };
+                for i in (0..list.len()).rev() {
+                    let (c, a, _) = list[i];
+                    let delta = if let Some(anc) = a.filter(|&anc| anc != c) {
                         let (start, end) = (anc.min(c), anc.max(c));
                         self.rope.insert(end, &close_s);
                         self.rope.insert(start, &open_s);
@@ -920,56 +956,33 @@ impl Buffer {
                             list[i].1 = Some(end + 1);
                             list[i].0 = start + 1;
                         }
-                        for item in list.iter_mut().skip(i + 1) {
-                            item.0 += 2;
-                            if let Some(ap) = item.1 {
-                                item.1 = Some(ap + 2);
-                            }
-                        }
-                    }
-                    self.apply_cursors_list(list);
-                    if let Some(last) = self.undo_stack.last_mut() {
-                        last.after_cursor = (self.cursor_line, self.cursor_col);
-                        last.after_anchor = self.selection_anchor;
-                    }
-                    return;
-                }
-                let idx = self.cursor_char_idx();
-                let len = self.rope.len_chars();
-                let prev_ok = if open_c == '\'' || open_c == '"' || open_c == '`' {
-                    idx == 0 || {
-                        let p = self.rope.char(idx - 1);
-                        !p.is_alphanumeric() && p != '_' && p != open_c
-                    }
-                } else {
-                    true
-                };
-                let next_ok = idx == len || {
-                    let n = self.rope.char(idx);
-                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
-                };
-                if prev_ok && next_ok {
-                    let gid = self.alloc_group_id(LastEditKind::None);
-                    let before_cursor = (self.cursor_line, self.cursor_col);
-                    let before_anchor = self.selection_anchor;
-                    let inserted = format!("{open_c}{close_c}");
-                    for i in (0..list.len()).rev() {
-                        let pos = list[i].0;
-                        self.rope.insert(pos, &inserted);
-                        self.push_undo_entry(pos, String::new(), inserted.clone(), before_cursor, before_anchor, gid);
-                        list[i].0 = pos + 1;
+                        2
+                    } else if self.pair_allowed_at(c, open_c) {
+                        self.rope.insert(c, &pair_s);
+                        self.push_undo_entry(c, String::new(), pair_s.clone(), before_cursor, before_anchor, gid);
+                        list[i].0 = c + 1;
                         list[i].1 = None;
-                        for item in list.iter_mut().skip(i + 1) {
-                            item.0 += 2;
+                        2
+                    } else {
+                        self.rope.insert(c, &open_s);
+                        self.push_undo_entry(c, String::new(), open_s.clone(), before_cursor, before_anchor, gid);
+                        list[i].0 = c + 1;
+                        list[i].1 = None;
+                        1
+                    };
+                    for item in list.iter_mut().skip(i + 1) {
+                        item.0 += delta;
+                        if let Some(ap) = item.1 {
+                            item.1 = Some(ap + delta);
                         }
                     }
-                    self.apply_cursors_list(list);
-                    if let Some(last) = self.undo_stack.last_mut() {
-                        last.after_cursor = (self.cursor_line, self.cursor_col);
-                        last.after_anchor = self.selection_anchor;
-                    }
-                    return;
                 }
+                self.apply_cursors_list(list);
+                if let Some(last) = self.undo_stack.last_mut() {
+                    last.after_cursor = (self.cursor_line, self.cursor_col);
+                    last.after_anchor = self.selection_anchor;
+                }
+                return;
             }
             self.insert_str(s);
             return;
@@ -1008,20 +1021,7 @@ impl Buffer {
         if self.selected_range().is_none() {
             if let Some((open_c, close_c)) = pair {
                 let idx = self.cursor_char_idx();
-                let len = self.rope.len_chars();
-                let prev_ok = if open_c == '\'' || open_c == '"' || open_c == '`' {
-                    idx == 0 || {
-                        let p = self.rope.char(idx - 1);
-                        !p.is_alphanumeric() && p != '_' && p != open_c
-                    }
-                } else {
-                    true
-                };
-                let next_ok = idx == len || {
-                    let n = self.rope.char(idx);
-                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
-                };
-                if prev_ok && next_ok {
+                if self.pair_allowed_at(idx, open_c) {
                     let gid = self.alloc_group_id(LastEditKind::None);
                     let before_cursor = (self.cursor_line, self.cursor_col);
                     let before_anchor = self.selection_anchor;
@@ -1034,6 +1034,26 @@ impl Buffer {
             }
         }
         self.insert_str(s);
+    }
+
+    /// Auto-pair context rule (shared by the single- and multi-caret typing
+    /// paths): quotes only pair out at a word boundary, and an opening token
+    /// only pairs when nothing glues to its right.
+    fn pair_allowed_at(&self, pos: usize, open_c: char) -> bool {
+        let len = self.rope.len_chars();
+        let prev_ok = if matches!(open_c, '\'' | '"' | '`') {
+            pos == 0 || {
+                let p = self.rope.char(pos - 1);
+                !p.is_alphanumeric() && p != '_' && p != open_c
+            }
+        } else {
+            true
+        };
+        let next_ok = pos >= len || {
+            let n = self.rope.char(pos);
+            n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+        };
+        prev_ok && next_ok
     }
 
     fn smart_newline_payload(&self, pos: usize, indent: &str) -> (String, usize) {
@@ -5866,5 +5886,239 @@ mod tests {
         buf.set_cursor_clamped(1, 0);
         buf.join_lines();
         assert_eq!(buf.rope.to_string(), "a\nb");
+    }
+
+    // ---- ed-06 multi-cursor ------------------------------------------------
+
+    /// Every caret in document order as `(selected text, is primary caret)`.
+    fn caret_spans(buf: &Buffer) -> Vec<(String, bool)> {
+        buf.all_cursors_sorted()
+            .into_iter()
+            .map(|(c, a, prim)| {
+                let text = match a {
+                    Some(anc) if anc != c => buf.rope.slice(anc.min(c)..anc.max(c)).to_string(),
+                    _ => String::new(),
+                };
+                (text, prim)
+            })
+            .collect()
+    }
+
+    /// Char index of every caret, document order.
+    fn caret_points(buf: &Buffer) -> Vec<usize> {
+        buf.all_cursors_sorted()
+            .into_iter()
+            .map(|(c, _, _)| c)
+            .collect()
+    }
+
+    #[test]
+    fn test_ctrl_d_select_next_occurrence_adds_and_wraps() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("x apple y apple z apple");
+        buf.set_cursor_clamped(0, 2); // inside the first "apple"
+        // first press on a bare caret selects the word under it (Sublime Ctrl+D)
+        assert!(buf.select_next_occurrence());
+        assert_eq!(caret_spans(&buf), vec![("apple".to_string(), true)]);
+        // every further press adds the NEXT occurrence as its own selection
+        assert!(buf.select_next_occurrence());
+        assert!(buf.select_next_occurrence());
+        assert_eq!(
+            caret_spans(&buf),
+            vec![
+                ("apple".to_string(), true),
+                ("apple".to_string(), false),
+                ("apple".to_string(), false),
+            ]
+        );
+        // searching wraps, but re-picking an already-selected span never adds a caret
+        assert!(buf.select_next_occurrence());
+        assert_eq!(buf.cursor_count(), 3);
+
+        // a wrapped pick before the first caret is added as a new selection
+        buf.set_text("foo bar foo baz foo");
+        buf.move_to_line_byte(0, 16, false);
+        buf.move_to_line_byte(0, 19, true); // primary on the LAST "foo"
+        assert!(buf.select_next_occurrence());
+        assert_eq!(
+            caret_spans(&buf),
+            vec![
+                ("foo".to_string(), false),
+                ("foo".to_string(), true),
+            ]
+        );
+
+        // a multi-line selection cannot be searched: fall back to word selection
+        buf.set_text("one two\nthree");
+        buf.move_to_line_byte(0, 4, false);
+        buf.move_to_line_byte(1, 5, true); // "two\nthree"
+        assert!(buf.select_next_occurrence());
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.selected_text().as_deref(), Some("three"));
+
+        // empty buffer: no panic, no caret
+        let mut empty = Buffer::new(1);
+        empty.set_text("");
+        assert!(!empty.select_next_occurrence());
+        assert_eq!(empty.cursor_count(), 1);
+    }
+
+    #[test]
+    fn test_ctrl_click_adds_independent_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("ab\ncd");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(1, 3);
+        buf.add_cursor_at_line_byte(0, 42); // past the end: clamps to ITS line end
+        assert_eq!(buf.cursor_count(), 3);
+        assert_eq!(caret_points(&buf), vec![0, 2, 5]); // never wraps to the next line
+        // clicking a spot that already holds a caret REMOVES it (documented toggle),
+        // and removing the primary caret promotes the topmost survivor
+        buf.add_cursor_at_line_byte(0, 42);
+        assert_eq!(caret_points(&buf), vec![0, 5]);
+        buf.add_cursor_at_line_byte(0, 0);
+        assert_eq!(caret_points(&buf), vec![5]);
+        assert_eq!(
+            caret_spans(&buf),
+            vec![(String::new(), true)],
+            "a caret always stays primary"
+        );
+        // the last remaining caret can never be clicked away
+        buf.add_cursor_at_line_byte(1, 3);
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(caret_points(&buf), vec![5]);
+        // a clicked caret is a bare caret; the primary selection is untouched
+        buf.set_text("alpha beta gamma");
+        buf.move_to_line_byte(0, 6, false);
+        buf.move_to_line_byte(0, 10, true); // select "beta"
+        buf.add_cursor_at_line_byte(0, 15);
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.selected_text().as_deref(), Some("beta"));
+        // a click inside a multi-byte codepoint snaps back to its boundary
+        buf.set_text("é\ndx");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(0, 1); // mid "é": snaps to 0, so no new caret
+        assert_eq!(caret_points(&buf), vec![0]);
+        buf.add_cursor_at_line_byte(0, 2); // just past "é"
+        assert_eq!(caret_points(&buf), vec![0, 1]);
+    }
+
+    #[test]
+    fn test_escape_collapses_back_to_one_caret() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo foo foo");
+        buf.set_cursor_clamped(0, 0);
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        assert_eq!(buf.cursor_count(), 2);
+        assert!(buf.clear_extra_cursors()); // Esc: back to one caret
+        assert_eq!(buf.cursor_count(), 1);
+        // the primary caret keeps its own selection
+        assert_eq!(buf.selected_text().as_deref(), Some("foo"));
+        assert!(!buf.clear_extra_cursors()); // already single: nothing was cleared
+    }
+
+    #[test]
+    fn test_typing_at_all_carets_one_undo_step_per_word() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aa\nbb\ncc");
+        buf.set_cursor_clamped(0, 2);
+        buf.add_cursor_at_line_byte(1, 2);
+        buf.add_cursor_at_line_byte(2, 2);
+        assert_eq!(buf.cursor_count(), 3);
+        for ch in ["x", "y"] {
+            buf.insert_typing_str(ch);
+        }
+        assert_eq!(buf.rope.to_string(), "aaxy\nbbxy\nccxy");
+        // a typed word at N carets is ONE undo step (ed-03 rule, all carets)
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "aa\nbb\ncc");
+        // known limit (noted in ed-03): undo restores the primary caret only
+        assert_eq!(buf.cursor_count(), 1);
+
+        // replacing selections at every caret is its own step, then typing groups
+        buf.set_text("foo foo foo");
+        buf.set_cursor_clamped(0, 0);
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        assert_eq!(buf.cursor_count(), 3);
+        for ch in ["b", "a", "r"] {
+            buf.insert_typing_str(ch);
+        }
+        assert_eq!(buf.rope.to_string(), "bar bar bar");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "b b b");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "foo foo foo");
+    }
+
+    #[test]
+    fn test_auto_close_at_all_carets_is_judged_per_caret() {
+        // (a) two bare carets in pair-friendly spots: each gets its own pair
+        let mut buf = Buffer::new(1);
+        buf.set_text("a b");
+        buf.set_cursor_clamped(0, 1);
+        buf.add_cursor_at_line_byte(0, 3);
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "a() b()");
+        assert_eq!(caret_points(&buf), vec![2, 6]); // every caret sits in its own pair
+
+        // (b) a caret in the middle of a word gets the plain character while a
+        // pair-friendly caret still gets a pair (the context is NOT taken from
+        // the primary caret alone)
+        buf.set_text("ab\ncd");
+        buf.set_cursor_clamped(0, 1);
+        buf.add_cursor_at_line_byte(1, 2);
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "a(b\ncd()");
+        assert_eq!(caret_points(&buf), vec![2, 7]);
+
+        // (c) mixed selections + bare carets: the character used to vanish at the
+        // bare caret entirely whenever another caret held a selection
+        buf.set_text("foo bar baz");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(0, 3, true); // select "foo"
+        buf.add_cursor_at_line_byte(0, 7); // bare caret before a space
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "(foo) bar() baz");
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(caret_points(&buf), vec![4, 10]);
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "foo bar baz");
+    }
+
+    #[test]
+    fn test_backspace_delete_and_newline_at_all_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("hello hello hello");
+        buf.set_cursor_clamped(0, 5);
+        buf.add_cursor_at_line_byte(0, 11);
+        buf.add_cursor_at_line_byte(0, 17);
+        buf.backspace();
+        assert_eq!(buf.rope.to_string(), "hell hell hell");
+        assert_eq!(caret_points(&buf), vec![4, 9, 14]);
+        buf.delete_forward();
+        assert_eq!(buf.rope.to_string(), "hellhellhell");
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "hell\nhell\nhell\n");
+        assert_eq!(buf.cursor_count(), 3);
+    }
+
+    #[test]
+    fn test_paste_at_carets_duplicates_or_distributes_lines() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo\nthree");
+        buf.set_cursor_clamped(0, 3);
+        buf.add_cursor_at_line_byte(1, 3);
+        // one line of text repeats at every caret
+        buf.paste_str(" X");
+        assert_eq!(buf.rope.to_string(), "one X\ntwo X\nthree");
+        // one line PER caret distributes them in order
+        buf.paste_str("1\n2");
+        assert_eq!(buf.rope.to_string(), "one X1\ntwo X2\nthree");
+        // one undo step per paste (ed-03)
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "one X\ntwo X\nthree");
     }
 }
