@@ -1,0 +1,191 @@
+# SSH Terminal — Connect, Search, Paste & Reconnect
+
+The bundled **SSH Terminal** plugin is a PuTTY-style SSH client: a destination
+manager, quick connect, and one terminal tab per connection. The destination
+manager is a **Popup TUI**; each connection opens a normal terminal tab titled
+`ssh: <name>`.
+
+Open the manager with `Ctrl+Alt+T` or the command `ssh_terminal:open`
+(**Tools → SSH Terminals**). Quick connect is also a command of its own:
+`ssh_terminal:quick`.
+
+## Destination manager (list)
+
+| Key | Action |
+| --- | --- |
+| Up / Down, PageUp / PageDown, Home / End | Move the destination cursor |
+| Enter | Connect in a new terminal tab |
+| Ctrl+Q | Quick connect (address input) |
+| Ctrl+N | New destination (opens the form) |
+| Ctrl+E | Edit the selected destination |
+| Ctrl+K | Clone the selected destination (name gets `" (Copy)"`) |
+| Ctrl+D | Delete the selected destination (immediate, no prompt) |
+| Any text / Backspace | Filter the list as you type |
+| Esc | Close the manager |
+
+Typing filters case-insensitively over `name`, `user`, and `host:port`.
+The right-hand panel shows the selected destination: name, host, port, user
+(`(default)` when empty), password as up to 12 `*` or `(prompt)` when none is
+saved, and the key file path or `(agent/default)`.
+
+Destinations live in `ssh_hosts.moon` inside `pyro.fs.config_dir()` and are
+written back on every save/delete. The bottom status line shows that file path,
+or the result of the last action (`Saved 'work-box' to ssh_hosts.moon`,
+`Removed 'old-box'`). File shape:
+
+```lua
+-- pyro SSH Destinations
+{
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
+}
+```
+
+`password` and `identity_file` are read by the connector at dial time; the
+manager only ever displays the password masked.
+
+## Quick connect
+
+`Ctrl+Q` switches the popup to the address input:
+
+```
+user@host
+user@host:port
+host              (login with your local username)
+```
+
+`Enter` dials it; `Esc` goes back to the list. A rejected target just sets the
+status line to `Invalid target. Use user@host[:port]` — nothing is dialed.
+Quick-connect entries are not saved to `ssh_hosts.moon`; use `Ctrl+N` for that.
+
+## Destination form
+
+`Ctrl+N` / `Ctrl+E` (and `Ctrl+K` for a pre-filled clone) open the form.
+
+| Key | Action |
+| --- | --- |
+| Tab / Down | Next field |
+| Up | Previous field |
+| Any text / Backspace | Edit the current field |
+| Enter | Save the destination |
+| Esc | Discard without saving |
+
+Fields: Profile Name, Host / IP, Port (default `22`), Username, Password
+(displayed as `*`), Key File Path. Host is required — `Enter` without it shows
+`Host is required.`. An empty name defaults to the host.
+
+## Connecting & password auto-answer
+
+`Enter` on a destination opens the tab and dials the system `ssh` with
+`-tt`, `ConnectTimeout=10`, and `ServerAliveInterval=30` /
+`ServerAliveCountMax=3` (so a dead peer is noticed within ~90 s — see
+[Disconnect & reconnect](#disconnect-reconnect) — plus `-p` and `-i` when
+they are set). A gray banner appears first:
+
+```
+[pyro] Connecting to example.com:22...
+```
+
+When the destination has a saved password, the client watches the last 256
+bytes of output and, as soon as a `password:` prompt appears, sends the stored
+password followed by Enter — once per attempt. You never type it and it is
+never echoed. If the process cannot even start, the tab shows a red
+`[pyro] Failed to start SSH: <error>` line instead.
+
+Resizing the tab window forwards to the SSH session (pty resize), so full-screen
+apps reflow like they would in any terminal.
+
+## Scrollback navigation
+
+| Input | Action |
+| --- | --- |
+| Mouse wheel | Scroll through scrollback |
+| Shift+PageUp / Shift+PageDown | Page up / down (one page = rows − 2) |
+| Shift+Home | Jump to the oldest line |
+| Shift+End | Back to the live prompt |
+
+While scrolled up, the status bar shows `TERM | 100x30 | ssh: work-box | Scroll: -128`
+and the scrollbar thumb marks the position. Typing any key returns to live and
+clears any selection.
+
+## Scrollback search
+
+`Ctrl+Shift+F` opens a find bar over the terminal — it searches the whole
+scrollback, not just the visible screen.
+
+| Key | Action |
+| --- | --- |
+| Any text | Filter matches live and jump to the first one |
+| Backspace | Edit the query |
+| Enter / Ctrl+Shift+F | Next match (wraps around) |
+| Shift+Enter | Previous match (wraps around) |
+| Esc | Close the bar and clear the query |
+
+Matching is case-insensitive plain-substring, non-overlapping, and wide-char
+safe (a CJK match covers its second cell). The bar shows the live status:
+
+```
+Find: _   Type to find   [Enter] next   [Shift+Enter] prev   [Ctrl+Shift+F] next   [Esc] close
+Find: err_   3/17   [Enter] next   [Shift+Enter] prev   [Esc] close
+Find: zzz_   No results   [Enter] next   [Shift+Enter] prev   [Esc] close
+```
+
+All matches are highlighted translucent yellow, the current one stronger
+orange, painted over the cell background but under the glyphs so colored
+output stays readable. While the bar is open the keys go to search — never to
+the remote shell. Example: `npm test` fails, `Ctrl+Shift+F`, type `error`,
+`Enter` / `Enter` to walk the hits, `Shift+Enter` to step back, `Esc` when done.
+
+## Copy & paste
+
+Copy is automatic: releasing a mouse drag, double-click (word), or triple-click
+(line) puts the selection on the clipboard; `Ctrl+Shift+C` copies as well.
+
+Paste goes through one rule set (`PuTTY-style`):
+
+| Input | Behaviour |
+| --- | --- |
+| Right-click | Paste clipboard |
+| Ctrl+Shift+V | Paste clipboard |
+| Single-line clip (even with a trailing newline) | Sent immediately |
+| Multi-line clip | **Paste into Terminal** confirm modal first |
+
+Embedded newlines act like Enter keypresses, so a multi-line clip is a command
+script as far as the shell is concerned — that is why it must be confirmed:
+
+```
+Paste 4 lines (91 chars) into the terminal?
+
+cd /var/log
+ls -la
+sudo tail -f syslog
+rm old*.log
+
+Embedded newlines run like Enter.   [Y / Enter] Paste   [N / Esc] Cancel
+```
+
+The preview shows up to 6 lines capped at 72 columns (tabs expand to 4 spaces,
+control characters are dropped, over-long lines end in `…`, a `… N more lines`
+tail counts what is hidden). `[Y]`/`Enter` sends the whole clip exactly once;
+`[N]`/`Esc` drops it unsent.
+
+Pastes are wrapped the way a real terminal sends them: CR/LF/CRLF collapse to
+single CRs, and while the remote application has enabled bracketed paste
+(DEC mode 2004 — vim, modern readline, most TUI apps) the burst is framed in
+`ESC [ 200~ ... ESC [ 201~`, so pasting text with newlines cannot trigger
+keybindings or run half a command.
+
+## Disconnect & reconnect
+
+Because of the keepalive flags above, a dropped network, a rebooted server, or
+a killed session surfaces as a yellow banner inside the tab:
+
+```
+[pyro] SSH session closed (exited (exit status: 255)). Press [r] or [Enter] to reconnect.
+```
+
+When the close event carries no reason it reads `closed (eof)`. While
+disconnected, `r`, `R`, or `Enter` dials the same destination again (password
+auto-answer state resets per attempt); every other key is a no-op, so you
+cannot mistype into a dead tab. Each press starts a fresh attempt — if the
+server is still down you get the red `Failed to start SSH: ...` line and can
+press `Enter` again later. Closing the tab closes the underlying SSH process.

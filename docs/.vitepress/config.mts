@@ -59,6 +59,12 @@ export default defineConfig({
           ],
         },
         {
+          text: 'SSH Terminal',
+          items: [
+            { text: 'Connect, Search, Paste & Reconnect', link: '/manual/ssh/terminal' },
+          ],
+        },
+        {
           text: 'Configuration',
           items: [
             { text: 'Settings (pyro_settings.moon)', link: '/manual/configuration/settings' },

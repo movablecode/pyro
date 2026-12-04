@@ -16,6 +16,8 @@ An interactive PuTTY-style SSH client and connection manager built on `pyro.ssh.
 - Save, edit, and clone (`Ctrl+K`) SSH destinations (`ssh_hosts.moon`, including masked passwords and key paths) in `pyro.fs.config_dir()`.
 - Automatic `password:` prompt responder, PuTTY-style right-click paste, drag / double-click word / triple-click line auto-copy, `Shift+PageUp`/`PageDown`/`Home`/`End` scrollback, double-click tab rename, and `r`/`Enter` session reconnect.
 
+Full guide: [Connect, Search, Paste & Reconnect](/manual/ssh/terminal).
+
 ## 3. FTP / SFTP Client (`plugins/builtin/ftp_sftp/`)
 
 ![Dual-pane FTP/SFTP client](/screenshots/sftp-tui.png)
