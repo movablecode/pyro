@@ -5606,6 +5606,299 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_e2e_mock_upload_download_resume_reconnect_overwrite() {
+        // m2-06: the whole file-transfer workflow against the in-process
+        // loopback FTP mock (no real network) through the real TransferManager
+        // and FtpClient: upload, the plugin's own OverwritePolicy prompt flow
+        // (ask -> O/S/R, with the mock as the source of truth for what landed),
+        // download, resume after a mid-transfer cut (cut is an error, the
+        // partial survives, REST resumes byte-exact), and auto-reconnect after
+        // a forced control drop driven by the plugin's Reconnect policy.
+        use crate::sftp::mock::MockFtp;
+        use crate::sftp::{TransferConnectOpts, TransferEvent, TransferManager, TransferProtocol};
+
+        fn drain_until(
+            mgr: &mut TransferManager,
+            tag: &str,
+            f: impl Fn(&TransferEvent) -> bool,
+        ) -> Vec<TransferEvent> {
+            let start = std::time::Instant::now();
+            let mut out = Vec::new();
+            loop {
+                for ev in mgr.drain_events() {
+                    let done = f(&ev);
+                    out.push(ev);
+                    if done {
+                        return out;
+                    }
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "m2-06 timeout waiting for {tag}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn err_in(evs: &[TransferEvent]) -> Option<String> {
+            evs.iter().find_map(|ev| match ev {
+                TransferEvent::Error { op, message, .. } => Some(format!("{op}: {message}")),
+                _ => None,
+            })
+        }
+        fn listed(mgr: &mut TransferManager, tag: &str) -> Vec<crate::sftp::RemoteEntry> {
+            let evs = drain_until(mgr, tag, |ev| matches!(ev, TransferEvent::DirListed { .. }));
+            match evs.into_iter().rev().find(|e| matches!(e, TransferEvent::DirListed { .. })) {
+                Some(TransferEvent::DirListed { entries, .. }) => entries,
+                _ => unreachable!(),
+            }
+        }
+        fn wait_done(mgr: &mut TransferManager, tag: &str) -> u64 {
+            let evs = drain_until(mgr, tag, |ev| {
+                matches!(ev, TransferEvent::TransferDone { .. } | TransferEvent::Error { .. })
+            });
+            if let Some(e) = err_in(&evs) {
+                panic!("m2-06 unexpected transfer error in {tag}: {e}");
+            }
+            match evs.last().unwrap() {
+                TransferEvent::TransferDone { bytes, .. } => *bytes,
+                ev => panic!("m2-06 expected TransferDone in {tag}, got {ev:?}"),
+            }
+        }
+        fn wait_err(mgr: &mut TransferManager, tag: &str, op_want: &str) -> String {
+            let evs = drain_until(mgr, tag, |ev| matches!(ev, TransferEvent::Error { op, .. } if op == op_want));
+            match evs.last().unwrap() {
+                TransferEvent::Error { message, .. } => message.clone(),
+                _ => unreachable!(),
+            }
+        }
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        // Load the plugin's REAL policy modules (same tables the transfer tab uses).
+        let plug_dir = std::env::temp_dir().join(format!("pyro_m206_plugin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plug_dir);
+        std::fs::create_dir_all(&plug_dir).unwrap();
+        let plug_file = plug_dir.join("ftp_sftp.moon");
+        std::fs::write(&plug_file, include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let mods: Table = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@m2_06_e2e"))
+                local m = fn()
+                return { op = assert(m.OverwritePolicy, "OverwritePolicy export"), rc = assert(m.Reconnect, "Reconnect export") }
+                "#,
+            )
+            .call(plug_file.to_string_lossy().to_string())
+            .expect("ftp_sftp.moon exports must load");
+        let op: Table = mods.get("op").unwrap();
+        let rc: Table = mods.get("rc").unwrap();
+        let lua = &vm.lua;
+        let s = |x: &str| LuaValue::String(lua.create_string(x).unwrap());
+        let yes = |x: bool| LuaValue::Boolean(x);
+        let num = |x: i64| LuaValue::Number(x as f64);
+        let opts = |fields: Vec<(&str, LuaValue)>| {
+            let t = lua.create_table().unwrap();
+            for (k, v) in fields {
+                t.set(k, v).unwrap();
+            }
+            t
+        };
+        let call_f = |t: &Table, name: &str| -> Function {
+            t.get::<Function>(name).unwrap_or_else(|_| panic!("plugin export {name}"))
+        };
+        let resolve_f = call_f(&op, "resolve");
+        let new_state_f = call_f(&op, "new_state");
+        let key_f = call_f(&op, "key_policy");
+        let rc_new_f = call_f(&rc, "new");
+        let rc_fail_f = call_f(&rc, "record_failure");
+        let rc_status_f = call_f(&rc, "status_text");
+        let rc_reset_f = call_f(&rc, "reset");
+        let rc_can_f = call_f(&rc, "can_retry");
+
+        let tmp = std::env::temp_dir().join(format!("pyro_m206_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("a.txt");
+        std::fs::write(&src, vec![b'S'; 3000]).unwrap();
+        let ul_src = tmp.join("ul.bin");
+        std::fs::write(&ul_src, b"1234567890").unwrap();
+
+        let a1000 = vec![b'A'; 1000];
+        let mock = MockFtp::spawn(&[("/a.txt", &a1000)]);
+        let mut mgr = TransferManager::new();
+        let copts = || TransferConnectOpts {
+            protocol: TransferProtocol::Ftp,
+            host: "127.0.0.1".into(),
+            port: mock.port,
+            user: "u".into(),
+            password: "p".into(),
+            identity_file: None,
+        };
+        let connect = |mgr: &mut TransferManager| -> usize {
+            let id = mgr.connect(copts()).unwrap();
+            drain_until(mgr, "Connected", |ev| {
+                matches!(ev, TransferEvent::Connected { id: i, .. } if *i == id)
+            });
+            id
+        };
+
+        // ---- connect + listing feeds the prompt the same data the panes use ----
+        let id1 = connect(&mut mgr);
+        mgr.list_dir(id1, String::new()).unwrap();
+        let entries = listed(&mut mgr, "initial listing");
+        let a_size = entries.iter().find(|e| e.name == "a.txt").expect("a.txt listed").size;
+        assert_eq!(a_size, 1000);
+
+        // ---- upload with the overwrite prompt: ask first, then each policy ----
+        let state: Table = new_state_f.call(()).unwrap();
+        let conflict = opts(vec![
+            ("name", s("a.txt")),
+            ("exists", yes(true)),
+            ("src_size", num(3000)),
+            ("dst_size", num(a_size as i64)),
+        ]);
+        let d: Table = resolve_f.call((state.clone(), conflict.clone())).unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "ask", "a conflict with no policy opens the prompt");
+
+        // R => Rename: upload lands under the unique name, original untouched.
+        let k: String = key_f.call("R").unwrap();
+        assert_eq!(k, "rename");
+        let taken = lua.create_table().unwrap();
+        taken.set(1, "a.txt").unwrap();
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("rename")),
+                ("taken", LuaValue::Table(taken)),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "rename");
+        assert_eq!(d.get::<String>("name").unwrap(), "a (1).txt");
+        mgr.put(id1, src.to_string_lossy().into_owned(), "/a (1).txt".into(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "rename upload"), 3000);
+        assert_eq!(mock.file("/a (1).txt").unwrap(), vec![b'S'; 3000]);
+        assert_eq!(mock.file("/a.txt").unwrap(), a1000, "rename never touches the original");
+
+        // O => Overwrite: the server copy is replaced.
+        let k: String = key_f.call("O").unwrap();
+        assert_eq!(k, "overwrite");
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("overwrite")),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "overwrite");
+        mgr.put(id1, src.to_string_lossy().into_owned(), "/a.txt".into(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "overwrite upload"), 3000);
+        assert_eq!(mock.file("/a.txt").unwrap(), vec![b'S'; 3000]);
+
+        // S => Skip: the plugin must not issue a transfer at all; the mock's
+        // STOR count (exactly the two real uploads) proves it.
+        let k: String = key_f.call("S").unwrap();
+        assert_eq!(k, "skip");
+        let d: Table = resolve_f
+            .call((state.clone(), opts(vec![
+                ("name", s("a.txt")), ("exists", yes(true)), ("policy", s("skip")),
+            ])))
+            .unwrap();
+        assert_eq!(d.get::<String>("action").unwrap(), "skip");
+        assert_eq!(
+            mock.requests().iter().filter(|r| r.starts_with("STOR")).count(),
+            2,
+            "skip must not upload anything"
+        );
+        assert_eq!(mock.file("/a.txt").unwrap(), vec![b'S'; 3000], "skipped target stays as-is");
+
+        // ---- download ----
+        let dl = tmp.join("dl.txt");
+        mgr.get(id1, "/a.txt".into(), dl.to_string_lossy().into_owned(), None).unwrap();
+        assert_eq!(wait_done(&mut mgr, "download"), 3000);
+        assert_eq!(std::fs::read(&dl).unwrap(), vec![b'S'; 3000]);
+
+        // ---- resume after a cut download: error, not a false success ----
+        mock.edit(|g| {
+            g.files.insert("/big.bin".into(), b"AAAABBBBCCCC".to_vec());
+            g.cut_retr_after = Some(5);
+        });
+        let dl2 = tmp.join("dl2.bin");
+        mgr.get(id1, "/big.bin".into(), dl2.to_string_lossy().into_owned(), None).unwrap();
+        let msg = wait_err(&mut mgr, "cut download reported", "get");
+        assert!(msg.contains("cut"), "a truncated download must report a cut, got: {msg}");
+        assert_eq!(std::fs::read(&dl2).unwrap(), b"AAAAB", "the partial copy survives the cut");
+
+        // The plugin's Reconnect policy drives the recovery: retry with backoff.
+        let rc_state: Table = rc_new_f.call(()).unwrap();
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!(dec.get::<String>("action").unwrap(), "retry");
+        assert_eq!(dec.get::<i64>("attempt").unwrap(), 1);
+        assert_eq!(dec.get::<i64>("delay_ms").unwrap(), 1000);
+        let status: String = rc_status_f.call((dec,)).unwrap();
+        assert_eq!(status, "Reconnecting (1/3)...");
+        // (The tab would wait delay_ms via pyro.timer.after; the test reconnects now.)
+        let id2 = connect(&mut mgr);
+        mgr.list_dir(id2, String::new()).unwrap();
+        listed(&mut mgr, "listing after reconnect");
+        let off = std::fs::metadata(&dl2).unwrap().len();
+        assert_eq!(off, 5);
+        mgr.get(id2, "/big.bin".into(), dl2.to_string_lossy().into_owned(), Some(off)).unwrap();
+        assert_eq!(wait_done(&mut mgr, "resumed download"), 7, "only the missing tail is fetched");
+        assert_eq!(std::fs::read(&dl2).unwrap(), b"AAAABBBBCCCC", "resumed byte-exact");
+        assert!(mock.requests().iter().any(|r| r == "REST 5"), "resume sent REST 5");
+        rc_reset_f.call::<()>((rc_state.clone(),)).unwrap();
+        let can: bool = rc_can_f.call((rc_state.clone(),)).unwrap();
+        assert!(can, "reset clears the streak");
+
+        // ---- resume after a cut upload: remote partial from the listing ----
+        mock.edit(|g| {
+            g.files.insert("/up.bin".into(), b"ZZ".to_vec());
+            g.cut_stor_after = Some(4);
+        });
+        mgr.put(id2, ul_src.to_string_lossy().into_owned(), "/up.bin".into(), None).unwrap();
+        let msg = wait_err(&mut mgr, "cut upload reported", "put");
+        assert!(msg.contains("cut"), "a truncated upload must report a cut, got: {msg}");
+        // A fresh failure after a reset restarts the streak at attempt 1.
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!((dec.get::<String>("action").unwrap(), dec.get::<i64>("attempt").unwrap()), ("retry".to_string(), 1));
+        let id3 = connect(&mut mgr);
+        mgr.list_dir(id3, String::new()).unwrap();
+        let entries = listed(&mut mgr, "listing after upload cut");
+        let up_size = entries.iter().find(|e| e.name == "up.bin").expect("up.bin listed").size;
+        assert_eq!(up_size, 4, "the re-listing exposes the stored partial for resume_from");
+        mgr.put(id3, ul_src.to_string_lossy().into_owned(), "/up.bin".into(), Some(up_size)).unwrap();
+        assert_eq!(wait_done(&mut mgr, "resumed upload"), 6, "upload resumes at the remote size");
+        assert_eq!(mock.file("/up.bin").unwrap(), b"1234567890", "resumed upload byte-exact");
+        assert!(mock.requests().iter().any(|r| r == "REST 4"), "resumed upload sent REST 4");
+        rc_reset_f.call::<()>((rc_state.clone(),)).unwrap();
+
+        // ---- forced drop + auto-reconnect: answered command, hard drop, retry ----
+        mgr.list_dir(id3, String::new()).unwrap();
+        listed(&mut mgr, "listing before forced drop");
+        mock.edit(|g| g.kill_after_commands = 0); // next command: control gone, no reply
+        mgr.list_dir(id3, String::new()).unwrap();
+        let msg = wait_err(&mut mgr, "forced drop reported", "list");
+        assert!(msg.contains("closed") || msg.contains("read error"), "drop must surface an error, got: {msg}");
+        let dec: Table = rc_fail_f.call((rc_state.clone(),)).unwrap();
+        assert_eq!(dec.get::<String>("action").unwrap(), "retry");
+        let status: String = rc_status_f.call((dec,)).unwrap();
+        assert_eq!(status, "Reconnecting (1/3)...");
+        mock.edit(|g| g.kill_after_commands = -1); // server healthy again
+        let id4 = connect(&mut mgr);
+        mgr.list_dir(id4, String::new()).unwrap();
+        let entries = listed(&mut mgr, "listing after auto-reconnect");
+        assert!(entries.iter().any(|e| e.name == "a.txt"), "the reconnected session is usable");
+        rc_reset_f.call::<()>((rc_state,)).unwrap();
+        assert!(mock.requests().iter().any(|r| r.starts_with("USER")));
+
+        for id in [id1, id2, id3, id4] {
+            mgr.close(id);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&plug_dir);
+    }
+
+    #[test]
     fn test_ftp_sftp_site_quick_connect_and_last_dir() {
         // sftp-10: the Site Manager's pure layer (Sites) — quick-connect string
         // parsing, per-site last-used-directory tracking, site lookup, and the

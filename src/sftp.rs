@@ -903,7 +903,13 @@ impl FtpClient {
         }
         let bytes = std::io::copy(&mut data, &mut f).map_err(|e| format!("Download copy failed: {e}"))?;
         drop(data);
-        let _ = self.read_reply();
+        // The transfer only counts once the server confirms it on the control
+        // channel. A server that dies before the 226 is a mid-transfer cut:
+        // report the error so the partial copy can be resumed (m2-06).
+        let (code, msg) = self.read_reply().map_err(|e| format!("Download cut: {e}"))?;
+        if code >= 400 {
+            return Err(format!("FTP download failed {code}: {msg}"));
+        }
         Ok(bytes)
     }
 
@@ -925,9 +931,13 @@ impl FtpClient {
         if code >= 400 {
             return Err(format!("FTP STOR failed {code}: {msg}"));
         }
-        let bytes = std::io::copy(&mut f, &mut data).map_err(|e| format!("Upload copy failed: {e}"))?;
+        let bytes = std::io::copy(&mut f, &mut data).map_err(|e| format!("Upload cut: copy failed: {e}"))?;
         drop(data);
-        let _ = self.read_reply();
+        // Same as retr: an upload is only done when the 226 arrives (m2-06).
+        let (code, msg) = self.read_reply().map_err(|e| format!("Upload cut: {e}"))?;
+        if code >= 400 {
+            return Err(format!("FTP upload failed {code}: {msg}"));
+        }
         Ok(bytes)
     }
 
@@ -1539,5 +1549,253 @@ mod tests {
             names,
             vec![("docs", true), ("Src", true), ("Alpha.txt", false), ("zeta.rs", false)]
         );
+    }
+}
+
+/// Stateful, scriptable in-process FTP mock (127.0.0.1 only, no real network)
+/// shared by the m2-06 end-to-end tests: mid-transfer cuts, forced control
+/// drops, REST-aware STOR/RETR against an in-memory filesystem.
+#[cfg(test)]
+pub mod mock {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct MockState {
+        /// Remote filesystem: absolute path -> bytes.
+        pub files: BTreeMap<String, Vec<u8>>,
+        pub dirs: Vec<String>,
+        /// Pending REST offset consumed by the next RETR/STOR.
+        pub rest: u64,
+        /// Next RETR sends this many bytes, then dies (control + data).
+        pub cut_retr_after: Option<usize>,
+        /// Next STOR stores this many bytes, then dies (control + data).
+        pub cut_stor_after: Option<usize>,
+        /// Answer this many more commands, then drop the control connection
+        /// without replying (-1 = never).
+        pub kill_after_commands: i64,
+        pub requests: Vec<String>,
+        pub connections: usize,
+    }
+
+    pub struct MockFtp {
+        pub port: u16,
+        state: Arc<Mutex<MockState>>,
+    }
+
+    impl MockFtp {
+        pub fn spawn(files: &[(&str, &[u8])]) -> MockFtp {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(MockState {
+                files: files.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect(),
+                kill_after_commands: -1,
+                ..Default::default()
+            }));
+            let srv = state.clone();
+            std::thread::spawn(move || loop {
+                let (ctrl, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let st = srv.clone();
+                std::thread::spawn(move || {
+                    let _ = control_thread(ctrl, st);
+                });
+            });
+            MockFtp { port, state }
+        }
+
+        pub fn edit(&self, f: impl FnOnce(&mut MockState)) {
+            f(&mut self.state.lock().unwrap());
+        }
+
+        pub fn requests(&self) -> Vec<String> {
+            self.state.lock().unwrap().requests.clone()
+        }
+
+        pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+            self.state.lock().unwrap().files.get(path).cloned()
+        }
+    }
+
+    fn splice(files: &mut BTreeMap<String, Vec<u8>>, path: &str, off: usize, chunk: &[u8]) {
+        let f = files.entry(path.to_string()).or_default();
+        if f.len() < off {
+            f.resize(off, 0);
+        }
+        for (i, b) in chunk.iter().enumerate() {
+            let idx = off + i;
+            if idx < f.len() {
+                f[idx] = *b;
+            } else {
+                f.push(*b);
+            }
+        }
+    }
+
+    fn control_thread(mut ctrl: std::net::TcpStream, state: Arc<Mutex<MockState>>) -> std::io::Result<()> {
+        let _ = ctrl.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+        state.lock().unwrap().connections += 1;
+        let _ = ctrl.write_all(b"220 Mock FTP Loop\r\n");
+        let data_listener = TcpListener::bind("127.0.0.1:0")?;
+        let dp = data_listener.local_addr()?.port();
+        let mut reader = BufReader::new(ctrl.try_clone()?);
+        let mut line = String::new();
+        let mut rnfr: Option<String> = None;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return Ok(());
+            }
+            let cmd = line.trim().to_string();
+            {
+                let mut g = state.lock().unwrap();
+                g.requests.push(cmd.clone());
+                if g.kill_after_commands >= 0 {
+                    g.kill_after_commands -= 1;
+                    if g.kill_after_commands < 0 {
+                        return Ok(()); // forced drop: no reply, connection gone
+                    }
+                }
+            }
+            let head: String = cmd.chars().take(4).collect::<String>().to_ascii_uppercase();
+            let arg = cmd[cmd.len().min(4)..].trim().to_string();
+            let mut out: Vec<u8> = Vec::new();
+            match head.as_str() {
+                "USER" => out.extend_from_slice(b"331 OK\r\n"),
+                "PASS" => out.extend_from_slice(b"230 Logged in\r\n"),
+                "TYPE" | "OPTS" | "NOOP" | "CWD" => out.extend_from_slice(b"200 OK\r\n"),
+                "PWD" => out.extend_from_slice(b"257 \"/\" cwd\r\n"),
+                "QUIT" => {
+                    out.extend_from_slice(b"221 Bye\r\n");
+                    let _ = ctrl.write_all(&out);
+                    return Ok(());
+                }
+                "MKD" => {
+                    state.lock().unwrap().dirs.push(arg.clone());
+                    out.extend_from_slice(b"250 MKD ok\r\n");
+                }
+                "RMD" => {
+                    state.lock().unwrap().dirs.retain(|d| d != &arg);
+                    out.extend_from_slice(b"250 RMD ok\r\n");
+                }
+                "DELE" => {
+                    state.lock().unwrap().files.remove(&arg);
+                    out.extend_from_slice(b"250 DELE ok\r\n");
+                }
+                "RNFR" => {
+                    rnfr = Some(arg.clone());
+                    out.extend_from_slice(b"350 RNFR ok\r\n");
+                }
+                "RNTO" => {
+                    if let Some(from) = rnfr.take() {
+                        let mut g = state.lock().unwrap();
+                        if let Some(b) = g.files.remove(&from) {
+                            g.files.insert(arg.clone(), b);
+                        }
+                    }
+                    out.extend_from_slice(b"250 RNTO ok\r\n");
+                }
+                "PASV" => {
+                    let (p1, p2) = (dp >> 8, dp & 0xFF);
+                    out.extend_from_slice(format!("227 (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                }
+                "REST" => {
+                    state.lock().unwrap().rest = arg.parse().unwrap_or(0);
+                    out.extend_from_slice(b"350 Restarting\r\n");
+                }
+                "LIST" => {
+                    out.extend_from_slice(b"150 Opening data\r\n");
+                    let _ = ctrl.write_all(&out);
+                    let (mut ds, _) = data_listener.accept()?;
+                    let g = state.lock().unwrap();
+                    let mut body = String::new();
+                    for d in &g.dirs {
+                        if let Some(name) = d.rsplit('/').next() {
+                            if !name.is_empty() {
+                                body.push_str(&format!("drwxr-xr-x 2 m m 4096 Dec  2 06:00 {name}\n"));
+                            }
+                        }
+                    }
+                    for (p, b) in g.files.iter() {
+                        if let Some(name) = p.rsplit('/').next() {
+                            body.push_str(&format!("-rw-r--r-- 1 m m {} Dec  2 06:00 {name}\n", b.len()));
+                        }
+                    }
+                    drop(g);
+                    let _ = ds.write_all(body.as_bytes());
+                    drop(ds);
+                    let _ = ctrl.write_all(b"226 List done\r\n");
+                    continue;
+                }
+                "RETR" => {
+                    let bytes = match state.lock().unwrap().files.get(&arg) {
+                        Some(b) => b.clone(),
+                        None => {
+                            out.extend_from_slice(b"550 No such file\r\n");
+                            let _ = ctrl.write_all(&out);
+                            continue;
+                        }
+                    };
+                    out.extend_from_slice(b"150 Sending\r\n");
+                    let _ = ctrl.write_all(&out);
+                    let (mut ds, _) = data_listener.accept()?;
+                    let mut g = state.lock().unwrap();
+                    if let Some(cut) = g.cut_retr_after.take() {
+                        let _ = ds.write_all(&bytes[..cut.min(bytes.len())]);
+                        drop(ds);
+                        return Ok(()); // die mid-transfer: no 226, control gone
+                    }
+                    let off = (g.rest as usize).min(bytes.len());
+                    g.rest = 0;
+                    drop(g);
+                    let _ = ds.write_all(&bytes[off..]);
+                    drop(ds);
+                    let _ = ctrl.write_all(b"226 Sent\r\n");
+                    continue;
+                }
+                "STOR" => {
+                    out.extend_from_slice(b"150 Ready\r\n");
+                    let _ = ctrl.write_all(&out);
+                    let (mut ds, _) = data_listener.accept()?;
+                    let cut = state.lock().unwrap().cut_stor_after.take();
+                    let mut got: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        if let Some(w) = cut {
+                            if got.len() >= w {
+                                break;
+                            }
+                        }
+                        match ds.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => {
+                                let keep = match cut {
+                                    Some(w) => w.saturating_sub(got.len()).min(k),
+                                    None => k,
+                                };
+                                got.extend_from_slice(&buf[..keep]);
+                            }
+                        }
+                    }
+                    drop(ds);
+                    let mut g = state.lock().unwrap();
+                    let off = g.rest as usize;
+                    g.rest = 0;
+                    splice(&mut g.files, &arg, off, &got);
+                    drop(g);
+                    if cut.is_some() {
+                        return Ok(()); // die mid-transfer after storing the partial
+                    }
+                    let _ = ctrl.write_all(b"226 Stored\r\n");
+                    continue;
+                }
+                _ => out.extend_from_slice(b"500 Unknown\r\n"),
+            }
+            let _ = ctrl.write_all(&out);
+        }
     }
 }
