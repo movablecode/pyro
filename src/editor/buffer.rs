@@ -139,6 +139,86 @@ struct CursorSnapshot {
     edit_version: u64,
 }
 
+/// ed-12: Cheap identity of the on-disk file at the moment a buffer last
+/// synced with it (load or save). A different current stamp = external change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskStamp {
+    pub mtime: std::time::SystemTime,
+    pub len: u64,
+}
+
+impl DiskStamp {
+    /// ed-12: Pinned state recorded when the user declines a reload of a
+    /// DELETED file: no real file can ever carry this stamp (u64::MAX bytes),
+    /// so it suppresses the prompt for exactly "still gone".
+    pub const DELETED: DiskStamp = DiskStamp {
+        mtime: std::time::SystemTime::UNIX_EPOCH,
+        len: u64::MAX,
+    };
+}
+
+/// ed-12: What happened to a buffer's file on disk since it last synced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalChange {
+    None,
+    Changed,
+    Gone,
+}
+
+/// ed-12: Policy for a detected change. Acceptance: unmodified buffers
+/// auto-reload with no prompt; dirty buffers are only ever prompted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadChoice {
+    Ignore,
+    AutoReload,
+    Prompt,
+}
+
+/// ed-12: stat a path into a [`DiskStamp`]; None when the file is gone or
+/// carries no mtime (then external-change detection for it stays inert).
+pub fn stat_stamp(path: &std::path::Path) -> Option<DiskStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some(DiskStamp { mtime: md.modified().ok()?, len: md.len() })
+}
+
+/// ed-12: Pure comparison of the saved stamp against the current disk state.
+/// A buffer that never synced (saved=None, e.g. untitled or session-restored
+/// dirty content) reports `None`: nothing was observed to contradict.
+pub fn classify_external_change(saved: Option<DiskStamp>, current: Option<DiskStamp>) -> ExternalChange {
+    match (saved, current) {
+        (Some(_), None) => ExternalChange::Gone,
+        (Some(prev), Some(now)) if prev != now => ExternalChange::Changed,
+        _ => ExternalChange::None,
+    }
+}
+
+/// ed-12: Pure decision table. Clean + changed -> reload silently. Dirty +
+/// changed/gone -> prompt, except while the user's last "Keep my version"
+/// answer covers exactly the current disk state (no repeat nagging; a NEW
+/// external edit changes the stamp and the prompt may fire again).
+pub fn reload_choice(
+    dirty: bool,
+    change: ExternalChange,
+    declined: Option<DiskStamp>,
+    current: Option<DiskStamp>,
+) -> ReloadChoice {
+    match change {
+        ExternalChange::None => ReloadChoice::Ignore,
+        // Clean buffer onto a deleted file: there is nothing to load; keep
+        // showing what it has (closing it discards, no data was invented).
+        ExternalChange::Gone if !dirty => ReloadChoice::Ignore,
+        ExternalChange::Changed if !dirty => ReloadChoice::AutoReload,
+        _ => {
+            let current_key = current.or(Some(DiskStamp::DELETED));
+            if declined.is_some() && declined == current_key {
+                ReloadChoice::Ignore
+            } else {
+                ReloadChoice::Prompt
+            }
+        }
+    }
+}
+
 /// Represents a single open document buffer.
 pub struct Buffer {
     pub id: usize,
@@ -163,6 +243,13 @@ pub struct Buffer {
     pub read_only: bool,
     /// Full size on disk when `read_only` (the preview shows less).
     pub preview_total_bytes: Option<u64>,
+    /// ed-12: mtime+size of the file when this buffer last loaded or saved it.
+    /// None for untitled buffers and session-restored dirty content (never
+    /// observed a sync point, so external-change detection stays silent).
+    pub disk_stamp: Option<DiskStamp>,
+    /// ed-12: The disk state whose reload prompt the user declined ("Keep my
+    /// version"); the same state never prompts again (ed-12).
+    pub reload_declined_stamp: Option<DiskStamp>,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -202,6 +289,8 @@ impl Buffer {
             clean_undo_len: Some(0),
             read_only: false,
             preview_total_bytes: None,
+            disk_stamp: None,
+            reload_declined_stamp: None,
         }
     }
 
@@ -244,9 +333,13 @@ impl Buffer {
             ));
         }
         let content = encoding::decode(&bytes, enc);
+        // ed-12: remember the exact disk state this content came from.
+        let disk_stamp = stat_stamp(&path);
         Ok(Self {
             id,
             path: Some(path),
+            disk_stamp,
+            reload_declined_stamp: None,
             rope: Rope::from_str(&content),
             dirty: false,
             cursor_line: 0,
@@ -3736,6 +3829,10 @@ impl Buffer {
             std::fs::write(path, bytes)?;
             self.dirty = false;
             self.clean_undo_len = Some(self.undo_stack.len());
+            // ed-12: our own write is not an external change; re-stamp and
+            // forget any declined prompt for this file.
+            self.disk_stamp = stat_stamp(path);
+            self.reload_declined_stamp = None;
         }
         Ok(())
     }
@@ -3751,12 +3848,56 @@ impl Buffer {
         }
         let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
         std::fs::write(&path, bytes)?;
+        self.disk_stamp = stat_stamp(&path);
+        self.reload_declined_stamp = None;
         self.path = Some(path);
         self.dirty = false;
         self.clean_undo_len = Some(self.undo_stack.len());
         // ed-09: after Save As the buffer is a full (own) document again.
         self.read_only = false;
         self.preview_total_bytes = None;
+        Ok(())
+    }
+
+    /// ed-12: Current on-disk stamp of this buffer's file (None if untitled
+    /// or the file/stat is gone).
+    pub fn current_disk_stamp(&self) -> Option<DiskStamp> {
+        self.path.as_deref().and_then(stat_stamp)
+    }
+
+    /// ed-12: How the file on disk differs from what this buffer last synced.
+    pub fn external_change(&self) -> ExternalChange {
+        classify_external_change(self.disk_stamp, self.current_disk_stamp())
+    }
+
+    /// ed-12: What the editor should do about it (see [`reload_choice`]).
+    pub fn reload_choice(&self) -> ReloadChoice {
+        reload_choice(
+            self.dirty,
+            self.external_change(),
+            self.reload_declined_stamp,
+            self.current_disk_stamp(),
+        )
+    }
+
+    /// ed-12: Replace the buffer content with the current file on disk.
+    /// The result is clean, carries the fresh disk stamp (so a successful
+    /// reload never re-prompts), and keeps the cursor/clamped scroll where
+    /// the new document allows. Undo history is dropped: this is a revert.
+    pub fn reload_from_disk(&mut self) -> std::io::Result<()> {
+        let path = self.path.clone().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "buffer has no file to reload")
+        })?;
+        let fresh = Self::from_file_with_policy(self.id, path, LARGE_FILE_THRESHOLD_BYTES, LARGE_FILE_PREVIEW_BYTES)?;
+        let max_line = fresh.rope.len_lines().saturating_sub(1);
+        let line = self.cursor_line.min(max_line);
+        let col = self.cursor_col.min(fresh.line_len_chars(line));
+        let (sy, sx) = (self.scroll_y, self.scroll_x);
+        *self = fresh;
+        self.cursor_line = line;
+        self.cursor_col = col;
+        self.scroll_y = sy;
+        self.scroll_x = sx;
         Ok(())
     }
 
@@ -7015,5 +7156,120 @@ mod tests {
         // The inserted character is a normal undoable edit; the hop is not.
         assert!(buf.undo());
         assert_eq!(buf.rope.to_string(), "z(y) w");
+    }
+
+    // ---------- ed-12: external file change detection ----------
+
+    fn ed12_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed12_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn ed12_classify_external_change_matrix() {
+        use std::time::Duration;
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let a = DiskStamp { mtime: base, len: 10 };
+        let newer = DiskStamp { mtime: base + Duration::from_secs(1), len: 10 };
+        let bigger = DiskStamp { mtime: base, len: 11 };
+        assert_eq!(classify_external_change(Some(a), Some(a)), ExternalChange::None);
+        assert_eq!(classify_external_change(Some(a), Some(newer)), ExternalChange::Changed);
+        assert_eq!(classify_external_change(Some(a), Some(bigger)), ExternalChange::Changed);
+        assert_eq!(classify_external_change(Some(a), None), ExternalChange::Gone);
+        // Never-synced buffers (untitled / session-restored dirty) observe nothing.
+        assert_eq!(classify_external_change(None, Some(a)), ExternalChange::None);
+        assert_eq!(classify_external_change(None, None), ExternalChange::None);
+    }
+
+    #[test]
+    fn ed12_reload_choice_matrix() {
+        use std::time::Duration;
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let saved = DiskStamp { mtime: base, len: 1 };
+        let now = DiskStamp { mtime: base + Duration::from_secs(5), len: 2 };
+        // Unmodified buffers: auto-reload on change, never a prompt; a deleted
+        // file has nothing to load, so the clean buffer simply stays.
+        assert_eq!(reload_choice(false, ExternalChange::Changed, None, Some(now)), ReloadChoice::AutoReload);
+        assert_eq!(reload_choice(false, ExternalChange::Gone, None, None), ReloadChoice::Ignore);
+        // Dirty buffers are only ever prompted: changed or gone.
+        assert_eq!(reload_choice(true, ExternalChange::Changed, None, Some(now)), ReloadChoice::Prompt);
+        assert_eq!(reload_choice(true, ExternalChange::Gone, None, None), ReloadChoice::Prompt);
+        assert_eq!(reload_choice(true, ExternalChange::None, None, Some(now)), ReloadChoice::Ignore);
+        assert_eq!(reload_choice(false, ExternalChange::None, None, None), ReloadChoice::Ignore);
+        // "Keep my version" pins exactly the disk state it refused: a NEW
+        // external edit (different stamp) may prompt again.
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(now), Some(now)), ReloadChoice::Ignore);
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(saved), Some(now)), ReloadChoice::Prompt);
+        // Declining a GONE file pins the DELETED sentinel: stays quiet while
+        // still gone, prompts again once the file is back with new content.
+        assert_eq!(
+            reload_choice(true, ExternalChange::Gone, Some(DiskStamp::DELETED), None),
+            ReloadChoice::Ignore
+        );
+        assert_eq!(reload_choice(true, ExternalChange::Changed, Some(DiskStamp::DELETED), Some(now)), ReloadChoice::Prompt);
+        // An old refusal never silences a different current state.
+        assert_eq!(reload_choice(true, ExternalChange::Gone, Some(saved), None), ReloadChoice::Prompt);
+    }
+
+    #[test]
+    fn ed12_reload_from_disk_reverts_to_external_edit_and_resyncs_stamp() {
+        let p = ed12_tmp("reload");
+        std::fs::write(&p, "mine v1\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::None, "a fresh load is in sync");
+        buf.cursor_line = 9; // pretend the caret was far down
+        // Distinctly longer content: no dependence on mtime granularity.
+        std::fs::write(&p, "an external tool rewrote this file with a much longer body\nsecond line\n").unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::Changed);
+        assert_eq!(buf.reload_choice(), ReloadChoice::AutoReload);
+        buf.reload_from_disk().unwrap();
+        assert_eq!(buf.rope.to_string(), "an external tool rewrote this file with a much longer body\nsecond line\n");
+        assert!(!buf.dirty, "a reload is a sync point, not an edit");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (2, 0), "caret clamped onto the phantom last row (ed-01 semantics)");
+        assert_eq!(buf.external_change(), ExternalChange::None, "the reload itself never re-prompts");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_save_re_stamps_so_our_own_write_is_never_an_external_change() {
+        let p = ed12_tmp("save-stamp");
+        std::fs::write(&p, "one\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        buf.set_text("a much longer replacement body than before it was\n");
+        assert!(buf.dirty);
+        buf.save().unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::None);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_delete_decline_sentinel_survives_and_reappearing_file_prompts() {
+        let p = ed12_tmp("gone");
+        std::fs::write(&p, "content\n").unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        buf.set_text("dirty local work that is longer\n");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(buf.external_change(), ExternalChange::Gone);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Prompt, "first prompt about the deletion");
+        // Decline: pinned to "still gone"; prompts stop while nothing changes.
+        buf.reload_declined_stamp = Some(DiskStamp::DELETED);
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
+        // The file comes back: the refusal no longer covers reality.
+        std::fs::write(&p, "brand new content from elsewhere\n").unwrap();
+        assert_eq!(buf.reload_choice(), ReloadChoice::Prompt);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn ed12_unsynced_dirty_buffer_stays_out_of_detective_work() {
+        // Session-restored dirty content has no observed sync point: it must
+        // never auto-reload or prompt until the user saves it once.
+        let p = ed12_tmp("unsynced");
+        std::fs::write(&p, "disk says one thing\n").unwrap();
+        let mut buf = Buffer::new(1);
+        buf.path = Some(p.clone());
+        buf.set_text("unsaved content carried across a restart and longer\n");
+        assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
+        std::fs::remove_file(&p).ok();
     }
 }

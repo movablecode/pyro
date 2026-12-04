@@ -1736,13 +1736,14 @@ impl GpuState {
             let is_close_confirm = m_dlg.close_action.is_some();
             let is_update_prompt = m_dlg.update_prompt_tag.is_some();
             let is_perm_prompt = m_dlg.permission_prompt.is_some();
+            let is_reload_prompt = m_dlg.reload_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -1764,7 +1765,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -1875,8 +1876,14 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt {
-                let (lbl_ok, lbl_cancel) = if is_perm_prompt { ("Allow", "Deny") } else { ("Update Now", "Later") };
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt {
+                let (lbl_ok, lbl_cancel) = if is_perm_prompt {
+                    ("Allow", "Deny")
+                } else if is_reload_prompt {
+                    ("Reload", "Keep Mine")
+                } else {
+                    ("Update Now", "Later")
+                };
                 self.dropdown_buffers[2].set_size(&mut self.font_system, Some(106.0), Some(28.0));
                 self.dropdown_buffers[2].set_text(&mut self.font_system, lbl_ok, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
                 self.dropdown_buffers[2].shape_until_scroll(&mut self.font_system, false);
@@ -2764,6 +2771,8 @@ struct ModalDialog {
     close_action: Option<PendingCloseAction>,
     update_prompt_tag: Option<String>,
     permission_prompt: Option<crate::lua_vm::PendingPermissionRequest>,
+    /// ed-12: buffer id whose file changed on disk while the buffer is dirty.
+    reload_prompt: Option<usize>,
     progress: Option<f32>,
 }
 
@@ -2779,6 +2788,7 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
             progress: None,
         }
     }
@@ -2798,6 +2808,28 @@ impl ModalDialog {
             close_action: Some(action),
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
+            progress: None,
+        }
+    }
+
+    /// ed-12: The active dirty buffer's file changed on disk. Reload discards
+    /// the user's edits, so it is always an explicit [y/N] decision.
+    fn confirm_reload(buffer_id: usize, title: &str, gone: bool) -> Self {
+        let what = if gone { "was deleted from disk" } else { "changed on disk" };
+        Self {
+            title: "File Changed on Disk".to_string(),
+            body: format!(
+                "'{title}' {what} while you have unsaved edits.\n\n[Y / Enter] Reload from disk (discards your edits)   |   [N / Esc] Keep my version"
+            ),
+            sel_anchor: None,
+            sel_cursor: None,
+            scroll_y: 0.0,
+            copied_feedback: false,
+            close_action: None,
+            update_prompt_tag: None,
+            permission_prompt: None,
+            reload_prompt: Some(buffer_id),
             progress: None,
         }
     }
@@ -2832,6 +2864,7 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: Some(req),
+            reload_prompt: None,
             progress: None,
         }
     }
@@ -2849,6 +2882,7 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: Some(tag.to_string()),
             permission_prompt: None,
+            reload_prompt: None,
             progress: None,
         }
     }
@@ -2864,6 +2898,7 @@ impl ModalDialog {
             close_action: None,
             update_prompt_tag: None,
             permission_prompt: None,
+            reload_prompt: None,
             progress: Some(0.0),
         }
     }
@@ -3593,6 +3628,9 @@ struct PyroApp {
     event_proxy: Option<winit::event_loop::EventLoopProxy<UserEvent>>,
     available_update: Option<String>,
     pnt_status_notice: Option<String>,
+    /// ed-12: When the keyboard-driven external-change sweep last ran
+    /// (focus-in sweeps always run, unthrottled).
+    last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
     package_index_refreshing: bool,
 }
@@ -3753,6 +3791,7 @@ impl PyroApp {
             event_proxy: None,
             available_update: None,
             pnt_status_notice: None,
+            last_external_check: None,
             update_check_started: false,
             package_index_refreshing: false,
         }
@@ -4613,6 +4652,60 @@ impl PyroApp {
             }
         }
         self.maybe_show_pending_permission_modal();
+        self.request_redraw();
+    }
+
+    /// ed-12: Look for files that changed outside pyro. Clean buffers reload
+    /// silently (no prompt per the acceptance rule); an active dirty buffer
+    /// whose file changed or vanished opens the Reload/Keep Mine prompt.
+    /// Returns true when a prompt opened, so the caller swallows the key.
+    fn sweep_external_changes(&mut self) -> bool {
+        if self.modal.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let sweep = self.workspace.borrow_mut().check_external_changes();
+        if let Some(buf_id) = sweep.prompt_buffer {
+            let (title, gone) = {
+                let ws = self.workspace.borrow();
+                let title = ws
+                    .buffer_title_by_id(buf_id)
+                    .unwrap_or_else(|| "untitled".to_string());
+                let gone = ws
+                    .buffers
+                    .iter()
+                    .find(|b| b.id == buf_id)
+                    .is_some_and(|b| {
+                        b.external_change() == crate::editor::buffer::ExternalChange::Gone
+                    });
+                (title, gone)
+            };
+            self.modal = Some(ModalDialog::confirm_reload(buf_id, &title, gone));
+            return true;
+        }
+        sweep.reloaded > 0
+    }
+
+    /// ed-12: Close the changed-on-disk prompt. Reload discards the user's
+    /// edits and reverts the buffer; keeping theirs pins the refusal to the
+    /// exact disk state so the same state never prompts twice.
+    fn resolve_reload_modal(&mut self, reload: bool) {
+        let Some(buf_id) = self.modal.as_ref().and_then(|m| m.reload_prompt) else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        let reloaded = {
+            let mut ws = self.workspace.borrow_mut();
+            if reload {
+                ws.accept_reload(buf_id)
+            } else {
+                ws.decline_reload(buf_id);
+                false
+            }
+        };
+        if reloaded {
+            self.save_session();
+        }
         self.request_redraw();
     }
 
@@ -6759,6 +6852,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.save_window_geometry_now();
                 self.save_session();
             }
+            WindowEvent::Focused(true) => {
+                // ed-12: gaining focus is the classic moment an external edit
+                // landed (git checkout, formatter, another editor): sweep now.
+                self.last_external_check = Some(std::time::Instant::now());
+                self.sweep_external_changes();
+                self.request_redraw();
+            }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
@@ -7389,6 +7489,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 self.resolve_permission_modal(true, Some(event_loop));
                             } else if lx >= deny_x && lx <= deny_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                                 self.resolve_permission_modal(false, Some(event_loop));
+                            }
+                            return;
+                        }
+                        if self.modal.as_ref().is_some_and(|m| m.reload_prompt.is_some()) {
+                            // ed-12: [Reload] [Keep Mine], same slots as Allow/Deny.
+                            let reload_x = bx + box_w - 202.0;
+                            let keep_x = bx + box_w - 88.0;
+                            if lx >= reload_x && lx <= reload_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_reload_modal(true);
+                            } else if lx >= keep_x && lx <= keep_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_reload_modal(false);
                             }
                             return;
                         }
@@ -8402,6 +8513,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                         return;
                     }
+                    if self.modal.as_ref().is_some_and(|m| m.reload_prompt.is_some()) {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_reload_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_reload_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_reload_modal(true),
+                                "n" => self.resolve_reload_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
                     if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
                         return;
                     }
@@ -8414,6 +8538,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.request_redraw();
                     }
                     return;
+                }
+                // ed-12: While the user is active (typing after a build or a
+                // git command in the built-in terminal), sweep file changes
+                // from keys at most ~every 2s; focus-in sweeps run unthrottled.
+                if self
+                    .last_external_check
+                    .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2))
+                {
+                    self.last_external_check = Some(std::time::Instant::now());
+                    if self.sweep_external_changes() {
+                        self.request_redraw();
+                        return;
+                    }
                 }
                 let ctrl = self.modifiers.control_key();
                 let shift = self.modifiers.shift_key();

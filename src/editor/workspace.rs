@@ -1,5 +1,5 @@
 use crate::config::{ProjectConfig, SessionState, SessionTab};
-use crate::editor::buffer::Buffer;
+use crate::editor::buffer::{Buffer, ReloadChoice};
 use crate::terminal::TerminalSession;
 use ropey::Rope;
 use std::collections::HashSet;
@@ -49,6 +49,15 @@ impl Tab {
             TabKind::Editor(_) => None,
         }
     }
+}
+
+/// ed-12: Outcome of one [`Workspace::check_external_changes`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalSweep {
+    /// Clean buffers that were silently reloaded from disk.
+    pub reloaded: usize,
+    /// Active dirty buffer whose file changed: the caller must prompt.
+    pub prompt_buffer: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +612,57 @@ impl Workspace {
         Ok(saved)
     }
 
+    /// ed-12: One pass of external-change detection over every buffer.
+    /// Clean buffers whose file changed on disk reload silently. A dirty
+    /// buffer is never touched: if it is the ACTIVE tab it comes back as
+    /// `prompt_buffer` (the user decides Reload vs Keep my version); dirty
+    /// background tabs simply re-surface when they become active.
+    pub fn check_external_changes(&mut self) -> ExternalSweep {
+        let active_buf = self.active_buffer().map(|b| b.id);
+        let mut sweep = ExternalSweep { reloaded: 0, prompt_buffer: None };
+        for buf in &mut self.buffers {
+            match buf.reload_choice() {
+                ReloadChoice::Ignore => {}
+                ReloadChoice::AutoReload => {
+                    // Gone/permission errors: leave the buffer alone; the
+                    // next pass re-evaluates from the same saved stamp.
+                    if buf.reload_from_disk().is_ok() {
+                        sweep.reloaded += 1;
+                    }
+                }
+                ReloadChoice::Prompt => {
+                    if Some(buf.id) == active_buf && sweep.prompt_buffer.is_none() {
+                        sweep.prompt_buffer = Some(buf.id);
+                    }
+                }
+            }
+        }
+        sweep
+    }
+
+    /// ed-12: User chose "Reload from disk" in the change prompt.
+    /// Returns true when the buffer actually came back clean from disk.
+    pub fn accept_reload(&mut self, buffer_id: usize) -> bool {
+        match self.buffers.iter_mut().find(|b| b.id == buffer_id) {
+            Some(buf) => buf.reload_from_disk().is_ok(),
+            None => false,
+        }
+    }
+
+    /// ed-12: User chose "Keep my version": pin the refusal to the exact
+    /// current disk state so the same state never prompts twice.
+    pub fn decline_reload(&mut self, buffer_id: usize) {
+        if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == buffer_id) {
+            let now = buf.current_disk_stamp().or(Some(crate::editor::buffer::DiskStamp::DELETED));
+            buf.reload_declined_stamp = now;
+        }
+    }
+
+    /// ed-12: Display title of a buffer by id (for the change prompt).
+    pub fn buffer_title_by_id(&self, buffer_id: usize) -> Option<String> {
+        self.buffers.iter().find(|b| b.id == buffer_id).map(|b| b.title())
+    }
+
     /// Collects all non-excluded files across project folders (or project_root) for Goto Anything (Ctrl+P).
     pub fn collect_project_files(&self, limit: usize) -> Vec<(String, PathBuf)> {
         let mut roots: Vec<PathBuf> = self
@@ -965,6 +1025,90 @@ mod tests {
         ws2.switch_tab(1);
         assert_eq!(ws2.active_buffer().unwrap().rope.to_string(), "v2 from disk");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- ed-12: external file change detection sweep ----------
+
+    #[test]
+    fn ed12_sweep_autoreloads_clean_buffers_and_prompts_only_the_active_dirty_one() {
+        let dir = std::env::temp_dir().join(format!("pyro_ws_ed12_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clean_f = dir.join("clean.txt");
+        let idle_f = dir.join("idle.txt");
+        let dirty_f = dir.join("dirty.txt");
+        std::fs::write(&clean_f, "clean v1\n").unwrap();
+        std::fs::write(&idle_f, "idle v1\n").unwrap();
+        std::fs::write(&dirty_f, "dirty v1\n").unwrap();
+
+        let mut ws = Workspace::new(None);
+        let clean_id = ws.open_file(clean_f.clone()).unwrap();
+        let idle_id = ws.open_file(idle_f.clone()).unwrap();
+        let dirty_id = ws.open_file(dirty_f.clone()).unwrap();
+        ws.active_buffer_mut().unwrap().set_text("my unsaved edit, distinctly longer than disk\n");
+
+        // All three files change on disk (clearly different lengths, so no
+        // dependence on mtime granularity).
+        std::fs::write(&clean_f, "the outside world rewrote the clean file completely\n").unwrap();
+        std::fs::write(&idle_f, "the outside world rewrote the background clean file too\n").unwrap();
+        std::fs::write(&dirty_f, "external overwrite of the dirty file as well\n").unwrap();
+
+        let sweep = ws.check_external_changes();
+        assert_eq!(sweep.reloaded, 2, "both clean buffers reload silently");
+        assert_eq!(sweep.prompt_buffer, Some(dirty_id));
+        assert_eq!(
+            ws.buffers.iter().find(|b| b.id == clean_id).unwrap().rope.to_string(),
+            "the outside world rewrote the clean file completely\n"
+        );
+        assert_eq!(
+            ws.buffers.iter().find(|b| b.id == idle_id).unwrap().rope.to_string(),
+            "the outside world rewrote the background clean file too\n"
+        );
+        let dirty_buf = ws.buffers.iter().find(|b| b.id == dirty_id).unwrap();
+        assert!(dirty_buf.dirty, "the dirty buffer is never touched");
+        assert_eq!(dirty_buf.rope.to_string(), "my unsaved edit, distinctly longer than disk\n");
+
+        // "Keep my version": quiet until the disk state changes again.
+        ws.decline_reload(dirty_id);
+        let again = ws.check_external_changes();
+        assert_eq!(again.prompt_buffer, None);
+        assert_eq!(again.reloaded, 0);
+
+        // A NEW external edit reopens the question.
+        std::fs::write(&dirty_f, "yet another external rewrite happened\n").unwrap();
+        assert_eq!(ws.check_external_changes().prompt_buffer, Some(dirty_id));
+
+        // "Reload from disk" discards the edit and lands in sync.
+        assert!(ws.accept_reload(dirty_id));
+        let b = ws.buffers.iter().find(|b| b.id == dirty_id).unwrap();
+        assert_eq!(b.rope.to_string(), "yet another external rewrite happened\n");
+        assert!(!b.dirty);
+        assert_eq!(ws.check_external_changes().prompt_buffer, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ed12_sweep_never_prompts_for_a_dirty_background_tab() {
+        let dir = std::env::temp_dir().join(format!("pyro_ws_ed12_bg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_f = dir.join("a.txt");
+        let b_f = dir.join("b.txt");
+        std::fs::write(&a_f, "a v1\n").unwrap();
+        std::fs::write(&b_f, "b v1\n").unwrap();
+
+        let mut ws = Workspace::new(None);
+        let a_id = ws.open_file(a_f.clone()).unwrap();
+        let b_id = ws.open_file(b_f.clone()).unwrap();
+        ws.active_buffer_mut().unwrap().set_text("unsaved work in the background tab, longer\n");
+        let a_tab = ws.tabs.iter().position(|t| t.buffer_id() == Some(a_id)).unwrap();
+        ws.switch_tab(a_tab);
+
+        std::fs::write(&b_f, "background tab's file got rewritten outside\n").unwrap();
+        let sweep = ws.check_external_changes();
+        assert_eq!(sweep.prompt_buffer, None, "no modal over an unrelated tab");
+        assert_eq!(sweep.reloaded, 0, "the dirty buffer was not reloaded");
+        let b = ws.buffers.iter().find(|b| b.id == b_id).unwrap();
+        assert_eq!(b.rope.to_string(), "unsaved work in the background tab, longer\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
