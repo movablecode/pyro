@@ -154,7 +154,7 @@ connect_host = (entry) ->
       on_close: (id, reason) ->
         conn_id = nil
         disconnected = true
-        pyro.term.write term_id, "\r\n\x1b[33m[pyro] SSH session closed (#{reason or 'eof'}). Press [r] or [Enter] to reconnect.\x1b[0m\r\n"
+        pyro.term.write term_id, Disconnect.notice(reason)
 
     if not cid
       disconnected = true
@@ -169,7 +169,7 @@ connect_host = (entry) ->
     on_input: (tid, bytes) ->
       if conn_id
         pyro.ssh.send conn_id, bytes
-      elseif disconnected and (bytes == "r" or bytes == "R" or bytes == "\r")
+      elseif disconnected and Disconnect.reconnect_key(bytes)
         start_ssh!
     on_resize: (tid, cols, rows) ->
       pyro.ssh.resize(conn_id, cols, rows) if conn_id
@@ -179,6 +179,22 @@ connect_host = (entry) ->
         conn_id = nil
 
   start_ssh!
+
+-- ssh-03: pure disconnect-detection / reconnect layer (unit-tested from Rust
+-- via mlua). Notice text shown in the tab when the session drops, and which
+-- keystroke reconnects a disconnected tab. No pyro.* calls here on purpose.
+Disconnect =
+  -- Banner written into the terminal when the SSH session closes. `reason`
+  -- comes from the close event ("exited (exit status: 255)", "closed", ...);
+  -- nil/empty renders as "eof". Wrapped in CRLF + yellow, ready to write.
+  notice: (reason) ->
+    r = if reason and reason ~= "" then reason else "eof"
+    "\r\n\x1b[33m[pyro] SSH session closed (#{r}). Press [r] or [Enter] to reconnect.\x1b[0m\r\n"
+
+  -- Keys that reconnect a dropped session: r, R, or Enter ("\r"). Any other
+  -- byte (and nil) is a no-op while disconnected.
+  reconnect_key: (bytes) ->
+    bytes == "r" or bytes == "R" or bytes == "\r"
 
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"
@@ -458,4 +474,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right }
+{ :on_deactivate, :pad_right, :Disconnect }
