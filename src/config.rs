@@ -609,7 +609,10 @@ pub fn lua_quote(s: &str) -> String {
     out
 }
 
-pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
+/// Serializes a session to the portable Lua table text written to
+/// `pyro_session.lua`. Split from `save_session_file` so the exact bytes that
+/// a restart re-parses (`LuaVm::load_session`) are unit-testable pure logic.
+pub fn session_file_text(session: &SessionState) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("-- pyro portable session state\nreturn {\n");
     let _ = writeln!(out, "    active_tab = {},", session.active_tab);
@@ -639,12 +642,57 @@ pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
         out.push_str("        },\n");
     }
     out.push_str("    },\n}\n");
-    std::fs::write(session_file_path(), out)
+    out
+}
+
+pub fn save_session_file(session: &SessionState) -> std::io::Result<()> {
+    std::fs::write(session_file_path(), session_file_text(session))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_lua_quote_escapes_and_session_text_shape() {
+        // ed-10: session content flows through lua_quote; anything that could
+        // terminate the Lua string or smuggle raw control bytes must be escaped.
+        assert_eq!(lua_quote("plain/path.txt"), "\"plain/path.txt\"");
+        assert_eq!(lua_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(lua_quote("x\ny\rz\tw"), "\"x\\ny\\rz\\tw\"");
+        assert_eq!(lua_quote("bell\u{7}"), "\"bell\\007\"");
+        assert_eq!(lua_quote("nul\u{0}x"), "\"nul\\000x\"");
+        // Exactly-3-digit decimal escapes: a following digit cannot be swallowed.
+        assert_eq!(lua_quote("\u{1}5"), "\"\\0015\"");
+        assert_eq!(lua_quote("한글 \u{1F389}"), "\"한글 \u{1F389}\"");
+
+        // Session text keeps the one-tab-per-Lua-entry shape even with hostile content.
+        let s = SessionState {
+            active_tab: 0,
+            last_dir: None,
+            project_file: None,
+            folders: vec![],
+            tabs: vec![SessionTab {
+                path: Some("we\"ird.txt".into()),
+                dirty: true,
+                cursor_line: 1,
+                cursor_col: 2,
+                content: Some("line1\nline2".into()),
+            }],
+        };
+        let text = session_file_text(&s);
+        assert!(text.starts_with("-- pyro portable session state\nreturn {\n"));
+        let content_line = text
+            .lines()
+            .find(|l| l.trim().starts_with("content ="))
+            .expect("content key present");
+        assert_eq!(
+            content_line.trim(),
+            "content = \"line1\\nline2\",",
+            "content must be one escaped line"
+        );
+        assert!(text.contains("path = \"we\\\"ird.txt\","));
+    }
 
     #[test]
     fn test_zoom_font_clamping_and_reset() {

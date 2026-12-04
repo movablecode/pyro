@@ -469,6 +469,35 @@ impl Workspace {
         }
     }
 
+    /// ed-10 hot exit: cheap content/structure stamp of what `to_session`
+    /// would write right now. A change since the last persisted stamp means
+    /// the on-disk session file is stale (tab set/order/preview flags, buffer
+    /// ids, edit versions, dirty flags). Deliberately ignores pure caret and
+    /// scroll moves — those ride along with focus-lost/command saves and the
+    /// next content change — so plain navigation never hits the disk.
+    pub fn session_stamp(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a 64
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.tabs.len() as u64 + 1);
+        mix(self.active_tab as u64 + 1);
+        for t in &self.tabs {
+            mix(match t.kind {
+                TabKind::Editor(id) => 0x6500_0000_0000_0000 | (id as u64),
+                TabKind::Terminal(id) => 0x7400_0000_0000_0000 | (id as u64),
+            });
+            mix(t.is_preview as u64);
+        }
+        for b in &self.buffers {
+            mix(b.id as u64 + 1);
+            mix(b.edit_version);
+            mix(b.dirty as u64 + 1);
+        }
+        h
+    }
+
     pub fn active_buffer(&self) -> Option<&Buffer> {
         let bid = self.tabs.get(self.active_tab)?.buffer_id()?;
         self.buffers.iter().find(|b| b.id == bid)
@@ -870,5 +899,72 @@ mod tests {
         ws2.restore_session(state);
         assert_eq!(ws2.tabs.len(), 1);
         assert_eq!(ws2.active_buffer().unwrap().rope.to_string(), "hello session");
+    }
+
+    #[test]
+    fn test_session_stamp_tracks_content_not_caret() {
+        let mut ws = Workspace::new(None);
+        let base = ws.session_stamp();
+        assert_eq!(ws.session_stamp(), base, "stamp must be pure");
+
+        // Pure caret move must NOT dirty the snapshot (documented hot-exit intent).
+        ws.active_buffer_mut().unwrap().set_cursor_clamped(0, 0);
+        if let Some(b) = ws.active_buffer_mut() {
+            b.insert_str("x");
+        }
+        let after_edit = ws.session_stamp();
+        assert_ne!(after_edit, base, "typing must change the stamp");
+        ws.active_buffer_mut().unwrap().set_cursor_clamped(0, 1);
+        assert_eq!(ws.session_stamp(), after_edit, "caret move alone must not change it");
+
+        // Undo that clears the dirty flag is a snapshot change even at the old text.
+        ws.active_buffer_mut().unwrap().undo();
+        assert_ne!(ws.session_stamp(), after_edit, "dirty-flag flip must change the stamp");
+
+        // Structure changes: new tab, preview flag.
+        let before = ws.session_stamp();
+        ws.new_tab();
+        assert_ne!(ws.session_stamp(), before);
+        let before = ws.session_stamp();
+        ws.tabs[0].is_preview = true;
+        assert_ne!(ws.session_stamp(), before);
+    }
+
+    #[test]
+    fn test_session_dirty_content_carries_and_clean_tab_reloads_disk() {
+        let dir = std::env::temp_dir().join(format!("pyro_ws_test_hotexit_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("on_disk.txt");
+        std::fs::write(&f, "v1").unwrap();
+
+        let mut ws = Workspace::new(None);
+        // tab0: the initial scratch tab, made into the unsaved buffer.
+        ws.active_buffer_mut().unwrap().insert_str("unsaved \"work\" \n tab");
+        ws.active_buffer_mut().unwrap().set_cursor_clamped(1, 2);
+        // tab1: clean file buffer (active after open_file).
+        ws.open_file(f.clone()).unwrap();
+
+        let sess = ws.to_session(Path::new("."));
+        assert_eq!(sess.tabs.len(), 2);
+        assert_eq!(sess.tabs[0].path, None);
+        assert_eq!(sess.tabs[0].content.as_deref(), Some("unsaved \"work\" \n tab"));
+        assert!(sess.tabs[0].dirty);
+        assert_eq!(sess.tabs[1].content, None, "clean file tab must not snapshot content");
+
+        // File edited on disk after the snapshot: restore must show the disk, not a stale copy.
+        std::fs::write(&f, "v2 from disk").unwrap();
+
+        let mut ws2 = Workspace::new(None);
+        ws2.restore_session(sess);
+        assert_eq!(ws2.tabs.len(), 2);
+        ws2.switch_tab(0);
+        let b = ws2.active_buffer().unwrap();
+        assert_eq!(b.rope.to_string(), "unsaved \"work\" \n tab");
+        assert!(b.dirty, "restored unsaved buffer must still be dirty");
+        assert_eq!((b.cursor_line, b.cursor_col), (1, 2));
+        ws2.switch_tab(1);
+        assert_eq!(ws2.active_buffer().unwrap().rope.to_string(), "v2 from disk");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

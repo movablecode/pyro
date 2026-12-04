@@ -777,6 +777,7 @@ impl GpuState {
         selection: Option<(usize, usize)>,
         selected_chars: usize,
         is_crlf: bool,
+        encoding_label: &str,
         bracket_bytes: Option<(usize, usize)>,
         extra_cursors: &[(usize, usize, Option<(usize, usize)>)],
         bookmarks: &std::collections::BTreeSet<usize>,
@@ -1485,6 +1486,7 @@ impl GpuState {
             String::new()
         };
         let eol_label = if is_crlf { "CRLF" } else { "LF" };
+        let enc_label = encoding_label;
         let wrap_label = if cfg.word_wrap { "Wrap" } else { "NoWrap" };
         let update_suffix = available_update
             .map(|tag| format!("   |   Update: {tag}"))
@@ -1506,13 +1508,14 @@ impl GpuState {
             )
         } else {
             format!(
-                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}{}{}",
+                "Ln {}, Col {}{}   |   Lines: {}   |   Spaces: {}   |   {}   |   {}   |   {}   |   {}{}{}",
                 cursor_line + 1,
                 cursor_col + 1,
                 sel_info,
                 line_count,
                 cfg.tab_size,
                 eol_label,
+                enc_label,
                 wrap_label,
                 syntax_label,
                 update_suffix,
@@ -1650,14 +1653,27 @@ impl GpuState {
             }
             let find_cursor = if !is_replace || !sbar.focus_replace { "|" } else { "" };
             let case_tag = if sbar.case_sensitive { "[Aa]" } else { "[aa]" };
+            let opt_tags = format!(
+                "{}{}",
+                if sbar.whole_word { " [W]" } else { "" },
+                if sbar.regex { " [*]" } else { "" }
+            );
+            let note = if sbar.status_note.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", sbar.status_note)
+            };
             let label = match sbar.mode {
                 SearchMode::Find | SearchMode::Replace => {
                     if sbar.query.is_empty() {
-                        format!("{case_tag} Find: {find_cursor}")
+                        format!("{case_tag}{opt_tags} Find: {find_cursor}  (Alt+C/W/R)")
                     } else if sbar.match_pos.1 == 0 {
-                        format!("{case_tag} Find: {}{}  (0/0)", sbar.query, find_cursor)
+                        format!("{case_tag}{opt_tags} Find: {}{}  (0/0){note}", sbar.query, find_cursor)
                     } else {
-                        format!("{case_tag} Find: {}{}  ({}/{})", sbar.query, find_cursor, sbar.match_pos.0, sbar.match_pos.1)
+                        format!(
+                            "{case_tag}{opt_tags} Find: {}{}  ({}/{}){note}",
+                            sbar.query, find_cursor, sbar.match_pos.0, sbar.match_pos.1
+                        )
                     }
                 }
                 SearchMode::GotoLine => format!("Go to Line: {}|", sbar.query),
@@ -3495,13 +3511,37 @@ struct SearchBar {
     replace_query: String,
     focus_replace: bool,
     case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    status_note: String,
     match_pos: (usize, usize),
+}
+
+/// ed-10 hot exit: minimum gap between throttled session snapshots.
+const HOT_EXIT_DEBOUNCE_MS: u128 = 2000;
+
+/// Pure decision for the hot-exit persistence tick (unit-tested): persist
+/// when the workspace `session_stamp` differs from the last persisted one
+/// AND no save has happened yet (`elapsed_ms == None`) or the debounce
+/// window has elapsed since the previous save.
+fn hot_exit_due(current: u64, saved: u64, elapsed_ms: Option<u128>) -> bool {
+    if current == saved {
+        return false;
+    }
+    match elapsed_ms {
+        None => true,
+        Some(ms) => ms >= HOT_EXIT_DEBOUNCE_MS,
+    }
 }
 
 struct PyroApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     workspace: Rc<RefCell<Workspace>>,
+    /// ed-10 hot exit: `Workspace::session_stamp` of the last session file
+    /// written and when that write happened (throttle for periodic persists).
+    hot_exit_saved_stamp: Cell<u64>,
+    hot_exit_last_save: RefCell<Option<std::time::Instant>>,
     lua_vm: LuaVm,
     config: Rc<RefCell<PyroConfig>>,
     reload_syntax_flag: Rc<Cell<bool>>,
@@ -3656,6 +3696,8 @@ impl PyroApp {
             window: None,
             gpu: None,
             workspace,
+            hot_exit_saved_stamp: Cell::new(0),
+            hot_exit_last_save: RefCell::new(None),
             lua_vm,
             config,
             reload_syntax_flag,
@@ -3707,6 +3749,27 @@ impl PyroApp {
     fn save_session(&self) {
         let session = self.workspace.borrow().to_session(&self.last_dir);
         let _ = save_session_file(&session);
+        // ed-10: record what this call persisted so the hot-exit tick never
+        // rewrites a snapshot an explicit save (focus-lost, save, quit, ...)
+        // just wrote.
+        let stamp = self.workspace.borrow().session_stamp();
+        self.hot_exit_saved_stamp.set(stamp);
+        *self.hot_exit_last_save.borrow_mut() = Some(std::time::Instant::now());
+    }
+
+    /// ed-10: hot-exit persistence tick, run on every main-window redraw.
+    /// Keeps the on-disk session at most ~HOT_EXIT_DEBOUNCE_MS behind typing,
+    /// so a crash or kill still restores unsaved buffers and open tabs.
+    /// Idle workspaces cost nothing: the stamp matches and no file is written.
+    fn hot_exit_tick(&self) {
+        let stamp = self.workspace.borrow().session_stamp();
+        let elapsed = self
+            .hot_exit_last_save
+            .borrow()
+            .map(|t| t.elapsed().as_millis());
+        if hot_exit_due(stamp, self.hot_exit_saved_stamp.get(), elapsed) {
+            self.save_session();
+        }
     }
 
     fn apply_active_themes(&mut self) {
@@ -4922,6 +4985,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace: false,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos,
                 });
                 self.preferred_visual_x = None;
@@ -4954,6 +5020,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos,
                 });
                 self.preferred_visual_x = None;
@@ -4966,6 +5035,9 @@ impl PyroApp {
                     replace_query: String::new(),
                     focus_replace: false,
                     case_sensitive: false,
+                    whole_word: false,
+                    regex: false,
+                    status_note: String::new(),
                     match_pos: (0, 0),
                 });
                 self.preferred_visual_x = None;
@@ -4989,7 +5061,13 @@ impl PyroApp {
             }
             "add_cursor_up" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.add_cursor_vertical(-1);
+                    // ed-07: while a column box is active keep extending the box;
+                    // otherwise keep the plain "add caret above" behavior.
+                    if !buf.has_column_selection() {
+                        buf.add_cursor_vertical(-1);
+                    } else {
+                        let _ = buf.column_select_arrow(-1, 0);
+                    }
                 }
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
@@ -4997,7 +5075,11 @@ impl PyroApp {
             }
             "add_cursor_down" => {
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                    buf.add_cursor_vertical(1);
+                    if !buf.has_column_selection() {
+                        buf.add_cursor_vertical(1);
+                    } else {
+                        let _ = buf.column_select_arrow(1, 0);
+                    }
                 }
                 self.preferred_visual_x = None;
                 self.ensure_cursor_visible = true;
@@ -7299,7 +7381,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     && pr == r
                                     && pc.abs_diff(c) <= 1 =>
                             {
-                                (cnt % 3) + 1
+                                next_click_count(Some(cnt), true)
                             }
                             _ => 1,
                         };
@@ -7350,47 +7432,55 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     .as_ref()
                     .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
                 {
-                    let extend = self.modifiers.shift_key();
-                    let col_box = extend && self.modifiers.alt_key();
-                    let add_cursor = self.modifiers.control_key() && !extend;
+                    let shift = self.modifiers.shift_key();
+                    let ctrl_mod = self.modifiers.control_key();
+                    let alt_mod = self.modifiers.alt_key();
+                    // Modifier presses never build on the previous click.
+                    let plain_press =
+                        editor_click_action(shift, ctrl_mod, alt_mod, 1)
+                            == EditorClickAction::MoveCaret { extend: false };
                     let now = std::time::Instant::now();
-                    let click_count = if !extend && !add_cursor {
-                        if let Some((prev_t, prev_l, prev_b, prev_cnt)) = self.last_editor_click {
-                            if now.duration_since(prev_t).as_millis() <= 400
+                    let click_count = match self.last_editor_click {
+                        Some((prev_t, prev_l, prev_b, prev_cnt))
+                            if plain_press
+                                && now.duration_since(prev_t).as_millis() <= CLICK_REPEAT_WINDOW_MS
                                 && prev_l == line
-                                && prev_b == byte_in_line
-                            {
-                                (prev_cnt % 3) + 1
-                            } else {
-                                1
-                            }
-                        } else {
-                            1
+                                && prev_b == byte_in_line =>
+                        {
+                            next_click_count(Some(prev_cnt), true)
                         }
-                    } else {
-                        1
+                        _ => 1,
                     };
+                    let action = editor_click_action(shift, ctrl_mod, alt_mod, click_count);
                     self.last_editor_click = Some((now, line, byte_in_line, click_count));
                     {
                         let mut ws = self.workspace.borrow_mut();
                         if let Some(buf) = ws.active_buffer_mut() {
-                            if col_box {
-                                let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
-                                self.column_drag_anchor = Some((tl, tc));
-                                buf.select_column_box(tl, tc, tl, tc);
-                            } else if add_cursor {
-                                buf.add_cursor_at_line_byte(line, byte_in_line);
-                            } else {
-                                buf.move_to_line_byte(line, byte_in_line, extend);
-                                if click_count == 2 {
+                            match action {
+                                EditorClickAction::ColumnBox => {
+                                    let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
+                                    self.column_drag_anchor = Some((tl, tc));
+                                    buf.select_column_box(tl, tc, tl, tc);
+                                }
+                                EditorClickAction::AddCaret => {
+                                    buf.add_cursor_at_line_byte(line, byte_in_line)
+                                }
+                                EditorClickAction::MoveCaret { extend } => {
+                                    buf.move_to_line_byte(line, byte_in_line, extend)
+                                }
+                                EditorClickAction::SelectWord => {
+                                    buf.move_to_line_byte(line, byte_in_line, false);
                                     buf.select_word_at_cursor();
-                                } else if click_count == 3 {
+                                }
+                                EditorClickAction::SelectLine => {
+                                    buf.move_to_line_byte(line, byte_in_line, false);
                                     buf.select_line_at_cursor();
                                 }
                             }
                         }
                     }
-                    self.mouse_dragging = click_count == 1 && !add_cursor && !col_box;
+                    self.mouse_dragging =
+                        matches!(action, EditorClickAction::MoveCaret { .. }) && click_count == 1;
                     self.ensure_cursor_visible = true;
                     self.request_redraw();
                 } else {
@@ -7430,6 +7520,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         } else if hit_token("CRLF") || hit_token("   LF") {
                             if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                                 buf.toggle_line_ending();
+                            }
+                            self.request_redraw();
+                        } else if hit_token("UTF-8 BOM")
+                            || hit_token("UTF-16LE")
+                            || hit_token("UTF-16BE")
+                            || hit_token("EUC-KR")
+                            || hit_token("UTF-8")
+                            || hit_token("BINARY")
+                        {
+                            // ed-08: clicking the encoding label converts the
+                            // save-time encoding (text itself never changes).
+                            if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                                buf.cycle_encoding();
                             }
                             self.request_redraw();
                         } else if hit_token("NoWrap") || hit_token("   Wrap") {
@@ -7619,8 +7722,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     }
                                 } else if alt {
                                     if let Key::Character(c) = &event.logical_key {
-                                        if c.eq_ignore_ascii_case("c") {
-                                            sb.case_sensitive = !sb.case_sensitive;
+                                        let toggle = match c.to_ascii_lowercase().as_str() {
+                                            "c" => Some(&mut sb.case_sensitive),
+                                            "w" => Some(&mut sb.whole_word),
+                                            "r" => Some(&mut sb.regex),
+                                            _ => None,
+                                        };
+                                        if let Some(flag) = toggle {
+                                            *flag = !*flag;
                                             if !sb.query.is_empty() {
                                                 run_find = Some((sb.query.clone(), true, true));
                                             }
@@ -7650,41 +7759,57 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
-                    let case_sens = self.search_bar.as_ref().map_or(false, |sb| sb.case_sensitive);
+                    let search_opts = self.search_bar.as_ref().map_or_else(
+                        editor::search::SearchOptions::default,
+                        |sb| editor::search::SearchOptions {
+                            case_sensitive: sb.case_sensitive,
+                            whole_word: sb.whole_word,
+                            regex: sb.regex,
+                        },
+                    );
                     if let Some((q, rep, all)) = run_replace {
                         self.last_search_query = q.clone();
                         self.workspace.borrow_mut().promote_active_preview();
-                        let pos = if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        let (pos, note) = if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                             if all {
-                                buf.replace_all_with_case(&q, &rep, case_sens);
-                                (0, 0)
+                                let note = match buf.replace_all_opts(&q, &rep, &search_opts) {
+                                    Ok(n) => editor::search::replace_status(n),
+                                    Err(e) => format!("invalid regex: {e}"),
+                                };
+                                ((0, 0), note)
+                            } else if let Some(out) = buf.replace_current_opts(&q, &rep, &search_opts) {
+                                (out.match_pos(), out.notice())
                             } else {
-                                buf.replace_current_with_case(&q, &rep, case_sens);
-                                buf.find_match_with_case(&q, true, true, case_sens)
+                                ((0, 0), String::new())
                             }
                         } else {
-                            (0, 0)
+                            ((0, 0), String::new())
                         };
                         if let Some(sb) = &mut self.search_bar {
                             sb.match_pos = pos;
+                            sb.status_note = note;
                         }
                     }
                     if let Some((q, forward, from_start)) = run_find {
                         self.last_search_query = q.clone();
-                        let pos = self
+                        let (pos, note) = self
                             .workspace
                             .borrow_mut()
                             .active_buffer_mut()
-                            .map(|b| b.find_match_with_case(&q, forward, from_start, case_sens))
-                            .unwrap_or((0, 0));
+                            .map(|b| {
+                                let out = b.find_match_result(&q, forward, from_start, &search_opts);
+                                (out.match_pos(), out.notice())
+                            })
+                            .unwrap_or(((0, 0), String::new()));
                         if let Some(sb) = &mut self.search_bar {
                             sb.match_pos = pos;
+                            sb.status_note = note;
                         }
                     }
                     if let Some(q) = find_all_query {
                         self.last_search_query = q.clone();
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.select_all_matching_query(&q);
+                            buf.select_all_matching_opts(&q, &search_opts);
                         }
                     }
                     if let Some(line_0) = goto_target {
@@ -8476,6 +8601,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             Key::Named(NamedKey::Delete) => { buf.delete_forward(); edited = true; }
                             Key::Named(NamedKey::ArrowLeft) if ctrl => buf.move_word_left(shift),
                             Key::Named(NamedKey::ArrowRight) if ctrl => buf.move_word_right(shift),
+                            Key::Named(NamedKey::ArrowLeft) if alt && shift && !ctrl => {
+                                // ed-07: keyboard column (box) selection.
+                                buf.column_select_arrow(0, -1);
+                            }
+                            Key::Named(NamedKey::ArrowRight) if alt && shift && !ctrl => {
+                                buf.column_select_arrow(0, 1);
+                            }
                             Key::Named(NamedKey::ArrowLeft) => buf.move_left(shift),
                             Key::Named(NamedKey::ArrowRight) => buf.move_right(shift),
                             Key::Named(NamedKey::ArrowUp) if alt && !ctrl => { buf.move_lines_vertical(true); edited = true; }
@@ -8525,6 +8657,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                self.hot_exit_tick();
                 if self.render_current_frame() {
                     event_loop.exit();
                 }
@@ -8581,7 +8714,7 @@ impl PyroApp {
         let active_buf = ws.active_buffer();
         let file_path = active_buf.and_then(|b| b.path.as_deref());
         let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
-        let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
+        let (buf_id, edit_version, line_count, body_is_empty, ends_with_newline, cursor_line, cursor_col, raw_cbyte_in_line, selection, selected_chars, is_crlf, encoding_label, bracket_bytes, extra_cursors, mut cur_scroll_y, mut cur_scroll_x) = active_buf
             .map(|b| {
                 let lc = b.rope.len_lines();
                 let len_chars = b.rope.len_chars();
@@ -8591,6 +8724,7 @@ impl PyroApp {
                 let sel = b.selected_byte_range(self.ime_preedit.len(), render_cbyte);
                 let sel_chars = b.selected_range().map_or(0, |(s, e)| e - s);
                 let crlf = b.has_crlf();
+                let enc_label = b.encoding.label();
                 let b_bytes = if self.ime_preedit.is_empty() {
                     b.matching_bracket_pair().map(|(c1, c2)| {
                         (b.char_idx_to_render_byte(c1), b.char_idx_to_render_byte(c2))
@@ -8603,9 +8737,9 @@ impl PyroApp {
                     b.rope.line_to_char(b.cursor_line.min(lc.saturating_sub(1))),
                 );
                 let cbyte_in_line = render_cbyte.saturating_sub(line_start_b) + self.ime_preedit.len();
-                (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, b_bytes, extra, b.scroll_y, b.scroll_x)
+                (b.id, b.edit_version, lc, len_chars == 0, e_nl, b.cursor_line, b.cursor_col, cbyte_in_line, sel, sel_chars, crlf, enc_label, b_bytes, extra, b.scroll_y, b.scroll_x)
             })
-            .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, None, Vec::new(), 0.0, 0.0));
+            .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, "UTF-8", None, Vec::new(), 0.0, 0.0));
         let body_text = {
             let cfg = self.config.borrow();
             let need_text = self.gpu.as_ref().map_or(false, |g| {
@@ -8635,7 +8769,19 @@ impl PyroApp {
                 let start_l = est_top.saturating_sub(2);
                 let end_l = est_top + est_vis;
                 ws.active_buffer()
-                    .map(|b| b.find_ranges_in_lines(&sb.query, start_l, end_l, 256, sb.case_sensitive))
+                    .map(|b| {
+                        b.find_ranges_in_lines_opts(
+                            &sb.query,
+                            start_l,
+                            end_l,
+                            256,
+                            &editor::search::SearchOptions {
+                                case_sensitive: sb.case_sensitive,
+                                whole_word: sb.whole_word,
+                                regex: sb.regex,
+                            },
+                        )
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -8664,6 +8810,7 @@ impl PyroApp {
                 selection,
                 selected_chars,
                 is_crlf,
+                encoding_label,
                 bracket_bytes,
                 &extra_cursors,
                 bookmarks,
@@ -8768,6 +8915,52 @@ fn resolve_font_family(name: &str) -> Family<'_> {
         "hack" => Family::Name("Hack"),
         "fira-code" | "firacode" | "fira code" => Family::Name("Fira Code"),
         _ => Family::Name(name),
+    }
+}
+
+/// Double/triple-click window for editor clicks, in milliseconds (ed-02).
+const CLICK_REPEAT_WINDOW_MS: u128 = 400;
+
+/// Click-to-select counting: 1 -> 2 (select word) -> 3 (select line), then back to
+/// a fresh single click. A different spot, a click that lands after the repeat
+/// window, or a modifier click restarts the count at 1.
+fn next_click_count(prev_count: Option<u8>, same_spot: bool) -> u8 {
+    match prev_count {
+        Some(c) if same_spot && c >= 1 => (c % 3) + 1,
+        _ => 1,
+    }
+}
+
+/// What an editor mouse-press does, given the modifier state and the click count
+/// (ed-06 wiring contract). Kept pure so the multi-cursor / box-select / word-and-
+/// line-click rules are unit-testable without a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorClickAction {
+    /// Alt+Shift: start a column (box) drag.
+    ColumnBox,
+    /// Ctrl+Click: add another caret here.
+    AddCaret,
+    /// Plain press, or Shift+press to extend the selection.
+    MoveCaret { extend: bool },
+    /// Second click in the repeat window: select the word.
+    SelectWord,
+    /// Third click in the repeat window: select the line.
+    SelectLine,
+}
+
+fn editor_click_action(shift: bool, ctrl: bool, alt: bool, click_count: u8) -> EditorClickAction {
+    if shift && alt {
+        EditorClickAction::ColumnBox
+    } else if ctrl && !shift {
+        EditorClickAction::AddCaret
+    } else if shift {
+        EditorClickAction::MoveCaret { extend: true }
+    } else {
+        match click_count {
+            2 => EditorClickAction::SelectWord,
+            3 => EditorClickAction::SelectLine,
+            _ => EditorClickAction::MoveCaret { extend: false },
+        }
     }
 }
 
@@ -8993,6 +9186,24 @@ mod tests {
             state: state.into(),
             perms: perms.into(),
         }
+    }
+
+    // --- ed-10 hot exit: throttled session persistence decision ---
+
+    #[test]
+    fn test_hot_exit_due_first_and_debounce() {
+        // Content newer than the last persisted snapshot with no save yet => persist now.
+        assert!(hot_exit_due(5, 0, None));
+        // Snapshot current => never persist, however old the last save is (idle = no writes).
+        assert!(!hot_exit_due(5, 5, None));
+        assert!(!hot_exit_due(5, 5, Some(10_000)));
+        // Stamped but still inside the debounce window => wait.
+        assert!(!hot_exit_due(7, 5, Some(0)));
+        assert!(!hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS - 1)));
+        // Window elapsed => persist once; the save refreshes `saved` so this
+        // flips back to false until the next change.
+        assert!(hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS)));
+        assert!(hot_exit_due(7, 5, Some(HOT_EXIT_DEBOUNCE_MS * 3)));
     }
 
     fn col_positions(line: &str, ch: char) -> Vec<usize> {
@@ -9453,6 +9664,195 @@ mod tests {
             format_key_chord(false, false, false, &Key::Character("a".into())),
             None
         );
+    }
+
+    #[test]
+    fn test_next_click_count_cycles_word_then_line() {
+        // ed-02: click 2 selects the word, click 3 the line, click 4 starts over
+        assert_eq!(next_click_count(None, true), 1);
+        assert_eq!(next_click_count(Some(1), true), 2);
+        assert_eq!(next_click_count(Some(2), true), 3);
+        assert_eq!(next_click_count(Some(3), true), 1);
+        // A different spot, a slow click, or a modifier click restarts at 1
+        for prev in [1u8, 2, 3] {
+            assert_eq!(next_click_count(Some(prev), false), 1);
+        }
+        assert_eq!(next_click_count(Some(0), true), 1);
+    }
+
+    #[test]
+    fn test_selection_key_chord_wiring() {
+        // ed-02 wiring contract. (1) Plain Shift+navigation is NOT a key-map
+        // command: it must fall through to the movement handlers, which pass shift
+        // as `extend`. If format_key_chord ever starts emitting shift-only chords,
+        // Shift+arrows/Home/End/PgUp/PgDn would silently stop selecting.
+        let shift_none = |k: NamedKey| {
+            assert_eq!(format_key_chord(false, true, false, &Key::Named(k)), None)
+        };
+        shift_none(NamedKey::ArrowLeft);
+        shift_none(NamedKey::ArrowRight);
+        shift_none(NamedKey::ArrowUp);
+        shift_none(NamedKey::ArrowDown);
+        shift_none(NamedKey::Home);
+        shift_none(NamedKey::End);
+        shift_none(NamedKey::PageUp);
+        shift_none(NamedKey::PageDown);
+        let kb = config::default_keybindings_map();
+        // (2) Ctrl+Shift+Left/Right are unbound so the editor owns word selection
+        assert_eq!(kb.get("ctrl+shift+left"), None);
+        assert_eq!(kb.get("ctrl+shift+right"), None);
+        // (3) Ctrl+Shift+Home/End select to the buffer edges; Ctrl+L expands to lines
+        for (chord, want) in [
+            ("ctrl+home", "doc_start"),
+            ("ctrl+shift+home", "doc_start_select"),
+            ("ctrl+end", "doc_end"),
+            ("ctrl+shift+end", "doc_end_select"),
+            ("ctrl+l", "select_line"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            // the shipped default keybindings.toml agrees with the built-in map
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        // and those map keys are exactly what the chord builder produces
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Named(NamedKey::Home)).as_deref(),
+            Some("ctrl+shift+home")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Named(NamedKey::End)).as_deref(),
+            Some("ctrl+end")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("l".into())).as_deref(),
+            Some("ctrl+l")
+        );
+    }
+
+    #[test]
+    fn test_line_ops_key_chord_wiring() {
+        // ed-05 wiring contract: every line op has a default chord, the shipped
+        // keybindings file agrees, and the chord builder produces those exact keys.
+        let kb = config::default_keybindings_map();
+        for (chord, want) in [
+            ("ctrl+shift+d", "duplicate_line"),
+            ("ctrl+shift+k", "delete_line"),
+            ("ctrl+j", "join_lines"),
+            ("ctrl+/", "toggle_comment"),
+            ("ctrl+]", "indent_lines"),
+            ("ctrl+[", "unindent_lines"),
+            ("ctrl+shift+up", "move_line_up"),
+            ("ctrl+shift+down", "move_line_down"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Character("d".into())).as_deref(),
+            Some("ctrl+shift+d")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("/".into())).as_deref(),
+            Some("ctrl+/")
+        );
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("]".into())).as_deref(),
+            Some("ctrl+]")
+        );
+        assert_eq!(
+            format_key_chord(true, true, false, &Key::Named(NamedKey::ArrowUp)).as_deref(),
+            Some("ctrl+shift+up")
+        );
+        // Alt+Up/Down stay out of the key map so the editor's hardcoded move-line
+        // handler owns them; Alt+Shift+Up is multi-cursor (ed-06), not line movement.
+        assert_eq!(kb.get("alt+up"), None);
+        assert_eq!(kb.get("alt+down"), None);
+        assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+    }
+
+    #[test]
+    fn test_column_selection_key_wiring() {
+        // ed-07 wiring contract: Alt+Shift+Left/Right stay out of the key map so
+        // the editor's hardcoded column-select handler owns them, the chord
+        // builder produces those exact keys, and Alt+Shift+Up/Down keep their
+        // add_cursor commands (which extend the box while one is active).
+        let kb = config::default_keybindings_map();
+        assert_eq!(kb.get("alt+shift+left"), None);
+        assert_eq!(kb.get("alt+shift+right"), None);
+        assert_eq!(kb.get("alt+shift+up").map(String::as_str), Some("add_cursor_up"));
+        assert_eq!(kb.get("alt+shift+down").map(String::as_str), Some("add_cursor_down"));
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowLeft)).as_deref(),
+            Some("alt+shift+left")
+        );
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowRight)).as_deref(),
+            Some("alt+shift+right")
+        );
+    }
+
+    #[test]
+    fn test_multi_cursor_key_chord_wiring() {
+        // ed-06 wiring contract: add-next-occurrence / skip / select-all have their
+        // default chords, the shipped keybindings file agrees, the chord builder
+        // produces those exact keys, and Esc stays unbound so the editor owns it
+        // for the "back to one caret" collapse.
+        let kb = config::default_keybindings_map();
+        for (chord, want) in [
+            ("ctrl+d", "select_word"),
+            ("ctrl+k ctrl+d", "skip_and_select_next"),
+            ("alt+f3", "select_all_occurrences"),
+            ("alt+shift+up", "add_cursor_up"),
+            ("alt+shift+down", "add_cursor_down"),
+            ("ctrl+alt+up", "add_cursor_up"),
+            ("ctrl+alt+down", "add_cursor_down"),
+        ] {
+            assert_eq!(kb.get(chord).map(String::as_str), Some(want), "{chord}");
+            assert!(
+                config::DEFAULT_KEYBINDINGS_MOON.contains(&format!("[\"{chord}\"]: \"{want}\"")),
+                "{chord} missing from the default key-bindings file"
+            );
+        }
+        assert_eq!(
+            format_key_chord(true, false, false, &Key::Character("d".into())).as_deref(),
+            Some("ctrl+d")
+        );
+        assert_eq!(
+            format_key_chord(false, true, true, &Key::Named(NamedKey::ArrowUp)).as_deref(),
+            Some("alt+shift+up")
+        );
+        // Esc must not be swallowed by the key map (the editor collapses carets with it)
+        assert_eq!(kb.get("escape"), None);
+    }
+
+    #[test]
+    fn test_editor_click_action_rules() {
+        use EditorClickAction::*;
+        // plain press places the caret; in the repeat window the 2nd/3rd click
+        // escalates to word/line selection (the counter itself is ed-02's)
+        assert_eq!(editor_click_action(false, false, false, 1), MoveCaret { extend: false });
+        assert_eq!(editor_click_action(false, false, false, 2), SelectWord);
+        assert_eq!(editor_click_action(false, false, false, 3), SelectLine);
+        // Ctrl+Click ALWAYS adds a caret: it never moves the only caret and never
+        // turns into a word/line selection on a rapid second click
+        assert_eq!(editor_click_action(false, true, false, 1), AddCaret);
+        assert_eq!(editor_click_action(false, true, false, 2), AddCaret);
+        assert_eq!(editor_click_action(false, true, false, 3), AddCaret);
+        // Shift extends, and Ctrl+Shift does not hijack it into a new caret; while
+        // extending, a rapid repeat click must stay a plain extend press
+        assert_eq!(editor_click_action(true, false, false, 1), MoveCaret { extend: true });
+        assert_eq!(editor_click_action(true, false, false, 2), MoveCaret { extend: true });
+        assert_eq!(editor_click_action(true, true, false, 3), MoveCaret { extend: true });
+        // Alt+Shift drags a column box (ed-07) and wins over Ctrl
+        assert_eq!(editor_click_action(true, false, true, 1), ColumnBox);
+        assert_eq!(editor_click_action(true, true, true, 2), ColumnBox);
+        // Alt alone is not a modifier binding yet: behaves as a plain press
+        assert_eq!(editor_click_action(false, false, true, 1), MoveCaret { extend: false });
     }
 
     #[test]

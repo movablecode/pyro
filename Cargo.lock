@@ -2306,6 +2306,7 @@ dependencies = [
  "mlua",
  "oxipng",
  "rfd",
+ "regex",
  "ropey",
  "serde_json",
  "sha2",

@@ -1,6 +1,9 @@
 use ropey::Rope;
 use std::path::PathBuf;
 
+use super::encoding::{self, Encoding, LineEnding};
+use super::search;
+
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
     pub start: usize,
@@ -56,6 +59,15 @@ pub struct Buffer {
     pub cursor_col: usize,
     pub selection_anchor: Option<usize>,
     pub extra_cursors: Vec<(usize, Option<usize>)>,
+    /// Active keyboard/drag column box (ed-07): ((anchor_row, anchor_col),
+    /// (end_row, end_col)) in *virtual* (unclamped) line/char coords; each
+    /// line's selection is still clamped to its own length. Cleared by any
+    /// plain caret op (`prepare_move`) and by `clear_extra_cursors` (Esc).
+    column_sel: Option<((usize, usize), (usize, usize))>,
+    /// ed-08: encoding the buffer was read as and must be written back as
+    /// (save never silently transcodes). The rope holds decoded text without
+    /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
+    pub encoding: Encoding,
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -80,6 +92,8 @@ impl Buffer {
             cursor_col: 0,
             selection_anchor: None,
             extra_cursors: Vec::new(),
+            column_sel: None,
+            encoding: Encoding::Utf8,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -95,7 +109,19 @@ impl Buffer {
     }
 
     pub fn from_file(id: usize, path: PathBuf) -> std::io::Result<Self> {
-        let content = std::fs::read_to_string(&path)?;
+        // ed-08: read raw bytes and detect the encoding (UTF-8 / UTF-8-BOM /
+        // UTF-16LE/BE / EUC-KR / binary) instead of requiring valid UTF-8.
+        let bytes = std::fs::read(&path)?;
+        let enc = encoding::detect(&bytes);
+        if enc == Encoding::Unknown {
+            // Keep the pre-ed-08 contract for undecodable binary files:
+            // refuse instead of opening a buffer whose save would corrupt it.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("binary or undecodable file: {}", path.display()),
+            ));
+        }
+        let content = encoding::decode(&bytes, enc);
         Ok(Self {
             id,
             path: Some(path),
@@ -105,6 +131,8 @@ impl Buffer {
             cursor_col: 0,
             selection_anchor: None,
             extra_cursors: Vec::new(),
+            column_sel: None,
+            encoding: enc,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
             scroll_x: 0.0,
@@ -206,6 +234,7 @@ impl Buffer {
     }
 
     fn set_cursor_from_char_idx(&mut self, idx: usize) {
+        self.column_sel = None; // caret reposition leaves column mode (ed-07)
         let clamped = idx.min(self.rope.len_chars());
         self.cursor_line = self.rope.char_to_line(clamped);
         let line_start = self.rope.line_to_char(self.cursor_line);
@@ -241,6 +270,9 @@ impl Buffer {
 
     fn prepare_move(&mut self, extend: bool) {
         self.last_edit_kind = LastEditKind::None;
+        // Any plain caret operation ends column-box keyboard state (ed-07);
+        // box ops go through select_column_box and re-arm it themselves.
+        self.column_sel = None;
         if extend {
             if self.selection_anchor.is_none() {
                 self.selection_anchor = Some(self.cursor_char_idx());
@@ -251,6 +283,7 @@ impl Buffer {
     }
 
     pub fn clear_extra_cursors(&mut self) -> bool {
+        self.column_sel = None; // Esc leaves column mode too (ed-07)
         if self.extra_cursors.is_empty() {
             false
         } else {
@@ -305,6 +338,9 @@ impl Buffer {
             .filter(|&(i, _)| i != prim_idx)
             .map(|(_, (c, a, _))| (c, a))
             .collect();
+        // Any caret operation other than (re)building a box leaves column mode
+        // (ed-07); select_column_box re-arms the state right after this call.
+        self.column_sel = None;
     }
 
     pub fn add_cursor_at_line_byte(&mut self, line: usize, byte_in_line: usize) {
@@ -320,6 +356,21 @@ impl Buffer {
         let col_chars = line_str[..clamped_byte].chars().count();
         let new_idx = self.rope.line_to_char(target_line) + col_chars;
         let mut list = self.all_cursors_sorted();
+        // ed-06: Ctrl+Click on a spot that already holds a bare cursor removes it
+        // (Sublime toggle, and what the manual documents). The last remaining
+        // cursor can never be clicked away; removing the primary one hands primary
+        // status to the topmost survivor.
+        if let Some(pos) = list
+            .iter()
+            .position(|&(c, a, _)| !a.is_some_and(|anc| anc != c) && c == new_idx)
+        {
+            if list.len() == 1 {
+                return;
+            }
+            list.remove(pos);
+            self.apply_cursors_list(list);
+            return;
+        }
         list.push((new_idx, None, false));
         list.sort_by_key(|&(c, a, _)| a.map_or(c, |anc| anc.min(c)));
         self.apply_cursors_list(list);
@@ -381,24 +432,20 @@ impl Buffer {
 
     /// Selects every occurrence of `query` in the buffer as multi-cursors/selections.
     pub fn select_all_matching_query(&mut self, query: &str) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let hay = self.rope.to_string();
-        let q_chars = query.chars().count();
-        let mut list = Vec::new();
-        let mut pos_b = 0_usize;
-        let mut prev_b = 0_usize;
-        let mut prev_c = 0_usize;
-        while let Some(off) = hay[pos_b..].find(query) {
-            let abs_b = pos_b + off;
-            prev_c += hay[prev_b..abs_b].chars().count();
-            prev_b = abs_b;
-            let cs = prev_c;
-            let ce = cs + q_chars;
-            list.push((ce, Some(cs), list.is_empty()));
-            pos_b = abs_b + query.len();
-        }
+        self.select_all_matching_opts(query, &search::SearchOptions::literal(true))
+    }
+
+    /// Like `select_all_matching_query`, honoring full search options.
+    pub fn select_all_matching_opts(&mut self, query: &str, opts: &search::SearchOptions) -> usize {
+        let matches = match search::find_all(&self.rope.to_string(), query, opts) {
+            Ok(m) => m,
+            Err(_) => return 0,
+        };
+        let list: Vec<(usize, Option<usize>, bool)> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.end, Some(m.start), i == 0))
+            .collect();
         let count = list.len();
         if count > 0 {
             self.apply_cursors_list(list);
@@ -415,6 +462,25 @@ impl Buffer {
         limit: usize,
         case_sensitive: bool,
     ) -> Vec<(usize, usize)> {
+        self.find_ranges_in_lines_opts(
+            query,
+            start_line,
+            end_line,
+            limit,
+            &search::SearchOptions::literal(case_sensitive),
+        )
+    }
+
+    /// Like `find_ranges_in_lines`, honoring full search options (regex,
+    /// whole word). An invalid regex pattern highlights nothing.
+    pub fn find_ranges_in_lines_opts(
+        &self,
+        query: &str,
+        start_line: usize,
+        end_line: usize,
+        limit: usize,
+        opts: &search::SearchOptions,
+    ) -> Vec<(usize, usize)> {
         if query.is_empty() || self.rope.len_chars() == 0 {
             return Vec::new();
         }
@@ -423,19 +489,18 @@ impl Buffer {
             return Vec::new();
         }
         let end_l = end_line.min(lc - 1);
-        let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
-        let needle: &str = if case_sensitive { query } else { &needle_owned };
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let q_chars = needle.chars().count();
         let mut out = Vec::new();
         for l in start_line..=end_l {
             let line_char_start = self.rope.line_to_char(l);
             let raw_s = self.rope.line(l).to_string();
-            let hay_owned = if case_sensitive { String::new() } else { raw_s.to_lowercase() };
-            let hay: &str = if case_sensitive { &raw_s } else { &hay_owned };
-            let mut line_render_b: Option<usize> = None;
+            let line_matches = match search::find_all(&raw_s, query, opts) {
+                Ok(m) => m,
+                Err(_) => return out,
+            };
+            if line_matches.is_empty() {
+                continue;
+            }
+            let base_rb = self.char_idx_to_render_byte(line_char_start);
             let mut raw_char_it = raw_s.chars();
             let mut raw_char_pos = 0_usize;
             let mut raw_render_off = 0_usize;
@@ -452,22 +517,13 @@ impl Buffer {
                 }
                 raw_render_off
             };
-            let mut pos_b = 0_usize;
-            let mut prev_b = 0_usize;
-            let mut prev_c = 0_usize;
-            while let Some(off) = hay[pos_b..].find(needle) {
-                let base_rb = *line_render_b
-                    .get_or_insert_with(|| self.char_idx_to_render_byte(line_char_start));
-                let abs_b = pos_b + off;
-                prev_c += hay[prev_b..abs_b].chars().count();
-                prev_b = abs_b;
-                let rs = base_rb + advance_render_off(prev_c);
-                let re = base_rb + advance_render_off(prev_c + q_chars);
+            for m in line_matches {
+                let rs = base_rb + advance_render_off(m.start);
+                let re = base_rb + advance_render_off(m.end);
                 out.push((rs, re));
                 if out.len() >= limit {
                     return out;
                 }
-                pos_b = abs_b + needle.len();
             }
         }
         out
@@ -722,11 +778,18 @@ impl Buffer {
         Some(text)
     }
 
-    fn insert_multi_cursor_with<F>(&mut self, mut text_for_cursor: F)
+    /// True when any caret (primary or extra) currently holds a selection.
+    fn any_selection(&self) -> bool {
+        self.all_cursors_sorted()
+            .iter()
+            .any(|&(c, a, _)| a.is_some_and(|anc| anc != c))
+    }
+
+    fn insert_multi_cursor_with<F>(&mut self, kind: LastEditKind, mut text_for_cursor: F)
     where
         F: FnMut(usize) -> String,
     {
-        let gid = self.alloc_group_id(LastEditKind::None);
+        let gid = self.alloc_group_id(kind);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
         let mut list = self.all_cursors_sorted();
@@ -768,6 +831,9 @@ impl Buffer {
         if s.is_empty() {
             return;
         }
+        // ed-03: every paste is one undo step; even a single-character paste
+        // must never merge into the group of just-typed characters.
+        self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
             let lines: Vec<&str> = s
                 .split('\n')
@@ -775,7 +841,8 @@ impl Buffer {
                 .collect();
             let cursor_count = 1 + self.extra_cursors.len();
             if lines.len() == cursor_count {
-                self.insert_multi_cursor_with(|i| lines[i].to_string());
+                // one undo step per paste (ed-03): never group a paste with typing
+                self.insert_multi_cursor_with(LastEditKind::None, |i| lines[i].to_string());
                 return;
             }
         }
@@ -787,6 +854,8 @@ impl Buffer {
         if s.is_empty() {
             return;
         }
+        // ed-03: paste = one undo step (see paste_str).
+        self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
             self.paste_str(s);
             return;
@@ -841,7 +910,16 @@ impl Buffer {
             return;
         }
         if !self.extra_cursors.is_empty() {
-            self.insert_multi_cursor_with(|_| s.to_string());
+            // ed-06: typing at all carets groups exactly like single-caret typing
+            // (a typed word is one undo step); replacements and pastes stay alone.
+            let is_single_word_char = s.chars().count() == 1
+                && s.chars().next().map_or(false, |c| !c.is_whitespace());
+            let kind = if is_single_word_char && !self.any_selection() {
+                LastEditKind::InsertWordChar
+            } else {
+                LastEditKind::None
+            };
+            self.insert_multi_cursor_with(kind, |_| s.to_string());
             return;
         }
         let is_single_word_char = s.chars().count() == 1
@@ -883,19 +961,23 @@ impl Buffer {
         };
         if !self.extra_cursors.is_empty() {
             if let Some((open_c, close_c)) = pair {
+                // ed-06: typing at all carets runs the SAME auto-close rule at
+                // every caret, judged in that caret's own context: a selection is
+                // surrounded, a bare caret in a pair-friendly spot gets `()`, and
+                // anywhere else the typed character lands plain. (Was: the context
+                // was judged only at the primary caret and applied everywhere, and
+                // bare carets got nothing at all whenever another caret held a
+                // selection - the typed character silently vanished there.)
+                let gid = self.alloc_group_id(LastEditKind::None);
+                let before_cursor = (self.cursor_line, self.cursor_col);
+                let before_anchor = self.selection_anchor;
+                let open_s = open_c.to_string();
+                let close_s = close_c.to_string();
+                let pair_s = format!("{open_c}{close_c}");
                 let mut list = self.all_cursors_sorted();
-                let any_sel = list.iter().any(|&(c, a, _)| a.is_some_and(|anc| anc != c));
-                if any_sel {
-                    let gid = self.alloc_group_id(LastEditKind::None);
-                    let before_cursor = (self.cursor_line, self.cursor_col);
-                    let before_anchor = self.selection_anchor;
-                    let open_s = open_c.to_string();
-                    let close_s = close_c.to_string();
-                    for i in (0..list.len()).rev() {
-                        let (c, a, _) = list[i];
-                        let Some(anc) = a.filter(|&anc| anc != c) else {
-                            continue;
-                        };
+                for i in (0..list.len()).rev() {
+                    let (c, a, _) = list[i];
+                    let delta = if let Some(anc) = a.filter(|&anc| anc != c) {
                         let (start, end) = (anc.min(c), anc.max(c));
                         self.rope.insert(end, &close_s);
                         self.rope.insert(start, &open_s);
@@ -908,56 +990,33 @@ impl Buffer {
                             list[i].1 = Some(end + 1);
                             list[i].0 = start + 1;
                         }
-                        for item in list.iter_mut().skip(i + 1) {
-                            item.0 += 2;
-                            if let Some(ap) = item.1 {
-                                item.1 = Some(ap + 2);
-                            }
-                        }
-                    }
-                    self.apply_cursors_list(list);
-                    if let Some(last) = self.undo_stack.last_mut() {
-                        last.after_cursor = (self.cursor_line, self.cursor_col);
-                        last.after_anchor = self.selection_anchor;
-                    }
-                    return;
-                }
-                let idx = self.cursor_char_idx();
-                let len = self.rope.len_chars();
-                let prev_ok = if open_c == '\'' || open_c == '"' || open_c == '`' {
-                    idx == 0 || {
-                        let p = self.rope.char(idx - 1);
-                        !p.is_alphanumeric() && p != '_' && p != open_c
-                    }
-                } else {
-                    true
-                };
-                let next_ok = idx == len || {
-                    let n = self.rope.char(idx);
-                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
-                };
-                if prev_ok && next_ok {
-                    let gid = self.alloc_group_id(LastEditKind::None);
-                    let before_cursor = (self.cursor_line, self.cursor_col);
-                    let before_anchor = self.selection_anchor;
-                    let inserted = format!("{open_c}{close_c}");
-                    for i in (0..list.len()).rev() {
-                        let pos = list[i].0;
-                        self.rope.insert(pos, &inserted);
-                        self.push_undo_entry(pos, String::new(), inserted.clone(), before_cursor, before_anchor, gid);
-                        list[i].0 = pos + 1;
+                        2
+                    } else if self.pair_allowed_at(c, open_c) {
+                        self.rope.insert(c, &pair_s);
+                        self.push_undo_entry(c, String::new(), pair_s.clone(), before_cursor, before_anchor, gid);
+                        list[i].0 = c + 1;
                         list[i].1 = None;
-                        for item in list.iter_mut().skip(i + 1) {
-                            item.0 += 2;
+                        2
+                    } else {
+                        self.rope.insert(c, &open_s);
+                        self.push_undo_entry(c, String::new(), open_s.clone(), before_cursor, before_anchor, gid);
+                        list[i].0 = c + 1;
+                        list[i].1 = None;
+                        1
+                    };
+                    for item in list.iter_mut().skip(i + 1) {
+                        item.0 += delta;
+                        if let Some(ap) = item.1 {
+                            item.1 = Some(ap + delta);
                         }
                     }
-                    self.apply_cursors_list(list);
-                    if let Some(last) = self.undo_stack.last_mut() {
-                        last.after_cursor = (self.cursor_line, self.cursor_col);
-                        last.after_anchor = self.selection_anchor;
-                    }
-                    return;
                 }
+                self.apply_cursors_list(list);
+                if let Some(last) = self.undo_stack.last_mut() {
+                    last.after_cursor = (self.cursor_line, self.cursor_col);
+                    last.after_anchor = self.selection_anchor;
+                }
+                return;
             }
             self.insert_str(s);
             return;
@@ -996,20 +1055,7 @@ impl Buffer {
         if self.selected_range().is_none() {
             if let Some((open_c, close_c)) = pair {
                 let idx = self.cursor_char_idx();
-                let len = self.rope.len_chars();
-                let prev_ok = if open_c == '\'' || open_c == '"' || open_c == '`' {
-                    idx == 0 || {
-                        let p = self.rope.char(idx - 1);
-                        !p.is_alphanumeric() && p != '_' && p != open_c
-                    }
-                } else {
-                    true
-                };
-                let next_ok = idx == len || {
-                    let n = self.rope.char(idx);
-                    n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
-                };
-                if prev_ok && next_ok {
+                if self.pair_allowed_at(idx, open_c) {
                     let gid = self.alloc_group_id(LastEditKind::None);
                     let before_cursor = (self.cursor_line, self.cursor_col);
                     let before_anchor = self.selection_anchor;
@@ -1022,6 +1068,26 @@ impl Buffer {
             }
         }
         self.insert_str(s);
+    }
+
+    /// Auto-pair context rule (shared by the single- and multi-caret typing
+    /// paths): quotes only pair out at a word boundary, and an opening token
+    /// only pairs when nothing glues to its right.
+    fn pair_allowed_at(&self, pos: usize, open_c: char) -> bool {
+        let len = self.rope.len_chars();
+        let prev_ok = if matches!(open_c, '\'' | '"' | '`') {
+            pos == 0 || {
+                let p = self.rope.char(pos - 1);
+                !p.is_alphanumeric() && p != '_' && p != open_c
+            }
+        } else {
+            true
+        };
+        let next_ok = pos >= len || {
+            let n = self.rope.char(pos);
+            n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+        };
+        prev_ok && next_ok
     }
 
     fn smart_newline_payload(&self, pos: usize, indent: &str) -> (String, usize) {
@@ -1306,10 +1372,55 @@ impl Buffer {
         idx
     }
 
+    /// Collapse every selection to its left edge (ed-02): an unshifted word-left
+    /// finishes the selection instead of jumping back into the word from its right
+    /// edge. Same contract as `move_left`.
+    fn collapse_selections_left(&self, list: &mut [(usize, Option<usize>, bool)]) -> bool {
+        let mut hit = false;
+        for item in list.iter_mut() {
+            if let Some(anc) = item.1 {
+                if anc != item.0 {
+                    item.0 = anc.min(item.0);
+                    item.1 = None;
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
+    fn collapse_selections_right(&self, list: &mut [(usize, Option<usize>, bool)]) -> bool {
+        let mut hit = false;
+        for item in list.iter_mut() {
+            if let Some(anc) = item.1 {
+                if anc != item.0 {
+                    item.0 = anc.max(item.0);
+                    item.1 = None;
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
     pub fn move_word_left(&mut self, extend: bool) {
         if !self.extra_cursors.is_empty() {
+            let mut list = self.all_cursors_sorted();
+            if !extend && self.collapse_selections_left(&mut list) {
+                self.last_edit_kind = LastEditKind::None;
+                self.apply_cursors_list(list);
+                return;
+            }
             self.move_cursors_multi(extend, |b, idx| b.word_left_idx(idx));
             return;
+        }
+        if !extend {
+            if let Some((start, _)) = self.selected_range() {
+                self.last_edit_kind = LastEditKind::None;
+                self.selection_anchor = None;
+                self.set_cursor_from_char_idx(start);
+                return;
+            }
         }
         self.prepare_move(extend);
         let target = self.word_left_idx(self.cursor_char_idx());
@@ -1318,8 +1429,22 @@ impl Buffer {
 
     pub fn move_word_right(&mut self, extend: bool) {
         if !self.extra_cursors.is_empty() {
+            let mut list = self.all_cursors_sorted();
+            if !extend && self.collapse_selections_right(&mut list) {
+                self.last_edit_kind = LastEditKind::None;
+                self.apply_cursors_list(list);
+                return;
+            }
             self.move_cursors_multi(extend, |b, idx| b.word_right_idx(idx));
             return;
+        }
+        if !extend {
+            if let Some((_, end)) = self.selected_range() {
+                self.last_edit_kind = LastEditKind::None;
+                self.selection_anchor = None;
+                self.set_cursor_from_char_idx(end);
+                return;
+            }
         }
         self.prepare_move(extend);
         let target = self.word_right_idx(self.cursor_char_idx());
@@ -1891,7 +2016,6 @@ impl Buffer {
 
         let mut all_commented = true;
         let mut any_non_empty = false;
-        let mut min_indent = usize::MAX;
         for &line_idx in &lines {
             let line_str = self.get_line_text(line_idx).unwrap_or_default();
             if line_str.trim().is_empty() {
@@ -1899,14 +2023,12 @@ impl Buffer {
             }
             any_non_empty = true;
             let indent_chars = line_str.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-            min_indent = min_indent.min(indent_chars);
             let trimmed: String = line_str.chars().skip(indent_chars).collect();
             if !trimmed.starts_with(prefix) {
                 all_commented = false;
             }
         }
         if !any_non_empty {
-            min_indent = 0;
             all_commented = false;
         }
 
@@ -1940,7 +2062,11 @@ impl Buffer {
                 }
                 self.push_undo_entry(pos, removed, String::new(), before_cursor, before_anchor, gid);
             } else {
-                let pos = line_start + min_indent.min(self.line_len_chars(line_idx));
+                // Comment at each line's own first non-space, matching Sublime/VS Code:
+                // deeper lines keep their marker under their own content instead of
+                // getting one dropped mid-indent at the block's minimum indent.
+                let indent_chars = line_str.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let pos = line_start + indent_chars.min(self.line_len_chars(line_idx));
                 let ins = format!("{prefix} ");
                 let ins_chars = ins.chars().count();
                 self.rope.insert(pos, &ins);
@@ -1970,39 +2096,8 @@ impl Buffer {
         self.find_match_with_case(query, forward, from_start_of_sel, false)
     }
 
-    fn find_all_char_ranges(&self, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-        let needle_owned = if case_sensitive { String::new() } else { query.to_lowercase() };
-        let needle: &str = if case_sensitive { query } else { &needle_owned };
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let hay: String = if case_sensitive {
-            self.rope.to_string()
-        } else {
-            self.rope.to_string().to_lowercase()
-        };
-        let mut matches: Vec<(usize, usize)> = Vec::new();
-        let mut search_byte = 0_usize;
-        let mut prev_byte = 0_usize;
-        let mut prev_chars = 0_usize;
-        let needle_chars = needle.chars().count();
-        let total_chars = self.rope.len_chars();
-        while let Some(pos) = hay[search_byte..].find(needle) {
-            let abs_start = search_byte + pos;
-            let abs_end = abs_start + needle.len();
-            prev_chars += hay[prev_byte..abs_start].chars().count();
-            prev_byte = abs_start;
-            let c_start = prev_chars.min(total_chars);
-            let c_end = (c_start + needle_chars).min(total_chars);
-            matches.push((c_start, c_end));
-            search_byte = abs_end;
-        }
-        matches
-    }
-
+    /// Search + move the selection, with full options (regex, whole word,
+    /// case) and a wrap notice. Back-compat wrapper returning (index, total).
     pub fn find_match_with_case(
         &mut self,
         query: &str,
@@ -2010,27 +2105,42 @@ impl Buffer {
         from_start_of_sel: bool,
         case_sensitive: bool,
     ) -> (usize, usize) {
-        let matches = self.find_all_char_ranges(query, case_sensitive);
-        if matches.is_empty() {
-            return (0, 0);
-        }
-        let total = matches.len();
-        let chosen_idx = if forward {
+        self.find_match_result(query, forward, from_start_of_sel, &search::SearchOptions::literal(case_sensitive))
+            .match_pos()
+    }
+
+    /// Search + move the selection; returns the outcome including whether the
+    /// search wrapped around the buffer edges (ed-04).
+    pub fn find_match_result(
+        &mut self,
+        query: &str,
+        forward: bool,
+        from_start_of_sel: bool,
+        opts: &search::SearchOptions,
+    ) -> search::FindOutcome {
+        let matches = match search::find_all(&self.rope.to_string(), query, opts) {
+            Ok(m) => m,
+            Err(msg) => return search::FindOutcome::InvalidRegex(msg),
+        };
+        let picked = if forward {
             let anchor = if from_start_of_sel {
                 self.selected_range().map_or(self.cursor_char_idx(), |(s, _)| s)
             } else {
                 self.selected_range().map_or(self.cursor_char_idx(), |(_, e)| e)
             };
-            matches.iter().position(|&(s, _)| s >= anchor).unwrap_or(0)
+            search::pick_forward(&matches, anchor)
         } else {
             let anchor = self.selected_range().map_or(self.cursor_char_idx(), |(s, _)| s);
-            matches.iter().rposition(|&(s, _)| s < anchor).unwrap_or(total - 1)
+            search::pick_backward(&matches, anchor)
         };
-        let (cs, ce) = matches[chosen_idx];
+        let Some((idx, wrapped)) = picked else {
+            return search::FindOutcome::NotFound;
+        };
+        let m = matches[idx];
         self.last_edit_kind = LastEditKind::None;
-        self.selection_anchor = Some(cs);
-        self.set_cursor_from_char_idx(ce);
-        (chosen_idx + 1, total)
+        self.selection_anchor = Some(m.start);
+        self.set_cursor_from_char_idx(m.end);
+        search::FindOutcome::Found { index: idx + 1, total: matches.len(), wrapped }
     }
 
     #[cfg(test)]
@@ -2038,28 +2148,47 @@ impl Buffer {
         self.replace_current_with_case(query, replacement, false)
     }
 
+    #[allow(dead_code)] // used by tests; main.rs drives the opts API with full options
     pub fn replace_current_with_case(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> bool {
+        self.replace_current_opts(query, replacement, &search::SearchOptions::literal(case_sensitive))
+            .is_some()
+    }
+
+    /// Replace the match under the current selection (if any), else jump to
+    /// the first match; after replacing, advance onto the next match so
+    /// repeated Enter walks the file (one step per press). Returns the find
+    /// outcome after the operation, or `None` when nothing could match.
+    pub fn replace_current_opts(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        opts: &search::SearchOptions,
+    ) -> Option<search::FindOutcome> {
         if query.is_empty() {
-            return false;
+            return None;
         }
-        let matches_sel = self.selected_text().map_or(false, |s| {
-            if case_sensitive {
-                s == query
-            } else {
-                s.to_lowercase() == query.to_lowercase()
-            }
-        });
-        if matches_sel {
-            if replacement.is_empty() {
+        let plan = search::replacement_plan(&self.rope.to_string(), query, replacement, opts).ok()?;
+        if plan.is_empty() {
+            return None;
+        }
+        let sel = self.selected_range();
+        let at_sel = plan.iter().position(|(m, _)| sel == Some((m.start, m.end)));
+        match at_sel {
+            Some(i) => {
+                let m = plan[i].0;
+                let rep = plan[i].1.clone();
+                self.selection_anchor = Some(m.start);
+                self.set_cursor_from_char_idx(m.end);
                 self.delete_selection();
-            } else {
-                self.insert_str(replacement);
+                if !rep.is_empty() {
+                    self.insert_str(&rep);
+                }
+                Some(self.find_match_result(query, true, false, opts))
             }
-            self.find_match_with_case(query, true, false, case_sensitive);
-            true
-        } else {
-            let (_, total) = self.find_match_with_case(query, true, true, case_sensitive);
-            total > 0
+            None => {
+                let found = self.find_match_result(query, true, true, opts);
+                matches!(found, search::FindOutcome::Found { .. }).then_some(found)
+            }
         }
     }
 
@@ -2068,47 +2197,47 @@ impl Buffer {
         self.replace_all_with_case(query, replacement, false)
     }
 
+    #[allow(dead_code)] // used by tests; main.rs drives the opts API with full options
     pub fn replace_all_with_case(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
-        let matches = self.find_all_char_ranges(query, case_sensitive);
-        if matches.is_empty() {
-            return 0;
+        self.replace_all_opts(query, replacement, &search::SearchOptions::literal(case_sensitive))
+            .unwrap_or(0)
+    }
+
+    /// Replace every match; returns the number replaced (ed-04: the UI shows
+    /// the count) or an error message for an invalid regex.
+    pub fn replace_all_opts(&mut self, query: &str, replacement: &str, opts: &search::SearchOptions) -> Result<usize, String> {
+        let plan = search::replacement_plan(&self.rope.to_string(), query, replacement, opts)?;
+        if plan.is_empty() {
+            return Ok(0);
         }
-        let count = matches.len();
+        let count = plan.len();
         let gid = self.alloc_group_id(LastEditKind::None);
         let before_cursor = (self.cursor_line, self.cursor_col);
         let before_anchor = self.selection_anchor;
         self.selection_anchor = None;
-        for &(cs, ce) in matches.iter().rev() {
-            let removed = if case_sensitive {
-                query.to_string()
-            } else {
-                self.rope.slice(cs..ce).to_string()
-            };
-            self.rope.remove(cs..ce);
-            if !replacement.is_empty() {
-                self.rope.insert(cs, replacement);
+        for (m, rep) in plan.iter().rev() {
+            let removed = self.rope.slice(m.start..m.end).to_string();
+            self.rope.remove(m.start..m.end);
+            if !rep.is_empty() {
+                self.rope.insert(m.start, rep);
             }
             self.push_undo_entry(
-                cs,
+                m.start,
                 removed,
-                if replacement.is_empty() {
-                    String::new()
-                } else {
-                    replacement.to_string()
-                },
+                rep.clone(),
                 before_cursor,
                 before_anchor,
                 gid,
             );
         }
-        let first_end = matches[0].0 + replacement.chars().count();
+        let first_end = plan[0].0.start + plan[0].1.chars().count();
         self.set_cursor_from_char_idx(first_end);
         if let Some(last) = self.undo_stack.last_mut() {
             last.after_cursor = (self.cursor_line, self.cursor_col);
             last.after_anchor = self.selection_anchor;
         }
         self.update_dirty_from_undo();
-        count
+        Ok(count)
     }
 
     pub fn move_lines_vertical(&mut self, up: bool) {
@@ -3318,6 +3447,42 @@ impl Buffer {
             list.push((p2, anchor, l == el));
         }
         self.apply_cursors_list(list);
+        // Remember the box (caller orientation) so Alt+Shift+arrows can keep
+        // extending from it, mouse-drag-built included (ed-07). Set after
+        // apply_cursors_list, which clears column state for every other caller.
+        self.column_sel = Some(((sl, start_col), (el, end_col)));
+    }
+
+    /// True while a column box is active (keyboard or drag), i.e. the next
+    /// Alt+Shift+arrow extends the box instead of starting a fresh one.
+    pub fn has_column_selection(&self) -> bool {
+        self.column_sel.is_some()
+    }
+
+    /// Keyboard column selection (ed-07, Alt+Shift+arrows): extend the active
+    /// box's end corner by one row (`dline`) and/or column (`dcol`) and
+    /// re-select. With no active box, a fresh one starts at the current caret,
+    /// which behaves like `add_cursor_vertical` for vertical-only presses
+    /// (equal anchor/end columns select nothing). Rows clamp to the buffer,
+    /// columns clamp at 0; returns false when the press hit an edge, letting
+    /// callers fall back. The end corner keeps its virtual (unclamped) column,
+    /// so short lines never shrink the box.
+    pub fn column_select_arrow(&mut self, dline: isize, dcol: isize) -> bool {
+        let max_line = self.rope.len_lines().saturating_sub(1);
+        let ((al, ac), (el, ec)) = match self.column_sel {
+            Some(b) => b,
+            None => {
+                let pos = (self.cursor_line.min(max_line), self.cursor_col);
+                (pos, pos)
+            }
+        };
+        let nl = (el as isize + dline).clamp(0, max_line as isize) as usize;
+        let nc = (ec as isize + dcol).max(0) as usize;
+        if nl == el && nc == ec {
+            return false;
+        }
+        self.select_column_box(al, ac, nl, nc);
+        true
     }
 
     pub fn move_to_line_byte(&mut self, line: usize, byte_in_line: usize, extend: bool) {
@@ -3330,7 +3495,10 @@ impl Buffer {
 
     pub fn save(&mut self) -> std::io::Result<()> {
         if let Some(path) = &self.path {
-            std::fs::write(path, self.rope.to_string())?;
+            // ed-08: re-encode to the buffer's encoding; a UTF-16/EUC-KR/BOM
+            // file stays that way across saves unless converted explicitly.
+            let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
+            std::fs::write(path, bytes)?;
             self.dirty = false;
             self.clean_undo_len = Some(self.undo_stack.len());
         }
@@ -3338,7 +3506,8 @@ impl Buffer {
     }
 
     pub fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
-        std::fs::write(&path, self.rope.to_string())?;
+        let bytes = encoding::encode(&self.rope.to_string(), self.encoding);
+        std::fs::write(&path, bytes)?;
         self.path = Some(path);
         self.dirty = false;
         self.clean_undo_len = Some(self.undo_stack.len());
@@ -3390,6 +3559,9 @@ impl Buffer {
     }
 
     pub fn set_cursor_clamped(&mut self, line_idx: usize, col: usize) {
+        // ed-03: repositioning the caret (mouse click, goto, search jump) ends
+        // the current typing undo-group, exactly like a keyboard move does.
+        self.last_edit_kind = LastEditKind::None;
         self.extra_cursors.clear();
         self.selection_anchor = None;
         let max_line = self.rope.len_lines().saturating_sub(1);
@@ -3398,23 +3570,48 @@ impl Buffer {
         self.cursor_col = col.min(max_col);
     }
 
-    pub fn has_crlf(&self) -> bool {
-        self.rope.chunks().any(|c| c.contains("\r\n"))
+    pub fn toggle_line_ending(&mut self) -> bool {
+        let cur = if self.has_crlf() { LineEnding::CrLf } else { LineEnding::Lf };
+        let next = if cur == LineEnding::CrLf { LineEnding::Lf } else { LineEnding::CrLf };
+        // Contract kept from pre-ed-08: returns the *new* ending (true = CRLF).
+        self.convert_line_ending(next);
+        next == LineEnding::CrLf
     }
 
-    pub fn toggle_line_ending(&mut self) -> bool {
-        let cur_crlf = self.has_crlf();
+    /// ed-08 conversion command: rewrite every newline to `target`.
+    /// Returns true when the text changed.
+    pub fn convert_line_ending(&mut self, target: LineEnding) -> bool {
         let text = self.rope.to_string();
-        let next = if cur_crlf {
-            text.replace("\r\n", "\n")
-        } else {
-            text.replace("\r\n", "\n").replace('\n', "\r\n")
-        };
+        let next = target.convert(&text);
+        if next == text {
+            return false;
+        }
         self.rope = Rope::from_str(&next);
         self.dirty = true;
         self.edit_version += 1;
         self.set_cursor_clamped(self.cursor_line, self.cursor_col);
-        !cur_crlf
+        true
+    }
+
+    /// ed-08 conversion command: change the *save-time* encoding target.
+    /// The text itself is untouched (already decoded); the difference appears
+    /// on the next save. Returns false when nothing changed.
+    pub fn set_encoding(&mut self, target: Encoding) -> bool {
+        if self.encoding == target {
+            return false;
+        }
+        self.encoding = target;
+        true
+    }
+
+    /// Status-bar click handler target: cycle the save encoding.
+    pub fn cycle_encoding(&mut self) -> Encoding {
+        self.encoding = self.encoding.next_in_cycle();
+        self.encoding
+    }
+
+    pub fn has_crlf(&self) -> bool {
+        self.rope.chunks().any(|c| c.contains("\r\n"))
     }
 
     pub fn char_idx_to_render_byte(&self, char_idx: usize) -> usize {
@@ -4606,6 +4803,159 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "aXd\neXh\niXl");
     }
 
+    // ed-07: keyboard column (box) selection via Alt+Shift+arrows.
+    #[test]
+    fn test_column_select_arrow_starts_and_extends_box() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        buf.move_to_line_byte(0, 1, false);
+        assert!(buf.column_select_arrow(0, 1));
+        assert!(buf.column_select_arrow(0, 1));
+        // Same-line box: one caret, selection [1..3) on line 0.
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.selected_text().as_deref(), Some("bc"));
+        assert!(buf.has_column_selection());
+        assert!(buf.column_select_arrow(1, 0));
+        // Line 1 ("gh", len 2) clamps the box column 3 to 2; primary is the end row.
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.cursor_line, 1);
+        assert_eq!(buf.cursor_col, 2);
+        assert_eq!(buf.selection_anchor, Some(buf.rope.line_to_char(1) + 1));
+        assert!(buf.column_select_arrow(1, 0));
+        assert_eq!(buf.cursor_count(), 3);
+        assert_eq!(buf.cursor_line, 2);
+        assert_eq!(buf.cursor_col, 3);
+        assert_eq!(buf.selection_anchor, Some(buf.rope.line_to_char(2) + 1));
+        buf.insert_str("X");
+        assert_eq!(buf.rope.to_string(), "aXdef\ngX\niXlm");
+    }
+
+    #[test]
+    fn test_column_select_arrow_edge_clamps_and_shrink_back() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        buf.move_to_line_byte(0, 0, false);
+        // No box yet + nothing to the left/above: press is a no-op the caller may fall back on.
+        assert!(!buf.column_select_arrow(0, -1));
+        assert!(!buf.column_select_arrow(-1, 0));
+        assert!(!buf.has_column_selection());
+        assert_eq!(buf.cursor_count(), 1);
+        buf.move_to_line_byte(0, 2, false);
+        for _ in 0..3 {
+            assert!(buf.column_select_arrow(0, 1));
+        }
+        assert_eq!(buf.selected_text().as_deref(), Some("cde"));
+        // Shrink back through the anchor: end col 5 -> 1 in four presses, then 0.
+        for _ in 0..4 {
+            assert!(buf.column_select_arrow(0, -1));
+        }
+        assert_eq!(buf.cursor_col, 1);
+        assert_eq!(buf.selection_anchor, Some(2)); // caret left of anchor (col 2)
+        assert!(buf.column_select_arrow(0, -1)); // end col 0
+        assert!(!buf.column_select_arrow(0, -1)); // clamped at 0 -> false
+        assert_eq!(buf.selected_text().as_deref(), Some("ab"));
+        // Vertical: end row also clamps at both buffer ends.
+        assert!(!buf.column_select_arrow(-1, 0));
+        assert!(buf.column_select_arrow(1, 0));
+    }
+
+    #[test]
+    fn test_column_select_arrow_short_lines_keep_virtual_width() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\ngh\nijklm");
+        let l1 = buf.rope.line_to_char(1);
+        buf.move_to_line_byte(0, 0, false);
+        assert!(buf.column_select_arrow(1, 0)); // equal cols -> bare carets, no selection
+        assert_eq!(buf.selected_range(), None);
+        assert_eq!(buf.cursor_count(), 2);
+        for _ in 0..4 {
+            assert!(buf.column_select_arrow(0, 1)); // virtual end col 4
+        }
+        // Primary (line 1, "gh") is clamped to the whole row; line 0 takes 4 cols.
+        assert_eq!(buf.cursor_line, 1);
+        assert_eq!(buf.cursor_col, 2);
+        assert_eq!(buf.selection_anchor, Some(l1));
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == 4 && a == Some(0)));
+        assert!(buf.column_select_arrow(1, 0)); // extend to line 2
+        assert_eq!(buf.cursor_count(), 3);
+        assert!(!buf.column_select_arrow(1, 0)); // clamped at the last row
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l1 + 2 && a == Some(l1)));
+        // Shrinking one column keeps the short line clamped to its own length.
+        assert!(buf.column_select_arrow(0, -1)); // virtual end col 3, line 1 unchanged
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l1 + 2 && a == Some(l1)));
+    }
+
+    #[test]
+    fn test_column_select_arrow_state_reset_by_plain_move_and_esc() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abcdef\nghij\nklmnop");
+        let l1 = buf.rope.line_to_char(1);
+        buf.move_to_line_byte(0, 1, false);
+        assert!(buf.column_select_arrow(1, 0));
+        assert!(buf.column_select_arrow(1, 0));
+        assert_eq!(buf.cursor_count(), 3); // equal cols -> bare carets
+        assert!(buf.has_column_selection());
+        // A plain (non-column) caret op leaves column mode and drops the box.
+        buf.move_right(true);
+        assert!(!buf.has_column_selection());
+        assert!(buf.column_select_arrow(0, 1)); // fresh box: primary row only
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.cursor_line, 2);
+        assert_eq!(buf.selected_text().as_deref(), Some("m"));
+        // Esc collapses the box and clears column state.
+        assert!(buf.column_select_arrow(-1, 0));
+        assert!(buf.column_select_arrow(0, 2));
+        assert!(buf.cursor_count() > 1);
+        buf.clear_extra_cursors();
+        assert_eq!(buf.cursor_count(), 1);
+        assert!(!buf.has_column_selection());
+        // After Esc the next press starts from the caret with no selection.
+        assert!(buf.column_select_arrow(-1, 0));
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.selection_anchor, None);
+        assert!(buf.extra_cursors.iter().all(|&(_, a)| a.is_none()));
+        assert_eq!(buf.cursor_line, 0); // end corner row is the primary caret
+        assert!(l1 > 0);
+    }
+
+    #[test]
+    fn test_column_select_arrow_continues_drag_box_and_bare_caret_parity() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aaa\nbbb\nccc\nddd\neee");
+        // A mouse-drag box (select_column_box) is remembered, keyboard extends it.
+        buf.select_column_box(2, 1, 4, 3);
+        assert!(buf.has_column_selection());
+        assert!(buf.column_select_arrow(-1, 0)); // end 4 -> 3: lines 2..=3
+        assert_eq!(buf.cursor_count(), 2);
+        let l2 = buf.rope.line_to_char(2);
+        let l3 = buf.rope.line_to_char(3);
+        assert!(buf
+            .extra_cursors
+            .iter()
+            .any(|&(c, a)| c == l2 + 3 && a == Some(l2 + 1)));
+        assert_eq!(buf.cursor_line, 3);
+        // Vertical-only press from a bare caret matches add_cursor_vertical's
+        // result: an extra caret on the row above, same column, no selection.
+        let mut b2 = Buffer::new(2);
+        b2.set_text("aaaa\nbbbb\ncccc");
+        b2.move_to_line_byte(1, 2, false);
+        assert!(b2.column_select_arrow(-1, 0));
+        assert_eq!(b2.cursor_count(), 2);
+        assert_eq!(b2.cursor_line, 0);
+        assert_eq!(b2.cursor_col, 2);
+        assert_eq!(b2.selection_anchor, None);
+        assert!(b2.extra_cursors.iter().all(|&(_, a)| a.is_none()));
+    }
+
     #[test]
     fn test_multi_cursor_auto_pair_and_surround() {
         let mut buf = Buffer::new(1);
@@ -4899,5 +5249,1244 @@ mod tests {
         assert_eq!(rep.rope.to_string(), "  ");
         assert!(rep.undo());
         assert_eq!(rep.rope.to_string(), "Foo foo FOO");
+    }
+
+    // ---- ed-01: caret movement audit -----------------------------------------
+    // Audited layer: logical (char-column) caret movement in Buffer. Soft-wrap /
+    // visual-row movement lives in main.rs (see test_visual_vertical_move_*).
+
+    fn caret(buf: &Buffer) -> (usize, usize) {
+        (buf.cursor_line, buf.cursor_col)
+    }
+
+    #[test]
+    fn test_caret_move_line_start_end_across_boundaries() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha\nbeta\ngamma");
+        // Left at column 0 of line 1 -> end of line 0
+        b.set_cursor_clamped(1, 0);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 5));
+        // Right at end of line 0 -> start of line 1 (no phantom column past EOL)
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+        // Home/End stay inside the logical line
+        b.set_cursor_clamped(2, 3);
+        b.move_home(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 5));
+        // No-ops at the document edges
+        b.move_doc_start(false);
+        for _ in 0..3 {
+            b.move_left(false);
+            b.move_up(false);
+        }
+        b.move_home(false);
+        assert_eq!(caret(&b), (0, 0));
+        b.move_doc_end(false);
+        for _ in 0..3 {
+            b.move_right(false);
+            b.move_down(false);
+        }
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 5));
+        // Shift-move across the line boundary selects across it
+        b.set_cursor_clamped(0, 2);
+        for _ in 0..6 {
+            b.move_right(true);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("pha\nbe"));
+    }
+
+    #[test]
+    fn test_caret_move_empty_buffer_and_empty_lines() {
+        // Empty buffer: every movement is a safe no-op
+        let mut b = Buffer::new(1);
+        b.move_left(false);
+        b.move_right(false);
+        b.move_up(false);
+        b.move_down(false);
+        b.move_home(false);
+        b.move_end(false);
+        b.move_word_left(false);
+        b.move_word_right(false);
+        b.move_doc_end(false);
+        b.move_page_up(false, 10);
+        b.move_page_down(false, 10);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.cursor_char_idx(), 0);
+
+        let mut b = Buffer::new(1);
+        b.set_text("a\n\nbb\n\n\nc");
+        // Down into a blank line clamps the column to 0 and the clamp persists on
+        // further moves (no sticky-column restore yet: separate nicety, logged).
+        b.set_cursor_clamped(0, 1);
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (3, 0));
+        b.move_up(false);
+        assert_eq!(caret(&b), (2, 0));
+        // Home/End on a blank line stay put (Right/Left cross the boundary by design)
+        b.set_cursor_clamped(3, 0);
+        for _ in 0..2 {
+            b.move_home(false);
+            b.move_end(false);
+        }
+        assert_eq!(caret(&b), (3, 0));
+        // Page moves clamp line and column
+        b.set_cursor_clamped(0, 1);
+        b.move_page_down(false, 99);
+        assert_eq!(caret(&b), (5, 1));
+        b.move_page_up(false, 99);
+        assert_eq!(caret(&b), (0, 1));
+    }
+
+    #[test]
+    fn test_caret_move_trailing_newline_and_missing_newline() {
+        // Trailing newline: the rope's final (empty) line is a real caret row
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo\n");
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_up(false);
+        // Non-sticky: up from col 0 stays at col 0 on the previous line
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_end(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_right(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_left(false);
+        assert_eq!(caret(&b), (1, 3));
+        // No trailing newline: doc end is the real last column, not a phantom line
+        b.set_text("one\ntwo");
+        b.move_doc_start(false);
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 3));
+    }
+
+    #[test]
+    fn test_caret_move_tabs() {
+        let mut b = Buffer::new(1);
+        b.set_text("\tx\n\t\ty\n");
+        // A tab is one logical caret column; End clamps to the char length
+        b.set_cursor_clamped(1, 9);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_home(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_right(false); // over the first tab
+        assert_eq!(caret(&b), (1, 1));
+        // Word-right skips the run of tabs to the end of "y"
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (1, 3));
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (1, 2));
+        // Left at column 0 of line 1 lands after the last char of line 0
+        b.set_cursor_clamped(1, 0);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 2));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+    }
+
+    #[test]
+    fn test_caret_move_cjk_and_emoji_columns() {
+        let mut b = Buffer::new(1);
+        b.set_text("한글🚀x y");
+        // Logical columns count Unicode scalar values (한=1, 글=1, 🚀=1)
+        b.move_doc_start(false);
+        assert_eq!(caret(&b), (0, 0));
+        b.move_doc_end(false);
+        assert_eq!(caret(&b), (0, 6));
+        b.move_doc_start(false);
+        let mut idxs = Vec::new();
+        for _ in 0..6 {
+            idxs.push(b.cursor_char_idx());
+            b.move_right(false);
+        }
+        assert_eq!(idxs, vec![0, 1, 2, 3, 4, 5]);
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 5));
+        // Selecting two CJK chars yields exactly those chars
+        b.move_doc_start(false);
+        b.move_right(true);
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("한글"));
+        // Word motion treats Hangul/CJK as word chars and the emoji as punctuation
+        b.move_doc_start(false);
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 2));
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 3)); // past 🚀
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 4)); // past x
+        b.move_word_right(false);
+        assert_eq!(caret(&b), (0, 6)); // past the space to end of y
+        // Delete/backspace never split a codepoint
+        b.move_doc_start(false);
+        b.move_right(false);
+        b.move_right(false);
+        b.backspace(); // removes 글 whole
+        assert_eq!(b.rope.to_string(), "한🚀x y");
+        b.delete_forward(); // removes 🚀 whole
+        assert_eq!(b.rope.to_string(), "한x y");
+    }
+
+    #[test]
+    fn test_line_byte_to_line_col_snaps_multibyte_and_past_end() {
+        let mut b = Buffer::new(1);
+        b.set_text("한글x\nab");
+        assert_eq!(b.line_byte_to_line_col(0, 0), (0, 0));
+        assert_eq!(b.line_byte_to_line_col(0, 1), (0, 0)); // inside 한 -> snap back
+        assert_eq!(b.line_byte_to_line_col(0, 3), (0, 1));
+        assert_eq!(b.line_byte_to_line_col(0, 6), (0, 2));
+        assert_eq!(b.line_byte_to_line_col(0, 7), (0, 3));
+        assert_eq!(b.line_byte_to_line_col(0, 99), (0, 3)); // past EOL clamps
+        assert_eq!(b.line_byte_to_line_col(1, 2), (1, 2)); // last line, no newline
+        assert_eq!(b.line_byte_to_line_col(1, 99), (1, 2));
+        assert_eq!(b.line_byte_to_line_col(9, 4), (1, 2)); // line clamp on 2-line rope
+    }
+
+    #[test]
+    fn test_caret_move_and_words_over_crlf() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha\r\n\r\nbeta");
+        // End ignores the trailing \r; Right jumps the whole CRLF to the next line
+        b.set_cursor_clamped(0, 0);
+        b.move_end(false);
+        assert_eq!(caret(&b), (0, 5));
+        b.move_right(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_right(false);
+        assert_eq!(caret(&b), (2, 0));
+        // Word-left from the end of "beta" -> start of "beta"; again -> skips the
+        // blank CRLF lines to the start of "alpha"
+        b.set_cursor_clamped(2, 4);
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.move_word_left(false);
+        assert_eq!(caret(&b), (0, 0));
+        // Up/down over the blank CRLF line clamp columns safely
+        b.set_cursor_clamped(0, 5);
+        b.move_down(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_down(false);
+        assert_eq!(caret(&b), (2, 0));
+        b.set_cursor_clamped(2, 4);
+        b.move_up(false);
+        assert_eq!(caret(&b), (1, 0));
+        b.move_up(false);
+        // Non-sticky: the column clamped on the blank CRLF line is not restored
+        assert_eq!(caret(&b), (0, 0));
+    }
+
+    // ---- ed-02: selection basics ---------------------------------------------
+    // Audited layer: the Buffer selection primitives behind Shift+arrows/Home/End/
+    // PgUp/PgDn, Ctrl+Shift+Left/Right (word), double/triple click, and Ctrl+L.
+    // Key/chord wiring is proven in main.rs (test_selection_key_chord_wiring) and
+    // the click counting in test_next_click_count_cycles_word_then_line.
+
+    #[test]
+    fn test_selection_shift_arrows_home_end() {
+        let mut b = Buffer::new(1);
+        b.set_text("one two\nfour\nfive six");
+        // Shift+Right grows the selection and keeps the anchor pinned
+        b.set_cursor_clamped(0, 0);
+        for _ in 0..3 {
+            b.move_right(true);
+        }
+        assert_eq!(b.selection_anchor, Some(0));
+        assert_eq!(b.selected_text().as_deref(), Some("one"));
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("one ")); // spaces are selectable
+        b.move_end(true); // Shift+End -> real line end, never the newline
+        assert_eq!(b.selected_text().as_deref(), Some("one two"));
+        // Shift+Left shrinks from the caret side; the anchor never moves
+        for _ in 0..2 {
+            b.move_left(true);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("one t"));
+        assert_eq!(b.selection_anchor, Some(0));
+        // Shift+Home selects back to the line start and stops there
+        b.set_cursor_clamped(0, 3);
+        b.move_home(true);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.selection_anchor, Some(3));
+        assert_eq!(b.selected_range(), Some((0, 3)));
+        assert_eq!(b.selected_text().as_deref(), Some("one"));
+        for _ in 0..3 {
+            b.move_left(true);
+        }
+        assert_eq!(b.selected_range(), Some((0, 3))); // buffer start: no flip
+        // An unshifted Left collapses to the near edge and clears the selection
+        b.move_left(false);
+        assert_eq!(caret(&b), (0, 0));
+        assert_eq!(b.selected_range(), None);
+        b.set_cursor_clamped(0, 1);
+        b.move_right(true);
+        b.move_home(true);
+        assert_eq!(b.selected_range(), Some((0, 1)));
+        b.move_right(false); // ... and Right collapses to the far edge
+        assert_eq!(caret(&b), (0, 1));
+        assert_eq!(b.selected_range(), None);
+        // Shift+Down/Up extend across lines, clamping the column to short lines
+        b.set_cursor_clamped(1, 2);
+        b.move_down(true);
+        assert_eq!(caret(&b), (2, 2));
+        assert_eq!(b.selected_text().as_deref(), Some("ur\nfi"));
+        b.move_up(true);
+        assert_eq!(b.selected_range(), None); // caret is back on the anchor
+        b.move_up(true);
+        assert_eq!(caret(&b), (0, 2));
+        assert_eq!(b.selected_text().as_deref(), Some("e two\nfo"));
+    }
+
+    #[test]
+    fn test_selection_shift_page_up_down() {
+        let mut b = Buffer::new(1);
+        b.set_text("0123456789\nab\ncd\nef");
+        b.set_cursor_clamped(0, 8);
+        b.move_page_down(true, 1);
+        assert_eq!(caret(&b), (1, 2)); // column clamped to the short line
+        assert_eq!(b.selected_text().as_deref(), Some("89\nab"));
+        b.move_page_up(true, 999);
+        assert_eq!(caret(&b), (0, 2)); // non-sticky clamp (documented in ed-01)
+        assert_eq!(b.selected_text().as_deref(), Some("234567"));
+        // A whole page-down selects a 25-line page; both directions clamp safely
+        let mut b = Buffer::new(1);
+        let text: String = (0..60).map(|i| format!("line{}\n", i)).collect();
+        b.set_text(&text);
+        b.move_page_down(true, 25);
+        assert_eq!(caret(&b), (25, 0));
+        assert_eq!(b.selected_range(), Some((0, b.rope.line_to_char(25))));
+        b.move_page_up(true, 25);
+        assert_eq!(b.selected_range(), None);
+        b.move_page_down(true, 999);
+        assert_eq!(caret(&b), (60, 0)); // rope's final empty row after the last \n
+        assert_eq!(b.selected_range(), Some((0, b.rope.len_chars())));
+        b.move_page_up(true, 999);
+        assert_eq!(b.selected_range(), None);
+    }
+
+    #[test]
+    fn test_selection_by_word_ctrl_shift() {
+        let mut b = Buffer::new(1);
+        b.set_text("foo_bar baz-qux\n  \u{6f22}\u{5b57}ok");
+        b.set_cursor_clamped(0, 0);
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar")); // '_' is a word char
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz")); // gap skipped
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-")); // punct run
+        b.move_word_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-qux"));
+        b.move_word_right(true);
+        assert_eq!(
+            b.selected_text().as_deref(),
+            Some("foo_bar baz-qux\n  \u{6f22}\u{5b57}ok")
+        ); // CJK is word material; anchor never moves
+        assert_eq!(b.selection_anchor, Some(0));
+        b.move_word_right(true);
+        assert_eq!(b.cursor_char_idx(), b.rope.len_chars()); // clamped at the end
+        // Word-left shrinks the same selection from the caret side
+        b.move_word_left(true);
+        assert_eq!(b.selection_anchor, Some(0));
+        assert_eq!(b.selected_text().as_deref(), Some("foo_bar baz-qux\n  "));
+        // Unshifted Ctrl+arrows finish the selection instead of re-entering it
+        b.move_word_right(false);
+        assert_eq!(b.selected_range(), None);
+        assert_eq!(b.cursor_char_idx(), 18);
+        let mut b = Buffer::new(1);
+        b.set_text("one two three");
+        b.set_cursor_clamped(0, 14);
+        b.move_word_left(true);
+        assert_eq!(b.selected_text().as_deref(), Some("three"));
+        b.move_word_left(false); // collapse to the left edge of the selection
+        assert_eq!(b.selected_range(), None);
+        assert_eq!(b.cursor_char_idx(), 8);
+        // A bare caret anchors before it extends backwards by word
+        b.set_cursor_clamped(0, 12); // between the two "e"s of "three"
+        b.move_word_left(true);
+        assert_eq!(b.selected_text().as_deref(), Some("thre"));
+        // Word-right runs to the end of the word, across the anchor: the anchor is
+        // the caret's original spot, never the far edge of the selection
+        b.move_word_right(true);
+        assert_eq!(b.selection_anchor, Some(12));
+        assert_eq!(b.cursor_char_idx(), 13);
+        assert_eq!(b.selected_text().as_deref(), Some("e"));
+        // Two words back keeps the anchor pinned at the original caret
+        b.set_cursor_clamped(0, 13);
+        b.move_word_left(true);
+        b.move_word_left(true);
+        assert_eq!(b.cursor_char_idx(), 4);
+        assert_eq!(b.selection_anchor, Some(13));
+        assert_eq!(b.selected_text().as_deref(), Some("two three"));
+    }
+
+    #[test]
+    fn test_selection_multi_cursor_word_move_collapse_and_extend() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha one\nbeta two\ngamma three");
+        b.set_cursor_clamped(0, 6); // start of "one"
+        b.add_cursor_at_line_byte(1, 5); // start of "two"
+        assert_eq!(b.cursor_count(), 2);
+        for _ in 0..2 {
+            b.move_word_right(true);
+        }
+        // Each caret grew its own selection by whole words
+        assert_eq!(b.selected_range(), Some((6, 14)));
+        assert_eq!(b.rope.slice(6..14).to_string(), "one\nbeta");
+        assert_eq!(b.extra_cursors.len(), 1);
+        let (ec, ea) = b.extra_cursors[0];
+        assert_eq!(ea.map(|a| (a.min(ec), a.max(ec))), Some((15, 24)));
+        assert_eq!(b.rope.slice(15..24).to_string(), "two\ngamma");
+        // Unshifted Ctrl+Right collapses every selection to its far edge
+        b.move_word_right(false);
+        assert_eq!(b.selected_range(), None);
+        assert!(b.extra_cursors.iter().all(|&(_, a)| a.is_none()));
+        let mut ends: Vec<usize> = vec![b.cursor_char_idx()];
+        ends.extend(b.extra_cursors.iter().map(|&(c, _)| c));
+        ends.sort_unstable();
+        assert_eq!(ends, vec![14, 24]);
+        // Extending again anchors every caret
+        b.move_word_right(true);
+        assert_eq!(b.selected_range(), Some((14, 18)));
+        assert_eq!(b.selected_text().as_deref(), Some(" two\n three")); // per-caret
+        assert!(b.extra_cursors.iter().all(|&(_, a)| a.is_some()));
+    }
+
+    #[test]
+    fn test_selection_double_click_word_and_triple_click_line() {
+        let mut b = Buffer::new(1);
+        b.set_text("alpha beta;gamma\ndelta");
+        // Double-click inside a word selects the whole word (caret is on 't')
+        b.set_cursor_clamped(0, 8);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("beta"));
+        // ... and a punctuation run when the caret lands on one
+        b.set_cursor_clamped(0, 10);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some(";"));
+        // At the very end of the buffer the last word is still selectable
+        b.move_doc_end(false);
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("delta"));
+        // Repeated double-clicks are idempotent (the mouse cycles the click count)
+        b.select_word_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("delta"));
+        // Empty buffer: safe no-op
+        let mut empty = Buffer::new(1);
+        empty.select_word_at_cursor();
+        empty.select_line_at_cursor();
+        assert_eq!(empty.selected_range(), None);
+
+        // Triple-click selects the whole line including its newline terminator
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo three\nfour");
+        b.set_cursor_clamped(1, 4);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("two three\n"));
+        b.set_cursor_clamped(2, 2);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("four")); // last line, no newline
+        // With a trailing newline the caret can sit on the phantom empty row
+        b.set_text("a\nb\n");
+        b.set_cursor_clamped(1, 0);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_text().as_deref(), Some("b\n"));
+        b.move_doc_end(false);
+        b.select_line_at_cursor();
+        assert_eq!(b.selected_range(), None);
+    }
+
+    #[test]
+    fn test_selection_ctrl_l_expands_whole_lines() {
+        let mut b = Buffer::new(1);
+        b.set_text("one\ntwo\nthree\n");
+        b.set_cursor_clamped(1, 1);
+        b.select_line_extend(); // bare caret -> the whole current line
+        assert_eq!(b.selected_text().as_deref(), Some("two\n"));
+        b.select_line_extend(); // again -> one more line
+        assert_eq!(b.selected_text().as_deref(), Some("two\nthree\n"));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("two\nthree\n")); // idempotent at EOF
+        // A partial selection first grows to complete lines
+        b.set_text("aaa\nbbb\nccc\n");
+        b.set_cursor_clamped(0, 1);
+        b.move_right(true);
+        b.move_down(true);
+        b.move_right(true);
+        assert_eq!(b.selected_text().as_deref(), Some("aa\nbbb"));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("aaa\nbbb\n"));
+        // A backward selection is normalized to whole lines too
+        b.set_cursor_clamped(2, 1);
+        b.move_up(true);
+        b.move_up(true);
+        assert_eq!(b.selected_range(), Some((1, 9)));
+        b.select_line_extend();
+        assert_eq!(b.selected_text().as_deref(), Some("aaa\nbbb\nccc\n"));
+    }
+
+    // ---- ed-03: undo/redo grouping ----
+
+    fn type_word(buf: &mut Buffer, word: &str) {
+        for ch in word.chars() {
+            buf.insert_typing_str(&ch.to_string());
+        }
+    }
+
+    #[test]
+    fn test_undo_typed_word_is_one_step() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "hello");
+        b.insert_typing_str(" ");
+        type_word(&mut b, "world");
+        assert_eq!(b.rope.to_string(), "hello world");
+        assert!(b.undo()); // the whole "world" word goes in one step
+        assert_eq!(b.rope.to_string(), "hello ");
+        assert!(b.undo()); // the space
+        assert_eq!(b.rope.to_string(), "hello");
+        assert!(b.undo()); // the whole "hello" word
+        assert_eq!(b.rope.to_string(), "");
+        assert!(!b.undo());
+    }
+
+    #[test]
+    fn test_undo_word_typing_splits_on_caret_reposition() {
+        // Mouse-click / goto placement must break the typing group (ed-03 fix).
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "foo");
+        b.set_cursor_clamped(0, 0);
+        type_word(&mut b, "bar");
+        assert_eq!(b.rope.to_string(), "barfoo");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "foo"); // only the second word is undone
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+    }
+
+    #[test]
+    fn test_undo_word_typing_splits_on_keyboard_move() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "foo");
+        b.move_doc_start(false);
+        type_word(&mut b, "baz");
+        assert_eq!(b.rope.to_string(), "bazfoo");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "foo");
+    }
+
+    #[test]
+    fn test_paste_is_single_undo_step() {
+        let mut b = Buffer::new(1);
+        b.insert_str("ab");
+        b.paste_str("one two three");
+        assert_eq!(b.rope.to_string(), "abone two three");
+        assert!(b.undo()); // the whole paste is one step
+        assert_eq!(b.rope.to_string(), "ab");
+        b.paste_str("x");
+        b.paste_str("y");
+        assert_eq!(b.rope.to_string(), "abxy");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "abx"); // each paste is its own step
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "ab");
+    }
+
+    #[test]
+    fn test_paste_single_char_not_merged_into_typing_group() {
+        // ed-03 fix: paste_str("c") right after typing "ab" must be its own step.
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "ab");
+        b.paste_str("c");
+        assert_eq!(b.rope.to_string(), "abc");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "ab"); // the pasted char undoes alone
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), ""); // the typed word as one step
+    }
+
+    #[test]
+    fn test_undo_restores_selection_and_caret() {
+        let mut b = Buffer::new(1);
+        b.set_text("hello world");
+        b.set_cursor_clamped(0, 6);
+        for _ in 0..5 {
+            b.move_right(true);
+        }
+        b.insert_typing_str("x"); // replaces the selection with one char
+        assert_eq!(b.rope.to_string(), "hello x");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "hello world");
+        // the pre-edit selection and caret come back exactly as they were
+        assert_eq!(b.selected_range(), Some((6, 11)));
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 11));
+        assert_eq!(b.selection_anchor, Some(6));
+    }
+
+    #[test]
+    fn test_redo_restores_caret_after_word_group() {
+        let mut b = Buffer::new(1);
+        type_word(&mut b, "hi");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        assert!(b.redo());
+        assert_eq!(b.rope.to_string(), "hi");
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 2)); // caret after the word
+        assert_eq!(b.selection_anchor, None);
+    }
+
+    #[test]
+    fn test_backspace_run_undoes_as_one_step() {
+        let mut b = Buffer::new(1);
+        b.insert_str("hello");
+        for _ in 0..4 {
+            b.backspace();
+        }
+        assert_eq!(b.rope.to_string(), "h");
+        assert!(b.undo()); // all four backspaces come back together...
+        assert_eq!(b.rope.to_string(), "hello");
+        // ...as one group, and the caret lands where it was before them
+        assert_eq!((b.cursor_line, b.cursor_col), (0, 5));
+    }
+
+    #[test]
+    fn test_typing_after_undo_clears_redo_and_starts_fresh_group() {
+        let mut b = Buffer::new(1);
+        b.insert_str("abc");
+        assert!(b.undo());
+        assert_eq!(b.rope.to_string(), "");
+        type_word(&mut b, "z");
+        assert!(!b.redo()); // the abandoned redo branch is gone
+        assert_eq!(b.rope.to_string(), "z");
+        assert!(b.undo()); // and the fresh typing is one undoable step
+        assert_eq!(b.rope.to_string(), "");
+    }
+
+    // ---- ed-04: find/replace — regex, case, whole word, counts, wrap notice ----
+
+    #[test]
+    fn test_find_wraps_and_notices() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("alpha beta gamma");
+        let opts = search::SearchOptions::default();
+        let out = buf.find_match_result("beta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: false });
+        // Nothing ahead of the current match -> wrap back to it, with notice.
+        let out = buf.find_match_result("beta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+        assert_eq!(out.notice(), "wrapped");
+        // Backward from index 0 wraps to the last match.
+        buf.set_cursor_clamped(0, 0);
+        let out = buf.find_match_result("beta", false, false, &opts);
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+        // No matches at all: NotFound, no position.
+        let out = buf.find_match_result("zeta", true, false, &opts);
+        assert_eq!(out, search::FindOutcome::NotFound);
+        assert_eq!(out.match_pos(), (0, 0));
+    }
+
+    #[test]
+    fn test_find_case_and_whole_word_options() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("Cat cat CAT concatenate");
+        let mut ww = search::SearchOptions::default();
+        ww.whole_word = true;
+        // Case-insensitive whole word: Cat/cat/CAT count, 'concatenate' does not.
+        assert_eq!(buf.find_match_result("cat", true, true, &ww).match_pos(), (1, 3));
+        let mut cs = search::SearchOptions::default();
+        cs.case_sensitive = true;
+        cs.whole_word = true;
+        assert_eq!(buf.find_match_result("cat", true, true, &cs).match_pos(), (1, 1));
+        assert_eq!(buf.selected_text().as_deref(), Some("cat"));
+    }
+
+    #[test]
+    fn test_find_regex_via_buffer() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("id=42 id=7 x");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let out = buf.find_match_result(r"\d+", true, true, &o);
+        assert_eq!(out.match_pos(), (1, 2));
+        assert_eq!(buf.selected_text().as_deref(), Some("42"));
+        // Invalid patterns report instead of matching.
+        let out = buf.find_match_result("(", true, true, &o);
+        assert!(matches!(out, search::FindOutcome::InvalidRegex(_)));
+        assert!(out.notice().starts_with("invalid regex:"));
+    }
+
+    #[test]
+    fn test_replace_all_regex_expands_captures_and_counts() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("john smith\njane doe");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let n = buf.replace_all_opts(r"(\w+) (\w+)", "$2 $1", &o).unwrap();
+        assert_eq!(n, 2); // the count the UI shows (ed-04)
+        assert_eq!(buf.rope.to_string(), "smith john\ndoe jane");
+        assert!(buf.undo()); // one undo group restores everything
+        assert_eq!(buf.rope.to_string(), "john smith\njane doe");
+    }
+
+    #[test]
+    fn test_replace_all_literal_keeps_dollar_and_reports_zero_when_absent() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("x + x = y");
+        let n = buf.replace_all_opts("x", "$1z", &search::SearchOptions::default()).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(buf.rope.to_string(), "$1z + $1z = y"); // literal: no capture expansion
+        assert_eq!(buf.replace_all_opts("q", "", &search::SearchOptions::default()).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_replace_current_regex_walks_one_step_per_press() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a X b X c");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        // First press with no selection jumps to the first match only.
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out.match_pos(), (1, 2));
+        assert_eq!(buf.rope.to_string(), "a X b X c");
+        assert_eq!(buf.selected_text().as_deref(), Some("X"));
+        // Second press replaces it and lands on the next match (single step).
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out.match_pos(), (1, 1));
+        assert_eq!(buf.rope.to_string(), "a Y b X c");
+        assert_eq!(buf.selected_text().as_deref(), Some("X"));
+        // Third press replaces the last one; nothing left to find.
+        let out = buf.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(out, search::FindOutcome::NotFound);
+        assert_eq!(buf.rope.to_string(), "a Y b Y c");
+        // Replacing on the LAST match while earlier ones remain wraps ahead.
+        let mut buf2 = Buffer::new(2);
+        buf2.set_text("X a X");
+        buf2.find_match_result("X", false, false, &o); // land on the last X
+        let out = buf2.replace_current_opts("X", "Y", &o).unwrap();
+        assert_eq!(buf2.rope.to_string(), "X a Y");
+        assert_eq!(out, search::FindOutcome::Found { index: 1, total: 1, wrapped: true });
+    }
+
+    #[test]
+    fn test_find_ranges_in_lines_regex_option() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("id=1\nid=22\nother");
+        let mut o = search::SearchOptions::default();
+        o.regex = true;
+        let rs = buf.find_ranges_in_lines_opts(r"\d+", 0, 2, 100, &o);
+        assert_eq!(rs, vec![(3, 4), (8, 10)]);
+        assert!(buf.find_ranges_in_lines_opts("[", 0, 2, 100, &o).is_empty()); // bad regex: no highlight
+    }
+
+    // ---- ed-05 line ops ----
+
+    #[test]
+    fn test_comment_prefix_per_language() {
+        let mut buf = Buffer::new(1);
+        let cases = [
+            ("script.py", "#"),
+            ("run.SH", "#"), // extensions match case-insensitively
+            ("config.toml", "#"),
+            ("ci.yaml", "#"),
+            ("init.lua", "--"),
+            ("app.moon", "--"),
+            ("query.sql", "--"),
+            ("main.rs", "//"),
+            ("app.js", "//"),
+            ("notes.txt", "//"),
+            ("Makefile", "//"), // no extension -> default
+        ];
+        for (name, want) in cases {
+            buf.path = Some(PathBuf::from(name));
+            assert_eq!(buf.comment_prefix(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_toggle_comment_py_block_skips_blank_and_roundtrips() {
+        let mut buf = Buffer::new(1);
+        buf.path = Some(PathBuf::from("t.py"));
+        buf.set_text("    alpha\n\n        beta");
+        buf.move_to_line_byte(0, 4, false);
+        buf.extra_cursors.push((buf.rope.line_to_char(2) + 8, None));
+        buf.toggle_comment();
+        // each line comments under its own indent; the blank line stays untouched
+        assert_eq!(buf.rope.to_string(), "    # alpha\n\n        # beta");
+        buf.toggle_comment();
+        assert_eq!(buf.rope.to_string(), "    alpha\n\n        beta");
+        // one undo restores the whole toggle (one group)
+        buf.toggle_comment();
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "    alpha\n\n        beta");
+    }
+
+    #[test]
+    fn test_duplicate_line_last_line_and_selection_copy() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aaa\nbbb"); // no trailing newline
+        buf.set_cursor_clamped(1, 1);
+        buf.duplicate_line();
+        assert_eq!(buf.rope.to_string(), "aaa\nbbb\nbbb");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (2, 1));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "aaa\nbbb");
+
+        // a selection duplicates just the selected span; caret selection holds the copy
+        buf.set_text("hello world");
+        buf.move_to_line_byte(0, 6, false);
+        buf.move_to_line_byte(0, 11, true);
+        buf.duplicate_line();
+        assert_eq!(buf.rope.to_string(), "hello worldworld");
+        assert_eq!(buf.selected_text().as_deref(), Some("world"));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "hello world");
+    }
+
+    #[test]
+    fn test_delete_line_partial_selection_and_last_line() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc\nd");
+        // selection ending at column 0 of line 2 must spare line 2
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 0, true);
+        buf.delete_line();
+        assert_eq!(buf.rope.to_string(), "c\nd");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "a\nb\nc\nd");
+
+        // deleting the last line (no line below) eats the *preceding* newline
+        buf.set_text("a\nb");
+        buf.set_cursor_clamped(1, 0);
+        buf.delete_line();
+        assert_eq!(buf.rope.to_string(), "a");
+    }
+
+    #[test]
+    fn test_move_lines_vertical_clamps_at_boundaries() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo");
+        buf.set_cursor_clamped(0, 0);
+        buf.move_lines_vertical(true); // already first
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+        assert_eq!(buf.cursor_line, 0);
+        buf.set_cursor_clamped(1, 0);
+        buf.move_lines_vertical(false); // already last
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+        assert_eq!(buf.cursor_line, 1);
+        // a full-buffer selection cannot move either way
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(1, 3, true);
+        buf.move_lines_vertical(false);
+        buf.move_lines_vertical(true);
+        assert_eq!(buf.rope.to_string(), "one\ntwo");
+    }
+
+    #[test]
+    fn test_tab_indents_multiline_selection() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        // no selection: Tab inserts tab_size spaces at the caret
+        buf.set_cursor_clamped(0, 1);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "a    \nb\nc");
+
+        // selection across lines: every touched line is indented, selection survives
+        buf.set_text("a\nb\nc");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 1, true);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "    a\n    b\n    c");
+        assert!(buf.selected_range().is_some());
+        buf.unindent(4);
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+
+        // selection ending at column 0 of the next line spares that line
+        buf.set_text("a\nb\nc");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 0, true);
+        buf.indent_or_insert_tab(4);
+        assert_eq!(buf.rope.to_string(), "    a\n    b\nc");
+    }
+
+    #[test]
+    fn test_join_lines_selection_and_last_line_noop() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo\nthree\nfour");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(2, 5, true); // select lines 0..=2
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "one two three\nfour");
+        // caret sits where the joined content begins (start of "two")
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 4));
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "one\ntwo\nthree\nfour");
+
+        // caret on the last line: nothing to join
+        buf.set_text("a\nb");
+        buf.set_cursor_clamped(1, 0);
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "a\nb");
+    }
+
+    // ---- ed-06 multi-cursor ------------------------------------------------
+
+    /// Every caret in document order as `(selected text, is primary caret)`.
+    fn caret_spans(buf: &Buffer) -> Vec<(String, bool)> {
+        buf.all_cursors_sorted()
+            .into_iter()
+            .map(|(c, a, prim)| {
+                let text = match a {
+                    Some(anc) if anc != c => buf.rope.slice(anc.min(c)..anc.max(c)).to_string(),
+                    _ => String::new(),
+                };
+                (text, prim)
+            })
+            .collect()
+    }
+
+    /// Char index of every caret, document order.
+    fn caret_points(buf: &Buffer) -> Vec<usize> {
+        buf.all_cursors_sorted()
+            .into_iter()
+            .map(|(c, _, _)| c)
+            .collect()
+    }
+
+    #[test]
+    fn test_ctrl_d_select_next_occurrence_adds_and_wraps() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("x apple y apple z apple");
+        buf.set_cursor_clamped(0, 2); // inside the first "apple"
+        // first press on a bare caret selects the word under it (Sublime Ctrl+D)
+        assert!(buf.select_next_occurrence());
+        assert_eq!(caret_spans(&buf), vec![("apple".to_string(), true)]);
+        // every further press adds the NEXT occurrence as its own selection
+        assert!(buf.select_next_occurrence());
+        assert!(buf.select_next_occurrence());
+        assert_eq!(
+            caret_spans(&buf),
+            vec![
+                ("apple".to_string(), true),
+                ("apple".to_string(), false),
+                ("apple".to_string(), false),
+            ]
+        );
+        // searching wraps, but re-picking an already-selected span never adds a caret
+        assert!(buf.select_next_occurrence());
+        assert_eq!(buf.cursor_count(), 3);
+
+        // a wrapped pick before the first caret is added as a new selection
+        buf.set_text("foo bar foo baz foo");
+        buf.move_to_line_byte(0, 16, false);
+        buf.move_to_line_byte(0, 19, true); // primary on the LAST "foo"
+        assert!(buf.select_next_occurrence());
+        assert_eq!(
+            caret_spans(&buf),
+            vec![
+                ("foo".to_string(), false),
+                ("foo".to_string(), true),
+            ]
+        );
+
+        // a multi-line selection cannot be searched: fall back to word selection
+        buf.set_text("one two\nthree");
+        buf.move_to_line_byte(0, 4, false);
+        buf.move_to_line_byte(1, 5, true); // "two\nthree"
+        assert!(buf.select_next_occurrence());
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.selected_text().as_deref(), Some("three"));
+
+        // empty buffer: no panic, no caret
+        let mut empty = Buffer::new(1);
+        empty.set_text("");
+        assert!(!empty.select_next_occurrence());
+        assert_eq!(empty.cursor_count(), 1);
+    }
+
+    #[test]
+    fn test_ctrl_click_adds_independent_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("ab\ncd");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(1, 3);
+        buf.add_cursor_at_line_byte(0, 42); // past the end: clamps to ITS line end
+        assert_eq!(buf.cursor_count(), 3);
+        assert_eq!(caret_points(&buf), vec![0, 2, 5]); // never wraps to the next line
+        // clicking a spot that already holds a caret REMOVES it (documented toggle),
+        // and removing the primary caret promotes the topmost survivor
+        buf.add_cursor_at_line_byte(0, 42);
+        assert_eq!(caret_points(&buf), vec![0, 5]);
+        buf.add_cursor_at_line_byte(0, 0);
+        assert_eq!(caret_points(&buf), vec![5]);
+        assert_eq!(
+            caret_spans(&buf),
+            vec![(String::new(), true)],
+            "a caret always stays primary"
+        );
+        // the last remaining caret can never be clicked away
+        buf.add_cursor_at_line_byte(1, 3);
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(caret_points(&buf), vec![5]);
+        // a clicked caret is a bare caret; the primary selection is untouched
+        buf.set_text("alpha beta gamma");
+        buf.move_to_line_byte(0, 6, false);
+        buf.move_to_line_byte(0, 10, true); // select "beta"
+        buf.add_cursor_at_line_byte(0, 15);
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(buf.selected_text().as_deref(), Some("beta"));
+        // a click inside a multi-byte codepoint snaps back to its boundary
+        buf.set_text("é\ndx");
+        buf.move_to_line_byte(0, 0, false);
+        buf.add_cursor_at_line_byte(0, 1); // mid "é": snaps to 0, so no new caret
+        assert_eq!(caret_points(&buf), vec![0]);
+        buf.add_cursor_at_line_byte(0, 2); // just past "é"
+        assert_eq!(caret_points(&buf), vec![0, 1]);
+    }
+
+    #[test]
+    fn test_escape_collapses_back_to_one_caret() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("foo foo foo");
+        buf.set_cursor_clamped(0, 0);
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        assert_eq!(buf.cursor_count(), 2);
+        assert!(buf.clear_extra_cursors()); // Esc: back to one caret
+        assert_eq!(buf.cursor_count(), 1);
+        // the primary caret keeps its own selection
+        assert_eq!(buf.selected_text().as_deref(), Some("foo"));
+        assert!(!buf.clear_extra_cursors()); // already single: nothing was cleared
+    }
+
+    #[test]
+    fn test_typing_at_all_carets_one_undo_step_per_word() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aa\nbb\ncc");
+        buf.set_cursor_clamped(0, 2);
+        buf.add_cursor_at_line_byte(1, 2);
+        buf.add_cursor_at_line_byte(2, 2);
+        assert_eq!(buf.cursor_count(), 3);
+        for ch in ["x", "y"] {
+            buf.insert_typing_str(ch);
+        }
+        assert_eq!(buf.rope.to_string(), "aaxy\nbbxy\nccxy");
+        // a typed word at N carets is ONE undo step (ed-03 rule, all carets)
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "aa\nbb\ncc");
+        // known limit (noted in ed-03): undo restores the primary caret only
+        assert_eq!(buf.cursor_count(), 1);
+
+        // replacing selections at every caret is its own step, then typing groups
+        buf.set_text("foo foo foo");
+        buf.set_cursor_clamped(0, 0);
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        buf.select_next_occurrence();
+        assert_eq!(buf.cursor_count(), 3);
+        for ch in ["b", "a", "r"] {
+            buf.insert_typing_str(ch);
+        }
+        assert_eq!(buf.rope.to_string(), "bar bar bar");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "b b b");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "foo foo foo");
+    }
+
+    #[test]
+    fn test_auto_close_at_all_carets_is_judged_per_caret() {
+        // (a) two bare carets in pair-friendly spots: each gets its own pair
+        let mut buf = Buffer::new(1);
+        buf.set_text("a b");
+        buf.set_cursor_clamped(0, 1);
+        buf.add_cursor_at_line_byte(0, 3);
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "a() b()");
+        assert_eq!(caret_points(&buf), vec![2, 6]); // every caret sits in its own pair
+
+        // (b) a caret in the middle of a word gets the plain character while a
+        // pair-friendly caret still gets a pair (the context is NOT taken from
+        // the primary caret alone)
+        buf.set_text("ab\ncd");
+        buf.set_cursor_clamped(0, 1);
+        buf.add_cursor_at_line_byte(1, 2);
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "a(b\ncd()");
+        assert_eq!(caret_points(&buf), vec![2, 7]);
+
+        // (c) mixed selections + bare carets: the character used to vanish at the
+        // bare caret entirely whenever another caret held a selection
+        buf.set_text("foo bar baz");
+        buf.move_to_line_byte(0, 0, false);
+        buf.move_to_line_byte(0, 3, true); // select "foo"
+        buf.add_cursor_at_line_byte(0, 7); // bare caret before a space
+        buf.insert_typing_str("(");
+        assert_eq!(buf.rope.to_string(), "(foo) bar() baz");
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(caret_points(&buf), vec![4, 10]);
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "foo bar baz");
+    }
+
+    #[test]
+    fn test_backspace_delete_and_newline_at_all_carets() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("hello hello hello");
+        buf.set_cursor_clamped(0, 5);
+        buf.add_cursor_at_line_byte(0, 11);
+        buf.add_cursor_at_line_byte(0, 17);
+        buf.backspace();
+        assert_eq!(buf.rope.to_string(), "hell hell hell");
+        assert_eq!(caret_points(&buf), vec![4, 9, 14]);
+        buf.delete_forward();
+        assert_eq!(buf.rope.to_string(), "hellhellhell");
+        buf.insert_newline();
+        assert_eq!(buf.rope.to_string(), "hell\nhell\nhell\n");
+        assert_eq!(buf.cursor_count(), 3);
+    }
+
+    #[test]
+    fn test_paste_at_carets_duplicates_or_distributes_lines() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("one\ntwo\nthree");
+        buf.set_cursor_clamped(0, 3);
+        buf.add_cursor_at_line_byte(1, 3);
+        // one line of text repeats at every caret
+        buf.paste_str(" X");
+        assert_eq!(buf.rope.to_string(), "one X\ntwo X\nthree");
+        // one line PER caret distributes them in order
+        buf.paste_str("1\n2");
+        assert_eq!(buf.rope.to_string(), "one X1\ntwo X2\nthree");
+        // one undo step per paste (ed-03)
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "one X\ntwo X\nthree");
+    }
+
+    // ---- ed-08: encoding + line endings (fixture bytes) ----
+
+    fn ed08_tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("pyro_ed08_{}_{}", std::process::id(), tag))
+    }
+
+    #[test]
+    fn test_from_file_utf8_bom_round_trip_byte_identical() {
+        let p = ed08_tmp("bom");
+        std::fs::write(&p, [0xEFu8, 0xBB, 0xBF].into_iter().chain("한글\r\n엔드".as_bytes().iter().copied()).collect::<Vec<u8>>()).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::Utf8Bom);
+        assert!(buf.get_line_text(0).unwrap().starts_with('한'), "BOM must not sit in the text");
+        assert_ne!(buf.rope.char(0), '\u{FEFF}');
+        assert!(buf.has_crlf());
+        assert_eq!(LineEnding::detect(&buf.rope.to_string()), LineEnding::CrLf);
+        buf.save().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap().as_slice(), {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice("한글\r\n엔드".as_bytes());
+            v
+        });
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_from_file_utf16le_never_silently_transcodes_on_save() {
+        let p = ed08_tmp("u16le");
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for u in "Pyro 한글\n".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::Utf16Le);
+        assert_eq!(buf.rope.to_string(), "Pyro 한글\n");
+        // Editing text then saving must still write UTF-16LE, not UTF-8.
+        buf.set_cursor_clamped(0, 4);
+        buf.insert_str("!");
+        buf.save().unwrap();
+        let saved = std::fs::read(&p).unwrap();
+        assert_eq!(&saved[..2], &[0xFF, 0xFE]);
+        let text = String::from_utf16_lossy(
+            &saved[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(text, "Pyro! 한글\n");
+        // Conversion command switches the save target; text is untouched.
+        assert!(buf.set_encoding(Encoding::Utf8));
+        assert_eq!(buf.rope.to_string(), "Pyro! 한글\n");
+        buf.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Pyro! 한글\n");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_from_file_euc_kr_round_trip_and_convert() {
+        // "한국어 시험\r\nPyro" in EUC-KR, CRLF (fixture bytes).
+        let p = ed08_tmp("euckr");
+        let fixture: Vec<u8> = vec![
+            0xC7, 0xD1, 0xB1, 0xB9, 0xBE, 0xEE, 0x20, 0xBD, 0xC3, 0xC7, 0xE8, 0x0D, 0x0A, 0x50, 0x79,
+            0x72, 0x6F,
+        ];
+        std::fs::write(&p, &fixture).unwrap();
+        let mut buf = Buffer::from_file(1, p.clone()).unwrap();
+        assert_eq!(buf.encoding, Encoding::EucKr);
+        assert_eq!(buf.rope.to_string(), "한국어 시험\r\nPyro");
+        buf.save().unwrap(); // clean save is byte-identical (EUC-KR table is bijective)
+        assert_eq!(std::fs::read(&p).unwrap(), fixture);
+        // Explicit convert EUC-KR -> UTF-8 changes bytes on disk, never silently.
+        assert!(buf.set_encoding(Encoding::Utf8));
+        buf.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "한국어 시험\r\nPyro");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_binary_file_refused_not_lossily_opened() {
+        let p = ed08_tmp("bin");
+        std::fs::write(&p, [0x00u8, 0xFF, 0x80, 0x41, 0xC7, 0x41]).unwrap();
+        let err = match Buffer::from_file(1, p.clone()) {
+            Ok(_) => panic!("binary file must not open as a text buffer"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn test_convert_line_ending_and_cycle_encoding() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\r\nc");
+        assert!(buf.convert_line_ending(LineEnding::CrLf));
+        assert_eq!(buf.rope.to_string(), "a\r\nb\r\nc"); // lone \n normalized, lone \r too
+        assert!(!buf.convert_line_ending(LineEnding::CrLf)); // no change -> false
+        assert!(buf.convert_line_ending(LineEnding::Lf));
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+        // cycle: Utf8 -> Utf8Bom only moves the save target (text + dirty untouched)
+        let p = ed08_tmp("cycle");
+        buf.dirty = false;
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf8Bom);
+        assert!(!buf.dirty);
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+        buf.path = Some(p.clone());
+        buf.save().unwrap();
+        let saved = std::fs::read(&p).unwrap();
+        assert_eq!(&saved[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf16Le);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf16Be);
+        assert_eq!(buf.cycle_encoding(), Encoding::EucKr);
+        assert_eq!(buf.cycle_encoding(), Encoding::Utf8);
+        std::fs::remove_file(&p).ok();
     }
 }

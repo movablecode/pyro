@@ -55,8 +55,8 @@ pub enum TransferEvent {
 
 enum WorkerCmd {
     ListDir { path: String },
-    Get { remote: String, local: String },
-    Put { local: String, remote: String },
+    Get { remote: String, local: String, resume_from: Option<u64> },
+    Put { local: String, remote: String, resume_from: Option<u64> },
     Mkdir { path: String },
     Remove { path: String, is_dir: bool },
     Rename { from: String, to: String },
@@ -150,12 +150,12 @@ impl TransferManager {
         self.send_cmd(id, WorkerCmd::ListDir { path })
     }
 
-    pub fn get(&self, id: usize, remote: String, local: String) -> Result<(), String> {
-        self.send_cmd(id, WorkerCmd::Get { remote, local })
+    pub fn get(&self, id: usize, remote: String, local: String, resume_from: Option<u64>) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Get { remote, local, resume_from })
     }
 
-    pub fn put(&self, id: usize, local: String, remote: String) -> Result<(), String> {
-        self.send_cmd(id, WorkerCmd::Put { local, remote })
+    pub fn put(&self, id: usize, local: String, remote: String, resume_from: Option<u64>) -> Result<(), String> {
+        self.send_cmd(id, WorkerCmd::Put { local, remote, resume_from })
     }
 
     pub fn mkdir(&self, id: usize, path: String) -> Result<(), String> {
@@ -259,7 +259,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Get { remote, local } => match client.retr(&remote, Path::new(&local)) {
+                    WorkerCmd::Get { remote, local, resume_from } => match client.retr(&remote, Path::new(&local), resume_from) {
                         Ok(bytes) => emit(TransferEvent::TransferDone {
                             id,
                             op: "get".into(),
@@ -272,7 +272,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Put { local, remote } => match client.stor(Path::new(&local), &remote) {
+                    WorkerCmd::Put { local, remote, resume_from } => match client.stor(Path::new(&local), &remote, resume_from) {
                         Ok(bytes) => emit(TransferEvent::TransferDone {
                             id,
                             op: "put".into(),
@@ -375,7 +375,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Get { remote, local } => match sftp.get(&remote, Path::new(&local)) {
+                    WorkerCmd::Get { remote, local, resume_from } => match sftp.get(&remote, Path::new(&local), resume_from) {
                         Ok(bytes) => emit(TransferEvent::TransferDone {
                             id,
                             op: "get".into(),
@@ -388,7 +388,7 @@ fn worker_loop(
                             message: e,
                         }),
                     },
-                    WorkerCmd::Put { local, remote } => match sftp.put(Path::new(&local), &remote) {
+                    WorkerCmd::Put { local, remote, resume_from } => match sftp.put(Path::new(&local), &remote, resume_from) {
                         Ok(bytes) => emit(TransferEvent::TransferDone {
                             id,
                             op: "put".into(),
@@ -604,19 +604,23 @@ impl SftpPtyClient {
         Ok((resolved, entries))
     }
 
-    fn get(&mut self, remote: &str, local: &Path) -> Result<u64, String> {
+    fn get(&mut self, remote: &str, local: &Path, resume_from: Option<u64>) -> Result<u64, String> {
         if let Some(parent) = local.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.run_cmd_checked(&format!("get \"{}\" \"{}\"", escape_sftp(remote), escape_sftp(&local_s)))?;
+        // sftp(1) reget appends to the existing local partial when one exists.
+        let verb = if resume_from.unwrap_or(0) > 0 { "reget" } else { "get" };
+        self.run_cmd_checked(&format!("{verb} \"{}\" \"{}\"", escape_sftp(remote), escape_sftp(&local_s)))?;
         Ok(std::fs::metadata(local).map(|m| m.len()).unwrap_or(0))
     }
 
-    fn put(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn put(&mut self, local: &Path, remote: &str, resume_from: Option<u64>) -> Result<u64, String> {
         let sz = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
         let local_s = local.to_string_lossy().replace('\\', "/");
-        self.run_cmd_checked(&format!("put \"{}\" \"{}\"", escape_sftp(&local_s), escape_sftp(remote)))?;
+        // reput resumes an upload from the partially existing remote file.
+        let verb = if resume_from.unwrap_or(0) > 0 { "reput" } else { "put" };
+        self.run_cmd_checked(&format!("{verb} \"{}\" \"{}\"", escape_sftp(&local_s), escape_sftp(remote)))?;
         Ok(sz)
     }
 
@@ -864,25 +868,59 @@ impl FtpClient {
         Ok((cwd, entries))
     }
 
-    fn retr(&mut self, remote: &str, local: &Path) -> Result<u64, String> {
+    fn retr(&mut self, remote: &str, local: &Path, resume_from: Option<u64>) -> Result<u64, String> {
+        use std::io::{Seek, SeekFrom};
         if let Some(parent) = local.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let offset = resume_from.unwrap_or(0);
         let mut data = self.pasv()?;
+        if offset > 0 {
+            let (code, msg) = self.cmd(&format!("REST {offset}"))?;
+            if code != 350 {
+                return Err(format!("FTP resume refused {code}: {msg}"));
+            }
+        }
         let (code, msg) = self.cmd(&format!("RETR {remote}"))?;
         if code >= 400 {
             return Err(format!("FTP RETR failed {code}: {msg}"));
         }
-        let mut f = std::fs::File::create(local).map_err(|e| format!("Local create failed: {e}"))?;
+        let mut f = if offset > 0 {
+            // Keep the first `offset` bytes of the partial copy, drop any stale
+            // tail beyond it, then append the remainder the server sends.
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(local)
+                .map_err(|e| format!("Local open for resume failed: {e}"))?;
+            f.set_len(offset).map_err(|e| format!("Local trim failed: {e}"))?;
+            f
+        } else {
+            std::fs::File::create(local).map_err(|e| format!("Local create failed: {e}"))?
+        };
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset)).map_err(|e| format!("Local seek failed: {e}"))?;
+        }
         let bytes = std::io::copy(&mut data, &mut f).map_err(|e| format!("Download copy failed: {e}"))?;
         drop(data);
         let _ = self.read_reply();
         Ok(bytes)
     }
 
-    fn stor(&mut self, local: &Path, remote: &str) -> Result<u64, String> {
+    fn stor(&mut self, local: &Path, remote: &str, resume_from: Option<u64>) -> Result<u64, String> {
+        use std::io::{Seek, SeekFrom};
+        let offset = resume_from.unwrap_or(0);
         let mut f = std::fs::File::open(local).map_err(|e| format!("Local open failed: {e}"))?;
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset)).map_err(|e| format!("Local seek failed: {e}"))?;
+        }
         let mut data = self.pasv()?;
+        if offset > 0 {
+            let (code, msg) = self.cmd(&format!("REST {offset}"))?;
+            if code != 350 {
+                return Err(format!("FTP resume refused {code}: {msg}"));
+            }
+        }
         let (code, msg) = self.cmd(&format!("STOR {remote}"))?;
         if code >= 400 {
             return Err(format!("FTP STOR failed {code}: {msg}"));
@@ -1327,8 +1365,8 @@ mod tests {
             .unwrap();
         mgr.mkdir(id, "/sub".to_string()).unwrap();
         mgr.rename(id, "/sub".to_string(), "/sub2".to_string()).unwrap();
-        mgr.put(id, src_file.to_string_lossy().into_owned(), "/sub2/up.txt".into()).unwrap();
-        mgr.get(id, "/sub2/up.txt".into(), dst_file.to_string_lossy().into_owned()).unwrap();
+        mgr.put(id, src_file.to_string_lossy().into_owned(), "/sub2/up.txt".into(), None).unwrap();
+        mgr.get(id, "/sub2/up.txt".into(), dst_file.to_string_lossy().into_owned(), None).unwrap();
         mgr.remove(id, "/sub2/up.txt".into(), false).unwrap();
         mgr.remove(id, "/sub2".into(), true).unwrap();
 
@@ -1356,6 +1394,124 @@ mod tests {
         mgr.close(id);
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_ftp_resume_offset_e2e() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || -> Vec<u8> {
+            use std::io::BufRead;
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"220 Mock FTP Resume\r\n");
+            let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+            let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let dp = data_listener.local_addr().unwrap().port();
+            let mut remote_file: Vec<u8> = b"AAAABBBBCCCC".to_vec();
+            let mut rest: usize = 0;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let u = line.trim().to_string();
+                if u.starts_with("USER") {
+                    let _ = s.write_all(b"331 OK\r\n");
+                } else if u.starts_with("PASS") {
+                    let _ = s.write_all(b"230 OK\r\n");
+                } else if u == "TYPE I" {
+                    let _ = s.write_all(b"200 I\r\n");
+                } else if u.starts_with("OPTS ") {
+                    let _ = s.write_all(b"200 UTF8 OK\r\n");
+                } else if u == "PWD" {
+                    let _ = s.write_all(b"257 \"/\" cwd\r\n");
+                } else if u == "PASV" {
+                    let p1 = dp >> 8;
+                    let p2 = dp & 0xFF;
+                    let _ = s.write_all(format!("227 (127,0,0,1,{p1},{p2})\r\n").as_bytes());
+                } else if let Some(n) = u.strip_prefix("REST ") {
+                    rest = n.trim().parse().unwrap_or(0);
+                    let _ = s.write_all(b"350 Restarting\r\n");
+                } else if u.starts_with("STOR ") {
+                    let _ = s.write_all(b"150 Ready\r\n");
+                    let (mut ds, _) = data_listener.accept().unwrap();
+                    let mut chunk = Vec::new();
+                    let _ = ds.read_to_end(&mut chunk);
+                    if remote_file.len() < rest {
+                        remote_file.resize(rest, 0);
+                    }
+                    for (i, b) in chunk.into_iter().enumerate() {
+                        let idx = rest + i;
+                        if idx < remote_file.len() {
+                            remote_file[idx] = b;
+                        } else {
+                            remote_file.push(b);
+                        }
+                    }
+                    rest = 0;
+                    let _ = s.write_all(b"226 Stored\r\n");
+                } else if u.starts_with("RETR ") {
+                    let _ = s.write_all(b"150 Sending\r\n");
+                    let (mut ds, _) = data_listener.accept().unwrap();
+                    if rest < remote_file.len() {
+                        let _ = ds.write_all(&remote_file[rest..]);
+                    }
+                    drop(ds);
+                    rest = 0;
+                    let _ = s.write_all(b"226 Sent\r\n");
+                } else if u == "QUIT" {
+                    let _ = s.write_all(b"221 Bye\r\n");
+                    break;
+                }
+            }
+            remote_file
+        });
+
+        let tmp = std::env::temp_dir().join(format!("pyro_ftp_resume_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let dl = tmp.join("dl.bin");
+        let ul = tmp.join("ul.bin");
+        // Stale local partial with a tail beyond the resume point, and a full source to upload.
+        std::fs::write(&dl, b"ZZZZZZ").unwrap();
+        std::fs::write(&ul, b"1234567890").unwrap();
+
+        let mut mgr = TransferManager::new();
+        let id = mgr
+            .connect(TransferConnectOpts {
+                protocol: TransferProtocol::Ftp,
+                host: "127.0.0.1".into(),
+                port,
+                user: "u".into(),
+                password: "p".into(),
+                identity_file: None,
+            })
+            .unwrap();
+        mgr.get(id, "/big.bin".into(), dl.to_string_lossy().into_owned(), Some(4)).unwrap();
+        mgr.put(id, ul.to_string_lossy().into_owned(), "/up.bin".into(), Some(6)).unwrap();
+
+        let start = Instant::now();
+        let mut done = 0usize;
+        while start.elapsed() < Duration::from_secs(15) {
+            for ev in mgr.drain_events() {
+                match ev {
+                    TransferEvent::TransferDone { .. } => done += 1,
+                    TransferEvent::Error { op, message, .. } => panic!("unexpected error {op}: {message}"),
+                    _ => {}
+                }
+            }
+            if done >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(done, 2, "both resumed transfers should complete");
+        // Download: first 4 local bytes kept, stale tail dropped, remainder appended.
+        assert_eq!(std::fs::read(&dl).unwrap(), b"ZZZZBBBBCCCC");
+        mgr.close(id);
+        // Upload: only bytes from offset 6 were streamed; server patched them in place.
+        assert_eq!(server.join().unwrap(), b"AAAABB7890CC");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -56,12 +56,17 @@ pub const TUI_TIMER_MAX_INTERVAL_MS: u64 = 60_000;
 
 /// One repeating main-VM TUI interval timer scheduled by the winit event loop.
 /// `due` uses the monotonic clock so wall-clock jumps cannot stall or burst it.
+/// `repeating` timers re-arm after firing; one-shots are dropped after one call.
+/// `tui_scoped` timers (pyro.tui.set_interval) are released when the TUI closes;
+/// app-scoped timers (pyro.timer.*) fire regardless of TUI state.
 struct TuiTimer {
     id: u32,
     plugin_id: String,
     interval: Duration,
     due: Instant,
     cb: RegistryKey,
+    repeating: bool,
+    tui_scoped: bool,
 }
 
 struct TermCallbacks {
@@ -749,6 +754,7 @@ impl LuaVm {
                 ssh = {{}},
                 sftp = {{}},
                 tui = {{}},
+                timer = {{}},
                 fs = {{}},
                 net = {{}},
                 bus = {{}},
@@ -2006,8 +2012,24 @@ impl LuaVm {
                         .and_then(|f| lua.create_registry_value(f).ok()),
                 };
                 // Reopen semantics: a fresh TUI session starts with no stale
-                // timers left over from a previously opened (or closed) one.
-                let stale: Vec<TuiTimer> = timers_c.borrow_mut().drain(..).collect();
+                // TUI-scoped timers left over from a previously opened (or
+                // closed) one. App-scoped pyro.timer.* timers survive: they
+                // belong to their plugin (e.g. an SFTP transfer tab), not to
+                // whichever TUI window happens to open next.
+                let stale: Vec<TuiTimer> = {
+                    let mut timers = timers_c.borrow_mut();
+                    let mut stale = Vec::new();
+                    let mut keep = Vec::new();
+                    for t in timers.drain(..) {
+                        if t.tui_scoped {
+                            stale.push(t);
+                        } else {
+                            keep.push(t);
+                        }
+                    }
+                    timers.extend(keep);
+                    stale
+                };
                 for t in stale {
                     let _ = lua.remove_registry_value(t.cb);
                 }
@@ -2120,6 +2142,8 @@ impl LuaVm {
                     interval: Duration::from_millis(clamped),
                     due: Instant::now() + Duration::from_millis(clamped),
                     cb: key,
+                    repeating: true,
+                    tui_scoped: true,
                 });
                 Ok(id)
             })?,
@@ -2140,6 +2164,39 @@ impl LuaVm {
                 Ok(removed)
             })?,
         )?;
+
+        // --- pyro.timer.after / every / cancel (app-scoped scheduling) ---
+        // Same monotonic machinery as pyro.tui.set_interval, but these timers
+        // keep firing when no TUI window is open: terminal-tab plugins (e.g. the
+        // SFTP transfer tab) need delayed reconnect attempts and keepalive
+        // ticks while only a term tab is on screen.
+        let timer_tbl: Table = pyro_tbl.get("timer")?;
+        for (name, repeating) in [("after", false), ("every", true)] {
+            let timers_c = self.tui_timers.clone();
+            let next_id_c = self.tui_timer_next_id.clone();
+            timer_tbl.set(
+                name,
+                self.lua.create_function(move |lua, (ms, cb): (u64, mlua::Function)| {
+                    let clamped = ms.clamp(TUI_TIMER_MIN_INTERVAL_MS, TUI_TIMER_MAX_INTERVAL_MS);
+                    let id = next_id_c.get();
+                    next_id_c.set(id.wrapping_add(1).max(1));
+                    let key = lua.create_registry_value(cb)?;
+                    let plugin_id = current_plugin_id(lua);
+                    timers_c.borrow_mut().push(TuiTimer {
+                        id,
+                        plugin_id,
+                        interval: Duration::from_millis(clamped),
+                        due: Instant::now() + Duration::from_millis(clamped),
+                        cb: key,
+                        repeating,
+                        tui_scoped: false,
+                    });
+                    Ok(id)
+                })?,
+            )?;
+        }
+        let clear_interval: mlua::Function = tui_tbl.get("clear_interval")?;
+        timer_tbl.set("cancel", clear_interval)?;
 
         // --- pyro.fs.* ---
         let fs_tbl: Table = pyro_tbl.get("fs")?;
@@ -2289,6 +2346,31 @@ impl LuaVm {
                 tbl.set("path", clean_display_path(&resolved))?;
                 tbl.set("entries", entries)?;
                 Ok(tbl)
+            })?,
+        )?;
+        fs_tbl.set(
+            "size",
+            self.lua.create_function(move |_, path: String| {
+                // sftp-08: size of an existing local file (for resume decisions); nil otherwise.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() => Ok(Some(m.len())),
+                    _ => Ok(None),
+                }
+            })?,
+        )?;
+        fs_tbl.set(
+            "mtime",
+            self.lua.create_function(move |_, path: String| {
+                // sftp-12: mtime of an existing local file in epoch seconds (remote-edit
+                // save detection); nil for missing files, dirs and unpublishable mtimes.
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.is_file() => Ok(m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)),
+                    _ => Ok(None),
+                }
             })?,
         )?;
         fs_tbl.set(
@@ -2504,15 +2586,15 @@ impl LuaVm {
         let xfer_mgr_c = self.xfer_mgr.clone();
         sftp_tbl.set(
             "get",
-            self.lua.create_function(move |_, (id, remote, local): (usize, String, String)| {
-                Ok(xfer_mgr_c.borrow().get(id, remote, local).is_ok())
+            self.lua.create_function(move |_, (id, remote, local, resume_from): (usize, String, String, Option<u64>)| {
+                Ok(xfer_mgr_c.borrow().get(id, remote, local, resume_from).is_ok())
             })?,
         )?;
         let xfer_mgr_c = self.xfer_mgr.clone();
         sftp_tbl.set(
             "put",
-            self.lua.create_function(move |_, (id, local, remote): (usize, String, String)| {
-                Ok(xfer_mgr_c.borrow().put(id, local, remote).is_ok())
+            self.lua.create_function(move |_, (id, local, remote, resume_from): (usize, String, String, Option<u64>)| {
+                Ok(xfer_mgr_c.borrow().put(id, local, remote, resume_from).is_ok())
             })?,
         )?;
         let xfer_mgr_c = self.xfer_mgr.clone();
@@ -3716,34 +3798,34 @@ impl LuaVm {
         self.tui_timers.borrow().iter().map(|t| t.due).min()
     }
 
-    /// Fires every due main-VM TUI interval timer and returns how many
-    /// callbacks ran. Contract:
-    /// - If the TUI is not active (closed via key, window close, or plugin
-    ///   code), all timers are released instead of fired — no stale callbacks
-    ///   survive a closed TUI; the next dispatch after close cleans up.
+    /// Fires every due main-VM timer and returns how many callbacks ran.
+    /// Contract:
+    /// - TUI-scoped timers (`pyro.tui.set_interval`) are released, not fired,
+    ///   when the TUI is not active — no stale callbacks survive a closed TUI.
+    /// - App-scoped timers (`pyro.timer.after/every`) fire regardless of TUI
+    ///   state; they end via one-shot fire, `pyro.timer.cancel`, or callback
+    ///   error.
     /// - Repeating timers reschedule from the fire instant on the monotonic
     ///   clock; missed ticks coalesce into one, never a catch-up burst.
+    ///   One-shots are dropped after a successful call.
     /// - A callback error is reported once (stderr + `pyro.alert`) and that
     ///   timer is cancelled; other timers keep running.
-    /// - Re-entrant `set_interval`/`clear_interval` from callbacks is safe.
+    /// - Re-entrant `set_interval`/`clear_interval`/`after`/`cancel` from
+    ///   callbacks is safe.
     pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<TuiState>>) -> usize {
         let now = Instant::now();
+        let tui_active = tui.borrow().active;
         let due: Vec<TuiTimer> = {
             let mut timers = self.tui_timers.borrow_mut();
             if timers.is_empty() {
                 return 0;
             }
-            if !tui.borrow().active {
-                for t in timers.drain(..) {
-                    let _ = self.lua.remove_registry_value(t.cb);
-                }
-                self.lua.expire_registry_values();
-                return 0;
-            }
             let mut due = Vec::new();
             let mut keep = Vec::new();
             for t in timers.drain(..) {
-                if t.due <= now {
+                if t.tui_scoped && !tui_active {
+                    let _ = self.lua.remove_registry_value(t.cb);
+                } else if t.due <= now {
                     due.push(t);
                 } else {
                     keep.push(t);
@@ -3758,7 +3840,7 @@ impl LuaVm {
         let mut fired = 0usize;
         for mut t in due {
             // The TUI may have closed inside an earlier callback this round.
-            if !tui.borrow().active {
+            if t.tui_scoped && !tui.borrow().active {
                 let _ = self.lua.remove_registry_value(t.cb);
                 continue;
             }
@@ -3777,9 +3859,12 @@ impl LuaVm {
                         }
                         // Stop on error: one report, then cancelled.
                         let _ = self.lua.remove_registry_value(t.cb);
-                    } else {
+                    } else if t.repeating {
                         t.due = Instant::now() + t.interval;
                         self.tui_timers.borrow_mut().push(t);
+                    } else {
+                        // One-shot (`pyro.timer.after`): done after a clean call.
+                        let _ = self.lua.remove_registry_value(t.cb);
                     }
                 }
                 Err(_) => {
@@ -3824,6 +3909,77 @@ mod tests {
         assert_eq!(kb.get("ctrl+f").map(String::as_str), Some("find"));
         assert_eq!(kb.get("ctrl+h").map(String::as_str), Some("replace"));
         assert_eq!(kb.get("ctrl+z").map(String::as_str), Some("undo"));
+    }
+
+    #[test]
+    fn test_session_serialize_parse_roundtrip() {
+        // ed-10: the EXACT text a running editor writes (config::session_file_text)
+        // must re-parse through load_session into an equal SessionState — this is
+        // the bytes a restart restores unsaved buffers from.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let nasty = "say \"hi\"\t\\nope\\\r\nsecond \u{1} line\n한글 \u{1F389} end";
+        let state = crate::config::SessionState {
+            active_tab: 1,
+            last_dir: Some("/tmp".into()),
+            project_file: Some("/tmp/proj \\ \"x\".pyro-project".into()),
+            folders: vec!["/tmp/a".into(), "/tmp/b b".into()],
+            tabs: vec![
+                crate::config::SessionTab {
+                    path: Some("/tmp/n\u{e9}st\tname.txt".into()),
+                    dirty: true,
+                    cursor_line: 3,
+                    cursor_col: 7,
+                    content: Some(nasty.to_string()),
+                },
+                crate::config::SessionTab {
+                    path: Some("/tmp/clean.txt".into()),
+                    dirty: false,
+                    cursor_line: 0,
+                    cursor_col: 0,
+                    content: None,
+                },
+                crate::config::SessionTab {
+                    path: None,
+                    dirty: true,
+                    cursor_line: 0,
+                    cursor_col: 4,
+                    content: Some("untitled".into()),
+                },
+            ],
+        };
+        let text = crate::config::session_file_text(&state);
+        // A content string must never smuggle raw newlines/quotes into the file.
+        assert!(!text.contains("say \"hi\""), "content must stay escaped");
+        assert!(!text.contains("\u{1}"), "control bytes must be escaped");
+        let back = vm.load_session(&text).expect("session file must re-parse");
+        assert_eq!(back.active_tab, 1);
+        assert_eq!(back.last_dir.as_deref(), Some("/tmp"));
+        assert_eq!(
+            back.project_file.as_deref(),
+            Some("/tmp/proj \\ \"x\".pyro-project")
+        );
+        assert_eq!(back.folders, state.folders);
+        assert_eq!(back.tabs.len(), 3);
+        assert_eq!(back.tabs[0].path.as_deref(), Some("/tmp/n\u{e9}st\tname.txt"));
+        assert!(back.tabs[0].dirty);
+        assert_eq!((back.tabs[0].cursor_line, back.tabs[0].cursor_col), (3, 7));
+        assert_eq!(back.tabs[0].content.as_deref().unwrap(), nasty);
+        assert_eq!(back.tabs[1].content, None);
+        assert!(!back.tabs[1].dirty);
+        assert_eq!(back.tabs[2].path, None);
+        assert_eq!(back.tabs[2].content.as_deref(), Some("untitled"));
+
+        // Empty session (everything closed) must round-trip to an empty state.
+        let empty = crate::config::SessionState::default();
+        let back_empty = vm
+            .load_session(&crate::config::session_file_text(&empty))
+            .expect("empty session must parse");
+        assert!(back_empty.tabs.is_empty() && back_empty.folders.is_empty());
     }
 
     #[test]
@@ -5256,6 +5412,787 @@ mod tests {
     }
 
     #[test]
+    fn test_ftp_sftp_resume_offset_decision() {
+        // sftp-08: the resume offset decision (fresh / resume / complete / stale / policy-off)
+        // is a pure helper inside the plugin; prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_resume.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@resume_test"))
+                local R = assert(fn().Resume, "plugin must export Resume")
+                -- fresh target: no partial to trust
+                local d = R.decide(100, nil)
+                assert(d.action == "start" and d.offset == 0 and d.remaining == 100, "fresh")
+                assert(R.decide(100, 0).action == "start", "zero existing")
+
+                -- interrupted copy: resume exactly at the existing size
+                d = R.decide(100, 40)
+                assert(d.action == "resume" and d.offset == 40 and d.remaining == 60 and d.percent == 40, "partial")
+
+                -- byte-complete target: nothing left to send
+                d = R.decide(100, 100)
+                assert(d.action == "complete" and d.offset == 100 and d.remaining == 0 and d.percent == 100, "complete")
+
+                -- target bigger than source: stale bytes, never resume, restart from 0
+                d = R.decide(100, 130)
+                assert(d.action == "start" and d.offset == 0, "stale bigger")
+
+                -- resume policy off forces a fresh full copy even with a partial
+                d = R.decide(100, 40, { enabled = false })
+                assert(d.action == "start" and d.offset == 0, "policy off")
+
+                -- unknown or garbage source size: never trust a partial
+                assert(R.decide(nil, 40).action == "start", "unknown src")
+                assert(R.decide("abc", 40).action == "start", "garbage src")
+                assert(R.decide(0, 40).action == "start", "empty src")
+                assert(R.decide(100, -5).action == "start", "negative existing")
+
+                -- percent floored and clamped
+                assert(R.percent(1, 100) == 1, "p floored down")
+                assert(R.percent(1, 3) == 33, "p floor")
+                assert(R.percent(2, 3) == 66, "p 66")
+                assert(R.percent(999, 100) == 100, "p clamp hi")
+                assert(R.percent(-1, 100) == 0, "p clamp lo")
+                assert(R.percent(10, 0) == 0, "p zero total")
+
+                -- human-readable status lines name the file, byte counts and pct
+                local st = R.status_text("a.bin", R.decide(100, 40), 100)
+                assert(st == "Resuming a.bin from 40B of 100B (40%)", st)
+                assert(R.status_text("a.bin", R.decide(100, 100), 100) == "Complete: a.bin already 100B on target")
+                assert(R.status_text("a.bin", R.decide(100, nil), 100) == "Starting a.bin (100B)")
+
+                -- confirm prompt only when a partial copy was actually found
+                assert(R.confirm_text("a.bin", R.decide(100, nil), 100, "upload") == nil, "no prompt on fresh")
+                local ct = R.confirm_text("big.zip", R.decide(1048576, 524288), 1048576, "download")
+                assert(ct and ct:find("resume 'big.zip' at 512.0K of 1.0M (50%)", 1, true), tostring(ct))
+                assert(ct:find("[y:Resume r:Restart", 1, true), "restart escape hatch")
+                local cc = R.confirm_text("a.bin", R.decide(100, 100), 100, "upload")
+                assert(cc and cc:find("already has all 100B", 1, true), tostring(cc))
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_resume.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_reconnect_retry_backoff_policy() {
+        // sftp-09: keepalive + auto-reconnect use a pure retry/backoff policy
+        // inside the plugin (attempt cap, exponential capped delays, sticky
+        // giveup, reset on success/manual retry). Prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_recon_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_recon.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@recon_test"))
+                local K = assert(fn().Reconnect, "plugin must export Reconnect")
+
+                -- defaults: 3 attempts, 1s base, x2 growth, 30s cap
+                local st = K.new()
+                assert(st.max_attempts == 3 and st.base_ms == 1000, "defaults")
+                assert(st.factor == 2 and st.max_delay_ms == 30000, "growth defaults")
+                assert(st.attempts == 0 and K.can_retry(st), "fresh state retries")
+
+                -- retry sequence: attempts 1..3 with exponential backoff,
+                -- then a sticky giveup with no further attempts
+                local d1 = K.record_failure(st)
+                assert(d1.action == "retry" and d1.attempt == 1 and d1.delay_ms == 1000, "d1")
+                local d2 = K.record_failure(st)
+                assert(d2.action == "retry" and d2.attempt == 2 and d2.delay_ms == 2000, "d2")
+                local d3 = K.record_failure(st)
+                assert(d3.action == "retry" and d3.attempt == 3 and d3.delay_ms == 4000, "d3")
+                assert(not K.can_retry(st), "exhausted")
+                local d4 = K.record_failure(st)
+                assert(d4.action == "giveup" and d4.attempt == 3 and d4.delay_ms == 0, "d4 giveup")
+                assert(K.record_failure(st).action == "giveup", "giveup is sticky")
+
+                -- a successful connect / manual r resets the streak
+                K.reset(st)
+                assert(st.attempts == 0 and K.can_retry(st), "reset clears")
+                assert(K.record_failure(st).action == "retry", "retry after reset")
+
+                -- backoff curve: exponential, floored ms, capped, safe inputs
+                assert(K.delay_ms(st, 0) == 0 and K.delay_ms(st, -1) == 0, "non-positive attempt")
+                assert(K.delay_ms(st, 1) == 1000, "a1 = base")
+                assert(K.delay_ms(st, 2) == 2000 and K.delay_ms(st, 3) == 4000, "x2 growth")
+                assert(K.delay_ms(st, 6) == 30000, "capped at max_delay_ms")
+                assert(K.delay_ms(st, "x") == 0, "garbage attempt")
+                local cst = K.new({ base_ms = 750, factor = 3, max_delay_ms = 5000 })
+                assert(K.delay_ms(cst, 2) == 2250, "x3 growth")
+                assert(K.delay_ms(cst, 3) == 5000, "cap 5000")
+                local flat = K.new({ base_ms = 500, factor = 1 })
+                assert(K.delay_ms(flat, 5) == 500, "factor 1 stays flat")
+
+                -- max_attempts = 0 means never auto-reconnect (immediate giveup)
+                local off = K.new({ max_attempts = 0 })
+                assert(not K.can_retry(off), "zero attempts")
+                local dg = K.record_failure(off)
+                assert(dg.action == "giveup" and dg.attempt == 0 and dg.delay_ms == 0, "giveup at once")
+
+                -- garbage opts fall back to sane defaults, never crash
+                local g = K.new({ max_attempts = "x", base_ms = -5, factor = 0, max_delay_ms = -1 })
+                assert(g.max_attempts == 3 and g.base_ms == 0 and g.factor == 1, "garbage opts")
+                assert(K.delay_ms(g, 2) == 0, "zero base stays zero")
+                assert(K.delay_ms(nil, 2) == 0, "nil state never crashes")
+                assert(K.record_failure(nil).action == "giveup", "nil state gives up")
+
+                -- the exact status line the tab shows while retrying
+                local s2 = K.record_failure(K.new({ max_attempts = 3 }))
+                local d2s = K.record_failure({ max_attempts = 3, base_ms = 1000, factor = 2, max_delay_ms = 30000, attempts = 1, gave_up = false })
+                assert(K.status_text(s2) == "Reconnecting (1/3)...", K.status_text(s2))
+                assert(K.status_text(d2s) == "Reconnecting (2/3)...", K.status_text(d2s))
+                assert(type(K.status_text(nil)) == "string", "nil decision still a line")
+                local gt = K.giveup_text({ attempt = 3, max_attempts = 3 })
+                assert(gt:find("Disconnected after 3 reconnect attempt(s)", 1, true), gt)
+                assert(gt:find("Press r or F5", 1, true), "manual escape hatch stays")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_recon.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_site_quick_connect_and_last_dir() {
+        // sftp-10: the Site Manager's pure layer (Sites) — quick-connect string
+        // parsing, per-site last-used-directory tracking, site lookup, and the
+        // duplicate/remove ops behind Ctrl+K / Ctrl+D. Proven through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_site_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_site.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@site_test"))
+                local S = assert(fn().Sites, "plugin must export Sites")
+
+                -- quick connect: bare host defaults to sftp:22, no user, no dir
+                local e = assert(S.parse_quick("example.com"))
+                assert(e.protocol == "sftp" and e.host == "example.com", "bare host")
+                assert(e.port == 22 and e.user == "" and e.last_dir == "", "sftp:22 defaults")
+                assert(e.name == "example.com", "name defaults to host")
+                assert(S.parse_quick("  user@example.com  ").user == "user", "trims + user@")
+                assert(S.parse_quick("bob@files.example.org:2222").port == 2222, "explicit port")
+                local f = assert(S.parse_quick("ftp://files.example.org"))
+                assert(f.protocol == "ftp" and f.port == 21, "ftp:// defaults to 21")
+                local q = assert(S.parse_quick("SFTP://bob@srv:2222/srv/data/"))
+                assert(q.protocol == "sftp", "protocol case folded")
+                assert(q.user == "bob" and q.host == "srv" and q.port == 2222, "full authority")
+                assert(q.last_dir == "/srv/data", "path becomes the initial remote dir")
+                assert(S.parse_quick("ftp://host:").port == 21, "trailing colon keeps default")
+                local ip6 = assert(S.parse_quick("sftp://bob@[::1]:2222/tmp"))
+                assert(ip6.host == "::1" and ip6.port == 2222 and ip6.last_dir == "/tmp", "bracketed ipv6")
+                assert(assert(S.parse_quick("[::1]")).host == "::1", "bare bracketed ipv6")
+
+                -- malformed addresses are rejected with a reason, never crash
+                for _, bad in ipairs({ "", "   ", "a b", "user@", "@host", ":2222", "host:0",
+                  "host:65536", "host:22x", "http://host", "fe80::1", "bob@[::1", "[::1]x", "[]",
+                  "host]]", "user@host@x" }) do
+                  local ok, err = S.parse_quick(bad)
+                  assert(ok == nil and type(err) == "string" and #err > 0, "must reject: " .. bad)
+                end
+                assert(S.parse_quick(nil) == nil, "nil never parses")
+
+                -- remembered folder: set, deduped, and empty never erases it
+                assert(S.start_dir({}) == "" and S.start_dir(nil) == "", "no remembered dir")
+                local site = {}
+                assert(S.remember_dir(site, "/srv/data") == true, "first remember")
+                assert(S.start_dir(site) == "/srv/data", "start_dir reads it back")
+                assert(S.remember_dir(site, "/srv/data") == false, "same dir is no change")
+                assert(S.remember_dir(site, "") == false, "empty ignored")
+                assert(S.remember_dir(site, nil) == false, "nil ignored")
+                assert(site.last_dir == "/srv/data", "remembered dir survived")
+                assert(S.remember_dir(nil, "/x") == false, "nil site never crashes")
+
+                -- find_site matches a saved site by proto/host/port/user
+                local hosts = {
+                  { name = "A", protocol = "sftp", host = "h1", port = 22, user = "u" },
+                  { name = "B", protocol = "ftp", host = "h2", port = 21, user = "" },
+                }
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h1", port = 22, user = "u" }) == 1, "match")
+                assert(S.find_site(hosts, { protocol = "ftp", host = "h2", port = 21, user = "" }) == 2, "ftp match")
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h1", port = 2222, user = "u" }) == nil, "port differs")
+                assert(S.find_site(hosts, { protocol = "ftp", host = "h2", port = 21, user = "u" }) == nil, "user differs")
+                assert(S.find_site(hosts, { protocol = "sftp", host = "h2", port = 21, user = "" }) == nil, "proto differs")
+                assert(S.find_site(nil, hosts[1]) == nil, "nil host list")
+
+                -- duplicate: clash-free name, inserted after the source, secrets
+                -- and the remembered folder carried over
+                local hs = { { name = "srv", protocol = "sftp", host = "a", port = 22, user = "u",
+                  password = "pw", last_dir = "/d1" }, { name = "srv (2)", host = "z" } }
+                assert(S.unique_name(hs, "srv") == "srv (3)", "collision chain skips taken names")
+                assert(S.unique_name({}, "x") == "x", "free name kept")
+                local dup = assert(S.duplicate(hs, 1))
+                assert(#hs == 3 and hs[2] == dup, "clone inserted right after the source")
+                assert(dup.name == "srv (3)", "clone name skips both taken names")
+                assert(dup.password == "pw" and dup.last_dir == "/d1", "secrets + remembered dir carried")
+
+                -- remove: takes out exactly one entry; bogus index reports why
+                local gone = assert(S.remove(hs, 2))
+                assert(gone == dup and #hs == 2, "clone removed")
+                local ok_b, err_b = S.remove(hs, 9)
+                assert(ok_b == nil and err_b, "remove bogus idx")
+                local ok_d, err_d = S.duplicate(hs, 9)
+                assert(ok_d == nil and err_d, "duplicate bogus idx")
+
+                -- the GUI keys wired to this layer are present in the plugin
+                assert(src:find("[Ctrl+O] Quick Connect", 1, true), "quick connect shortcut listed")
+                assert(src:find("Sites.duplicate ui.hosts, cur.idx", 1, true), "Ctrl+K routes through Sites")
+                assert(src:find("Sites.remove ui.hosts, cur.idx", 1, true), "Ctrl+D routes through Sites")
+                assert(src:find("last_dir: #{quote_moon_str h.last_dir}", 1, true), "last_dir persisted in the hosts file")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_site.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_pane_filter_and_hidden_toggle() {
+        // sftp-11: pane filter-as-you-type + show-hidden toggle use a pure
+        // PaneFilter module inside the plugin (substring matching, hidden-file
+        // rule, ".." pinning, badge/status lines). Prove it through mlua.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_filter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_filter.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local fn = assert(ms.loadstring(pyro.fs.read_text(path), "@filter_test"))
+                local K = assert(fn().PaneFilter, "plugin must export PaneFilter")
+
+                -- hidden-file rule: dotfiles only; ".", ".." and plain names never
+                assert(K.is_hidden(".git") == true, ".git hidden")
+                assert(K.is_hidden(".x") == true, ".x hidden")
+                assert(K.is_hidden("..") == false, ".. not hidden")
+                assert(K.is_hidden(".") == false, ". not hidden")
+                assert(K.is_hidden("a") == false, "plain not hidden")
+                assert(K.is_hidden("a.txt") == false, "mid-dot not hidden")
+                assert(K.is_hidden("") == false and K.is_hidden(nil) == false, "empty/nil")
+
+                -- substring match: case-insensitive, plain (Lua magic chars safe)
+                assert(K.matches("anything", nil) == true, "nil pattern matches")
+                assert(K.matches("anything", "") == true, "empty pattern matches")
+                assert(K.matches("Foo.TXT", ".txt") == true, "ci substring")
+                assert(K.matches("a+b.log", "+") == true, "magic + is plain text")
+                assert(K.matches("ab", "a.b") == false, "dot is not a class")
+                assert(K.matches("readme", "EAD") == true, "ci middle")
+                assert(K.matches(nil, "x") == false, "nil name never matches a pattern")
+
+                -- apply: pinned "..", hidden dropped by default, filter applied,
+                -- input never mutated, nil-safe
+                local ents = {
+                  { name = "..", is_dir = true },
+                  { name = ".git", is_dir = true },
+                  { name = "src", is_dir = true },
+                  { name = "a.log" },
+                  { name = "B.LOG" },
+                  { name = ".hidden.log" },
+                }
+                local n_before = #ents
+                local v = K.apply(ents, {})
+                local names = {}
+                for i, e in ipairs(v) do names[i] = e.name end
+                assert(names[1] == "..", ".. pinned first")
+                assert(#v == 4, "default view hides dotfiles")
+                assert(names[2] == "src" and names[3] == "a.log" and names[4] == "B.LOG", "order kept")
+                assert(#ents == n_before and ents[2].name == ".git", "input list untouched")
+
+                local v2 = K.apply(ents, { show_hidden = true })
+                assert(#v2 == 6, "show_hidden keeps dotfiles")
+                local names2 = {}
+                for i, e in ipairs(v2) do names2[i] = e.name end
+                assert(names2[1] == ".." and names2[2] == ".git" and names2[6] == ".hidden.log", ".. still pinned; hidden kept")
+
+                local v3 = K.apply(ents, { pattern = "log" })
+                local names3 = {}
+                for i, e in ipairs(v3) do names3[i] = e.name end
+                assert(#v3 == 3 and names3[1] == "..", "filter keeps .. plus ci matches")
+                assert(names3[2] == "a.log" and names3[3] == "B.LOG", "filter is ci substring")
+
+                local v4 = K.apply(ents, { pattern = "log", show_hidden = true })
+                local names4 = {}
+                for i, e in ipairs(v4) do names4[i] = e.name end
+                assert(#v4 == 4 and names4[4] == ".hidden.log", "filter + hidden together")
+
+                local v5 = K.apply(ents, { pattern = "zzz" })
+                assert(#v5 == 1 and v5[1].name == "..", "no match leaves only ..")
+                local empty = K.apply(ents, { pattern = "zzz", show_hidden = true })
+                assert(#empty == 1, ".. never filters out")
+                local vnil = K.apply(nil, {})
+                assert(type(vnil) == "table" and #vnil == 0, "nil entries -> empty list")
+                local holes = K.apply({ { name = "a" }, nil, { name = "b" } }, {})
+                assert(type(holes) == "table" and holes[1].name == "a", "nil hole stops ipairs, never crashes")
+
+                -- no leading ".." (bare list) is filtered normally
+                local v6 = K.apply({ { name = ".x" }, { name = "x" } }, {})
+                assert(#v6 == 1 and v6[1].name == "x", "plain list: hidden dropped")
+
+                -- title badge
+                assert(K.badge({}) == "", "neutral badge")
+                assert(K.badge({ pattern = "" }) == "", "empty pattern neutral")
+                assert(K.badge({ pattern = "src" }) == " {src}", "filter badge")
+                assert(K.badge({ show_hidden = true }) == " {hidden}", "hidden badge")
+                assert(K.badge({ pattern = "log", show_hidden = true }) == " {log|hidden}", "both badge")
+
+                -- status line
+                assert(K.status_text({}) == nil, "neutral status")
+                assert(K.status_text({ pattern = "log", shown = 3, total = 40 }) == "Filter 'log': 3/40", K.status_text({ pattern = "log", shown = 3, total = 40 }))
+                assert(K.status_text({ pattern = "log", shown = 4, total = 41, show_hidden = true }) == "Filter 'log': 4/41  (hidden visible)", "status w/ hidden")
+                assert(K.status_text({ pattern = "log" }) == "Filter 'log': 0/0", "missing counts -> 0/0")
+                assert(K.status_text({ show_hidden = true }) == "Hidden files shown (Ctrl+H to hide)", "hidden-only status")
+                assert(K.status_text(nil) == nil, "nil opts neutral")
+
+                -- the tab wires the module: keys + full-list target lookups
+                local src = pyro.fs.read_text(path)
+                assert(src:find('bytes == "/"', 1, true), "slash opens the filter prompt")
+                assert(src:find('bytes == "\\x08"', 1, true), "Ctrl+H toggles hidden")
+                assert(src:find('sess.remote_all = psort.sort_entries', 1, true), "remote full list kept")
+                assert(src:find('if mode == "upload" then sess.remote_all else sess.local_all', 1, true), "conflict lookups use full lists")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_filter.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_remote_edit_open_and_upload_back() {
+        // sftp-12: open a remote file in the editor, upload back on save, with a
+        // "changed on server?" check by mtime/size. Prove the pure RemoteEdit
+        // module (scratch-path mapping, change detection, prompt) through mlua,
+        // plus the new pyro.fs.mtime binding the save poller uses.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_remote_edit_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_edit.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        std::fs::write(tmp_dir.join("mt.txt"), "x").unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path, scratch, tmp = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@remote_edit_test"))
+                local K = assert(fn().RemoteEdit, "plugin must export RemoteEdit")
+
+                -- scratch path: deterministic, collision-free flattening, host sanitising
+                assert(K.local_path("/base", "host", "/srv/a.txt") == "/base/remote-edit/host/srv_a.txt", "flat path")
+                assert(K.local_path("/base", "host", "/a/b") == K.local_path("/base", "host", "a/b"), "leading / collapses")
+                assert(K.local_path("/base", "host", "a/b") ~= K.local_path("/base", "host", "a_b"), "a/b vs a_b distinct")
+                assert(K.local_path("/base", "my host!", "/x.log") == "/base/remote-edit/my_host_/x.log", "host sanitized")
+                local deep = "/" .. string.rep("dir_", 200) .. "file.txt"
+                local lp = K.local_path("/base", "h", deep)
+                local flatpart = lp:sub(#"/base/remote-edit/h/" + 1)
+                assert(#flatpart <= 100 and flatpart:sub(-8) == "file.txt", "capped tail keeps the name")
+
+                -- rejections: nil pieces and . / .. are never editable names
+                assert(K.local_path(nil, "h", "/a") == nil, "no base")
+                assert(K.local_path("/b", "h", nil) == nil, "no remote")
+                assert(K.local_path("/b", "h", "/srv/..") == nil, ".. rejected")
+                assert(K.local_path("/b", "h", "/srv/.") == nil, ". rejected")
+                assert(K.local_path("/b", "h", "/srv/") == nil, "dir slash rejected")
+
+                -- record + save detection
+                local r = K.new_record("a.txt", "/srv/a.txt", "/tmp/ed/a.txt", 100, 500)
+                assert(r.server_size == 100 and r.server_mtime == 500 and r.local_size == nil, "record defaults")
+                assert(K.local_changed(r, 100, nil) == false, "never synced -> quiet")
+                K.mark_synced(r, 100, 700)
+                assert(K.local_changed(r, 100, 700) == false, "untouched")
+                assert(K.local_changed(r, 101, 701) == true, "size changed")
+                assert(K.local_changed(r, 100, 701) == true, "same size, mtime moved")
+                assert(K.local_changed(r, 100, nil) == false, "no mtime info, same size")
+                local r2 = K.new_record("b", "/srv/b", "/tmp/b", "55", nil)
+                assert(r2.server_size == 55 and r2.server_mtime == 0, "string size, nil mtime")
+                K.mark_synced(r2, 55, 0)
+                assert(K.local_changed(r2, 55, 900) == false, "unknown local mtime: size decides")
+
+                -- server-change check (mtime authoritative when known, size otherwise)
+                local s = K.new_record("c", "/srv/c", "/tmp/c", 100, 500)
+                assert(K.server_changed(s, 100, 500) == false, "same mtime same size")
+                assert(K.server_changed(s, 100, 600) == true, "mtime advanced")
+                assert(K.server_changed(s, 100, 400) == true, "mtime rewound")
+                assert(K.server_changed(s, 101, 500) == true, "same mtime, size differs")
+                assert(K.server_changed(s, 101, 0) == true, "no server mtime -> size rule")
+                assert(K.server_changed(s, 100, nil) == false, "no server mtime, same size")
+                assert(K.server_changed(nil, 1, 1) == true, "no record = assume changed")
+
+                -- resync adopts the fresh listing row
+                K.resync(s, 200, 800)
+                assert(s.server_size == 200 and s.server_mtime == 800 and s.server_dirty == false, "resync")
+
+                -- prompt + status lines
+                local pt = K.prompt_text("a.txt", 3072)
+                assert(pt:find("a.txt", 1, true) and pt:find("[y/N]", 1, true), "prompt asks y/N")
+                assert(pt:find("now ", 1, true), "prompt shows current size")
+                assert(K.prompt_text("a.txt", nil):find("now ", 1, true) == nil, "no size no clause")
+                assert(K.opened_text("x"):find("save", 1, true), "open hint")
+                assert(K.uploaded_text("x"):find("server", 1, true), "upload hint")
+
+                -- the tab wires the module: e key, fetch-to-open, poller, prompt
+                assert(src:find('bytes == "e" or bytes == "E"', 1, true), "e opens remote edit")
+                assert(src:find('sess.edit_pending = rec', 1, true), "fetch-to-open tracked")
+                assert(src:find('pyro.open_file ed.lpath', 1, true), "completed fetch opens editor")
+                assert(src:find('check_edit_saves', 1, true), "save poller wired")
+                assert(src:find('edit_timer = pyro.timer.every 1500', 1, true), "poller timer")
+                assert(src:find('sess.prompt_mode = "confirm_edit_upload"', 1, true), "server-change prompt")
+                assert(src:find('upload_edit rec, cur', 1, true), "unchanged server uploads directly")
+
+                -- pyro.fs.mtime: seconds for files, nil for missing paths and dirs
+                local m = pyro.fs.mtime(scratch)
+                assert(type(m) == "number" and m > 1600000000, "file mtime, got: " .. tostring(m))
+                assert(pyro.fs.mtime(scratch .. ".nope") == nil, "missing -> nil")
+                assert(pyro.fs.mtime(tmp) == nil, "directory -> nil")
+                return "ok"
+                "#,
+            )
+            .call((
+                tmp_dir.join("ftp_sftp_edit.moon").to_string_lossy().to_string(),
+                tmp_dir.join("mt.txt").to_string_lossy().to_string(),
+                tmp_dir.to_string_lossy().to_string(),
+            ))
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_transfer_log_panel_timestamps_and_errors() {
+        // sftp-13: transfer log panel with timestamps; failed lines show the
+        // error reason. Prove the pure TransferLog module (timestamps, ring
+        // capacity, line/summary formatting) through mlua, plus the panel wiring.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_transfer_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_log.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@transfer_log_test"))
+                local K = assert(fn().TransferLog, "plugin must export TransferLog")
+
+                -- timestamps: UTC HH:MM:SS, deterministic from epoch seconds
+                assert(K.fmt_time(0) == "--:--:--", "zero -> placeholder")
+                assert(K.fmt_time(nil) == "--:--:--", "nil -> placeholder")
+                assert(K.fmt_time(-5) == "--:--:--", "negative -> placeholder")
+                assert(K.fmt_time(10) == "00:00:10", "10s")
+                assert(K.fmt_time(3661) == "01:01:01", "1h1m1s")
+                assert(K.fmt_time(86399) == "23:59:59", "last second of day")
+                assert(K.fmt_time(90061) == "01:01:01", "next day wraps the clock")
+
+                -- new: default + clamped capacity
+                local log = K.new()
+                assert(log.capacity == K.DEFAULT_CAPACITY and log.capacity >= 50, "default cap")
+                assert(#log.entries == 0 and log.next_id == 1, "empty log")
+                assert(K.new(0).capacity == 1 and K.new(-3).capacity == 1, "cap clamped to 1")
+                assert(K.new("7").capacity == 7, "string cap")
+
+                -- record: defaults, ids, retained error reason
+                local e1 = K.record(log, { time = 100, name = "a.bin", size = 2048, status = "done" })
+                assert(e1.id == 1 and e1.kind == "upload" and e1.status == "done", "defaults")
+                assert(e1.time == 100 and e1.size == 2048 and e1.error == nil, "fields")
+                local e2 = K.record(log, { time = 110, kind = "download", name = "b.log", status = "failed", error = "Permission denied" })
+                assert(e2.id == 2 and e2.kind == "download" and e2.error == "Permission denied", "failed entry keeps reason")
+                assert(log.next_id == 3, "ids advance")
+                assert(K.record(log, nil).id == 3, "nil spec still records")
+
+                -- line_text: timestamped; failed line shows the error reason
+                local l1 = K.line_text(e1)
+                assert(l1:find("^%[00:01:40%]", 1), "bracketed UTC time, got: " .. l1)
+                assert(l1:find(" a.bin done %(2.0 KB%)", 1), "done + size, got: " .. l1)
+                assert(l1:find("] ^ ", 1, true), "upload arrow")
+                local l2 = K.line_text(e2)
+                assert(l2:find("FAILED: Permission denied", 1, true), "failed shows reason, got: " .. l2)
+                assert(l2:find(" v b%.log", 1), "download arrow")
+                local l3 = K.line_text({ time = 0, name = "x", status = "failed" })
+                assert(l3:find("FAILED: error", 1, true) and l3:find("%[%-%-:%-%-:%-%-", 1), "no reason -> generic, no time -> placeholder")
+                local l4 = K.line_text({ time = 1, kind = "download", name = "y.bin", size = 512, status = "queued" })
+                assert(l4:find("queued (512 B)", 1, true), "queued shows planned size")
+                local l5 = K.line_text({ time = 1, name = "z", status = "cancelled" })
+                assert(l5:find("cancelled", 1, true) and not l5:find("FAILED", 1, true), "cancelled line")
+                assert(K.line_text(nil) == "", "nil line is empty")
+                assert(K.fmt_bytes(1024) == "1.0 KB", "fmt_bytes shared with queue")
+
+                -- ring capacity: oldest entries drop off, newest survive
+                local small = K.new(3)
+                for i = 1, 5 do K.record(small, { time = i, name = "f" .. i, status = "done" }) end
+                assert(#small.entries == 3, "capped at 3")
+                assert(small.entries[1].name == "f3" and small.entries[3].name == "f5", "newest kept")
+                assert(small.entries[1].id == 3 and small.next_id == 6, "ids keep counting")
+
+                -- tail: newest n, oldest first
+                local t = K.tail(small, 2)
+                assert(#t == 2 and t[1].name == "f4" and t[2].name == "f5", "tail order")
+                assert(#K.tail(small, 99) == 3, "tail clamps")
+                assert(#K.tail(small, 0) == 0 and #K.tail(K.new(), 5) == 0, "empty tails")
+
+                -- summary counts for the panel header
+                local s = K.new()
+                K.record(s, { time = 1, status = "queued" })
+                K.record(s, { time = 2, status = "done" })
+                K.record(s, { time = 3, status = "failed", error = "Net" })
+                K.record(s, { time = 4, status = "done" })
+                local sum = K.summary(s)
+                assert(sum:find("4 events", 1, true) and sum:find("2 done", 1, true) and sum:find("1 failed", 1, true), "summary: " .. sum)
+
+                -- panel wiring: l opens the log view, transitions are recorded,
+                -- the failure reason reaches the line via ev.message
+                assert(src:find('bytes == "l" or bytes == "L" -- Transfer Log view', 1, true), "l opens log")
+                assert(src:find('sess.log_view = true', 1, true), "log_view set")
+                assert(src:find('Transfer Log  Up/Dn:Scroll c:Clear l:Back', 1, true), "log header keys")
+                assert(src:find('l:Log', 1, true), "main header advertises l:Log")
+                assert(src:find('log_transfer "queued"', 1, true), "queued recorded")
+                assert(src:find('log_transfer "done"', 1, true), "done recorded")
+                assert(src:find('log_transfer "failed"', 1, true), "failed recorded")
+                assert(src:find('log_transfer "cancelled"', 1, true), "cancelled recorded")
+                assert(src:find('error: tostring(ev.message or "error")', 1, true), "error reason captured")
+                assert(src:find('error: "disconnected"', 1, true), "drop reason captured")
+                assert(src:find('TransferLog.line_text(e)', 1, true), "panel renders lines")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_log.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ftp_sftp_directory_comparison_highlight() {
+        // sftp-14: directory comparison highlight between the panes. Prove the
+        // pure Compare module (statuses, index, markers, counts, summary) through
+        // mlua, plus the pane wiring.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_compare_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("ftp_sftp_cmp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = pyro.fs.read_text(path)
+                local fn = assert(ms.loadstring(src, "@compare_test"))
+                local mod = fn()
+                local K = mod.Compare
+                if not K then
+                  local names = {}
+                  for k in pairs(mod) do names[#names + 1] = tostring(k) end
+                  table.sort(names)
+                  error("module keys: " .. table.concat(names, ","))
+                end
+
+                -- keys: case-sensitive by default, folded on request
+                assert(K.key("Readme") == "Readme", "case sensitive by default")
+                assert(K.key("Readme", { case_insensitive = true }) == "readme", "folded on request")
+                assert(K.key(nil) == "" and K.key(nil, { case_insensitive = true }) == "", "nil key")
+                assert(K.key(7) == "7", "numbers coerce")
+
+                -- index: parents never enter, duplicates keep the first row
+                local llist = {
+                  { name = "..", is_dir = true },
+                  { name = "a.txt", size = 10, mtime = 100 },
+                  { name = "b.bin", size = 20, mtime = 200 },
+                  { name = "gone.txt", size = 5, mtime = 50 },
+                  { name = "sub", is_dir = true, size = 0 },
+                  { name = "a.txt", size = 999, mtime = 1 },
+                }
+                local rlist = {
+                  { name = "..", is_dir = true },
+                  { name = "a.txt", size = 10, mtime = 100 },
+                  { name = "b.bin", size = 21, mtime = 200 },
+                  { name = "sub", size = 4, mtime = 9 },
+                  { name = "newer.txt", size = 1, mtime = 1 },
+                }
+                local li = K.index(llist)
+                local oi = K.index(rlist)
+                assert(li[".."] == nil, ".. never indexed")
+                assert(K.index({ { name = "." }, { name = "x" } })["."] == nil, ". never indexed")
+                assert(next(K.index(nil)) == nil, "nil listing -> empty index")
+                assert(li["a.txt"].size == 10, "duplicate name keeps the first row")
+                assert(K.index(rlist, { case_insensitive = true })["a.txt"].size == 10, "folded index")
+
+                -- status: every documented verdict
+                assert(K.status(nil, oi) == "skip", "nil row")
+                assert(K.status({ name = ".." }, oi) == "skip", "parent row never compares")
+                assert(K.status({ name = "." }, oi) == "skip", "cwd row never compares")
+                assert(K.status({ name = "a.txt", size = 1 }, nil) == "missing", "opposite pane not listed yet")
+                assert(K.status(li["gone.txt"], oi) == "missing", "absent from the other pane")
+                assert(K.status(li["sub"], oi) == "type", "dir vs file")
+                assert(K.status(oi["sub"], li) == "type", "type mismatch reads the same both ways")
+                assert(K.status(li["a.txt"], oi) == "match", "same kind, size and mtime")
+                assert(K.status(li["b.bin"], oi) == "size", "size differs")
+                assert(K.status({ name = "b.bin", size = 20, mtime = 999999 }, oi) == "size", "size outranks mtime")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 101 }, oi) == "newer", "same size, newer here")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 99 }, oi) == "older", "same size, older here")
+                assert(K.status({ name = "a.txt", size = 10 }, oi) == "match", "no mtime here: no invented difference")
+                assert(K.status({ name = "a.txt", size = 10, mtime = 5 }, K.index({ { name = "a.txt", size = 10 } })) == "match", "no mtime there either")
+                assert(K.status({ name = "x" }, K.index({ { name = "x" } })) == "match", "unknown size both sides matches")
+                assert(K.status({ name = "x", size = 4 }, K.index({ { name = "x" } })) == "size", "unknown size counts as 0")
+                assert(K.status({ name = "x", size = 0 }, K.index({ { name = "x" } })) == "match", "explicit 0 equals unknown")
+                assert(K.status({ name = "sub", is_dir = true, mtime = 7 }, K.index({ { name = "sub", is_dir = true, mtime = 1 } })) == "match", "dirs compare by presence only")
+                assert(K.status({ name = "A.TXT", size = 10, mtime = 100 }, oi, { case_insensitive = true }) == "match", "folded lookup finds the twin")
+                assert(K.status({ name = "A.TXT", size = 10, mtime = 100 }, oi) == "missing", "case-sensitive by default")
+
+                -- markers / colours
+                assert(K.marker("match") == " ", "identical rows carry no marker")
+                assert(K.marker("skip") == " " and K.marker(nil) == " ", "nothing to mark")
+                assert(K.marker("missing") == "!", "missing marker")
+                assert(K.marker("size") == "~" and K.marker("newer") == ">" and K.marker("older") == "<" and K.marker("type") == "?", "diff markers")
+                assert(K.color(nil) == "\x1b[37m" and K.color("nonsense") == "\x1b[37m", "unknown status -> default colour")
+                for _, s in ipairs(K.STATUSES) do
+                  local c = K.color(s)
+                  assert(type(c) == "string" and c:sub(1, 1) == "\x1b", "colour per status: " .. s)
+                  assert(type(K.marker(s)) == "string", "marker per status: " .. s)
+                end
+                assert(K.color("missing") ~= K.color("size"), "the two main verdicts read differently")
+
+                -- mark_line: the marker takes the row's own first column (width-safe)
+                local row = " a.txt          10B"
+                assert(K.mark_line(row, "missing") == "!a.txt          10B", "marker replaces the leading space")
+                assert(#K.mark_line(row, "size") == #row, "width preserved")
+                assert(K.mark_line(row, "match") == row, "match leaves the row alone")
+                assert(K.mark_line(row, nil) == row, "no status leaves the row alone")
+                assert(K.mark_line(nil, "missing") == nil, "nil row stays nil")
+                assert(K.legend():find("!=only here", 1, true) and K.legend():find("~=size", 1, true), "legend explains the markers")
+
+                -- stats: counted per direction, parents excluded
+                local st = K.stats(llist, oi)
+                assert(st.total == 5, ".. excluded from the total, got: " .. st.total)
+                assert(st.match == 1 and st.size == 2 and st.type == 1 and st.missing == 1, "counts: " .. st.total)
+                assert(st.newer == 0 and st.older == 0, "zeroed categories stay 0, not nil")
+                local acc = 0
+                for _, s in ipairs(K.STATUSES) do acc = acc + st[s] end
+                assert(acc == st.total, "categories add up to the total")
+                assert(K.stats(nil, oi).total == 0, "empty pane")
+                assert(K.stats(llist, nil).missing == 5, "nothing listed opposite -> everything missing")
+
+                -- summary: zero categories drop, both labels show
+                local both = K.summary(st, K.stats(rlist, li))
+                assert(both:find("^Compare: same 1", 1), "starts with the same count: " .. both)
+                assert(both:find("size 2", 1, true) and both:find("type 1", 1, true), "difference counts shown: " .. both)
+                assert(both:find("only local 1", 1, true) and both:find("only remote 1", 1, true), "both directions: " .. both)
+                assert(not both:find("newer", 1, true) and not both:find("older", 1, true), "zero categories drop: " .. both)
+                local same_only = K.stats({ { name = "x", size = 1 } }, K.index({ { name = "x", size = 1 } }))
+                assert(K.summary(same_only, nil, { a_label = "left" }) == "Compare: same 1  only left 0", "custom label: " .. K.summary(same_only, nil, { a_label = "left" }))
+                assert(K.summary(nil, nil) == "Compare: nothing to compare", "nothing compared")
+                assert(K.summary({ total = 0, match = 0 }, nil) == "Compare: nothing to compare", "empty listing")
+
+                -- pane wiring: = toggles the highlight, rows colour from the status,
+                -- the lookups run against the FULL opposite listing (sftp-11 rule)
+                assert(src:find('compare_on: false', 1, true), "comparison starts off")
+                assert(src:find('bytes == "=" or bytes == "+" -- sftp-14', 1, true), "= toggles the comparison")
+                assert(src:find('sess.compare_on = not sess.compare_on', 1, true), "toggle flips the flag")
+                assert(src:find('=:Cmp', 1, true), "header advertises the key")
+                assert(src:find('Compare.legend!', 1, true), "legend shown while comparing")
+                assert(src:find('sess.local_all else sess.remote_all', 1, true), "index built from full listings")
+                assert(src:find('Compare.status(le, l_ref)', 1, true), "local rows compared against the remote dir")
+                assert(src:find('Compare.status(re, r_ref)', 1, true), "remote rows compared against the local dir")
+                assert(src:find('Compare.mark_line(l_txt, l_st)', 1, true), "left marker rendered")
+                assert(src:find('Compare.mark_line(r_txt, r_st)', 1, true), "right marker rendered")
+                assert(src:find('Compare.color l_st', 1, true), "left row coloured by status")
+                assert(src:find('Compare.color r_st', 1, true), "right row coloured by status")
+                assert(src:find('Compare.summary st, nil, { a_label: pane }', 1, true), "footer reports the comparison")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ftp_sftp_cmp.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -6590,9 +7527,81 @@ pyro.bus.publish "live.ready", "PNT_UP"
         vm.release_plugin("tickplug");
         assert_eq!(vm.tui_timer_count(), 1);
 
-        // Reopening the TUI drops all remaining timers.
+        // Reopening the TUI drops all remaining TUI-scoped timers.
         vm.lua.load("pyro.tui.open({ cols = 30, rows = 10 })").exec().unwrap();
         assert_eq!(vm.tui_timer_count(), 0);
         assert!(tui.borrow().active);
+    }
+
+    #[test]
+    fn test_app_timer_after_fires_once_without_active_tui() {
+        // sftp-09: pyro.timer.after drives delayed reconnect attempts while
+        // only a terminal tab is on screen (TUI window closed): it must fire
+        // with no active TUI and must not repeat.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+        assert!(!tui.borrow().active);
+
+        vm.lua
+            .load(
+                r#"
+                fires = 0
+                aid = pyro.timer.after(20, function() fires = fires + 1 end)
+                assert(type(aid) == "number")
+            "#,
+            )
+            .exec()
+            .expect("pyro.timer.after must accept (ms, fn)");
+        assert_eq!(vm.tui_timer_count(), 1);
+        assert!(vm.next_tui_timer_due().is_some(), "event loop must arm a wake-up for it");
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1, "after fires with the TUI closed");
+        vm.lua.load("assert(fires == 1)").exec().unwrap();
+
+        // One-shot: consumed, never fires again.
+        assert_eq!(vm.tui_timer_count(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+        vm.lua.load("assert(fires == 1)").exec().unwrap();
+    }
+
+    #[test]
+    fn test_app_timer_every_repeats_and_survives_tui_reopen() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(TuiState::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                ticks = 0
+                eid = pyro.timer.every(16, function() ticks = ticks + 1 end)
+                iid = pyro.tui.set_interval(16, function() end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(vm.tui_timer_count(), 2);
+
+        // TUI-scoped timers are released while the TUI is closed; the app
+        // timer keeps ticking (keepalive must survive a closed TUI window).
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(vm.dispatch_tui_timers(&tui), 1);
+        vm.lua.load("assert(ticks >= 1)").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 1, "the set_interval entry was released, every stays");
+
+        // Opening/reopening a TUI window must not drop the app-scoped timer.
+        vm.lua.load("pyro.tui.open({ cols = 24, rows = 8 })").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 1);
+
+        // pyro.timer.cancel stops it.
+        vm.lua.load("assert(pyro.timer.cancel(eid) == true)").exec().unwrap();
+        assert_eq!(vm.tui_timer_count(), 0);
     }
 }
