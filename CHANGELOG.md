@@ -2,6 +2,35 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-05] — v0.5.116 (M3 editor project-level)
+
+Milestone M3: project-level editing — quick open, find/replace across files, a sidebar file tree with file operations, split view, persisted recent files and word autocomplete (`auto/ed-14`, `ed-15a/b1/b2`, `ed-16a1/a2/b1/b2`, `ed-17a/b1/b2a/b2b/b2c`, `ed-18`, `ed-19a/b`).
+
+### Quick open (`src/editor/workspace.rs`, `src/main.rs`)
+- **Ctrl+P recency ranking:** a pure most-recently-used list (front-insert, dedupe, capped, separator-insensitive) is touched whenever a file is opened or previewed; matches that were used recently rank up and an empty query shows the MRU order. Hidden/build folders (`.git`, `target`, `node_modules`) stay out of the project file scan.
+
+### Find / Replace in files (`src/editor/find_files.rs`, `src/main.rs`)
+- **Find in Files engine:** pure folder search (regex / case / whole word, ignore rules, size cap, binary sniff, depth and hit caps) returning a results model with 1-based lines, columns and trimmed snippets; Ctrl+Shift+F delegates to it.
+- **Replace in Files:** literal splice or regex capture expansion (`$0..$9`, `${name}`) with the same rules as buffer replace-all, byte-exact line endings (CRLF, missing final newline). The palette shows a hits/files summary header, then a replace-with prompt and a counted confirm dialog (count, total size, file list, `[y/N]`, default No). Applying re-reads every file so edits made after planning are skipped, never clobbered; clean open buffers reload silently, dirty ones are never touched.
+
+### Sidebar file tree (`src/editor/filetree.rs`, `src/editor/treeops.rs`, `src/editor/workspace.rs`, `src/main.rs`)
+- **Tree panel:** keyboard navigation (Up/Down/Home/End, Right expands/descends, Left collapses/ascends, Enter opens, Esc returns), mouse expand/open, and the tree follows the active tab (reveal with minimal keep-visible scroll).
+- **File operations:** right-click context menu with New File, New Folder, Rename and Delete (project roots also offer Remove Folder). Names are validated (one path component, no illegal characters), collisions are refused before touching the disk and nothing is ever overwritten; Delete shows a counted confirm (files, folders, total size, path, `[y/N]`) and never follows symlinks. Open buffers, expansion state and the recent lists follow a rename; clean buffers over a deleted path close, dirty ones stay open.
+
+### Split view (`src/editor/split.rs`, `src/main.rs`, `src/keymap.rs`)
+- **Panes:** the editor area splits right or down (nestable) into panes over the same file; each pane has its own caret, selection and scroll. Commands: View → Split Right (`Ctrl+\`), Split Down (`Ctrl+Alt+\`), Focus Next/Previous Pane (`Ctrl+Alt+Right/Left`), Close Pane (`Ctrl+Alt+W`); chords are in the key table and the manual's keybinding page.
+- **Per-pane rendering (ed-17b2c):** every pane draws its own line-number gutter and text clipped to its rect; the focused pane shows the live caret, the others show a dimmed caret and selection at their own position. The wheel scrolls the pane under the pointer; word-wrap follows the focused pane's width. Single-pane rendering is unchanged (pixel-identical).
+- **Mouse:** clicking a pane focuses it and places the caret inside it; dividers are grabbed within a few pixels and drag-resize, clamped to 10%..90%.
+
+### Recent files (`src/config.rs`, `src/editor/workspace.rs`)
+- **Persisted recents:** the MRU list is saved with the session (capped, entries missing on disk pruned on restore) and File → Open Recent… lists it.
+
+### Autocomplete (`src/editor/autocomplete.rs`, `src/main.rs`)
+- **Word completion:** candidates come from the words of all open buffers, ranked by exact-case prefix, case-insensitive prefix, frequency, current-buffer/recency and length. A popup opens at the caret after two typed characters; `Tab`/`Enter` accept, `Up`/`Down` choose, `Esc` dismisses, typing re-filters live and closes when nothing matches.
+
+### Tests
+- 472 passing, 6 ignored (was 364 at v0.5.115): quick-open ranking, find/replace engines and wiring, tree model/ops, split layout/hit-test/drag/render planning, recent files round-trip, autocomplete ranking.
+
 ## [2026-12-05] — v0.5.115 (M2 stabilization)
 
 Milestone M2: automated testing harness, one audited keybinding table with F1 context help, CI on every push, explicit TUI kinds in the plugin API, and user-manual coverage for the editor, SFTP and SSH (`auto/m2-01a/c`, `m2-02`, `m2-03`, `m2-04a..c`, `m2-05..08`). `m2-01b` was abandoned and is not part of this release.
