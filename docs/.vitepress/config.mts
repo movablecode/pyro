@@ -87,6 +87,7 @@ export default defineConfig({
           items: [
             { text: 'Architecture Overview', link: '/plugins/overview' },
             { text: 'Quickstart: First Plugin', link: '/plugins/quickstart' },
+            { text: "What's new in 0.6", link: '/plugins/whats-new-0.6' },
           ],
         },
         {

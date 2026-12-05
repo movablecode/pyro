@@ -146,5 +146,12 @@ pyro.term.write tab, "type to echo\r\n"  -- the id is returned by the open call
   Popup TUIs — but passing `kind: "popup"` / `kind: "workarea"` explicitly
   (as all bundled plugins do) states the intent in the code.
 
+Both kinds render text through the 0.6 glyph cache and accept truecolor
+(`"#rrggbb"`) colors; both have a pixel layer (`pyro.tui.px.*` for a Popup TUI,
+`pyro.term.px(id)` for a Workarea TUI) clipped to the TUI's grid. See
+[What's new in 0.6](/plugins/whats-new-0.6) and the worked example
+[tui-chart-demo](/plugins/tui-chart-demo) (a Workarea TUI with a cell table and
+a pixel chart).
+
 See also: [Virtual TUI API (`pyro.tui`)](/plugins/api/tui) and
 [Terminal, SSH & SFTP (`pyro.term`)](/plugins/api/term-ssh-sftp).

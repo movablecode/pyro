@@ -10,6 +10,11 @@
 > draws via `pyro.term.write`. See [TUI Kinds](/plugins/tui-kinds) for the
 > full comparison and minimal examples of each.
 
+> **New in 0.6:** truecolor cells, glyph-cache text and the `pyro.tui.px.*`
+> pixel layer. [What's new in 0.6](/plugins/whats-new-0.6) summarizes them with
+> migration notes; [tui-chart-demo](/plugins/tui-chart-demo) is the worked
+> example (a quote board with a live pixel chart).
+
 ## Methods
 
 - `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
@@ -130,7 +135,7 @@ Basic shapes (since the first pixel-layer release):
 - `pyro.tui.px.fill_rect(x, y, w, h[, color])` — filled rectangle (integer rects are pixel-crisp; fractional edges are anti-aliased).
 - `pyro.tui.px.line(x1, y1, x2, y2[, color[, width]])` — anti-aliased straight line. `width` is in logical px; omitted or `0` = a 1 *physical* pixel hairline (always crisp, also on HiDPI). Axis-aligned lines are pixel-snapped so a 1px grid line is one solid pixel row, not two half-gray ones.
 - `pyro.tui.px.circle(cx, cy, r[, color])` — anti-aliased circle outline, 1 physical px.
-- `pyro.tui.px.text(x, y, text[, size][, color])` — pixel-space text
+- `pyro.tui.px.text(x, y, text[, size[, color]])` — pixel-space text
   (`size` in px, default `16`), for labels between grid rows.
 
 New with tiny-skia (g-04):
@@ -227,13 +232,17 @@ both drop the layer; `pyro.term.write` does not touch it, so a text-only
 update keeps the chart. The list lives with the tab: switching tabs and back
 shows it again, no redraw needed.
 
-### Migration notes (g-03 -> g-04)
+### Migration notes (pixel layer in development builds -> 0.6.0)
+
+These only matter if you tried the pixel layer in a development build before
+0.6.0; the first public release to contain it is 0.6.0. See also
+[What's new in 0.6](/plugins/whats-new-0.6#migration-notes).
 
 - Outlines/lines/circles are now anti-aliased (they used to be integer
   Bresenham dots); hairlines stay 1 physical px wide (axis-aligned ones are
   pixel-snapped, so grid lines stay crisp) and the `rect` outline keeps its old
   crisp 4-bar geometry.
-- Colors are now exact: the first pixel-layer release brightened every
+- Colors are now exact: the first development build of the pixel layer brightened every
   color (an `"#161b22"` panel came out gray-blue) because already-sRGB bytes
   went through a linear-to-sRGB conversion. Charts tuned against that look
   will appear darker/more saturated now — that is the color you asked for.
@@ -262,3 +271,10 @@ blitted per cell with the cell's colour. Consequences for plugins:
 - OpenType ligatures that would span several cells are not applied (a
   terminal grid cannot ligate); none of the bundled monospace faces ligated in
   TUI text before.
+
+## See also
+
+- [What's new in 0.6](/plugins/whats-new-0.6) — overview and migration notes
+- [TUI Kinds: Popup vs Workarea](/plugins/tui-kinds)
+- [Example Plugin: tui-chart-demo](/plugins/tui-chart-demo) — truecolor cells + `pyro.term.px(id)` chart, end to end
+- [Terminal, SSH & SFTP](/plugins/api/term-ssh-sftp) — `pyro.term.px(id)` / `pyro.term.clear(id)`

@@ -2,6 +2,50 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-05] — v0.6.0 (M5 TUI graphics)
+
+Milestone M5: the TUI renderer grows up for immediate-mode quote boards and charts (`auto/g-01`, `g-02`, `g-03a/b`, `g-04`, `g-05a/b1/b2/c`). Existing plugins run unchanged; everything below is opt-in. Migration notes: [What's new in 0.6](docs/plugins/whats-new-0.6.md).
+
+### Highlights
+- **Why it matters:** a plugin can now draw a live quote board — colored cell table plus an anti-aliased price chart with volume bars — redrawing every frame in immediate mode, on the CPU, without a GPU and without re-shaping text each frame. The bundled `tui-chart-demo` plugin is the worked example.
+- **Truecolor cells:** `"#rrggbb"` strings and `pyro.tui.rgb(r, g, b)` next to the 16 palette indices; palette colors stay themeable, RGB is fixed.
+- **Glyph-cache text rendering:** every (char, style, size, DPI scale, x phase) is rasterized once and blitted per cell — a warm 80x24 repaint is about 4x faster at scale 1 and about 2x at scale 2; CJK / fallback fonts still work.
+- **Pixel layer:** `pyro.tui.px.*` draws in logical pixels over the cells (basic shapes, then tiny-skia advanced shapes) for Popup TUIs, and `pyro.term.px(id)` gives Workarea TUIs the same layer.
+- **Anti-aliased lines:** the pixel layer is rasterized by `tiny-skia`, so lines, polylines, circles, polygons and rounded rects are anti-aliased (hairlines stay 1 physical px and crisp), with per-command alpha and PNG images.
+- **Colour fix (g-03b -> g-04):** pixel-layer colors were run through a linear-to-sRGB conversion although the bytes were already sRGB, which **brightened every color** (`#161b22` came out gray-blue). Colors now render as written, so a chart tuned against the brightened look will appear darker and more saturated — retune the colors.
+- **Popup / Workarea TUI kinds:** both kinds share the truecolor, glyph-cache and pixel-layer paths.
+
+### Truecolor cells (`src/tui.rs`, `src/lua_vm.rs`) — g-01
+- **Colors:** cell `fg`/`bg` (`clear`, `print`, `fill`, `box`, `hline`, `vline`) accept a palette index (numbers, unchanged and themeable at paint time) or a fixed `"#rrggbb"` string; `pyro.tui.rgb(r, g, b)` builds the string with clamped channels. Malformed colors (`"red"`, `"#ff88"`, a table, a boolean) raise a Lua error instead of painting black.
+
+### Glyph-cache text (`src/glyph_cache.rs`, `src/main.rs`) — g-02
+- **Cache:** a bounded LRU `GlyphCache` (8192 glyphs / 16 MiB) holds colour-free coverage bitmaps; Popup TUI and Workarea TUI text no longer shape cosmic-text spans every frame. Wide characters own two cells; a scale-factor change invalidates the old scale.
+- **Grid-exact cells:** glyphs sit exactly at `col * 8.4` px (the old span advance drifted about 0.03 px per column); a legacy-vs-cache pixel-equality test passes at 1.0 / 1.5 / 2.0 scale.
+- **Shots:** `PYRO_SHOT_CJK_FONT` opts one OS fallback font into headless shot mode for CJK proof screenshots.
+
+### Pixel layer (`src/tui.rs`, `src/lua_vm.rs`, `src/main.rs`) — g-03a/b
+- **Model + API:** per-TUI pixel command list (`px.rect` / `fill_rect` / `line` / `circle` / `text`) in logical px relative to the TUI origin; colors in every cell-color spelling; NaN/inf coordinates are refused; `pyro.tui.size_px()` returns `w, h, cell_w, cell_h`; the list is dropped with `clear()` / `open()` / `close()`.
+- **Render pass:** the list is clipped to the TUI rect, DPI-scaled once inside the renderer and painted after cells and glyphs, for both the Popup TUI overlay and the own-window popup.
+
+### tiny-skia pixel layer (`src/pixel_layer.rs`, `Cargo.toml`) — g-04
+- **Shapes:** anti-aliased `line` (with width), `polyline` (flat or pair arrays, closed/open), `fill_polygon`, `round_rect` / `fill_round_rect`, `circle` / `fill_circle`; composited in command order in one reused premultiplied pixmap (an empty list costs nothing).
+- **Alpha:** `"#rrggbbaa"` and `pyro.tui.rgba(r, g, b, a)` on pixel-layer colors; cells stay strict.
+- **Images:** sandboxed PNG draw `px.image(path|handle, x, y, w?, h?, alpha?)` with `load_image` / `free_image` (`.png` under the plugins dir or the project only, 16 MiB / 4096 px caps, bounded LRU decode cache, at most 64 handles).
+- **Workarea pixel layer:** Workarea TUIs (terminal tabs) get the same API through `pyro.term.px(id)`, drawn over cells and glyphs and clipped to the cell grid; `px.clear()` / `pyro.term.clear(id)` drop it.
+- **Dependency / cost:** `tiny-skia` (default features off; already in the lockfile through winit) is now a direct dependency, release binary +86 KB (+0.53%); a chart-like frame costs about 3.8 ms at scale 1 and 9.7 ms at scale 2.
+
+### tui-chart-demo (`plugins/tui_chart_demo.moon`, `docs/plugins/tui-chart-demo.md`) — g-05a/b1/b2/c
+- **Pure core (g-05a):** deterministic fake price series (Lehmer LCG), scales, line/bar point builders, formatters, truecolor up/down/flat picks — unit-tested without any UI.
+- **Quote board (g-05b1):** bundled plugin registered (`tui_chart_demo:open`, F1 context `workarea.tui_chart_demo`, `p` pauses the timer, `q` / `Esc` closes), truecolor ANSI cell table redrawn at a coalesced <= 30 fps with no idle CPU.
+- **Pixel chart (g-05b2):** price line, volume bars, grid and axis labels and a last-price marker painted via `pyro.term.px(id)` each frame; narrow tabs fall back to the table with an honest banner.
+- **Docs (g-05c):** a walkthrough page with the manual and sidebar links.
+
+### Docs
+- README and docs home describe the TUI graphics engine; new [What's new in 0.6](docs/plugins/whats-new-0.6.md) page with migration notes; `docs/plugins/api/tui.md` documents every new call (truecolor, pixel layer, alpha, images, Workarea, glyph cache); `tui-kinds`, `term-ssh-sftp`, plugin overview, built-in plugins and examples pages updated and linked to tui-chart-demo.
+
+### Tests
+- 542 passing, 9 ignored (was 472 passing, 6 ignored at v0.5.116): color parsing and backward compat, glyph cache (LRU, key axes, pixel equality), pixel command model/clipping/DPI, tiny-skia mapping, alpha, image sandbox and decode cache, Lua API, Popup and Workarea real paint passes, chart-demo core and wiring.
+
 ## [2026-12-05] — v0.5.116 (M3 editor project-level)
 
 Milestone M3: project-level editing — quick open, find/replace across files, a sidebar file tree with file operations, split view, persisted recent files and word autocomplete (`auto/ed-14`, `ed-15a/b1/b2`, `ed-16a1/a2/b1/b2`, `ed-17a/b1/b2a/b2b/b2c`, `ed-18`, `ed-19a/b`).

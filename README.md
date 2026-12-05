@@ -49,7 +49,7 @@
 
 ## Highlights
 
-- **Ultra-Lightweight Hybrid Rendering:** Built on `winit` + `softbuffer` + `cosmic-text` CPU 2D blitting and `ropey` ropes—designed for instant startup, low memory footprint, and crisp text without Electron or heavy GPU overhead.
+- **Ultra-Lightweight Hybrid Rendering:** Built on `winit` + `softbuffer` + `cosmic-text` CPU 2D blitting and `ropey` ropes—designed for instant startup, low memory footprint, and crisp text without Electron or heavy GPU overhead. Since 0.6 the TUI pixel layer is rasterized on the CPU by `tiny-skia` (anti-aliased shapes, alpha, PNG) on top of a glyph-cache text path—still no GPU required.
 - **Fast on Large Files:** `O(log N)` binary-search viewport culling and hit-testing, `edit_version`-based layout caching, incremental line-state `syntect` highlighting (`IncrementalHighlightCache`), and a zero-span fast path for plain-text files.
 - **Sublime Text-Inspired Editing:**
   - **Multi-Cursor & Multi-Selection:** `Ctrl+D`, `Ctrl+K Ctrl+D`, `Alt+F3`, `Ctrl+Shift+L` (split into lines), `Alt+Shift+Up/Down`, `Ctrl+Click`, and simultaneous typing/deletion/navigation with atomic Undo.
@@ -58,6 +58,7 @@
 - **Themes & Color Schemes:** Supports `.tmTheme` syntax color schemes and `.pyro-theme.moon` UI themes across built-in, installed, and local tiers, switchable via settings, the Command Palette, or `pyro.theme.*`.
 - **Built-in Terminal, SSH & FileZilla-Style FTP/SFTP:** Integrated PTY terminal tabs, a PuTTY-style SSH connection manager (`Ctrl+Alt+T`), a dual-pane FileZilla-inspired FTP/SFTP client (`Ctrl+Alt+F`), and an MDIR-style file/folder selector (`Ctrl+Shift+O`).
 - **Virtual TUI Subsystem:** Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from MoonScript/Lua via `pyro.tui.*`.
+- **TUI Graphics Engine (new in 0.6):** The TUI renderer now handles quote boards and charts in immediate mode — **truecolor cells** (`"#rrggbb"` / `pyro.tui.rgb`, palette 0-15 stays themeable), **glyph-cache text rendering** (every glyph rasterized once, ~4x faster warm repaints, CJK-safe), and a **pixel layer** (`pyro.tui.px.*` for Popup TUIs, `pyro.term.px(id)` for Workarea TUIs) rasterized with [tiny-skia](https://github.com/linebender/tiny-skia): anti-aliased lines/polylines/polygons, rounded rects, alpha and sandboxed PNG images. The bundled `tui-chart-demo` plugin is the worked example. See [What's new in 0.6](docs/plugins/whats-new-0.6.md) and the [TUI API](docs/plugins/api/tui.md).
 - **LuaJIT (FFI) + MoonScript Plugins & Lazy Loading:** Configure settings (`pyro_settings.moon`), key bindings (`pyro_keybindings.moon`), and plugins (`plugins/builtin`, `plugins/installed`, `plugins/local`) with `pyro-plugin.moon` manifests for on-demand lazy loading (`on_command`, `on_event`, `on_filetype`, `on_key`), package management (`Package: Install / Update / Remove / Refresh Index / Install from Local Archive`), and built-in `__FFI`.
 - **PNT Network Thread & Pub/Sub Bus:** Dedicated on-demand async network thread (`tokio` + isolated LuaJIT VM) for non-blocking TCP/TLS networking (`pyro.net.*`) and wildcard pub/sub messaging (`pyro.bus.*`) between plugins and the editor UI.
 - **In-App Auto-Updater:** Checks GitHub Releases on startup or manually (`About -> Check for Updates...`) with in-app download progress and self-relaunch.
@@ -116,7 +117,7 @@ cargo build --release
 `pyro` is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents.
 
 To keep changes reliable without relying on trust alone, every change is verified against:
-- **Automated Test Suite:** `137` passing unit & integration tests (`142` total including `5` `#[ignore]` release performance benchmarks) run via `cargo test --offline`.
+- **Automated Test Suite:** `542` passing unit & integration tests (`551` total including `9` `#[ignore]` tests) run via `cargo test --offline`.
 - **4-Target OS CI Builds:** Automated release builds across `Windows x86_64`, `Linux x86_64`, `macOS arm64`, and `macOS x86_64`.
 - **Resource-Leak Regression Tests:** Deterministic checks including 1,000-cycle plugin activate/deactivate zero-leak assertions and TCP connection/close Lua registry key leak verification.
 - **Zero Compiler Warnings:** Clean builds with `0` compiler warnings.

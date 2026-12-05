@@ -9,7 +9,7 @@
 - `pyro.term.set_title(id, title)` — Updates the terminal tab title.
 - `pyro.term.list()` — Lists active terminal sessions (`{ id, title, cols, rows }`).
 - `pyro.term.clear(id)` — Clears the terminal screen and resets the cursor to home (`ESC[2J ESC[H`); also drops the tab's pixel layer.
-- `pyro.term.px(id)` — Returns the anti-aliased pixel-layer API (`fill_rect`, `polyline`, `round_rect`, `image`, ... — same functions as `pyro.tui.px`) bound to this Workarea TUI tab. See [Pixel Layer](/plugins/api/tui#pixel-layer).
+- `pyro.term.px(id)` — Returns the anti-aliased pixel-layer API (`fill_rect`, `polyline`, `round_rect`, `image`, ... — same functions as `pyro.tui.px`) bound to this Workarea TUI tab. See [Pixel Layer](/plugins/api/tui#pixel-layer) and the worked example [tui-chart-demo](/plugins/tui-chart-demo).
 - `pyro.term.close(id)` — Closes a terminal session.
 
 ---

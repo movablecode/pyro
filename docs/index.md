@@ -37,7 +37,7 @@ features:
     details: Configure settings, keybindings, themes, and lazy-loaded plugins (pyro-plugin.moon) in MoonScript or Lua with package management and __FFI.
   - icon: 📺
     title: Virtual TUI Subsystem
-    details: Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows directly from plugins via pyro.tui.*.
+    details: Build DOS / Turbo Pascal-inspired terminal overlays or independent OS tool windows via pyro.tui.* — now with truecolor cells, glyph-cache text and an anti-aliased tiny-skia pixel layer for quote boards and charts (new in 0.6).
   - icon: 🌐
     title: Built-in Terminal, SSH & FileZilla-Style FTP/SFTP
     details: Integrated PTY terminal tabs, PuTTY-style SSH manager, dual-pane FTP/SFTP client, and MDIR file selector ready out of the box.
@@ -66,7 +66,7 @@ features:
   <div class="pyro-built">
     <h2>How pyro is built</h2>
     <p>
-      <code>pyro</code> is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents. Every change is verified with <code>137</code> passing unit &amp; integration tests (<code>142</code> total including <code>5</code> ignored release performance benchmarks), 4-target OS CI builds (Windows, Linux, macOS arm64/x86_64), resource-leak regression tests (including 1,000-cycle plugin load/unload and TCP registry-key checks), and <code>0</code> compiler warnings.
+      <code>pyro</code> is designed, directed, and reviewed by humans, while 100% of its source code is written by AI coding agents. Every change is verified with <code>542</code> passing unit &amp; integration tests (<code>551</code> total including <code>9</code> ignored tests), 4-target OS CI builds (Windows, Linux, macOS arm64/x86_64), resource-leak regression tests (including 1,000-cycle plugin load/unload and TCP registry-key checks), and <code>0</code> compiler warnings.
     </p>
   </div>
 
