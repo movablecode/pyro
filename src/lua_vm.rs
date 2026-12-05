@@ -81,6 +81,24 @@ struct WorkareaTuiCallbacks {
     context: Option<String>,
 }
 
+/// g-01: parse one Popup TUI `fg`/`bg` color argument. Backward compat lives
+/// here: numbers stay palette indices (every pre-g-01 call passes them), and
+/// strings are the `"#rrggbb"` form — exactly what `pyro.tui.rgb` returns.
+/// Anything else errors with the accepted spellings instead of painting black.
+fn tui_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
+    use crate::tui::TuiColor;
+    match v {
+        LuaValue::Integer(i) => Ok(TuiColor::Palette(i as u8)),
+        LuaValue::Number(n) => Ok(TuiColor::Palette(n as u8)),
+        LuaValue::String(s) => TuiColor::parse_hex(&s.to_string_lossy())
+            .map_err(mlua::Error::RuntimeError),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "TUI color must be a palette index 0-15 or \"#rrggbb\" (got {})",
+            other.type_name()
+        ))),
+    }
+}
+
 /// Open a **Workarea TUI** tab: parse the shared option table and register the
 /// plugin callbacks. One implementation behind both entry points —
 /// `pyro.term.create` (the legacy name, kept working) and
@@ -2120,11 +2138,33 @@ impl LuaVm {
                 Ok((t.cols, t.rows))
             })?,
         )?;
+        // g-01: RGB color constructor. It returns the same "#rrggbb" string the
+        // color arguments accept, so values round-trip through plain Lua data.
+        // Out-of-range numbers clamp (NaN/inf-safe); every channel truncates.
+        tui_tbl.set(
+            "rgb",
+            self.lua.create_function(|_, (r, g, b): (f64, f64, f64)| {
+                Ok(format!(
+                    "#{:02x}{:02x}{:02x}",
+                    crate::tui::TuiColor::clamp_channel(r),
+                    crate::tui::TuiColor::clamp_channel(g),
+                    crate::tui::TuiColor::clamp_channel(b),
+                ))
+            })?,
+        )?;
         let tui_c = tui.clone();
         tui_tbl.set(
             "clear",
-            self.lua.create_function(move |_, (fg, bg): (Option<u8>, Option<u8>)| {
-                tui_c.borrow_mut().clear(fg.unwrap_or(7), bg.unwrap_or(1));
+            self.lua.create_function(move |_, (fg, bg): (LuaValue, LuaValue)| {
+                let fg = match fg {
+                    LuaValue::Nil => crate::tui::TuiColor::Palette(7),
+                    v => tui_color_arg(v)?,
+                };
+                let bg = match bg {
+                    LuaValue::Nil => crate::tui::TuiColor::Palette(1),
+                    v => tui_color_arg(v)?,
+                };
+                tui_c.borrow_mut().clear(fg, bg);
                 Ok(())
             })?,
         )?;
@@ -2132,7 +2172,8 @@ impl LuaVm {
         tui_tbl.set(
             "fill",
             self.lua.create_function(
-                move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, u8, u8)| {
+                move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, LuaValue, LuaValue)| {
+                    let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                     let c = ch.chars().next().unwrap_or(' ');
                     tui_c.borrow_mut().fill(x, y, w, h, c, fg, bg);
                     Ok(())
@@ -2142,7 +2183,8 @@ impl LuaVm {
         let tui_c = tui.clone();
         tui_tbl.set(
             "print",
-            self.lua.create_function(move |_, (x, y, text, fg, bg): (usize, usize, String, u8, u8)| {
+            self.lua.create_function(move |_, (x, y, text, fg, bg): (usize, usize, String, LuaValue, LuaValue)| {
+                let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                 tui_c.borrow_mut().print(x, y, &text, fg, bg);
                 Ok(())
             })?,
@@ -2158,10 +2200,11 @@ impl LuaVm {
                     usize,
                     usize,
                     Option<String>,
-                    u8,
-                    u8,
+                    LuaValue,
+                    LuaValue,
                     Option<bool>,
                 )| {
+                    let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                     tui_c.borrow_mut().draw_box(
                         x,
                         y,
@@ -2179,7 +2222,8 @@ impl LuaVm {
         let tui_c = tui.clone();
         tui_tbl.set(
             "hline",
-            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, LuaValue, Option<bool>)| {
+                let fg = tui_color_arg(fg)?;
                 tui_c.borrow_mut().draw_line(x, y, len, true, fg, dbl.unwrap_or(false));
                 Ok(())
             })?,
@@ -2187,7 +2231,8 @@ impl LuaVm {
         let tui_c = tui;
         tui_tbl.set(
             "vline",
-            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, LuaValue, Option<bool>)| {
+                let fg = tui_color_arg(fg)?;
                 tui_c.borrow_mut().draw_line(x, y, len, false, fg, dbl.unwrap_or(false));
                 Ok(())
             })?,
@@ -4425,6 +4470,88 @@ mod tests {
             .unwrap();
         assert!(err2.contains("workarea"), "error text: {err2}");
         assert_eq!(ws.borrow().terminals.len(), 0);
+    }
+
+    #[test]
+    fn test_g01_truecolor_colors_flow_through_the_lua_api() {
+        use crate::tui::TuiColor;
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+        let cols = tui.borrow().cols;
+
+        vm.lua
+            .load(
+                r##"
+                pyro.tui.clear()
+                pyro.tui.print(2, 1, "hi", 3, 1)
+                pyro.tui.print(2, 2, "rgb", pyro.tui.rgb(10, 20, 30), "#000000")
+                pyro.tui.print(2, 3, "hex", "#0A0b0C", 1)
+                pyro.tui.fill(0, 4, 2, 1, "#", 7, "#102030")
+                pyro.tui.box(1, 5, 10, 4, "t", "#ff0000", 1)
+                pyro.tui.hline(0, 10, 5, "#00ff00")
+                pyro.tui.vline(0, 11, 3, 9)
+            "##,
+            )
+            .exec()
+            .expect("numbers and #rrggbb must both paint");
+        {
+            let t = tui.borrow();
+            // Backward compat: numbers are still palette indices.
+            assert_eq!(t.cells[1 * cols + 2].fg, TuiColor::Palette(3));
+            // rgb() output feeds straight back in as a color argument.
+            assert_eq!(t.cells[2 * cols + 2].fg, TuiColor::Rgb([10, 20, 30]));
+            assert_eq!(t.cells[2 * cols + 2].bg, TuiColor::Rgb([0, 0, 0]));
+            // Hex spelling is case-insensitive.
+            assert_eq!(t.cells[3 * cols + 2].fg, TuiColor::Rgb([10, 11, 12]));
+            assert_eq!(t.cells[4 * cols].bg, TuiColor::Rgb([0x10, 0x20, 0x30]));
+            assert_eq!(t.boxes[0].fg, TuiColor::Rgb([255, 0, 0]));
+            assert_eq!(t.lines[0].fg, TuiColor::Rgb([0, 255, 0]));
+            assert_eq!(t.lines[1].fg, TuiColor::Palette(9));
+        }
+
+        // rgb() returns the canonical lowercase "#rrggbb", clamped per channel.
+        let hex: String = vm
+            .lua
+            .load(r#"return pyro.tui.rgb(300, -5, 12.9)"#)
+            .eval()
+            .unwrap();
+        assert_eq!(hex, "#ff000c");
+
+        // clear() with no arguments keeps the old palette defaults 7/1; an RGB
+        // background repaints every cell.
+        vm.lua.load("pyro.tui.clear()").exec().unwrap();
+        assert_eq!(tui.borrow().cells[0].fg, TuiColor::Palette(7));
+        assert_eq!(tui.borrow().cells[0].bg, TuiColor::Palette(1));
+        vm.lua
+            .load("pyro.tui.clear(7, \"#000010\")")
+            .exec()
+            .unwrap();
+        assert_eq!(tui.borrow().cells[0].bg, TuiColor::Rgb([0, 0, 16]));
+
+        // A bad color errors with the accepted spellings, never paints black.
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.print, 1, 1, "x", "redd", 1)
+                assert(not ok, "bad color must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("#rrggbb"), "error text: {err}");
+        for bad in ["true", "nil", "{}"] {
+            let ok: bool = vm
+                .lua
+                .load(&format!("return not pcall(pyro.tui.print, 1, 1, \"x\", {bad}, 1)"))
+                .eval()
+                .unwrap();
+            assert!(ok, "{bad} must be rejected");
+        }
     }
 
     #[test]

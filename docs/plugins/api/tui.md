@@ -15,12 +15,13 @@
 - `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
 - `pyro.tui.close()` — Closes the active TUI window.
 - `pyro.tui.size()` — Returns the current `{ cols, rows }` dimensions.
-- `pyro.tui.clear(fg, bg)` — Clears the TUI buffer with foreground/background color indices (`0..15`).
+- `pyro.tui.clear(fg, bg)` — Clears the TUI buffer with foreground/background colors (palette index `0..15` or `"#rrggbb"`; defaults `7`/`1`).
 - `pyro.tui.print(x, y, text, fg, bg)` — Draws text at 1-based `(x, y)` coordinates.
 - `pyro.tui.fill(x, y, w, h, ch, fg, bg)` — Fills a rectangle with a character and color pair.
 - `pyro.tui.box(x, y, w, h, fg, bg)` — Draws a box border.
 - `pyro.tui.hline(x, y, len, fg, bg)` — Draws a horizontal line.
 - `pyro.tui.vline(x, y, len, fg, bg)` — Draws a vertical line.
+- `pyro.tui.rgb(r, g, b)` — Returns an RGB color as a `"#rrggbb"` string (channels clamped to `0..255`), accepted everywhere a color is. See [Truecolor Colors](#truecolor-colors).
 
 ## Timers & Redraw Scheduling
 
@@ -73,3 +74,28 @@ Plugins such as `term_file_selector.moon` use standard CGA/DOS color indices `0.
 | `5` | Magenta | `13` | Light Magenta |
 | `6` | Brown | `14` | Yellow |
 | `7` | Light Gray | `15` | White |
+
+## Truecolor Colors
+
+Every color argument (`fg`/`bg` on `print`/`fill`/`box`/`clear`, `fg` on
+`hline`/`vline`) accepts either kind:
+
+- **Number** `0..15` — a palette index, resolved at paint time, so palette
+  colors keep following the theme. This is what every pre-truecolor plugin
+  already passes; nothing about those calls changes.
+- **String** `"#rrggbb"` — a fixed RGB triple (case-insensitive). RGB colors
+  are *not* themeable: they render exactly as written.
+
+`pyro.tui.rgb(r, g, b)` builds the string form from numbers — useful when a
+color is computed (e.g. a price-change heat scale):
+
+```lua
+local gain  = pyro.tui.rgb(86, 211, 100)   -- "#56d364"
+local loss  = "#f85149"
+pyro.tui.print(1, 1, "+2.4%", gain, "#000000")
+pyro.tui.print(1, 2, "-1.1%", loss, 1)     -- RGB fg on a palette bg is fine
+```
+
+Anything else (a table, `"red"`, a malformed hex like `"#ff88"`) raises a Lua
+error instead of silently painting black, so typos surface immediately.
+

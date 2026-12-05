@@ -2675,7 +2675,7 @@ fn render_tui_to_frame(
             while col < tui.cols && tui.cells[row * tui.cols + col].bg == bg_idx {
                 col += 1;
             }
-            let rgb = dos_color(bg_idx);
+            let rgb = bg_idx.rgb();
             fill_rect(frame, bw, bh, &Rect {
                 x: (tx0 + start as f32 * cell_w) * s,
                 y: (ty0 + row as f32 * cell_h) * s,
@@ -2692,7 +2692,7 @@ fn render_tui_to_frame(
         });
     };
     for b in &tui.boxes {
-        let rgb = dos_color(b.fg);
+        let rgb = b.fg.rgb();
         let bx = tx0 + b.x as f32 * cell_w + cell_w * 0.5;
         let by = ty0 + b.y as f32 * cell_h + cell_h * 0.5;
         let rx = tx0 + (b.x + b.w - 1) as f32 * cell_w + cell_w * 0.5;
@@ -2711,7 +2711,7 @@ fn render_tui_to_frame(
         }
     }
     for l in &tui.lines {
-        let rgb = dos_color(l.fg);
+        let rgb = l.fg.rgb();
         if l.horizontal {
             let lx = tx0 + l.x as f32 * cell_w;
             let ly = ty0 + l.y as f32 * cell_h + cell_h * 0.5;
@@ -2765,7 +2765,7 @@ fn render_tui_to_frame(
                     col += 1;
                 }
             }
-            let rgb = dos_color(fg);
+            let rgb = fg.rgb();
             tui_buffer.set_size(font_system, Some(tui_w), Some(cell_h));
             tui_buffer.set_text(
                 font_system,
@@ -8342,7 +8342,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let tui_ref = self.tui.borrow();
                     if let (Some(tw), Some(gpu)) = (&mut self.tui_window, &mut self.gpu) {
                         if let Ok(mut frame) = tw.surface.buffer_mut() {
-                            let bg_rgb = dos_color(tui_ref.cells.first().map(|c| c.bg).unwrap_or(1));
+                            let bg_rgb = tui_ref
+                                .cells
+                                .first()
+                                .map(|c| c.bg.rgb())
+                                .unwrap_or_else(|| dos_color(1));
                             frame.fill(rgba_to_u32(bg_rgb[0], bg_rgb[1], bg_rgb[2]));
                             let s = tw.scale_factor;
                             let cell_w = 8.4_f32;
