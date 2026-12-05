@@ -8520,4 +8520,173 @@ pyro.bus.publish "live.ready", "PNT_UP"
         vm.lua.load("assert(pyro.timer.cancel(eid) == true)").exec().unwrap();
         assert_eq!(vm.tui_timer_count(), 0);
     }
+
+    #[test]
+    fn test_tui_chart_demo_pure_data_scale_helpers() {
+        // g-05a: the tui-chart-demo plugin's data/scale layer (fake tick
+        // series, truecolor choice, pixel mappers, table rows, formatters)
+        // is pure MoonScript. Prove it through mlua, no UI and no timers.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_chart_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("tui_chart_demo.moon"), include_str!("../plugins/tui_chart_demo.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@chart_test"))
+                local Chart = assert(fn().Chart, "plugin must export Chart")
+
+                -- deterministic PRNG: same seed -> same sequence, [0, 1), seeds differ
+                local r1, r2 = Chart.rng(42), Chart.rng(42)
+                for i = 1, 200 do
+                  local a, b = r1.next(), r2.next()
+                  assert(a == b, "rng seed replay differs at " .. i)
+                  assert(a >= 0 and a < 1, "rng range")
+                end
+                assert(Chart.rng(42).next() ~= Chart.rng(43).next(), "distinct seeds")
+                assert(Chart.rng(0).next() == Chart.rng(0).next(), "seed 0 still deterministic")
+                assert(Chart.rng(nil).next() >= 0, "seedless rng works")
+
+                -- fake series: byte-for-byte reproducible walk, sane fields
+                local s1, s2 = Chart.new_series({ seed = 7, start = 100 }), Chart.new_series({ seed = 7, start = 100 })
+                local t1, t2 = Chart.simulate(s1, 50), Chart.simulate(s2, 50)
+                assert(#t1 == 50 and #t2 == 50, "simulate count")
+                for i, tick in ipairs(t1) do
+                  local o = t2[i]
+                  assert(tick.price == o.price and tick.volume == o.volume, "series replay")
+                  assert(tick.t == i, "tick numbering")
+                  assert(tick.price > 0 and tick.price == tick.price, "positive finite price")
+                  local base = (i == 1) and 100 or t1[i - 1].price
+                  assert(tick.prev_price == base, "prev chains")
+                  assert(math.abs(tick.change) <= tick.prev_price * 0.02 + 1e-9, "bounded walk")
+                  assert(tick.volume >= 0, "volume")
+                  local want = tick.change > 0 and 1 or (tick.change < 0 and -1 or 0)
+                  assert(tick.dir == want, "dir sign")
+                end
+                assert(#Chart.simulate(Chart.new_series({ seed = 1 }), 0) == 0, "zero ticks")
+
+                -- extents ignore holes, keys are selectable
+                local mn, mx = Chart.ticks_extent(t1)
+                local cmn, cmx = math.huge, -math.huge
+                for _, t in ipairs(t1) do cmn = math.min(cmn, t.price); cmx = math.max(cmx, t.price) end
+                assert(mn == cmn and mx == cmx, "price extent")
+                local vmn, vmx = Chart.ticks_extent(t1, "volume")
+                assert(vmn > 0 and vmx >= vmn, "volume extent")
+                local n1, n2 = Chart.ticks_extent({ { price = 5 }, { price = 0 / 0 }, { }, { price = 5 } })
+                assert(n1 == 5 and n2 == 5, "holes and NaN skipped")
+                assert(Chart.ticks_extent({}) == nil, "empty extent nil")
+                assert(Chart.ticks_extent(nil) == nil, "nil ticks nil")
+
+                -- padded domain: 5% headroom each end, flat series gets a real band
+                local lo, hi = Chart.pad_domain(10, 20)
+                assert(math.abs(lo - 9.5) < 1e-9 and math.abs(hi - 20.5) < 1e-9, "pad 5%")
+                lo, hi = Chart.pad_domain(10, 20, 0.1)
+                assert(math.abs(lo - 9) < 1e-9 and math.abs(hi - 21) < 1e-9, "pad 10%")
+                lo, hi = Chart.pad_domain(5, 5)
+                assert(lo < 5 and hi > 5, "flat domain padded")
+                assert(Chart.pad_domain(nil, nil) == nil, "nil passthrough")
+
+                -- y scale: y_max -> top, y_min -> bottom, degenerate centers, junk nil
+                assert(Chart.scale_y(15, 10, 20, 0, 100) == 50, "mid")
+                assert(Chart.scale_y(20, 10, 20, 0, 100) == 0, "max at top")
+                assert(Chart.scale_y(10, 10, 20, 0, 100) == 100, "min at bottom")
+                assert(Chart.scale_y(12, 10, 20, 0, 100) == 80, "quarter")
+                assert(Chart.scale_y(7, 5, 5, 0, 100) == 50, "degenerate centers")
+                assert(Chart.scale_y(nil, 10, 20, 0, 100) == nil, "nil value")
+                assert(Chart.scale_y(0 / 0, 10, 20, 0, 100) == nil, "NaN value")
+                assert(Chart.scale_y(15, nil, 20, 0, 100) == nil, "nil domain")
+
+                -- x scale: edge-to-edge, single point centers, empty nil
+                assert(Chart.scale_x(1, 10, 0, 90) == 0, "first at left")
+                assert(Chart.scale_x(10, 10, 0, 90) == 90, "last at right")
+                assert(Chart.scale_x(5, 10, 0, 90) == 40, "spread")
+                assert(Chart.scale_x(1, 1, 0, 90) == 45, "single centers")
+                assert(Chart.scale_x(1, 0, 0, 90) == nil, "empty nil")
+
+                -- line points: exact pixel geometry for a known triangle
+                local tri = { { price = 10 }, { price = 20 }, { price = 15 } }
+                local pts = Chart.line_points(tri, { left = 0, right = 90, top = 0, bottom = 100, y_min = 10, y_max = 20 })
+                assert(#pts == 3, "three points")
+                assert(pts[1].x == 0 and pts[1].y == 100, "p1 bottom-left")
+                assert(pts[2].x == 45 and pts[2].y == 0, "p2 peak center")
+                assert(pts[3].x == 90 and pts[3].y == 50, "p3 mid right")
+                assert(#Chart.line_points(tri, { }) == 0, "no domain no points")
+                assert(#Chart.line_points({ { }, tri[1] }, { left = 0, right = 10, top = 0, bottom = 10, y_min = 1, y_max = 2 }) == 1, "holes skipped")
+
+                -- volume bars: bottom-anchored, proportional heights, w >= 1px
+                local vb = Chart.volume_bars({ { volume = 10000 }, { volume = 5000 } }, { left = 0, right = 100, top = 0, bottom = 40, max_volume = 10000 })
+                assert(#vb == 2, "two bars")
+                assert(vb[1].h == 40 and vb[1].y == 0, "full-height bar")
+                assert(vb[2].h == 20 and vb[2].y == 20, "half bar anchored to bottom")
+                assert(vb[1].w >= 1 and vb[2].w >= 1, "bar width floor")
+                assert(#Chart.volume_bars({ { volume = 5 } }, { left = 0, right = 10, max_volume = 0 }) == 0, "zero max no bars")
+                assert(#Chart.volume_bars({ { }, { volume = 3 } }, { left = 0, right = 10, top = 0, bottom = 10, max_volume = 6 }) == 1, "holes skipped in bars")
+
+                -- colors: truecolor strings, sign-driven, per-slot overrides
+                assert(type(Chart.COLORS.up) == "string" and Chart.COLORS.up:match("^#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$"), "COLORS are #rrggbb")
+                assert(Chart.pick_color(0.5) == Chart.COLORS.up, "up")
+                assert(Chart.pick_color(-0.5) == Chart.COLORS.down, "down")
+                assert(Chart.pick_color(0) == Chart.COLORS.flat, "flat")
+                assert(Chart.pick_color(nil) == Chart.COLORS.flat, "nil flat")
+                assert(Chart.pick_color(1, { up = "#abcdef" }) == "#abcdef", "custom up")
+                assert(Chart.pick_color(-1, { up = "#abcdef" }) == Chart.COLORS.down, "partial override")
+
+                -- formatters
+                assert(Chart.fmt_price(123.4) == "123.40", "2dp default")
+                assert(Chart.fmt_price(0.5) == "0.50", "half")
+                assert(Chart.fmt_price(5, 0) == "5", "0dp")
+                assert(Chart.fmt_price(5, 4) == "5.0000", "4dp")
+                assert(Chart.fmt_price(nil) == "--.--", "nil placeholder")
+                assert(Chart.fmt_price(nil, 0) == "--", "nil placeholder 0dp")
+                assert(Chart.fmt_price(0 / 0) == "--.--", "NaN placeholder")
+                assert(Chart.fmt_volume(999) == "999", "plain")
+                assert(Chart.fmt_volume(1000) == "1.0K", "k")
+                assert(Chart.fmt_volume(1234) == "1.2K", "k rounded")
+                assert(Chart.fmt_volume(1500000) == "1.5M", "m")
+                assert(Chart.fmt_volume(2.5e9) == "2.5B", "b")
+                assert(Chart.fmt_volume(3e12) == "3.0T", "t")
+                assert(Chart.fmt_volume(-2500) == "-2.5K", "negative")
+                assert(Chart.fmt_volume(nil) == "-", "nil volume")
+                assert(Chart.fmt_pct(101, 100) == "+1.00%", "up pct")
+                assert(Chart.fmt_pct(99, 100) == "-1.00%", "down pct")
+                assert(Chart.fmt_pct(100, 100) == "+0.00%", "flat pct signed")
+                assert(Chart.fmt_pct(5, 0) == "--", "zero base")
+                assert(Chart.fmt_pct(nil, 100) == "--", "nil price")
+                assert(Chart.fmt_pct(5, nil) == "--", "nil base")
+
+                -- table rows: newest first, capped, truecolor per row, texts set
+                local s = Chart.new_series({ seed = 99, start = 51250 })
+                Chart.simulate(s, 30)
+                local rows = Chart.table_rows(s, { limit = 5 })
+                assert(#rows == 5, "row cap")
+                assert(rows[1].t == 30 and rows[5].t == 26, "newest first")
+                local top = s.ticks[30]
+                assert(rows[1].price_text == Chart.fmt_price(top.price), "price text")
+                assert(rows[1].pct_text == Chart.fmt_pct(top.price, top.prev_price), "pct text")
+                assert(rows[1].volume_text == Chart.fmt_volume(top.volume), "volume text")
+                assert(rows[1].color == Chart.pick_color(top.change), "row color follows the tick")
+                assert(Chart.table_rows(s, { limit = 100 })[30].t == 1, "cap above count keeps all")
+                assert(#Chart.table_rows(Chart.new_series({ })) == 0, "no ticks no rows")
+                local custom_rows = Chart.table_rows(s, { limit = 3, colors = { up = "#00ff00", down = "#ff0000" } })
+                for _, row in ipairs(custom_rows) do
+                  assert(row.color == Chart.pick_color(row.dir, { up = "#00ff00", down = "#ff0000" }), "custom palette threaded")
+                end
+                return "ok"
+                "##,
+            )
+            .call(tmp_dir.join("tui_chart_demo.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
