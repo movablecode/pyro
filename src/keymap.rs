@@ -275,6 +275,17 @@ pub fn keybinding_table() -> Vec<KeyContext> {
         ]),
     ));
 
+    table.push(KeyContext::new(
+        "workarea.tui_chart_demo",
+        "TUI Chart Demo (fake quotes)",
+        "Workarea TUI",
+        "`plugins/tui_chart_demo.moon` (`on_key`; open with command `tui_chart_demo:open`)",
+        rows(vec![
+            ("p", "Pause / resume the ticker (timer stops while paused)", "bytes == \"p\" or bytes == \"P\""),
+            ("q / Esc", "Close the demo tab", "pyro.term.close tid"),
+        ]),
+    ));
+
     let ssh_sites = "`plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)";
     table.push(KeyContext::new(
         "popup.ssh_terminal.list",

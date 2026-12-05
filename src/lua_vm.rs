@@ -81,6 +81,372 @@ struct WorkareaTuiCallbacks {
     context: Option<String>,
 }
 
+/// g-01: parse one Popup TUI `fg`/`bg` color argument. Backward compat lives
+/// here: numbers stay palette indices (every pre-g-01 call passes them), and
+/// strings are the `"#rrggbb"` form — exactly what `pyro.tui.rgb` returns.
+/// Anything else errors with the accepted spellings instead of painting black.
+fn tui_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
+    use crate::tui::TuiColor;
+    match v {
+        LuaValue::Integer(i) => Ok(TuiColor::Palette(i as u8)),
+        LuaValue::Number(n) => Ok(TuiColor::Palette(n as u8)),
+        LuaValue::String(s) => TuiColor::parse_hex(&s.to_string_lossy())
+            .map_err(mlua::Error::RuntimeError),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "TUI color must be a palette index 0-15 or \"#rrggbb\" (got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// g-03a/g-04: pixel-layer color argument — the cell-color spellings (palette
+/// 0-15, `"#rrggbb"`) plus `"#rrggbbaa"` for per-command alpha; nil defaults
+/// to the text palette color (7) so plugins can omit the color of a chart
+/// annotation. Palette indices stay opaque.
+fn tui_px_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
+    match v {
+        LuaValue::Nil => Ok(crate::tui::TuiColor::Palette(7)),
+        LuaValue::String(s) => crate::tui::TuiColor::parse_hex_px(&s.to_string_lossy())
+            .map_err(mlua::Error::RuntimeError),
+        v => tui_color_arg(v),
+    }
+}
+
+/// g-04: where a pixel-layer API table records its commands — the Popup TUI
+/// (`pyro.tui.px`) or one Workarea TUI tab (`pyro.term.px(id)`). Both tables
+/// are built by the same [`build_px_table`], so they cannot drift.
+#[derive(Clone)]
+enum PxSink {
+    Popup(Rc<RefCell<PopupTui>>),
+    Term(Rc<RefCell<Workspace>>, usize),
+}
+
+impl PxSink {
+    fn with_list<R>(&self, f: impl FnOnce(&mut Vec<crate::tui::PxCommand>) -> R) -> LuaResult<R> {
+        match self {
+            PxSink::Popup(t) => Ok(f(&mut t.borrow_mut().px_cmds)),
+            PxSink::Term(ws, id) => match ws.borrow_mut().terminal_by_id_mut(*id) {
+                Some(t) => Ok(f(&mut t.px_cmds)),
+                None => Err(mlua::Error::RuntimeError(format!("unknown Workarea TUI id {id}"))),
+            },
+        }
+    }
+
+    fn push(&self, cmd: crate::tui::PxCommand) -> LuaResult<()> {
+        self.with_list(|l| crate::tui::px_push(l, cmd))?
+            .map_err(|m| mlua::Error::RuntimeError(m.to_string()))
+    }
+
+    /// Logical extent of the TUI the commands are relative to.
+    fn size_px(&self) -> LuaResult<(f32, f32)> {
+        match self {
+            PxSink::Popup(t) => Ok(t.borrow().size_px()),
+            PxSink::Term(ws, id) => match ws.borrow_mut().terminal_by_id_mut(*id) {
+                Some(t) => Ok((
+                    t.cols as f32 * crate::tui::PX_CELL_W,
+                    t.rows as f32 * crate::tui::PX_CELL_H,
+                )),
+                None => Err(mlua::Error::RuntimeError(format!("unknown Workarea TUI id {id}"))),
+            },
+        }
+    }
+}
+
+/// g-04: polyline vertices from a Lua table — either a flat array
+/// `{x1, y1, x2, y2, ...}` (cheapest for 100s of chart points) or an array
+/// of `{x, y}` pairs. Anything else is a Lua error naming both spellings.
+fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
+    let bad = || {
+        mlua::Error::RuntimeError(
+            "TUI px points must be {x1, y1, x2, y2, ...} or {{x, y}, ...} of finite numbers".to_string(),
+        )
+    };
+    let n = t.raw_len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let num = |v: LuaValue| -> Option<f32> {
+        match v {
+            LuaValue::Integer(i) => Some(i as f32),
+            LuaValue::Number(f) => Some(f as f32),
+            _ => None,
+        }
+    };
+    let first: LuaValue = t.raw_get(1)?;
+    let mut pts = Vec::new();
+    match first {
+        LuaValue::Table(_) => {
+            if n > crate::tui::PX_MAX_POLY_POINTS {
+                return Err(bad());
+            }
+            pts.reserve(n);
+            for i in 1..=n {
+                let p: Table = match t.raw_get(i)? {
+                    LuaValue::Table(p) => p,
+                    _ => return Err(bad()),
+                };
+                let x = num(p.raw_get(1)?).ok_or_else(bad)?;
+                let y = num(p.raw_get(2)?).ok_or_else(bad)?;
+                pts.push((x, y));
+            }
+        }
+        _ => {
+            if n % 2 != 0 || n / 2 > crate::tui::PX_MAX_POLY_POINTS {
+                return Err(bad());
+            }
+            pts.reserve(n / 2);
+            let mut i = 1;
+            while i < n {
+                let x = num(t.raw_get(i)?).ok_or_else(bad)?;
+                let y = num(t.raw_get(i + 1)?).ok_or_else(bad)?;
+                pts.push((x, y));
+                i += 2;
+            }
+        }
+    }
+    Ok(pts)
+}
+
+/// g-04: `image()` source — a path string (sandboxed + decode-cached) or a
+/// handle returned by `load_image`.
+fn px_image_arg(src: &LuaValue) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
+    match src {
+        LuaValue::String(s) => Ok(crate::pixel_layer::load_image(
+            &s.to_string_lossy(),
+            &crate::pixel_layer::default_image_roots(),
+        )),
+        LuaValue::Integer(i) if *i >= 0 => Ok(crate::pixel_layer::handle_get(*i as u32)
+            .ok_or_else(|| format!("unknown or freed image handle {i}"))),
+        LuaValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => {
+            Ok(crate::pixel_layer::handle_get(*n as u32)
+                .ok_or_else(|| format!("unknown or freed image handle {n}")))
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "image source must be a .png path or a load_image() handle (got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Build the `px` API table for one sink. Coordinates are LOGICAL px
+/// relative to the TUI origin; colors accept palette 0-15, `"#rrggbb"`,
+/// `"#rrggbbaa"`, `pyro.tui.rgb()` / `pyro.tui.rgba()` (nil = palette 7).
+fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
+    use crate::tui::PxCommand as C;
+    let px_tbl = lua.create_table()?;
+
+    let s = sink.clone();
+    px_tbl.set(
+        "rect",
+        lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::Rect { x: x as f32, y: y as f32, w: w as f32, h: h as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_rect",
+        lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::FillRect { x: x as f32, y: y as f32, w: w as f32, h: h as f32, color })
+        })?,
+    )?;
+    // line(x1, y1, x2, y2, color [, width]): anti-aliased; width in logical
+    // px (omitted/0 = 1 physical px hairline).
+    let s = sink.clone();
+    px_tbl.set(
+        "line",
+        lua.create_function(
+            move |_, (x1, y1, x2, y2, c, width): (f64, f64, f64, f64, LuaValue, Option<f64>)| {
+                let color = tui_px_color_arg(c)?;
+                let width = width.unwrap_or(0.0);
+                if width > 0.0 {
+                    s.push(C::Poly {
+                        pts: vec![(x1 as f32, y1 as f32), (x2 as f32, y2 as f32)],
+                        closed: false,
+                        width: width as f32,
+                        color,
+                    })
+                } else {
+                    s.push(C::Line { x1: x1 as f32, y1: y1 as f32, x2: x2 as f32, y2: y2 as f32, color })
+                }
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "circle",
+        lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::Circle { cx: cx as f32, cy: cy as f32, r: r as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_circle",
+        lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::FillCircle { cx: cx as f32, cy: cy as f32, r: r as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "text",
+        lua.create_function(
+            move |_, (x, y, text, size, c): (f64, f64, String, Option<f64>, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                let size = size.unwrap_or(16.0).clamp(1.0, 200.0) as f32;
+                s.push(C::Text { x: x as f32, y: y as f32, text, size, color })
+            },
+        )?,
+    )?;
+    // round_rect(x, y, w, h, radius, color [, width]): outline drawn INSIDE
+    // the rect (CSS border-box); fill_round_rect(x, y, w, h, radius, color).
+    let s = sink.clone();
+    px_tbl.set(
+        "round_rect",
+        lua.create_function(
+            move |_, (x, y, w, h, r, c, width): (f64, f64, f64, f64, f64, LuaValue, Option<f64>)| {
+                let color = tui_px_color_arg(c)?;
+                s.push(C::RoundRect {
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    radius: r as f32,
+                    width: width.unwrap_or(0.0).max(0.0) as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_round_rect",
+        lua.create_function(
+            move |_, (x, y, w, h, r, c): (f64, f64, f64, f64, f64, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                s.push(C::FillRoundRect {
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    radius: r as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    // polyline(points, color [, width [, closed]]) / fill_polygon(points, color)
+    let s = sink.clone();
+    px_tbl.set(
+        "polyline",
+        lua.create_function(
+            move |_, (pts, c, width, closed): (Table, LuaValue, Option<f64>, Option<bool>)| {
+                let color = tui_px_color_arg(c)?;
+                let pts = px_points_arg(&pts)?;
+                s.push(C::Poly {
+                    pts,
+                    closed: closed.unwrap_or(false),
+                    width: width.unwrap_or(0.0).max(0.0) as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_polygon",
+        lua.create_function(move |_, (pts, c): (Table, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            let pts = px_points_arg(&pts)?;
+            s.push(C::FillPoly { pts, color })
+        })?,
+    )?;
+    // image(src, x, y [, w [, h [, alpha]]]) -> true | false, err
+    let s = sink.clone();
+    px_tbl.set(
+        "image",
+        lua.create_function(
+            move |_,
+                  (src, x, y, w, h, alpha): (LuaValue, f64, f64, Option<f64>, Option<f64>, Option<f64>)|
+                  -> LuaResult<(bool, Option<String>)> {
+                let img = match px_image_arg(&src)? {
+                    Ok(i) => i,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let (iw, ih) = (img.w as f64, img.h as f64);
+                let (w, h) = match (w, h) {
+                    (None, None) => (iw, ih),
+                    (Some(w), None) => (w, w * ih / iw),
+                    (None, Some(h)) => (h * iw / ih, h),
+                    (Some(w), Some(h)) => (w, h),
+                };
+                if !(w > 0.0 && h > 0.0) {
+                    return Err(mlua::Error::RuntimeError(
+                        "image width/height must be > 0".to_string(),
+                    ));
+                }
+                let alpha = alpha.unwrap_or(1.0);
+                s.push(C::Image {
+                    img: crate::pixel_layer::PxImageRef(img),
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    alpha: alpha.clamp(0.0, 1.0) as f32,
+                })?;
+                Ok((true, None))
+            },
+        )?,
+    )?;
+    // load_image(path) -> handle, w, h | nil, err   (decoded once, cached)
+    px_tbl.set(
+        "load_image",
+        lua.create_function(|lua, path: String| -> LuaResult<mlua::MultiValue> {
+            let fail = |lua: &Lua, e: String| -> LuaResult<mlua::MultiValue> {
+                Ok(mlua::MultiValue::from_vec(vec![
+                    LuaValue::Nil,
+                    LuaValue::String(lua.create_string(&e)?),
+                ]))
+            };
+            let img = match crate::pixel_layer::load_image(&path, &crate::pixel_layer::default_image_roots()) {
+                Ok(i) => i,
+                Err(e) => return fail(lua, e),
+            };
+            let (w, h) = (img.w as i64, img.h as i64);
+            match crate::pixel_layer::handle_new(img) {
+                Ok(id) => Ok(mlua::MultiValue::from_vec(vec![
+                    LuaValue::Integer(id as i64),
+                    LuaValue::Integer(w),
+                    LuaValue::Integer(h),
+                ])),
+                Err(e) => fail(lua, e),
+            }
+        })?,
+    )?;
+    px_tbl.set(
+        "free_image",
+        lua.create_function(|_, id: u32| Ok(crate::pixel_layer::handle_free(id)))?,
+    )?;
+    // clear(): drop only the pixel list (cells untouched).
+    let s = sink.clone();
+    px_tbl.set(
+        "clear",
+        lua.create_function(move |_, ()| s.with_list(|l| l.clear()))?,
+    )?;
+    // size() -> logical w, h of the TUI the commands are relative to.
+    let s = sink;
+    px_tbl.set(
+        "size",
+        lua.create_function(move |_, ()| {
+            let (w, h) = s.size_px()?;
+            Ok((w, h))
+        })?,
+    )?;
+    Ok(px_tbl)
+}
+
 /// Open a **Workarea TUI** tab: parse the shared option table and register the
 /// plugin callbacks. One implementation behind both entry points —
 /// `pyro.term.create` (the legacy name, kept working) and
@@ -1907,6 +2273,20 @@ impl LuaVm {
                 Ok(())
             })?,
         )?;
+        // g-04: pyro.term.px(term_id) -> the pixel-layer API table
+        // (same functions as pyro.tui.px) bound to one Workarea TUI tab.
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "px",
+            self.lua.create_function(move |lua, term_id: usize| {
+                if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "pyro.term.px: unknown Workarea TUI id {term_id}"
+                    )));
+                }
+                build_px_table(lua, PxSink::Term(ws_c.clone(), term_id))
+            })?,
+        )?;
         let ws_c = workspace.clone();
         term_tbl.set(
             "set_title",
@@ -1950,6 +2330,8 @@ impl LuaVm {
             self.lua.create_function(move |_, term_id: usize| {
                 if let Some(t) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
                     t.write_bytes(b"\x1b[2J\x1b[H");
+                    // g-04: clearing the tab clears its pixel layer too.
+                    t.px_cmds.clear();
                 }
                 Ok(())
             })?,
@@ -2120,11 +2502,67 @@ impl LuaVm {
                 Ok((t.cols, t.rows))
             })?,
         )?;
+        // g-03a: logical pixel extent of the TUI plus the cell size, so a
+        // plugin can lay the pixel layer out without hardcoding metrics.
         let tui_c = tui.clone();
         tui_tbl.set(
+            "size_px",
+            self.lua.create_function(move |_, ()| {
+                let t = tui_c.borrow();
+                let (w, h) = t.size_px();
+                Ok((w, h, crate::tui::PX_CELL_W, crate::tui::PX_CELL_H))
+            })?,
+        )?;
+        // g-01: RGB color constructor. It returns the same "#rrggbb" string the
+        // color arguments accept, so values round-trip through plain Lua data.
+        // Out-of-range numbers clamp (NaN/inf-safe); every channel truncates.
+        tui_tbl.set(
+            "rgb",
+            self.lua.create_function(|_, (r, g, b): (f64, f64, f64)| {
+                Ok(format!(
+                    "#{:02x}{:02x}{:02x}",
+                    crate::tui::TuiColor::clamp_channel(r),
+                    crate::tui::TuiColor::clamp_channel(g),
+                    crate::tui::TuiColor::clamp_channel(b),
+                ))
+            })?,
+        )?;
+        // g-04: RGBA color constructor for the pixel layer: r, g, b clamp to
+        // 0-255 like rgb(); alpha is a 0.0-1.0 float (clamped, NaN -> 0).
+        // Returns the canonical "#rrggbbaa" string the px calls accept.
+        tui_tbl.set(
+            "rgba",
+            self.lua.create_function(|_, (r, g, b, a): (f64, f64, f64, f64)| {
+                Ok(format!(
+                    "#{:02x}{:02x}{:02x}{:02x}",
+                    crate::tui::TuiColor::clamp_channel(r),
+                    crate::tui::TuiColor::clamp_channel(g),
+                    crate::tui::TuiColor::clamp_channel(b),
+                    crate::tui::TuiColor::alpha_byte(a),
+                ))
+            })?,
+        )?;
+        // g-03a/g-04: pyro.tui.px.* — the pixel-layer command list (shapes,
+        // polylines, rounded rects, alpha, PNG images). Coordinates are
+        // LOGICAL px relative to the TUI origin. `pyro.tui.clear()` drops
+        // the whole list along with the cells; the render pass draws it
+        // after the cells. The Workarea TUI gets the same API through
+        // `pyro.term.px(id)`.
+        let px_tbl = build_px_table(&self.lua, PxSink::Popup(tui.clone()))?;
+        let tui_c = tui.clone();
+        tui_tbl.set("px", px_tbl)?;
+        tui_tbl.set(
             "clear",
-            self.lua.create_function(move |_, (fg, bg): (Option<u8>, Option<u8>)| {
-                tui_c.borrow_mut().clear(fg.unwrap_or(7), bg.unwrap_or(1));
+            self.lua.create_function(move |_, (fg, bg): (LuaValue, LuaValue)| {
+                let fg = match fg {
+                    LuaValue::Nil => crate::tui::TuiColor::Palette(7),
+                    v => tui_color_arg(v)?,
+                };
+                let bg = match bg {
+                    LuaValue::Nil => crate::tui::TuiColor::Palette(1),
+                    v => tui_color_arg(v)?,
+                };
+                tui_c.borrow_mut().clear(fg, bg);
                 Ok(())
             })?,
         )?;
@@ -2132,7 +2570,8 @@ impl LuaVm {
         tui_tbl.set(
             "fill",
             self.lua.create_function(
-                move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, u8, u8)| {
+                move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, LuaValue, LuaValue)| {
+                    let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                     let c = ch.chars().next().unwrap_or(' ');
                     tui_c.borrow_mut().fill(x, y, w, h, c, fg, bg);
                     Ok(())
@@ -2142,7 +2581,8 @@ impl LuaVm {
         let tui_c = tui.clone();
         tui_tbl.set(
             "print",
-            self.lua.create_function(move |_, (x, y, text, fg, bg): (usize, usize, String, u8, u8)| {
+            self.lua.create_function(move |_, (x, y, text, fg, bg): (usize, usize, String, LuaValue, LuaValue)| {
+                let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                 tui_c.borrow_mut().print(x, y, &text, fg, bg);
                 Ok(())
             })?,
@@ -2158,10 +2598,11 @@ impl LuaVm {
                     usize,
                     usize,
                     Option<String>,
-                    u8,
-                    u8,
+                    LuaValue,
+                    LuaValue,
                     Option<bool>,
                 )| {
+                    let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                     tui_c.borrow_mut().draw_box(
                         x,
                         y,
@@ -2179,7 +2620,8 @@ impl LuaVm {
         let tui_c = tui.clone();
         tui_tbl.set(
             "hline",
-            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, LuaValue, Option<bool>)| {
+                let fg = tui_color_arg(fg)?;
                 tui_c.borrow_mut().draw_line(x, y, len, true, fg, dbl.unwrap_or(false));
                 Ok(())
             })?,
@@ -2187,7 +2629,8 @@ impl LuaVm {
         let tui_c = tui;
         tui_tbl.set(
             "vline",
-            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, u8, Option<bool>)| {
+            self.lua.create_function(move |_, (x, y, len, fg, dbl): (usize, usize, usize, LuaValue, Option<bool>)| {
+                let fg = tui_color_arg(fg)?;
                 tui_c.borrow_mut().draw_line(x, y, len, false, fg, dbl.unwrap_or(false));
                 Ok(())
             })?,
@@ -4425,6 +4868,436 @@ mod tests {
             .unwrap();
         assert!(err2.contains("workarea"), "error text: {err2}");
         assert_eq!(ws.borrow().terminals.len(), 0);
+    }
+
+    #[test]
+    fn test_g01_truecolor_colors_flow_through_the_lua_api() {
+        use crate::tui::TuiColor;
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+        let cols = tui.borrow().cols;
+
+        vm.lua
+            .load(
+                r##"
+                pyro.tui.clear()
+                pyro.tui.print(2, 1, "hi", 3, 1)
+                pyro.tui.print(2, 2, "rgb", pyro.tui.rgb(10, 20, 30), "#000000")
+                pyro.tui.print(2, 3, "hex", "#0A0b0C", 1)
+                pyro.tui.fill(0, 4, 2, 1, "#", 7, "#102030")
+                pyro.tui.box(1, 5, 10, 4, "t", "#ff0000", 1)
+                pyro.tui.hline(0, 10, 5, "#00ff00")
+                pyro.tui.vline(0, 11, 3, 9)
+            "##,
+            )
+            .exec()
+            .expect("numbers and #rrggbb must both paint");
+        {
+            let t = tui.borrow();
+            // Backward compat: numbers are still palette indices.
+            assert_eq!(t.cells[1 * cols + 2].fg, TuiColor::Palette(3));
+            // rgb() output feeds straight back in as a color argument.
+            assert_eq!(t.cells[2 * cols + 2].fg, TuiColor::Rgb([10, 20, 30]));
+            assert_eq!(t.cells[2 * cols + 2].bg, TuiColor::Rgb([0, 0, 0]));
+            // Hex spelling is case-insensitive.
+            assert_eq!(t.cells[3 * cols + 2].fg, TuiColor::Rgb([10, 11, 12]));
+            assert_eq!(t.cells[4 * cols].bg, TuiColor::Rgb([0x10, 0x20, 0x30]));
+            assert_eq!(t.boxes[0].fg, TuiColor::Rgb([255, 0, 0]));
+            assert_eq!(t.lines[0].fg, TuiColor::Rgb([0, 255, 0]));
+            assert_eq!(t.lines[1].fg, TuiColor::Palette(9));
+        }
+
+        // rgb() returns the canonical lowercase "#rrggbb", clamped per channel.
+        let hex: String = vm
+            .lua
+            .load(r#"return pyro.tui.rgb(300, -5, 12.9)"#)
+            .eval()
+            .unwrap();
+        assert_eq!(hex, "#ff000c");
+
+        // clear() with no arguments keeps the old palette defaults 7/1; an RGB
+        // background repaints every cell.
+        vm.lua.load("pyro.tui.clear()").exec().unwrap();
+        assert_eq!(tui.borrow().cells[0].fg, TuiColor::Palette(7));
+        assert_eq!(tui.borrow().cells[0].bg, TuiColor::Palette(1));
+        vm.lua
+            .load("pyro.tui.clear(7, \"#000010\")")
+            .exec()
+            .unwrap();
+        assert_eq!(tui.borrow().cells[0].bg, TuiColor::Rgb([0, 0, 16]));
+
+        // A bad color errors with the accepted spellings, never paints black.
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.print, 1, 1, "x", "redd", 1)
+                assert(not ok, "bad color must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("#rrggbb"), "error text: {err}");
+        for bad in ["true", "nil", "{}"] {
+            let ok: bool = vm
+                .lua
+                .load(&format!("return not pcall(pyro.tui.print, 1, 1, \"x\", {bad}, 1)"))
+                .eval()
+                .unwrap();
+            assert!(ok, "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn test_g03a_px_layer_lua_api() {
+        use crate::tui::{PxCommand, TuiColor};
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+
+        // All five shapes, colors in every accepted spelling; omitted color
+        // defaults to palette 7 and omitted text size to 16 px.
+        vm.lua
+            .load(
+                r##"
+                pyro.tui.px.rect(1, 2, 3, 4, 9)
+                pyro.tui.px.fill_rect(5, 6, 7, 8, "#102030")
+                pyro.tui.px.line(0, 0, 100, 50, pyro.tui.rgb(1, 2, 3))
+                pyro.tui.px.circle(50, 50, 25)
+                pyro.tui.px.text(3, 400, "label")
+            "##,
+            )
+            .exec()
+            .expect("px commands must record without a window");
+        {
+            let t = tui.borrow();
+            assert_eq!(t.px_cmds.len(), 5);
+            assert_eq!(
+                t.px_cmds[0],
+                PxCommand::Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: TuiColor::Palette(9) }
+            );
+            assert_eq!(
+                t.px_cmds[1],
+                PxCommand::FillRect {
+                    x: 5.0,
+                    y: 6.0,
+                    w: 7.0,
+                    h: 8.0,
+                    color: TuiColor::Rgb([0x10, 0x20, 0x30])
+                }
+            );
+            assert_eq!(
+                t.px_cmds[2],
+                PxCommand::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 100.0,
+                    y2: 50.0,
+                    color: TuiColor::Rgb([1, 2, 3])
+                }
+            );
+            assert_eq!(
+                t.px_cmds[3],
+                PxCommand::Circle { cx: 50.0, cy: 50.0, r: 25.0, color: TuiColor::Palette(7) }
+            );
+            match &t.px_cmds[4] {
+                PxCommand::Text { x, y, text, size, color } => {
+                    assert_eq!((*x, *y, text.as_str(), *size, *color), (3.0, 400.0, "label", 16.0, TuiColor::Palette(7)));
+                }
+                other => panic!("expected text, got {other:?}"),
+            }
+        }
+
+        // size_px: logical extent first, then the cell size, so plugins
+        // never hardcode renderer metrics.
+        let (w, h, cw, ch): (f64, f64, f64, f64) =
+            vm.lua.load("return pyro.tui.size_px()").eval().unwrap();
+        let t = tui.borrow();
+        let (ew, eh) = t.size_px();
+        assert!((w - ew as f64).abs() < 0.01 && (h - eh as f64).abs() < 0.01);
+        assert!((cw - 8.4).abs() < 0.01 && (ch - 20.0).abs() < 0.01);
+        drop(t);
+
+        // clear() drops the pixel list together with the cells.
+        vm.lua.load("pyro.tui.clear()").exec().unwrap();
+        assert!(tui.borrow().px_cmds.is_empty());
+        assert_eq!(tui.borrow().cells[0].fg, TuiColor::Palette(7));
+
+        // Bad colors and non-finite coordinates error and store nothing.
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.px.rect, 0, 0, 1, 1, "redd")
+                assert(not ok, "bad color must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("#rrggbb"), "error text: {err}");
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.px.line, 0/0, 0, 1, 1, 7)
+                assert(not ok, "NaN coordinates must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("finite"), "error text: {err}");
+        assert!(tui.borrow().px_cmds.is_empty(), "rejected commands store nothing");
+    }
+
+    fn g04_vm() -> (LuaVm, Rc<RefCell<Workspace>>, Rc<RefCell<PopupTui>>) {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+        (vm, ws, tui)
+    }
+
+    #[test]
+    fn test_g04_px_new_shapes_alpha_and_points_api() {
+        use crate::tui::{PxCommand, TuiColor};
+        let (vm, _ws, tui) = g04_vm();
+        vm.lua
+            .load(
+                r##"
+                local px = pyro.tui.px
+                px.line(0, 0, 10, 10, 9)                    -- legacy 5-arg call
+                px.line(0, 0, 10, 10, 9, 3)                 -- width
+                px.fill_circle(5, 5, 4, "#11223344")        -- alpha hex
+                px.round_rect(1, 2, 30, 20, 6, pyro.tui.rgba(255, 0, 0, 0.5), 2)
+                px.fill_round_rect(1, 2, 30, 20, 6, 4)
+                px.polyline({0, 0, 10, 5, 20, 0}, 11, 2)          -- flat points
+                px.polyline({{0, 0}, {10, 5}, {20, 0}}, 11, 1, true) -- pair points
+                px.fill_polygon({0, 0, 10, 0, 5, 9}, "#ff000080")
+            "##,
+            )
+            .exec()
+            .expect("new px calls must record");
+        let t = tui.borrow();
+        assert_eq!(t.px_cmds.len(), 8);
+        assert!(matches!(t.px_cmds[0], PxCommand::Line { .. }), "5-arg line stays a hairline Line");
+        match &t.px_cmds[1] {
+            PxCommand::Poly { pts, closed, width, color } => {
+                assert_eq!(pts.len(), 2);
+                assert!(!closed);
+                assert_eq!(*width, 3.0);
+                assert_eq!(*color, TuiColor::Palette(9));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            t.px_cmds[2],
+            PxCommand::FillCircle { cx: 5.0, cy: 5.0, r: 4.0, color: TuiColor::Rgba([0x11, 0x22, 0x33, 0x44]) }
+        );
+        match &t.px_cmds[3] {
+            PxCommand::RoundRect { radius, width, color, .. } => {
+                assert_eq!((*radius, *width), (6.0, 2.0));
+                assert_eq!(*color, TuiColor::Rgba([255, 0, 0, 128]), "rgba(): alpha 0.5 -> 128");
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(t.px_cmds[4], PxCommand::FillRoundRect { radius, .. } if radius == 6.0));
+        let flat = match &t.px_cmds[5] {
+            PxCommand::Poly { pts, closed, width, .. } => (pts.clone(), *closed, *width),
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(flat.0, vec![(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)]);
+        assert_eq!((flat.1, flat.2), (false, 2.0));
+        match &t.px_cmds[6] {
+            PxCommand::Poly { pts, closed, .. } => {
+                assert_eq!(pts, &flat.0, "flat and pair spellings agree");
+                assert!(*closed);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(&t.px_cmds[7], PxCommand::FillPoly { pts, color }
+            if pts.len() == 3 && *color == TuiColor::Rgba([255, 0, 0, 128])));
+        drop(t);
+
+        // rgba() spelling + clamping.
+        let s: String = vm.lua.load("return pyro.tui.rgba(300, -5, 128.9, 2)").eval().unwrap();
+        assert_eq!(s, "#ff0080ff");
+        let s: String = vm.lua.load("return pyro.tui.rgba(1, 2, 3, 0)").eval().unwrap();
+        assert_eq!(s, "#01020300");
+
+        // px.size() + px.clear() (pixel list only; cells survive).
+        let (w, h): (f64, f64) = vm.lua.load("return pyro.tui.px.size()").eval().unwrap();
+        let (ew, eh) = tui.borrow().size_px();
+        assert!((w - ew as f64).abs() < 0.01 && (h - eh as f64).abs() < 0.01);
+        tui.borrow_mut().print(0, 0, "keep", 7, 1);
+        vm.lua.load("pyro.tui.px.clear()").exec().unwrap();
+        assert!(tui.borrow().px_cmds.is_empty());
+        assert_eq!(tui.borrow().cells[0].ch, 'k', "px.clear leaves the cell grid alone");
+
+        // Bad inputs raise and store nothing.
+        for bad in [
+            r#"pyro.tui.px.polyline({1, 2, 3}, 7)"#,                 // odd flat count
+            r#"pyro.tui.px.polyline({{1, 2}, {3}}, 7)"#,              // short pair
+            r#"pyro.tui.px.polyline({1, "a", 3, 4}, 7)"#,             // non-number
+            r#"pyro.tui.px.fill_polygon({1, 2, 0/0, 4, 5, 6}, 7)"#,   // NaN
+            r##"pyro.tui.px.fill_circle(1, 1, 2, "#12345")"##,        // 5 hex digits
+            r#"pyro.tui.px.line(0, 0, 3e9, 0, 7)"#,                   // out of range
+        ] {
+            let ok: bool = vm.lua.load(format!("return not pcall(function() {bad} end)")).eval().unwrap();
+            assert!(ok, "must be rejected: {bad}");
+        }
+        assert!(tui.borrow().px_cmds.is_empty(), "rejected commands store nothing");
+    }
+
+    #[test]
+    fn test_g04_px_image_sandbox_decode_cache_and_handles() {
+        use crate::tui::PxCommand;
+        let (vm, _ws, tui) = g04_vm();
+        let cwd = std::env::current_dir().unwrap();
+        let inside = cwd.join(format!("g04_img_test_{}", std::process::id()));
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = std::env::temp_dir().join(format!("g04_img_out_{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let mk = |p: &std::path::Path, w: u32, h: u32| {
+            let mut img = image::RgbaImage::new(w, h);
+            for px in img.pixels_mut() {
+                *px = image::Rgba([10, 20, 30, 255]);
+            }
+            img.save_with_format(p, image::ImageFormat::Png).unwrap();
+        };
+        mk(&inside.join("ok.png"), 8, 4);
+        mk(&outside.join("no.png"), 8, 4);
+        let (ip, op) = (inside.join("ok.png"), outside.join("no.png"));
+        vm.lua.globals().set("IN_PNG", ip.to_string_lossy().to_string()).unwrap();
+        vm.lua.globals().set("OUT_PNG", op.to_string_lossy().to_string()).unwrap();
+
+        // Inside the working dir: draws; w/h defaults; one-dimension keeps aspect.
+        vm.lua
+            .load(
+                r#"
+                local px = pyro.tui.px
+                assert(px.image(IN_PNG, 5, 6))                 -- natural 8x4
+                assert(px.image(IN_PNG, 0, 0, 16))              -- w only -> h = 8
+                assert(px.image(IN_PNG, 0, 0, nil, 2))          -- h only -> w = 4
+                assert(px.image(IN_PNG, 0, 0, 10, 10, 0.25))    -- explicit + alpha
+            "#,
+            )
+            .exec()
+            .expect("sandboxed image must draw");
+        {
+            let t = tui.borrow();
+            let dims: Vec<(f32, f32, f32)> = t
+                .px_cmds
+                .iter()
+                .map(|c| match c {
+                    PxCommand::Image { w, h, alpha, .. } => (*w, *h, *alpha),
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            assert_eq!(dims, vec![(8.0, 4.0, 1.0), (16.0, 8.0, 1.0), (4.0, 2.0, 1.0), (10.0, 10.0, 0.25)]);
+        }
+        // Denied outside the allowed roots: false + message, nothing recorded.
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(OUT_PNG, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(err.contains("permission denied"), "{err}");
+        assert_eq!(tui.borrow().px_cmds.len(), 4);
+        // load_image: handle + size inside, nil + err outside.
+        let (h, w, hh): (u32, u32, u32) = vm.lua.load("return pyro.tui.px.load_image(IN_PNG)").eval().unwrap();
+        assert_eq!((w, hh), (8, 4));
+        let (n, e): (LuaValue, String) = vm.lua.load("return pyro.tui.px.load_image(OUT_PNG)").eval().unwrap();
+        assert!(matches!(n, LuaValue::Nil) && e.contains("permission denied"));
+        vm.lua.globals().set("H", h).unwrap();
+        vm.lua.load("assert(pyro.tui.px.image(H, 1, 1, 8))").exec().unwrap();
+        assert_eq!(tui.borrow().px_cmds.len(), 5);
+        // free_image: the handle stops working (false + message, no crash).
+        let freed: bool = vm.lua.load("return pyro.tui.px.free_image(H)").eval().unwrap();
+        assert!(freed);
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(H, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok && err.contains("handle"), "{err}");
+        // Wrong source type / non-positive size raise.
+        for bad in ["pyro.tui.px.image({}, 0, 0)", "pyro.tui.px.image(IN_PNG, 0, 0, 0, 5)"] {
+            let rejected: bool = vm.lua.load(format!("return not pcall(function() {bad} end)")).eval().unwrap();
+            assert!(rejected, "{bad}");
+        }
+        // Not-a-png content under a .png name -> decode error, not a panic.
+        std::fs::write(inside.join("fake.png"), b"definitely not a png").unwrap();
+        vm.lua.globals().set("FAKE", inside.join("fake.png").to_string_lossy().to_string()).unwrap();
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(FAKE, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok && err.contains("decode"), "{err}");
+        let _ = std::fs::remove_dir_all(&inside);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_g04_workarea_px_api_via_term_px() {
+        use crate::tui::{PxCommand, TuiColor};
+        let (vm, ws, tui) = g04_vm();
+        let id: usize = vm
+            .lua
+            .load(r#"return pyro.tui.open({ kind = "workarea", title = "chart", cols = 60, rows = 12 })"#)
+            .eval()
+            .unwrap();
+        vm.lua.globals().set("ID", id).unwrap();
+        vm.lua
+            .load(
+                r##"
+                local px = pyro.term.px(ID)
+                px.fill_rect(1, 2, 3, 4, "#102030")
+                px.polyline({0, 0, 50, 20, 100, 0}, 11, 2)
+                px.fill_circle(30, 30, 5, pyro.tui.rgba(1, 2, 3, 0.5))
+            "##,
+            )
+            .exec()
+            .expect("workarea px calls");
+        {
+            let w = ws.borrow();
+            let t = w.terminals.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.px_cmds.len(), 3);
+            assert_eq!(
+                t.px_cmds[0],
+                PxCommand::FillRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: TuiColor::Rgb([0x10, 0x20, 0x30]) }
+            );
+        }
+        assert!(tui.borrow().px_cmds.is_empty(), "the Popup TUI list is untouched");
+        let (w, h): (f64, f64) = vm.lua.load("return pyro.term.px(ID).size()").eval().unwrap();
+        let (cols, rows) = {
+            let wb = ws.borrow();
+            let t = wb.terminals.iter().find(|t| t.id == id).unwrap();
+            (t.cols, t.rows)
+        };
+        assert!((w - cols as f64 * 8.4).abs() < 0.01 && (h - rows as f64 * 20.0).abs() < 0.01);
+        // px.clear() and pyro.term.clear(id) both drop the layer.
+        vm.lua.load("pyro.term.px(ID).clear()").exec().unwrap();
+        assert!(ws.borrow().terminals.iter().find(|t| t.id == id).unwrap().px_cmds.is_empty());
+        vm.lua.load("pyro.term.px(ID).fill_rect(0, 0, 5, 5, 7)").exec().unwrap();
+        vm.lua.load("pyro.term.clear(ID)").exec().unwrap();
+        assert!(ws.borrow().terminals.iter().find(|t| t.id == id).unwrap().px_cmds.is_empty());
+        // Unknown ids raise; a stale table errors once the tab is closed.
+        let rejected: bool = vm.lua.load("return not pcall(pyro.term.px, 99999)").eval().unwrap();
+        assert!(rejected);
+        vm.lua.load("PX = pyro.term.px(ID) pyro.term.close(ID)").exec().unwrap();
+        let rejected: bool = vm.lua.load("return not pcall(PX.fill_rect, 0, 0, 1, 1, 7)").eval().unwrap();
+        assert!(rejected, "closed tab refuses new commands");
     }
 
     #[test]
@@ -8188,5 +9061,426 @@ pyro.bus.publish "live.ready", "PNT_UP"
         // pyro.timer.cancel stops it.
         vm.lua.load("assert(pyro.timer.cancel(eid) == true)").exec().unwrap();
         assert_eq!(vm.tui_timer_count(), 0);
+    }
+
+    #[test]
+    fn test_tui_chart_demo_pure_data_scale_helpers() {
+        // g-05a: the tui-chart-demo plugin's data/scale layer (fake tick
+        // series, truecolor choice, pixel mappers, table rows, formatters)
+        // is pure MoonScript. Prove it through mlua, no UI and no timers.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_chart_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(tmp_dir.join("tui_chart_demo.moon"), include_str!("../plugins/tui_chart_demo.moon")).unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local fn = assert(ms.loadstring(pyro.fs.read_text(...), "@chart_test"))
+                local Chart = assert(fn().Chart, "plugin must export Chart")
+
+                -- deterministic PRNG: same seed -> same sequence, [0, 1), seeds differ
+                local r1, r2 = Chart.rng(42), Chart.rng(42)
+                for i = 1, 200 do
+                  local a, b = r1.next(), r2.next()
+                  assert(a == b, "rng seed replay differs at " .. i)
+                  assert(a >= 0 and a < 1, "rng range")
+                end
+                assert(Chart.rng(42).next() ~= Chart.rng(43).next(), "distinct seeds")
+                assert(Chart.rng(0).next() == Chart.rng(0).next(), "seed 0 still deterministic")
+                assert(Chart.rng(nil).next() >= 0, "seedless rng works")
+
+                -- fake series: byte-for-byte reproducible walk, sane fields
+                local s1, s2 = Chart.new_series({ seed = 7, start = 100 }), Chart.new_series({ seed = 7, start = 100 })
+                local t1, t2 = Chart.simulate(s1, 50), Chart.simulate(s2, 50)
+                assert(#t1 == 50 and #t2 == 50, "simulate count")
+                for i, tick in ipairs(t1) do
+                  local o = t2[i]
+                  assert(tick.price == o.price and tick.volume == o.volume, "series replay")
+                  assert(tick.t == i, "tick numbering")
+                  assert(tick.price > 0 and tick.price == tick.price, "positive finite price")
+                  local base = (i == 1) and 100 or t1[i - 1].price
+                  assert(tick.prev_price == base, "prev chains")
+                  assert(math.abs(tick.change) <= tick.prev_price * 0.02 + 1e-9, "bounded walk")
+                  assert(tick.volume >= 0, "volume")
+                  local want = tick.change > 0 and 1 or (tick.change < 0 and -1 or 0)
+                  assert(tick.dir == want, "dir sign")
+                end
+                assert(#Chart.simulate(Chart.new_series({ seed = 1 }), 0) == 0, "zero ticks")
+
+                -- extents ignore holes, keys are selectable
+                local mn, mx = Chart.ticks_extent(t1)
+                local cmn, cmx = math.huge, -math.huge
+                for _, t in ipairs(t1) do cmn = math.min(cmn, t.price); cmx = math.max(cmx, t.price) end
+                assert(mn == cmn and mx == cmx, "price extent")
+                local vmn, vmx = Chart.ticks_extent(t1, "volume")
+                assert(vmn > 0 and vmx >= vmn, "volume extent")
+                local n1, n2 = Chart.ticks_extent({ { price = 5 }, { price = 0 / 0 }, { }, { price = 5 } })
+                assert(n1 == 5 and n2 == 5, "holes and NaN skipped")
+                assert(Chart.ticks_extent({}) == nil, "empty extent nil")
+                assert(Chart.ticks_extent(nil) == nil, "nil ticks nil")
+
+                -- padded domain: 5% headroom each end, flat series gets a real band
+                local lo, hi = Chart.pad_domain(10, 20)
+                assert(math.abs(lo - 9.5) < 1e-9 and math.abs(hi - 20.5) < 1e-9, "pad 5%")
+                lo, hi = Chart.pad_domain(10, 20, 0.1)
+                assert(math.abs(lo - 9) < 1e-9 and math.abs(hi - 21) < 1e-9, "pad 10%")
+                lo, hi = Chart.pad_domain(5, 5)
+                assert(lo < 5 and hi > 5, "flat domain padded")
+                assert(Chart.pad_domain(nil, nil) == nil, "nil passthrough")
+
+                -- y scale: y_max -> top, y_min -> bottom, degenerate centers, junk nil
+                assert(Chart.scale_y(15, 10, 20, 0, 100) == 50, "mid")
+                assert(Chart.scale_y(20, 10, 20, 0, 100) == 0, "max at top")
+                assert(Chart.scale_y(10, 10, 20, 0, 100) == 100, "min at bottom")
+                assert(Chart.scale_y(12, 10, 20, 0, 100) == 80, "quarter")
+                assert(Chart.scale_y(7, 5, 5, 0, 100) == 50, "degenerate centers")
+                assert(Chart.scale_y(nil, 10, 20, 0, 100) == nil, "nil value")
+                assert(Chart.scale_y(0 / 0, 10, 20, 0, 100) == nil, "NaN value")
+                assert(Chart.scale_y(15, nil, 20, 0, 100) == nil, "nil domain")
+
+                -- x scale: edge-to-edge, single point centers, empty nil
+                assert(Chart.scale_x(1, 10, 0, 90) == 0, "first at left")
+                assert(Chart.scale_x(10, 10, 0, 90) == 90, "last at right")
+                assert(Chart.scale_x(5, 10, 0, 90) == 40, "spread")
+                assert(Chart.scale_x(1, 1, 0, 90) == 45, "single centers")
+                assert(Chart.scale_x(1, 0, 0, 90) == nil, "empty nil")
+
+                -- line points: exact pixel geometry for a known triangle
+                local tri = { { price = 10 }, { price = 20 }, { price = 15 } }
+                local pts = Chart.line_points(tri, { left = 0, right = 90, top = 0, bottom = 100, y_min = 10, y_max = 20 })
+                assert(#pts == 3, "three points")
+                assert(pts[1].x == 0 and pts[1].y == 100, "p1 bottom-left")
+                assert(pts[2].x == 45 and pts[2].y == 0, "p2 peak center")
+                assert(pts[3].x == 90 and pts[3].y == 50, "p3 mid right")
+                assert(#Chart.line_points(tri, { }) == 0, "no domain no points")
+                assert(#Chart.line_points({ { }, tri[1] }, { left = 0, right = 10, top = 0, bottom = 10, y_min = 1, y_max = 2 }) == 1, "holes skipped")
+
+                -- volume bars: bottom-anchored, proportional heights, w >= 1px
+                local vb = Chart.volume_bars({ { volume = 10000 }, { volume = 5000 } }, { left = 0, right = 100, top = 0, bottom = 40, max_volume = 10000 })
+                assert(#vb == 2, "two bars")
+                assert(vb[1].h == 40 and vb[1].y == 0, "full-height bar")
+                assert(vb[2].h == 20 and vb[2].y == 20, "half bar anchored to bottom")
+                assert(vb[1].w >= 1 and vb[2].w >= 1, "bar width floor")
+                assert(#Chart.volume_bars({ { volume = 5 } }, { left = 0, right = 10, max_volume = 0 }) == 0, "zero max no bars")
+                assert(#Chart.volume_bars({ { }, { volume = 3 } }, { left = 0, right = 10, top = 0, bottom = 10, max_volume = 6 }) == 1, "holes skipped in bars")
+
+                -- colors: truecolor strings, sign-driven, per-slot overrides
+                assert(type(Chart.COLORS.up) == "string" and Chart.COLORS.up:match("^#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$"), "COLORS are #rrggbb")
+                assert(Chart.pick_color(0.5) == Chart.COLORS.up, "up")
+                assert(Chart.pick_color(-0.5) == Chart.COLORS.down, "down")
+                assert(Chart.pick_color(0) == Chart.COLORS.flat, "flat")
+                assert(Chart.pick_color(nil) == Chart.COLORS.flat, "nil flat")
+                assert(Chart.pick_color(1, { up = "#abcdef" }) == "#abcdef", "custom up")
+                assert(Chart.pick_color(-1, { up = "#abcdef" }) == Chart.COLORS.down, "partial override")
+
+                -- formatters
+                assert(Chart.fmt_price(123.4) == "123.40", "2dp default")
+                assert(Chart.fmt_price(0.5) == "0.50", "half")
+                assert(Chart.fmt_price(5, 0) == "5", "0dp")
+                assert(Chart.fmt_price(5, 4) == "5.0000", "4dp")
+                assert(Chart.fmt_price(nil) == "--.--", "nil placeholder")
+                assert(Chart.fmt_price(nil, 0) == "--", "nil placeholder 0dp")
+                assert(Chart.fmt_price(0 / 0) == "--.--", "NaN placeholder")
+                assert(Chart.fmt_volume(999) == "999", "plain")
+                assert(Chart.fmt_volume(1000) == "1.0K", "k")
+                assert(Chart.fmt_volume(1234) == "1.2K", "k rounded")
+                assert(Chart.fmt_volume(1500000) == "1.5M", "m")
+                assert(Chart.fmt_volume(2.5e9) == "2.5B", "b")
+                assert(Chart.fmt_volume(3e12) == "3.0T", "t")
+                assert(Chart.fmt_volume(-2500) == "-2.5K", "negative")
+                assert(Chart.fmt_volume(nil) == "-", "nil volume")
+                assert(Chart.fmt_pct(101, 100) == "+1.00%", "up pct")
+                assert(Chart.fmt_pct(99, 100) == "-1.00%", "down pct")
+                assert(Chart.fmt_pct(100, 100) == "+0.00%", "flat pct signed")
+                assert(Chart.fmt_pct(5, 0) == "--", "zero base")
+                assert(Chart.fmt_pct(nil, 100) == "--", "nil price")
+                assert(Chart.fmt_pct(5, nil) == "--", "nil base")
+
+                -- table rows: newest first, capped, truecolor per row, texts set
+                local s = Chart.new_series({ seed = 99, start = 51250 })
+                Chart.simulate(s, 30)
+                local rows = Chart.table_rows(s, { limit = 5 })
+                assert(#rows == 5, "row cap")
+                assert(rows[1].t == 30 and rows[5].t == 26, "newest first")
+                local top = s.ticks[30]
+                assert(rows[1].price_text == Chart.fmt_price(top.price), "price text")
+                assert(rows[1].pct_text == Chart.fmt_pct(top.price, top.prev_price), "pct text")
+                assert(rows[1].volume_text == Chart.fmt_volume(top.volume), "volume text")
+                assert(rows[1].color == Chart.pick_color(top.change), "row color follows the tick")
+                assert(Chart.table_rows(s, { limit = 100 })[30].t == 1, "cap above count keeps all")
+                assert(#Chart.table_rows(Chart.new_series({ })) == 0, "no ticks no rows")
+                local custom_rows = Chart.table_rows(s, { limit = 3, colors = { up = "#00ff00", down = "#ff0000" } })
+                for _, row in ipairs(custom_rows) do
+                  assert(row.color == Chart.pick_color(row.dir, { up = "#00ff00", down = "#ff0000" }), "custom palette threaded")
+                end
+                return "ok"
+                "##,
+            )
+            .call(tmp_dir.join("tui_chart_demo.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tui_chart_demo_workarea_ui_helpers_and_wiring() {
+        // g-05b: the Workarea TUI layer of the tui-chart-demo plugin — ANSI
+        // truecolor row drawing, redraw coalescing, tick pacing, status text —
+        // is pure MoonScript (mlua-tested), and the bundled registration +
+        // command/context wiring is proven against the shipped files.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_chart_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+
+        // Bundled registration: ensure_plugins_in_dir ships the demo as a
+        // builtin package, and the manifest exposes the single command.
+        let init = tmp_dir.join("builtin/tui_chart_demo/init.moon");
+        let manifest = tmp_dir.join("builtin/tui_chart_demo/pyro-plugin.moon");
+        assert!(init.exists(), "bundled tui_chart_demo init.moon");
+        let manifest_src = std::fs::read_to_string(&manifest).unwrap();
+        assert!(manifest_src.contains("name: \"tui_chart_demo\""), "manifest name");
+        assert!(
+            manifest_src.contains("tui_chart_demo:open"),
+            "manifest command"
+        );
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local src = pyro.fs.read_text(...)
+                local Chart = assert(ms.loadstring(src, "@chart_ui_test")().Chart,
+                  "plugin must export Chart")
+                local esc = string.char(27)
+
+                -- sgr_fg: g-01 "#rrggbb" -> 24-bit terminal fg; junk -> nil
+                assert(Chart.sgr_fg("#2ea043") == esc .. "[38;2;46;160;67m", "sgr exact")
+                assert(Chart.sgr_fg("#2EA043") == esc .. "[38;2;46;160;67m", "sgr case-insensitive")
+                assert(Chart.sgr_fg("red") == nil, "sgr rejects words")
+                assert(Chart.sgr_fg("#12345") == nil, "sgr rejects short hex")
+                assert(Chart.sgr_fg(7) == nil, "sgr ignores palette numbers (terminal side)")
+                assert(Chart.sgr_fg(nil) == nil, "sgr nil")
+
+                -- pad: exact-width plain text
+                assert(Chart.pad("abc", 5) == "abc  ", "pad right")
+                assert(Chart.pad("abcdef", 3) == "abc", "pad truncates")
+                assert(Chart.pad(nil, 4) == "    ", "pad nil")
+                assert(Chart.pad("x", 0) == "", "pad zero width")
+
+                -- render_row: SGR + fixed columns + reset, full width
+                local row = { t = 7, price_text = "101.23", pct_text = "+1.23%",
+                  volume_text = "1.2K", color = "#cf222e" }
+                local sgr = Chart.sgr_fg("#cf222e")
+                local reset = esc .. "[0m"
+                local line = Chart.render_row(row, 40)
+                assert(line:sub(1, #sgr) == sgr, "row starts with its color")
+                assert(line:sub(-#reset) == reset, "row resets at the end")
+                local body = line:sub(#sgr + 1, -#reset - 1)
+                assert(#body == 40, "row padded to the exact width")
+                assert(body:find("101.23", 1, true) and body:find("+1.23%", 1, true)
+                  and body:find("1.2K", 1, true), "row carries price/chg/vol")
+                local plain = Chart.render_row({ t = 1, price_text = "1.00",
+                  pct_text = "0", volume_text = "5", color = "not-a-color" }, 20)
+                assert(plain:sub(1, 1) ~= esc and #plain == 20, "unknown color stays uncolored")
+                assert(Chart.render_row({}, 10) ~= nil, "empty row survives")
+
+                -- frame_due: coalesce redraws to the frame budget (<= 30 fps)
+                assert(Chart.frame_due(0, nil, 40) == true, "first frame is always due")
+                assert(Chart.frame_due(40, 0, 40) == true, "exact interval is due")
+                assert(Chart.frame_due(39, 0, 40) == false, "too early")
+                assert(Chart.frame_due(100, 40, 40) == true, "late frame is due")
+                assert(Chart.frame_due(nil, 10, 40) == false, "no clock never draws")
+
+                -- ticks_to_advance: pacing + catch-up clamp
+                assert(Chart.ticks_to_advance(40, 500, 8) == 0, "short frame adds nothing")
+                assert(Chart.ticks_to_advance(500, 500, 8) == 1, "one full period")
+                assert(Chart.ticks_to_advance(1100, 500, 8) == 2, "two periods")
+                assert(Chart.ticks_to_advance(12000, 500, 8) == 8, "catch-up clamps")
+                assert(Chart.ticks_to_advance(-5, 500, 8) == 0, "negative elapsed")
+                assert(Chart.ticks_to_advance(500, 0, 8) == 0, "zero period guard")
+
+                -- status_text: mode + fps cap + tick + price, padded when asked
+                local s = Chart.status_text({ paused = true, min_frame_ms = 40, t = 12,
+                  price = 100, base = 100, width = 30 })
+                assert(s:find("PAUSED", 1, true) and s:find("25fps", 1, true), "paused status")
+                assert(#s == 30, "status padded to width")
+                local s2 = Chart.status_text({ paused = false, t = 3, price = 1, base = 2 })
+                assert(s2:find("RUNNING", 1, true) and s2:find("q:close", 1, true), "running status")
+
+                -- wiring contract: what the Rust-side audits and F1 rely on
+                assert(src:find('kind: "workarea"', 1, true), "Workarea TUI kind is explicit")
+                assert(src:find('context: "workarea.tui_chart_demo"', 1, true), "F1 help context")
+                assert(src:find("pyro.timer.every MIN_FRAME_MS, step", 1, true), "coalesced redraw timer")
+                assert(src:find('bytes == "p" or bytes == "P"', 1, true), "pause key")
+                assert(src:find("pyro.term.close tid", 1, true), "close drops the tab")
+                assert(src:find('pyro.command "open", open_ui', 1, true), "command registration")
+                assert(src:find("if pyro and pyro.command", 1, true), "pure loads have no side effects")
+                return "ok"
+                "##,
+            )
+            .call(init.to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tui_chart_demo_pixel_chart_helpers() {
+        // g-05b2: the tui-chart-demo pixel chart — pure pane split, chart
+        // layout, axis grid, x labels, dir-colored volume bars, and
+        // paint_chart() driving an injected px table (the pyro.term.px(id)
+        // shape from g-04) — is deterministic MoonScript. Prove it with a
+        // command recorder, plus the UI wiring contract for the pixel layer.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let plugin_path = concat!(env!("CARGO_MANIFEST_DIR"), "/plugins/tui_chart_demo.moon");
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local src = pyro.fs.read_text(...)
+                local Chart = assert(ms.loadstring(src, "@px_chart_test")().Chart,
+                  "plugin must export Chart")
+
+                -- pane_split: wide = chart pane + fixed table, narrow/short = table only
+                local sp = Chart.pane_split(100, 30)
+                assert(sp.chart and sp.chart_cols + sp.table_cols == 100, "split tiles the width")
+                assert(sp.table_cols >= 40 and sp.chart_cols >= 44, "both panes usable")
+                local sn = Chart.pane_split(80, 30)
+                assert(not sn.chart and sn.chart_cols == 0 and sn.table_cols == 80, "narrow = table only")
+                assert(not Chart.pane_split(100, 6).chart, "short = table only")
+                assert(Chart.pane_split(84, 10).chart, "minimum size paints the chart")
+                assert(not Chart.pane_split(83, 30).chart, "one column under the minimum")
+                assert(not Chart.pane_split(nil, nil).chart, "junk safe")
+
+                -- recent_ticks: newest window, order kept, clamps, no mutation
+                local lst = {}
+                for i = 1, 10 do table.insert(lst, { t = i }) end
+                local rt = Chart.recent_ticks(lst, 4)
+                assert(#rt == 4 and rt[1].t == 7 and rt[4].t == 10, "recent tail oldest->newest")
+                assert(#Chart.recent_ticks(lst, 50) == 10, "window larger than feed")
+                assert(#Chart.recent_ticks(lst, 0) == 0 and #Chart.recent_ticks(nil, 5) == 0, "clamps + nil")
+                assert(#lst == 10, "input untouched")
+
+                -- chart_layout: plot above the volume band inside the panel
+                local lay = Chart.chart_layout(500, 300)
+                assert(lay and lay.plot_left >= 40, "layout for panel size")
+                assert(lay.plot_right < 500 and lay.plot_bottom < lay.vol_top, "plot rect + gap over volume")
+                assert(lay.vol_top < lay.vol_bottom and lay.vol_bottom <= 300, "volume band above x labels")
+                assert(Chart.chart_layout(150, 300) == nil, "too narrow -> no chart")
+                assert(Chart.chart_layout(500, 60) == nil, "too short -> no chart")
+
+                -- grid_lines: evenly spaced, min value at the bottom (y grows down)
+                local gl = Chart.grid_lines(100, 200, 10, 110, 3)
+                assert(#gl == 3 and gl[1].value == 100 and gl[3].value == 200, "values spread bottom->top")
+                assert(gl[1].y == 110 and gl[3].y == 10, "min maps to bottom, max to top")
+                assert(#Chart.grid_lines(0, 1, 0, 100, 0) == 1, "count clamped up")
+                assert(#Chart.grid_lines(0, 1, 0, 100, 99) == 12, "count clamped down")
+                local fg = Chart.grid_lines(50, 50, 0, 100, 5)
+                assert(#fg == 1 and fg[1].y == 50, "flat domain: one centered line")
+                assert(#Chart.grid_lines(nil, 1, 0, 10, 3) == 0, "no domain no lines")
+
+                -- x_label_indices: ascending, starts at 1, stays inside the window
+                local xi = Chart.x_label_indices(60, 4)
+                assert(xi[1] == 1 and #xi >= 3, "spread starts at the first tick")
+                local ascending = true
+                for i = 2, #xi do ascending = ascending and xi[i] > xi[i - 1] end
+                assert(ascending and xi[#xi] <= 60, "ascending inside the window")
+                assert(#Chart.x_label_indices(0, 5) == 0, "no ticks no labels")
+                local x3 = Chart.x_label_indices(3, 10)
+                assert(x3[1] == 1 and x3[2] == 2 and x3[3] == 3, "dense window labels every tick")
+
+                -- volume bars carry the tick-dir truecolor (g-01 hex, for px.fill_rect)
+                local bars = Chart.volume_bars({ { volume = 100, dir = 1 },
+                  { volume = 50, dir = -1 }, { volume = 9, dir = 0 } },
+                  { left = 0, right = 30, top = 0, bottom = 20, max_volume = 100 })
+                assert(#bars == 3, "three bars")
+                assert(bars[1].color == Chart.COLORS.up and bars[2].color == Chart.COLORS.down
+                  and bars[3].color == Chart.COLORS.flat, "bar color follows tick.dir")
+
+                -- paint_chart drives an injected px table (recorder)
+                local function recorder(into)
+                  local px = {}
+                  for _, name in ipairs({ "rect", "fill_rect", "line", "circle", "text" }) do
+                    px[name] = function(...) table.insert(into, { n = name, a = { ... } }) end
+                  end
+                  return px
+                end
+                local function count(ops, name)
+                  local c = 0
+                  for _, o in ipairs(ops) do if o.n == name then c = c + 1 end end
+                  return c
+                end
+                local ser = Chart.new_series { seed = 7, start = 100 }
+                Chart.simulate(ser, 40)
+                local ops = {}
+                local painted = Chart.paint_chart(recorder(ops), Chart.recent_ticks(ser.ticks, 40),
+                  { x0 = 0, y0 = 40, w = 500, h = 300 })
+                assert(painted, "paints a frame")
+                assert(ops[1].n == "fill_rect" and ops[1].a[2] == 40, "panel bg painted at the offset")
+                assert(count(ops, "fill_rect") >= 1 + 39, "bg + one bar per tick")
+                assert(count(ops, "line") >= 39, "price line from consecutive points")
+                assert(count(ops, "text") >= 4, "axis + price labels")
+                assert(count(ops, "circle") == 1, "last-price marker")
+                local hex = "^#%x%x%x%x%x%x$"
+                for _, o in ipairs(ops) do
+                  if o.n ~= "text" then
+                    for _, v in ipairs(o.a) do
+                      assert(type(v) ~= "string" or v:match(hex),
+                        o.n .. " shape color must be #rrggbb, got " .. tostring(v))
+                    end
+                  end
+                end
+                local labelled = false
+                for _, o in ipairs(ops) do
+                  if o.n == "text" and o.a[3]:match("^%d+%.%d%d$") then labelled = true end
+                end
+                assert(labelled, "price axis labels are formatted prices")
+                -- stateless refusals emit no commands at all
+                local none = {}
+                assert(Chart.paint_chart(recorder(none), {}, { x0 = 0, y0 = 0, w = 500, h = 300 }) == false,
+                  "no ticks no paint")
+                assert(Chart.paint_chart(recorder(none), Chart.recent_ticks(ser.ticks, 40),
+                  { x0 = 0, y0 = 0, w = 100, h = 50 }) == false, "tiny panel paints nothing")
+                assert(#none == 0, "refusals record nothing")
+                assert(Chart.paint_chart(nil, { { price = 1 } }, { w = 500, h = 300 }) == false,
+                  "nil px table safe")
+
+                -- wiring contract: the UI really uses the g-04 Workarea pixel layer
+                assert(src:find("pyro.term.px app.term_id", 1, true), "pixel layer via pyro.term.px(id)")
+                assert(src:find("px.clear!", 1, true), "px list cleared every frame")
+                assert(src:find("Chart.paint_chart px", 1, true), "UI paints through the pure helper")
+                assert(src:find("Chart.recent_ticks(app.series.ticks, CHART_TICKS)", 1, true), "bounded chart window")
+                assert(not src:find("pixel chart: g-05b2", 1, true), "placeholder banner replaced")
+                assert(src:find("pixel chart live", 1, true), "banner says live when the chart shows")
+                return "ok"
+                "##,
+            )
+            .call(plugin_path.to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
     }
 }
