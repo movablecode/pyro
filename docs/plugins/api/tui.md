@@ -136,3 +136,27 @@ for i, price in ipairs(prices) do
 end
 ```
 
+
+## Text Rendering (glyph cache)
+
+Popup TUIs and Workarea TUIs (terminal tabs) draw on a fixed monospace grid
+(cell = 8.4 x 20 logical px, Fira Code 14 px). Text is **not shaped per
+frame**: each distinct `(char, style, font size, DPI scale, quarter-pixel x
+phase)` is rasterized once into a small coverage bitmap, kept in a bounded LRU
+cache (8192 glyphs / 16 MiB cap, typically well under 100 KiB in use), and
+blitted per cell with the cell's colour. Consequences for plugins:
+
+- Redrawing a TUI every frame (`set_interval`, immediate-mode boards/charts)
+  costs blits, not text layout; a full 80x24 repaint is ~5x faster than the
+  old per-span shaping.
+- Every character owns its cell: glyph *i* of a row sits at `col * 8.4` px,
+  so text lines up exactly with cell backgrounds, boxes and lines. CJK /
+  full-width characters take **2 cells**; fallback fonts (e.g. a CJK face) are
+  chosen once, at rasterization time, exactly as before.
+- Palette colours still resolve at paint time (themeable); `"#rrggbb"` is
+  literal. The cache stores colour-free coverage, so colour changes are free.
+- A DPI/scale change invalidates the cached rasters of the old scale; a
+  different font family drops the whole cache.
+- OpenType ligatures that would span several cells are not applied (a
+  terminal grid cannot ligate); none of the bundled monospace faces ligated in
+  TUI text before.

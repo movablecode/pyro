@@ -34,7 +34,7 @@ pub fn rgba_to_u32(r: u8, g: u8, b: u8) -> u32 {
 }
 
 #[inline]
-fn blend_pixel(dst: u32, sr: u8, sg: u8, sb: u8, sa: u8) -> u32 {
+pub(crate) fn blend_pixel(dst: u32, sr: u8, sg: u8, sb: u8, sa: u8) -> u32 {
     if sa == 0 {
         return dst;
     }

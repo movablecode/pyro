@@ -4,6 +4,7 @@ mod canvas;
 mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
+mod glyph_cache;
 mod harness;
 mod keymap;
 mod lua_vm;
@@ -45,6 +46,7 @@ use cosmic_text::{
     SwashCache,
 };
 use editor::workspace::{SidebarItem, TabKind, Workspace};
+use glyph_cache::{draw_cell_glyph, plan_row_glyphs, GlyphCache, GlyphStyle};
 use terminal::TerminalSession;
 use lua_vm::LuaVm;
 use menu::{
@@ -62,7 +64,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{IncrementalHighlightCache, SyntaxEngine};
 use theme::{discover_color_schemes, discover_ui_themes, ensure_default_themes, UiTheme};
-use tui::{dos_color, is_wide_char, PopupTui};
+use tui::{dos_color, PopupTui};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -173,6 +175,8 @@ struct GpuState {
     /// compute_cache_key and render so the two can never disagree.
     split_wrap_w: Option<f32>,
     tui_buffer: TextBuffer,
+    /// g-02: rasterized-once glyph bitmaps for the fixed TUI/terminal grids.
+    glyph_cache: GlyphCache,
     syntax_engine: SyntaxEngine,
     ui_theme: UiTheme,
 }
@@ -508,6 +512,7 @@ impl GpuState {
             last_viewport_h: 100.0,
             split_wrap_w: None,
             tui_buffer,
+            glyph_cache: GlyphCache::new(TUI_FONT_FAMILY),
             syntax_engine,
             ui_theme: UiTheme::pyro_dark(),
         }
@@ -2542,6 +2547,7 @@ impl GpuState {
                 &mut self.font_system,
                 &mut self.swash_cache,
                 &mut self.tui_buffer,
+                &mut self.glyph_cache,
                 ime_preedit,
             );
         } else {
@@ -2624,6 +2630,7 @@ impl GpuState {
             render_tui_to_frame(
                 &mut frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
                 &mut self.font_system, &mut self.swash_cache, &mut self.tui_buffer,
+                &mut self.glyph_cache,
             );
         }
 
@@ -2671,9 +2678,35 @@ fn render_tui_to_frame(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     tui_buffer: &mut TextBuffer,
+    glyph_cache: &mut GlyphCache,
 ) {
-    let tui_w = tui.cols as f32 * cell_w;
-    let tui_h = tui.rows as f32 * cell_h;
+    paint_tui_cells(frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui);
+    paint_tui_text(
+        frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
+        font_system, swash_cache, tui_buffer, glyph_cache,
+    );
+    // g-03/g-04: the per-TUI pixel draw pass slots in HERE - after the cell
+    // backgrounds, lines and glyphs, clipped to the TUI rect
+    // `(tx0, ty0, cols * cell_w, rows * cell_h)` in logical px (scale `s`).
+}
+
+/// Font the fixed grids draw with (the glyph cache is built for this family).
+const TUI_FONT_FAMILY: &str = "Fira Code";
+const TUI_FONT_SIZE: f32 = 14.0;
+const TUI_LINE_H: f32 = 20.0;
+
+/// Cell backgrounds, boxes and lines of a Popup TUI (everything below the text).
+fn paint_tui_cells(
+    frame: &mut [u32],
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    cell_w: f32,
+    cell_h: f32,
+    tui: &PopupTui,
+) {
     for row in 0..tui.rows {
         let mut col = 0;
         while col < tui.cols {
@@ -2735,60 +2768,41 @@ fn render_tui_to_frame(
             }
         }
     }
+}
+
+/// g-02: Popup TUI text. One glyph per cell from the glyph cache - no
+/// per-frame shaping. Wide (CJK) chars own two cells; palette colours resolve
+/// at paint time (`TuiColor::rgb`), RGB colours are literal (g-01 semantics).
+fn paint_tui_text(
+    frame: &mut [u32],
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    cell_w: f32,
+    cell_h: f32,
+    tui: &PopupTui,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    shaper: &mut TextBuffer,
+    glyph_cache: &mut GlyphCache,
+) {
     let tui_clip = ClipBounds {
         left: (tx0 * s) as i32,
         top: (ty0 * s) as i32,
-        right: ((tx0 + tui_w) * s) as i32,
-        bottom: ((ty0 + tui_h) * s) as i32,
+        right: ((tx0 + tui.cols as f32 * cell_w) * s) as i32,
+        bottom: ((ty0 + tui.rows as f32 * cell_h) * s) as i32,
     };
     for row in 0..tui.rows {
-        let mut col = 0;
-        while col < tui.cols {
-            let cell = tui.cells[row * tui.cols + col];
-            if cell.ch == ' ' || cell.ch == '\0' {
-                col += 1;
-                continue;
-            }
-            let start_col = col;
-            let fg = cell.fg;
-            let mut span = String::new();
-            if is_wide_char(cell.ch) {
-                span.push(cell.ch);
-                col += 2;
-            } else {
-                while col < tui.cols {
-                    let c2 = tui.cells[row * tui.cols + col];
-                    if c2.ch == '\0' || c2.fg != fg || is_wide_char(c2.ch) {
-                        break;
-                    }
-                    if c2.ch == ' ' {
-                        let next_same = tui.cells.get(row * tui.cols + col + 1)
-                            .map_or(false, |n| n.ch != ' ' && n.ch != '\0' && n.fg == fg && !is_wide_char(n.ch));
-                        if !next_same {
-                            break;
-                        }
-                    }
-                    span.push(c2.ch);
-                    col += 1;
-                }
-            }
-            let rgb = fg.rgb();
-            tui_buffer.set_size(font_system, Some(tui_w), Some(cell_h));
-            tui_buffer.set_text(
-                font_system,
-                &span,
-                Attrs::new().family(Family::Name("Fira Code")),
-                Shaping::Advanced,
-            );
-            tui_buffer.shape_until_scroll(font_system, false);
-            draw_text_buffer(
-                frame, bw, bh, font_system, swash_cache,
-                tui_buffer,
-                (tx0 + start_col as f32 * cell_w) * s,
-                (ty0 + row as f32 * cell_h + 1.0) * s,
-                s,
-                TextColor::rgb(rgb[0], rgb[1], rgb[2]),
-                tui_clip,
+        let cells = &tui.cells[row * tui.cols..(row + 1) * tui.cols];
+        let oy = (ty0 + row as f32 * cell_h + 1.0) * s;
+        for g in plan_row_glyphs(cells.iter().map(|c| c.ch)) {
+            draw_cell_glyph(
+                glyph_cache, font_system, swash_cache, shaper, frame, bw, bh, &tui_clip,
+                g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
+                (tx0 + g.col as f32 * cell_w) * s, oy,
+                cells[g.col].fg.rgb(),
             );
         }
     }
@@ -2808,6 +2822,7 @@ fn render_terminal_to_frame(
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     term_buffer: &mut TextBuffer,
+    glyph_cache: &mut GlyphCache,
     ime_preedit: &str,
 ) {
     let cell_w = crate::tui::PX_CELL_W;
@@ -2848,8 +2863,6 @@ fn render_terminal_to_frame(
         )
     };
 
-    term_buffer.set_size(font_system, Some(term_w), Some(cell_h));
-    let mut span = String::with_capacity(128);
     for row in 0..term.rows {
         let Some(cells) = term.visible_row(row) else {
             continue;
@@ -2956,78 +2969,24 @@ fn render_terminal_to_frame(
             }
         }
 
-        // Cell text spans grouped by foreground color
-        let mut col = 0;
-        while col < cells.len() {
-            let c = cells[col];
-            if c.ch == ' ' || c.ch == '\0' {
-                col += 1;
-                continue;
-            }
-            let start_col = col;
-            let fg = if c.inverse {
+        // g-02: one cached glyph per cell (wide chars own two cells).
+        let eff_fg = |c: &terminal::TermCell| -> TextColor {
+            if c.inverse {
                 rgba_to_tc(c.bg.unwrap_or(default_bg))
             } else if c.fg == TextColor::rgb(220, 228, 240) {
                 default_fg
             } else {
                 c.fg
-            };
-            span.clear();
-            if is_wide_char(c.ch) {
-                span.push(c.ch);
-                col += 2;
-            } else {
-                while col < cells.len() {
-                    let c2 = cells[col];
-                    let fg2 = if c2.inverse {
-                        rgba_to_tc(c2.bg.unwrap_or(default_bg))
-                    } else if c2.fg == TextColor::rgb(220, 228, 240) {
-                        default_fg
-                    } else {
-                        c2.fg
-                    };
-                    if c2.ch == '\0' || fg2 != fg || is_wide_char(c2.ch) {
-                        break;
-                    }
-                    if c2.ch == ' ' {
-                        let next_same = cells.get(col + 1).map_or(false, |n| {
-                            let nfg = if n.inverse {
-                                rgba_to_tc(n.bg.unwrap_or(default_bg))
-                            } else if n.fg == TextColor::rgb(220, 228, 240) {
-                                default_fg
-                            } else {
-                                n.fg
-                            };
-                            n.ch != ' ' && n.ch != '\0' && nfg == fg && !is_wide_char(n.ch)
-                        });
-                        if !next_same {
-                            break;
-                        }
-                    }
-                    span.push(c2.ch);
-                    col += 1;
-                }
             }
-            let shaping = if span.is_ascii() { Shaping::Basic } else { Shaping::Advanced };
-            term_buffer.set_text(
-                font_system,
-                &span,
-                Attrs::new().family(Family::Name("Fira Code")),
-                shaping,
-            );
-            term_buffer.shape_until_scroll(font_system, false);
-            draw_text_buffer(
-                frame,
-                bw,
-                bh,
-                font_system,
-                swash_cache,
-                term_buffer,
-                (tx0 + start_col as f32 * cell_w) * s,
-                (row_y + 1.0) * s,
-                s,
-                fg,
-                term_clip,
+        };
+        let oy = (row_y + 1.0) * s;
+        for g in plan_row_glyphs(cells.iter().map(|c| c.ch)) {
+            let fg = eff_fg(&cells[g.col]);
+            draw_cell_glyph(
+                glyph_cache, font_system, swash_cache, term_buffer, frame, bw, bh, &term_clip,
+                g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
+                (tx0 + g.col as f32 * cell_w) * s, oy,
+                [fg.r(), fg.g(), fg.b()],
             );
         }
     }
@@ -3062,30 +3021,19 @@ fn render_terminal_to_frame(
                         color: ui_theme.cursor_color,
                     },
                 );
-                term_buffer.set_text(
-                    font_system,
-                    ime_preedit,
-                    Attrs::new().family(Family::Name("Fira Code")),
-                    Shaping::Advanced,
-                );
-                term_buffer.shape_until_scroll(font_system, false);
-                draw_text_buffer(
-                    frame,
-                    bw,
-                    bh,
-                    font_system,
-                    swash_cache,
-                    term_buffer,
-                    cx * s,
-                    (cy + 1.0) * s,
-                    s,
-                    TextColor::rgb(
-                        (ui_theme.cursor_color[0].clamp(0.0, 1.0) * 255.0) as u8,
-                        (ui_theme.cursor_color[1].clamp(0.0, 1.0) * 255.0) as u8,
-                        (ui_theme.cursor_color[2].clamp(0.0, 1.0) * 255.0) as u8,
-                    ),
-                    term_clip,
-                );
+                let cur_rgb = [
+                    (ui_theme.cursor_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (ui_theme.cursor_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (ui_theme.cursor_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                ];
+                for g in plan_row_glyphs(ime_preedit.chars()) {
+                    draw_cell_glyph(
+                        glyph_cache, font_system, swash_cache, term_buffer, frame, bw, bh, &term_clip,
+                        g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
+                        (cx + g.col as f32 * cell_w) * s, (cy + 1.0) * s,
+                        cur_rgb,
+                    );
+                }
             } else {
                 fill_rect(
                     frame,
@@ -8332,6 +8280,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     if let Some(tw) = &mut self.tui_window {
+                        if let Some(gpu) = &mut self.gpu {
+                            gpu.glyph_cache.invalidate_scale(tw.scale_factor);
+                        }
                         tw.scale_factor = scale_factor as f32;
                         tw.window.request_redraw();
                     }
@@ -8365,6 +8316,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             render_tui_to_frame(
                                 &mut frame, tw.width, tw.height, s, tx0, ty0, cell_w, cell_h,
                                 &tui_ref, &mut gpu.font_system, &mut gpu.swash_cache, &mut gpu.tui_buffer,
+                                &mut gpu.glyph_cache,
                             );
                             let _ = frame.present();
                         }
@@ -8395,6 +8347,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(gpu) = &mut self.gpu {
+                    // g-02: rasters made at the old DPI scale are stale.
+                    gpu.glyph_cache.invalidate_scale(gpu.scale_factor);
                     gpu.scale_factor = scale_factor as f32;
                     gpu.resize(gpu.width, gpu.height);
                 }
@@ -13099,5 +13053,238 @@ mod tests {
         assert_eq!(tree_op_title(TreeOp::NewFile), "New File");
         assert_eq!(tree_op_title(TreeOp::NewFolder), "New Folder");
         assert_eq!(tree_op_title(TreeOp::Rename), "Rename");
+    }
+}
+
+
+/// g-02 frame-time benchmark + legacy comparison (manual:
+/// `cargo test --bin pyro g02_bench -- --ignored --nocapture`).
+#[cfg(test)]
+mod g02_bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// The pre-g-02 text pass, kept verbatim as the benchmark baseline: group
+    /// same-colour cells into spans, shape each span with cosmic-text, draw the
+    /// shaped run.
+    fn legacy_paint_tui_text(
+        frame: &mut [u32], bw: u32, bh: u32, s: f32, tx0: f32, ty0: f32, cell_w: f32, cell_h: f32,
+        tui: &PopupTui, font_system: &mut FontSystem, swash_cache: &mut SwashCache,
+        tui_buffer: &mut TextBuffer,
+    ) {
+        let tui_w = tui.cols as f32 * cell_w;
+        let tui_h = tui.rows as f32 * cell_h;
+        let wide = |c: char| crate::tui::is_wide_char(c);
+        let tui_clip = ClipBounds {
+            left: (tx0 * s) as i32, top: (ty0 * s) as i32,
+            right: ((tx0 + tui_w) * s) as i32, bottom: ((ty0 + tui_h) * s) as i32,
+        };
+        for row in 0..tui.rows {
+            let mut col = 0;
+            while col < tui.cols {
+                let cell = tui.cells[row * tui.cols + col];
+                if cell.ch == ' ' || cell.ch == '\0' {
+                    col += 1;
+                    continue;
+                }
+                let start_col = col;
+                let fg = cell.fg;
+                let mut span = String::new();
+                if wide(cell.ch) {
+                    span.push(cell.ch);
+                    col += 2;
+                } else {
+                    while col < tui.cols {
+                        let c2 = tui.cells[row * tui.cols + col];
+                        if c2.ch == '\0' || c2.fg != fg || wide(c2.ch) {
+                            break;
+                        }
+                        if c2.ch == ' ' {
+                            let next_same = tui.cells.get(row * tui.cols + col + 1)
+                                .map_or(false, |n| n.ch != ' ' && n.ch != '\0' && n.fg == fg && !wide(n.ch));
+                            if !next_same {
+                                break;
+                            }
+                        }
+                        span.push(c2.ch);
+                        col += 1;
+                    }
+                }
+                let rgb = fg.rgb();
+                tui_buffer.set_size(font_system, Some(tui_w), Some(cell_h));
+                tui_buffer.set_text(
+                    font_system, &span, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced,
+                );
+                tui_buffer.shape_until_scroll(font_system, false);
+                draw_text_buffer(
+                    frame, bw, bh, font_system, swash_cache, tui_buffer,
+                    (tx0 + start_col as f32 * cell_w) * s, (ty0 + row as f32 * cell_h + 1.0) * s, s,
+                    TextColor::rgb(rgb[0], rgb[1], rgb[2]), tui_clip,
+                );
+            }
+        }
+    }
+
+    /// Font stack without a window: bundled fonts (+ one OS CJK face when
+    /// present, so wide-char fallback is exercised).
+    struct Rig {
+        fs: FontSystem,
+        swash: SwashCache,
+        buf: TextBuffer,
+        cache: GlyphCache,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
+            db.load_font_data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
+            db.set_monospace_family("JetBrains Mono");
+            for p in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                r"C:\Windows\Fonts\malgun.ttf",
+            ] {
+                if Path::new(p).exists() {
+                    let _ = db.load_font_file(p);
+                    break;
+                }
+            }
+            let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+            let buf = TextBuffer::new(&mut fs, Metrics::new(14.0, 20.0));
+            Self { fs, swash: SwashCache::new(), buf, cache: GlyphCache::new(TUI_FONT_FAMILY) }
+        }
+    }
+
+    /// Cells that each start their own legacy span (colour alternates per
+    /// cell, wide chars are always their own span) must come out
+    /// pixel-identical from the glyph cache: same origin, same sub-pixel bin,
+    /// same swash raster, same blend - at both DPI scales.
+    #[test]
+    fn glyph_cache_matches_legacy_pixels_for_single_cell_spans() {
+        let mut rig = Rig::new();
+        let (cols, rows) = (60usize, 6usize);
+        let mut tui = PopupTui::new();
+        tui.open(cols, rows, false, "eq".into(), None);
+        tui.clear(7, 1);
+        let text = [
+            "AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz0123456789",
+            "{}[]()<>+-*/=!?;:,._~^|\\@#$%&'\"`iIlL1| oO0 ─│┌┐└┘├┤┬┴┼ ░▒▓█",
+            "한글 가나다 日本語 漢字 カタカナ 中文 mixed a한b漢c Ａ Ｂ",
+        ];
+        for (r, line) in text.iter().enumerate() {
+            let mut x = 0;
+            for (i, ch) in line.chars().enumerate() {
+                if x >= cols { break; }
+                let fg: u8 = if i % 2 == 0 { 7 } else { 11 };
+                let mut b = [0u8; 4];
+                tui.print(x, r, ch.encode_utf8(&mut b), fg, 1u8);
+                x += crate::glyph_cache::cell_span(ch);
+            }
+        }
+        for &s in &[1.0f32, 1.5, 2.0] {
+            let (cw, ch) = (8.4f32, 20.0f32);
+            let bw = ((cols as f32 * cw + 16.0) * s) as u32;
+            let bh = ((rows as f32 * ch + 16.0) * s) as u32;
+            let mut a = vec![0u32; (bw * bh) as usize];
+            let mut b = a.clone();
+            paint_tui_cells(&mut a, bw, bh, s, 8.0, 8.0, cw, ch, &tui);
+            b.copy_from_slice(&a);
+            legacy_paint_tui_text(&mut a, bw, bh, s, 8.0, 8.0, cw, ch, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf);
+            paint_tui_text(&mut b, bw, bh, s, 8.0, 8.0, cw, ch, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert!(a.iter().any(|&p| p != a[0]), "legacy drew something");
+            assert_eq!(diff, 0, "scale {s}: {diff} differing pixels between legacy and glyph cache");
+        }
+    }
+
+    fn fixture(cols: usize, rows: usize) -> PopupTui {
+        let mut t = PopupTui::new();
+        t.open(cols, rows, false, "bench".into(), None);
+        t.clear(7, 1);
+        let lines = [
+            "SYMBOL      PRICE      CHG     VOL     삼성전자 71,300 ▲ 1.2%   -> status: ok != fail",
+            "AAPL      189.42    +1.07%  52.1M     日本語テスト 漢字 한글 가나다라마바사 ─│┌┐└┘",
+            "The quick brown fox jumps over the lazy dog 0123456789 {}[]() <= >= && ||",
+        ];
+        for r in 0..rows {
+            let line = lines[r % lines.len()];
+            let mut x = 0;
+            for (i, word) in line.split_inclusive(' ').enumerate() {
+                let fg: tui::TuiColor = match (i + r) % 4 {
+                    0 => 7u8.into(), 1 => 11u8.into(), 2 => tui::TuiColor::Rgb([86, 211, 100]),
+                    _ => tui::TuiColor::Rgb([248, 81, 73]),
+                };
+                if x + 1 >= cols { break; }
+                t.print(x, r, word, fg, 1u8);
+                x += word.chars().map(|c| crate::tui::is_wide_char(c) as usize + 1).sum::<usize>();
+            }
+        }
+        t
+    }
+
+    fn stats(mut v: Vec<f64>) -> (f64, f64) {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v[v.len() / 2], v[(v.len() * 95 / 100).min(v.len() - 1)])
+    }
+
+    #[test]
+    #[ignore]
+    fn g02_bench() {
+        let mut gpu = Rig::new();
+        let iters = 200;
+        for &(cols, rows) in &[(80usize, 24usize), (200, 60)] {
+            for &s in &[1.0f32, 2.0] {
+                let tui = fixture(cols, rows);
+                let (cw, ch) = (8.4f32, 20.0f32);
+                let bw = ((cols as f32 * cw + 16.0) * s) as u32;
+                let bh = ((rows as f32 * ch + 16.0) * s) as u32;
+                let mut frame = vec![0u32; bw as usize * bh as usize];
+                let (mut old_text, mut new_text, mut old_full, mut new_full) = (vec![], vec![], vec![], vec![]);
+                // warm-up (fills the glyph cache; the cache is warm in steady state)
+                for _ in 0..3 {
+                    render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
+                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                }
+                for _ in 0..iters {
+                    let t = Instant::now();
+                    legacy_paint_tui_text(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
+                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf);
+                    old_text.push(t.elapsed().as_secs_f64() * 1e3);
+                    let t = Instant::now();
+                    paint_tui_text(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
+                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                    new_text.push(t.elapsed().as_secs_f64() * 1e3);
+                    let t = Instant::now();
+                    paint_tui_cells(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui);
+                    legacy_paint_tui_text(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
+                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf);
+                    old_full.push(t.elapsed().as_secs_f64() * 1e3);
+                    let t = Instant::now();
+                    render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
+                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                    new_full.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                let (a, b) = stats(old_text);
+                let (c, d) = stats(new_text);
+                let (e, f) = stats(old_full);
+                let (g, h) = stats(new_full);
+                println!(
+                    "G02BENCH {cols}x{rows} scale {s}: text-pass before med {a:.3} p95 {b:.3} ms | after med {c:.3} p95 {d:.3} ms | FRAME before med {e:.3} p95 {f:.3} ms | after med {g:.3} p95 {h:.3} ms | speedup(frame) {:.1}x  cache {} glyphs {} KiB",
+                    e / g, gpu.cache.len(), gpu.cache.bytes() / 1024
+                );
+            }
+        }
+        let t = Instant::now();
+        let mut cold_gpu = Rig::new();
+        let tui = fixture(80, 24);
+        let (bw, bh) = (700u32, 500u32);
+        let mut frame = vec![0u32; (bw * bh) as usize];
+        let t0 = Instant::now();
+        render_tui_to_frame(&mut frame, bw, bh, 1.0, 8.0, 8.0, 8.4, 20.0, &tui,
+            &mut cold_gpu.fs, &mut cold_gpu.swash, &mut cold_gpu.buf, &mut cold_gpu.cache);
+        println!("G02BENCH cold first frame 80x24 (cache empty): {:.3} ms (setup {:.1} ms), {} glyphs", t0.elapsed().as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, cold_gpu.cache.len());
     }
 }
