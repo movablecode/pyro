@@ -106,6 +106,7 @@ export default defineConfig({
           items: [
             { text: 'TUI Kinds: Popup vs Workarea', link: '/plugins/tui-kinds' },
             { text: 'Built-in Plugin Walkthrough', link: '/plugins/examples' },
+            { text: 'Example Plugin: tui-chart-demo', link: '/plugins/tui-chart-demo' },
           ],
         },
       ],

@@ -1,6 +1,6 @@
 # Built-in Plugins & Package Management
 
-`pyro` ships with three first-party MoonScript plugins under `plugins/builtin/`, showcasing the Virtual TUI subsystem (`pyro.tui.*`), PTY terminals, SSH, and FTP/SFTP. Each uses a `pyro-plugin.moon` manifest for on-demand lazy loading so startup stays fast.
+`pyro` ships with four first-party MoonScript plugins under `plugins/builtin/`, showcasing the Virtual TUI subsystem (`pyro.tui.*`), PTY terminals, SSH, FTP/SFTP, and the truecolor cell + pixel-layer rendering stack. Each uses a `pyro-plugin.moon` manifest for on-demand lazy loading so startup stays fast.
 
 ## 1. MDIR File & Folder Selector (`plugins/builtin/term_file_selector/`)
 
@@ -27,6 +27,12 @@ A FileZilla-inspired dual-pane remote file transfer client using `pyro.sftp.*`, 
 - Dual-pane Local/Remote tab with `Tab` pane switch, `Enter` open dir / confirm upload-download on file, `u` upload, `d` download, `g` go to local/remote path, `o` open local file in editor, `m` mkdir, `f` rename, `Del` remove, `r`/`F5` refresh, and `PageUp`/`PageDown`/`Home`/`End`.
 
 Full guides: [Setup & Sites](/manual/sftp/setup) · [Panes & File Operations](/manual/sftp/panes) · [Transfers, Queue & Log](/manual/sftp/transfers).
+
+## 4. TUI Chart Demo (`plugins/builtin/tui_chart_demo/`)
+
+A small example plugin rather than a client: a fake-quote **Workarea TUI** combining a truecolor ANSI cell table with a pixel-layer line chart and volume bars (`pyro.term.px(id)`), redrawn statelessly at a coalesced frame rate from a deterministic feed (command `tui_chart_demo:open`, `p` pause, `q`/`Esc` close). It doubles as the reference walkthrough for modern plugin UIs.
+
+Full guide: [Example Plugin: tui-chart-demo](/plugins/tui-chart-demo).
 
 ## Plugin Tiers & Package Commands
 
