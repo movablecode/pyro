@@ -168,6 +168,10 @@ struct GpuState {
     highlight_cache: IncrementalHighlightCache,
     last_content_h: f32,
     last_viewport_h: f32,
+    /// ed-17b2c: wrap width of the ACTIVE split pane (None = unsplit). Set by
+    /// the App each frame BEFORE the cache key is compared, and read by both
+    /// compute_cache_key and render so the two can never disagree.
+    split_wrap_w: Option<f32>,
     tui_buffer: TextBuffer,
     syntax_engine: SyntaxEngine,
     ui_theme: UiTheme,
@@ -182,6 +186,131 @@ struct VisualRunInfo {
     line_top: f32,
     line_height: f32,
     glyphs: Vec<(usize, usize, f32, f32)>,
+}
+
+/// ed-17b2c: what the renderer needs to paint a split editor.
+struct SplitDraw {
+    layout: editor::split::SplitLayout,
+    /// One entry per NON-active pane (the active pane is drawn from the
+    /// live Buffer state).
+    panes: Vec<InactivePane>,
+}
+
+/// ed-17b2c: an unfocused pane's own caret/selection/scroll, already
+/// resolved to the renderer's coordinates (render bytes, line-relative).
+#[derive(Clone, Debug, PartialEq)]
+struct InactivePane {
+    pane: u32,
+    caret_line: usize,
+    caret_byte_in_line: usize,
+    /// Selection in render bytes of the whole body (like the active one).
+    sel: Option<(usize, usize)>,
+    scroll_y: f32,
+    scroll_x: f32,
+}
+
+/// ed-17b2c: where one pane's text lives on screen (logical px).
+#[derive(Clone, Copy, Debug)]
+struct PaneGeom {
+    left: f32,
+    top: f32,
+    clip_l: f32,
+    clip_r: f32,
+    clip_t: f32,
+    clip_b: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+}
+
+/// ed-17b2c: deferred text draw of one unfocused pane:
+/// (x, y, clip_left, clip_top, clip_right, clip_bottom) in logical px.
+struct PaneTextDraw {
+    gutter: Option<(f32, f32, f32, f32, f32, f32)>,
+    text: (f32, f32, f32, f32, f32, f32),
+}
+
+/// ed-17b2c: container (w, h) in whole px for the split layout: the editor
+/// area to the right of the sidebar (gutter included), left of the scrollbar,
+/// below the tab bar, above the status bar.
+fn split_container_px(logical_w: f32, content_bottom: f32, tab_bottom: f32, sb_w: f32) -> (u32, u32) {
+    let w = (logical_w - SCROLLBAR_W - sb_w).max(0.0).max(1.0) as u32;
+    let h = (content_bottom - tab_bottom).max(0.0).max(1.0) as u32;
+    (w, h)
+}
+
+/// ed-17b2c: selection + dimmed caret rects of an UNFOCUSED pane, clipped to
+/// its rect. Pure: visual runs in, logical-px rects out.
+fn pane_overlay_rects(
+    runs: &[VisualRunInfo],
+    line_starts: &[usize],
+    st: &InactivePane,
+    g: &PaneGeom,
+    body_is_empty: bool,
+    cursor_rgb: [f32; 3],
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let draw_x = g.left - g.scroll_x;
+    let first = runs.partition_point(|r| g.top + r.line_top - g.scroll_y + r.line_height <= g.clip_t);
+    let mut caret: Option<Rect> = None;
+    for run in &runs[first..] {
+        let line_y = g.top + run.line_top - g.scroll_y;
+        let line_h = run.line_height;
+        if line_y >= g.clip_b {
+            break;
+        }
+        if line_y + line_h <= g.clip_t {
+            continue;
+        }
+        let cy = line_y.max(g.clip_t);
+        let ch = ((line_y + line_h).min(g.clip_b) - cy).max(0.0);
+        let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
+        if let Some((s0, s1)) = st.sel {
+            let mut xs: Option<f32> = None;
+            let mut xe: Option<f32> = None;
+            for &(gs, ge, gx, gw) in &run.glyphs {
+                if line_base + ge > s0 && line_base + gs < s1 {
+                    let x0 = draw_x + gx;
+                    xs = Some(xs.map_or(x0, |v| v.min(x0)));
+                    xe = Some(xe.map_or(x0 + gw, |v| v.max(x0 + gw)));
+                }
+            }
+            if let (Some(xs), Some(xe)) = (xs, xe) {
+                let cl = xs.max(g.clip_l);
+                let cr = (xs + (xe - xs).max(4.0)).min(g.clip_r);
+                if cr > cl && ch > 0.0 {
+                    out.push(Rect { x: cl, y: cy, w: cr - cl, h: ch, color: [0.22, 0.38, 0.62, 0.40] });
+                }
+            }
+        }
+        if run.line_i == st.caret_line && (caret.is_none() || st.caret_byte_in_line >= run.start) {
+            let mut cx = draw_x;
+            for &(gs, _, gx, gw) in &run.glyphs {
+                if st.caret_byte_in_line <= gs {
+                    cx = draw_x + gx;
+                    break;
+                }
+                cx = draw_x + gx + gw;
+            }
+            caret = if cx >= g.clip_l && cx < g.clip_r && ch > 0.0 {
+                Some(Rect { x: cx, y: cy, w: 2.0, h: ch, color: [cursor_rgb[0], cursor_rgb[1], cursor_rgb[2], 0.40] })
+            } else {
+                None
+            };
+        }
+    }
+    match caret {
+        Some(c) => out.push(c),
+        None if body_is_empty => {
+            let y = g.top - g.scroll_y;
+            let cy = y.max(g.clip_t);
+            let ch = ((y + 20.0).min(g.clip_b) - cy).max(0.0);
+            if ch > 0.0 {
+                out.push(Rect { x: g.left, y: cy, w: 2.0, h: ch, color: [cursor_rgb[0], cursor_rgb[1], cursor_rgb[2], 0.40] });
+            }
+        }
+        None => {}
+    }
+    out
 }
 
 /// Editor shaping dispatch.
@@ -370,6 +499,7 @@ impl GpuState {
             highlight_cache: IncrementalHighlightCache::default(),
             last_content_h: 0.0,
             last_viewport_h: 100.0,
+            split_wrap_w: None,
             tui_buffer,
             syntax_engine,
             ui_theme: UiTheme::pyro_dark(),
@@ -408,14 +538,24 @@ impl GpuState {
         line_count: usize,
         ends_with_newline: bool,
         for_drag: bool,
+        // ed-17b2c: active split pane's paint rect (x, y, w, h); text maps
+        // through ITS origin/bounds. None = whole editor (unchanged).
+        pane: Option<(f32, f32, f32, f32)>,
     ) -> Option<(usize, usize)> {
         let raw_x = phys_x / self.scale_factor;
         let raw_y = phys_y / self.scale_factor;
-        let ed_top = editor_top(show_menu_bar);
-        let sb_w = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
-        let logical_w = self.width as f32 / self.scale_factor;
+        let mut ed_top = editor_top(show_menu_bar);
+        let mut sb_w = if show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
+        let mut logical_w = self.width as f32 / self.scale_factor;
         let logical_h = self.height as f32 / self.scale_factor;
-        let content_bottom = (logical_h - STATUS_BAR_HEIGHT).max(ed_top + 1.0);
+        let mut content_bottom = (logical_h - STATUS_BAR_HEIGHT).max(ed_top + 1.0);
+        if let Some((px, py, pw, ph)) = pane {
+            // Same bounds the unsplit maths use, shifted to the pane rect.
+            ed_top = py + 8.0;
+            sb_w = px;
+            logical_w = px + pw + SCROLLBAR_W;
+            content_bottom = (py + ph).max(ed_top + 1.0);
+        }
         if !for_drag
             && (raw_y < ed_top
                 || raw_y >= content_bottom
@@ -745,7 +885,8 @@ impl GpuState {
         let sb_w = if cfg.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
         let editor_left = sb_w + editor_left_offset(cfg.show_line_numbers, line_count);
         let editor_w = if cfg.word_wrap {
-            (logical_w - editor_left - SCROLLBAR_W - 12.0).max(100.0)
+            self.split_wrap_w
+                .unwrap_or_else(|| (logical_w - editor_left - SCROLLBAR_W - 12.0).max(100.0))
         } else {
             0.0
         };
@@ -788,10 +929,11 @@ impl GpuState {
         extra_cursors: &[(usize, usize, Option<(usize, usize)>)],
         bookmarks: &std::collections::BTreeSet<usize>,
         find_highlights: &[(usize, usize)],
-        // ed-17b1: split layout when the editor area is split; 1px divider
-        // bars are drawn at the child boundaries (full per-pane text
-        // rendering is ed-17b2). None = single pane.
-        split_layout: Option<&editor::split::SplitLayout>,
+        // ed-17b2c: split view. Each pane's gutter + text are drawn inside
+        // its own rect (clipped), 1px divider bars sit on the child
+        // boundaries; the active pane comes from the live Buffer state,
+        // the others from their PaneView. None = single pane (unchanged).
+        split: Option<&SplitDraw>,
         scroll_y: &mut f32,
         scroll_x: &mut f32,
         ensure_cursor_visible: bool,
@@ -936,7 +1078,37 @@ impl GpuState {
         let logical_h = self.height as f32 / s;
         let content_bottom = (logical_h - STATUS_BAR_HEIGHT).max(ed_top + line_height);
 
-        let editor_w = (logical_w - editor_left - SCROLLBAR_W - 12.0).max(100.0);
+        // ed-17b2c: per-pane geometry. Container = whole editor area (gutter
+        // included, scrollbar excluded); the active pane's rect replaces the
+        // full-width values below. Unsplit values are bit-identical to before.
+        let tab_bottom = tbar_top + TAB_BAR_HEIGHT;
+        let split_plans: Vec<editor::split::PanePlan> = match split {
+            Some(sd) => {
+                let (cw, ch) = split_container_px(logical_w, content_bottom, tab_bottom, sb_w);
+                editor::split::plan_panes(&sd.layout, cw, ch, local_editor_left, 8.0, 1)
+            }
+            None => Vec::new(),
+        };
+        let active_plan = split_plans.iter().find(|p| p.active).copied();
+        let (editor_left, editor_top_val, ed_bottom, ed_right, ed_gutter_x, clip_top_y) = match active_plan {
+            Some(pl) => {
+                let px0 = sb_w + pl.clip.0 as f32;
+                let py0 = tab_bottom + pl.clip.1 as f32;
+                (
+                    px0 + local_editor_left,
+                    py0 + 8.0,
+                    py0 + pl.clip.3 as f32,
+                    px0 + pl.clip.2 as f32,
+                    px0,
+                    py0,
+                )
+            }
+            None => (editor_left, editor_top_val, content_bottom, logical_w - SCROLLBAR_W, sb_w, tab_bottom),
+        };
+        let editor_w = match (active_plan, self.split_wrap_w) {
+            (Some(_), Some(w)) => w,
+            _ => (logical_w - editor_left - SCROLLBAR_W - 12.0).max(100.0),
+        };
         let cache_key = self.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, cfg);
         let editor_family = resolve_font_family(&cfg.font_family);
         let editor_reshaped = active_terminal.is_none() && cache_key != self.editor_cache_key;
@@ -1067,17 +1239,17 @@ impl GpuState {
         if cfg.show_line_numbers {
             let gutter_w = local_editor_left - 12.0;
             rects.push(Rect {
-                x: sb_w,
-                y: tbar_top + TAB_BAR_HEIGHT,
+                x: ed_gutter_x,
+                y: clip_top_y,
                 w: gutter_w,
-                h: (content_bottom - (tbar_top + TAB_BAR_HEIGHT)).max(0.0),
+                h: (ed_bottom - clip_top_y).max(0.0),
                 color: [0.011, 0.013, 0.016, 1.0],
             });
             rects.push(Rect {
-                x: sb_w + gutter_w,
-                y: tbar_top + TAB_BAR_HEIGHT,
+                x: ed_gutter_x + gutter_w,
+                y: clip_top_y,
                 w: 1.0,
-                h: (content_bottom - (tbar_top + TAB_BAR_HEIGHT)).max(0.0),
+                h: (ed_bottom - clip_top_y).max(0.0),
                 color: [0.035, 0.042, 0.055, 1.0],
             });
             if editor_reshaped {
@@ -1113,7 +1285,7 @@ impl GpuState {
                 self.gutter_buffer.shape_until_scroll(&mut self.font_system, false);
             }
         }
-        let viewport_h = (content_bottom - ed_top - 8.0).max(line_height);
+        let viewport_h = (ed_bottom - editor_top_val - 8.0).max(line_height);
         let content_h = self.cached_content_h.max(line_height);
         let mut cursor_local_y: Option<(f32, f32)> = None;
         let mut cursor_local_x: Option<f32> = None;
@@ -1167,27 +1339,78 @@ impl GpuState {
         }
         let cur_scroll_x = *scroll_x;
         let editor_draw_x = editor_left - cur_scroll_x;
-        let editor_clip_left = (editor_left - 4.0).max(sb_w);
-        let editor_clip_right = (logical_w - SCROLLBAR_W).max(editor_clip_left);
+        let editor_clip_left = (editor_left - 4.0).max(ed_gutter_x);
+        let editor_clip_right = ed_right.max(editor_clip_left);
 
         let mut cursor_rect: Option<Rect> = None;
-        let clip_top_y = tbar_top + TAB_BAR_HEIGHT;
+        // ed-17b2c: text of the other split panes, drawn in the frame pass.
+        let mut pane_text_draws: Vec<PaneTextDraw> = Vec::new();
 
         if active_terminal.is_none() {
-        // ed-17b1: split view dividers. Until ed-17b2 renders each pane's
-        // text in its own rect, the split is shown by the divider line(s)
-        // between the panes' rects over the shared editor view; focus and
-        // the caret jump make the active pane visible.
-        if let Some(layout) = split_layout {
-            let dw = (logical_w - SCROLLBAR_W - editor_left).max(0.0).max(1.0) as u32;
-            let dh = (content_bottom - clip_top_y).max(0.0).max(1.0) as u32;
-            for (dx, dy, dw_px, dh_px) in layout.dividers(dw, dh, 1) {
+        // ed-17b1/c: split dividers on the child boundaries (container-relative
+        // bars) + every OTHER pane's gutter, selection, dim caret and text.
+        if let Some(sd) = split {
+            let (cw, ch) = split_container_px(logical_w, content_bottom, tab_bottom, sb_w);
+            for (dx, dy, dw_px, dh_px) in sd.layout.dividers(cw, ch, 1) {
                 rects.push(Rect {
-                    x: editor_left + dx as f32,
-                    y: clip_top_y + dy as f32,
+                    x: sb_w + dx as f32,
+                    y: tab_bottom + dy as f32,
                     w: dw_px as f32,
                     h: dh_px as f32,
                     color: self.ui_theme.modal_border,
+                });
+            }
+            for pl in split_plans.iter().filter(|p| !p.active) {
+                let Some(st) = sd.panes.iter().find(|st| st.pane == pl.pane) else {
+                    continue;
+                };
+                let px0 = sb_w + pl.clip.0 as f32;
+                let py0 = tab_bottom + pl.clip.1 as f32;
+                let (pw, ph) = (pl.clip.2 as f32, pl.clip.3 as f32);
+                let pane_left = px0 + local_editor_left;
+                let pane_top = py0 + 8.0;
+                let pane_view_h = (py0 + ph - pane_top - 8.0).max(line_height);
+                let pane_view_w = (pw - local_editor_left - 12.0).max(100.0);
+                let (sy, sx) = editor::split::clamp_pane_scroll(
+                    st.scroll_y,
+                    st.scroll_x,
+                    content_h,
+                    self.cached_max_line_w,
+                    pane_view_h,
+                    pane_view_w,
+                    line_height,
+                    cfg.word_wrap,
+                );
+                if cfg.show_line_numbers {
+                    let gw = local_editor_left - 12.0;
+                    rects.push(Rect { x: px0, y: py0, w: gw, h: ph, color: [0.011, 0.013, 0.016, 1.0] });
+                    rects.push(Rect { x: px0 + gw, y: py0, w: 1.0, h: ph, color: [0.035, 0.042, 0.055, 1.0] });
+                }
+                let geom = PaneGeom {
+                    left: pane_left,
+                    top: pane_top,
+                    clip_l: (pane_left - 4.0).max(px0),
+                    clip_r: px0 + pw,
+                    clip_t: py0,
+                    clip_b: py0 + ph,
+                    scroll_x: sx,
+                    scroll_y: sy,
+                };
+                rects.extend(pane_overlay_rects(
+                    &self.cached_visual_runs,
+                    &self.cached_line_starts,
+                    st,
+                    &geom,
+                    body_is_empty,
+                    [cfg.cursor_color[0], cfg.cursor_color[1], cfg.cursor_color[2]],
+                ));
+                pane_text_draws.push(PaneTextDraw {
+                    gutter: if cfg.show_line_numbers {
+                        Some((px0 + 10.0, pane_top - sy, px0, py0, pane_left - 12.0, py0 + ph))
+                    } else {
+                        None
+                    },
+                    text: (pane_left - sx, pane_top - sy, geom.clip_l, py0, geom.clip_r, py0 + ph),
                 });
             }
         }
@@ -1195,11 +1418,11 @@ impl GpuState {
         if selection.is_none() {
             if let Some((cy, ch)) = cursor_local_y {
                 let hl_y = editor_top_val + cy - cur_scroll_y;
-                if hl_y + ch > clip_top_y && hl_y < content_bottom {
+                if hl_y + ch > clip_top_y && hl_y < ed_bottom {
                     let clipped_y = hl_y.max(clip_top_y);
-                    let clipped_h = ((hl_y + ch).min(content_bottom) - clipped_y).max(0.0);
-                    let hl_x = (editor_left - 4.0).max(sb_w);
-                    let hl_w = (logical_w - SCROLLBAR_W - hl_x).max(0.0);
+                    let clipped_h = ((hl_y + ch).min(ed_bottom) - clipped_y).max(0.0);
+                    let hl_x = (editor_left - 4.0).max(ed_gutter_x);
+                    let hl_w = (ed_right - hl_x).max(0.0);
                     if hl_w > 0.0 && clipped_h > 0.0 {
                         rects.push(Rect {
                             x: hl_x,
@@ -1219,7 +1442,7 @@ impl GpuState {
         for run in &self.cached_visual_runs[first_vis_run..] {
             let line_y = editor_top_val + run.line_top - cur_scroll_y;
             let line_h = run.line_height;
-            if line_y >= content_bottom {
+            if line_y >= ed_bottom {
                 break;
             }
             if line_y + line_h <= clip_top_y {
@@ -1227,12 +1450,12 @@ impl GpuState {
             }
             if cfg.show_line_numbers && run.start == 0 && bookmarks.contains(&run.line_i) {
                 let bm_y = line_y + (line_h - 8.0) * 0.5;
-                if bm_y + 8.0 > clip_top_y && bm_y < content_bottom {
+                if bm_y + 8.0 > clip_top_y && bm_y < ed_bottom {
                     rects.push(Rect {
-                        x: sb_w + 4.0,
+                        x: ed_gutter_x + 4.0,
                         y: bm_y.max(clip_top_y),
                         w: 5.0,
-                        h: 8.0_f32.min(content_bottom - bm_y.max(clip_top_y)),
+                        h: 8.0_f32.min(ed_bottom - bm_y.max(clip_top_y)),
                         color: [0.25, 0.72, 0.98, 0.90],
                     });
                 }
@@ -1247,7 +1470,7 @@ impl GpuState {
                         let gx = editor_draw_x + (level as f32 * space_w);
                         if gx >= editor_clip_left && gx < editor_clip_right {
                             let clipped_y = line_y.max(clip_top_y);
-                            let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                            let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                             if clipped_h > 0.0 {
                                 rects.push(Rect {
                                     x: gx,
@@ -1268,7 +1491,7 @@ impl GpuState {
                     let g_start = line_base + gs;
                     if g_start == b1 || g_start == b2 {
                         let clipped_y = line_y.max(clip_top_y);
-                        let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                        let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                         let raw_x = editor_draw_x + gx;
                         let cl = raw_x.max(editor_clip_left);
                         let cr = (raw_x + gw.max(6.0)).min(editor_clip_right);
@@ -1299,7 +1522,7 @@ impl GpuState {
                 }
                 if let (Some(xs), Some(xe)) = (x_start, x_end) {
                     let clipped_y = line_y.max(clip_top_y);
-                    let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                    let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                     let cl = xs.max(editor_clip_left);
                     let cr = (xs + (xe - xs).max(4.0)).min(editor_clip_right);
                     if cr > cl && clipped_h > 0.0 {
@@ -1328,7 +1551,7 @@ impl GpuState {
                 }
                 if let (Some(xs), Some(xe)) = (x_start, x_end) {
                     let clipped_y = line_y.max(clip_top_y);
-                    let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                    let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                     let cl = xs.max(editor_clip_left);
                     let cr = (xs + (xe - xs).max(4.0)).min(editor_clip_right);
                     if cr > cl && clipped_h > 0.0 {
@@ -1354,7 +1577,7 @@ impl GpuState {
                         cx = editor_draw_x + gx + gw;
                     }
                     let clipped_y = line_y.max(clip_top_y);
-                    let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                    let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                     if cx >= editor_clip_left && cx < editor_clip_right {
                         cursor_rect = Some(Rect {
                             x: cx,
@@ -1383,7 +1606,7 @@ impl GpuState {
                     }
                     if let (Some(xs), Some(xe)) = (x_start, x_end) {
                         let clipped_y = line_y.max(clip_top_y);
-                        let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                        let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                         let cl = xs.max(editor_clip_left);
                         let cr = (xs + (xe - xs).max(4.0)).min(editor_clip_right);
                         if cr > cl && clipped_h > 0.0 {
@@ -1407,7 +1630,7 @@ impl GpuState {
                         cx = editor_draw_x + gx + gw;
                     }
                     let clipped_y = line_y.max(clip_top_y);
-                    let clipped_h = ((line_y + line_h).min(content_bottom) - clipped_y).max(0.0);
+                    let clipped_h = ((line_y + line_h).min(ed_bottom) - clipped_y).max(0.0);
                     if cx >= editor_clip_left && cx < editor_clip_right {
                         rects.push(Rect {
                             x: cx,
@@ -1429,9 +1652,9 @@ impl GpuState {
             } else {
                 editor_top_val + cursor_local_y.map_or(0.0, |(cy, _)| cy) - cur_scroll_y
             };
-            if y + line_height > clip_top_y && y < content_bottom {
+            if y + line_height > clip_top_y && y < ed_bottom {
                 let clipped_y = y.max(clip_top_y);
-                let clipped_h = ((y + line_height).min(content_bottom) - clipped_y).max(0.0);
+                let clipped_h = ((y + line_height).min(ed_bottom) - clipped_y).max(0.0);
                 rects.push(Rect {
                     x: editor_left,
                     y: clipped_y,
@@ -1444,7 +1667,7 @@ impl GpuState {
 
         // Right-side vertical scrollbar track & thumb
         let sb_track_x = (logical_w - SCROLLBAR_W).max(0.0);
-        let sb_track_y = clip_top_y;
+        let sb_track_y = tab_bottom;
         let sb_track_h = (content_bottom - sb_track_y).max(1.0);
         rects.push(Rect {
             x: sb_track_x,
@@ -1482,7 +1705,7 @@ impl GpuState {
             let h_thumb_x = h_track_x + (cur_scroll_x / max_scroll_x) * (h_track_w - h_thumb_w);
             rects.push(Rect {
                 x: h_thumb_x + 1.0,
-                y: content_bottom - 6.0,
+                y: ed_bottom - 6.0,
                 w: (h_thumb_w - 2.0).max(12.0),
                 h: 4.0,
                 color: [0.12, 0.17, 0.24, 0.85],
@@ -2318,17 +2541,36 @@ impl GpuState {
             if cfg.show_line_numbers {
                 draw_text_buffer(
                     &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                    &self.gutter_buffer, (sb_w + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
+                    &self.gutter_buffer, (ed_gutter_x + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
                     TextColor::rgb(105, 118, 138),
-                    ClipBounds { left: (sb_w * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: content_bottom_px },
+                    ClipBounds { left: (ed_gutter_x * s) as i32, top: (clip_top_y * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: (ed_bottom * s) as i32 },
                 );
             }
             draw_text_buffer(
                 &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.editor_buffer, editor_draw_x * s, (editor_top_val - cur_scroll_y) * s, s,
                 TextColor::rgb(225, 230, 238),
-                ClipBounds { left: (editor_clip_left * s) as i32, top: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32, right: (editor_clip_right * s) as i32, bottom: content_bottom_px },
+                ClipBounds { left: (editor_clip_left * s) as i32, top: (clip_top_y * s) as i32, right: (editor_clip_right * s) as i32, bottom: (ed_bottom * s) as i32 },
             );
+            // ed-17b2c: the other panes' own gutter + text (same shaped
+            // layout, own scroll), each clipped to its rect.
+            for d in &pane_text_draws {
+                if let Some((gx, gy, cl, ct, cr, cb)) = d.gutter {
+                    draw_text_buffer(
+                        &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                        &self.gutter_buffer, gx * s, gy * s, s,
+                        TextColor::rgb(105, 118, 138),
+                        ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
+                    );
+                }
+                let (tx, ty, cl, ct, cr, cb) = d.text;
+                draw_text_buffer(
+                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    &self.editor_buffer, tx * s, ty * s, s,
+                    TextColor::rgb(225, 230, 238),
+                    ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
+                );
+            }
         }
         draw_text_buffer(
             &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
@@ -6165,9 +6407,10 @@ impl PyroApp {
         }
     }
 
-    /// ed-17b2b: pixel rect the split dividers live in, mirroring exactly
-    /// what draw() paints: origin (editor_left, tab bar bottom), size up to
-    /// the scrollbar / content bottom. None without a GPU.
+    /// ed-17b2b/c: pixel rect the split panes + dividers live in, mirroring
+    /// exactly what render() paints: origin (sidebar edge, tab bar bottom) -
+    /// each pane carries its own gutter - size up to the scrollbar / content
+    /// bottom. None without a GPU.
     fn split_container(&self) -> Option<(f32, f32, u32, u32)> {
         let gpu = self.gpu.as_ref()?;
         let c = self.config.borrow();
@@ -6175,19 +6418,134 @@ impl PyroApp {
         let logical_w = gpu.width as f32 / s;
         let logical_h = gpu.height as f32 / s;
         let sb_w = if c.show_sidebar { SIDEBAR_WIDTH } else { 0.0 };
-        let line_count = self
+        let top = tab_bar_top(c.show_menu_bar) + TAB_BAR_HEIGHT;
+        let content_bottom =
+            (logical_h - STATUS_BAR_HEIGHT).max(editor_top(c.show_menu_bar) + c.line_height);
+        let (w, h) = split_container_px(logical_w, content_bottom, top, sb_w);
+        Some((sb_w, top, w, h))
+    }
+
+    /// ed-17b2c: logical-px rect (x, y, w, h) of the ACTIVE split pane's
+    /// paint clip, and its gutter-inclusive text origin offset; None when
+    /// unsplit. Mouse hit-testing maps clicks through this.
+    fn split_active_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let sv = self.split_views.as_ref()?;
+        let (cx, cy, cw, ch) = self.split_container()?;
+        let (show_ln, lc) = {
+            let c = self.config.borrow();
+            let lc = self
+                .workspace
+                .borrow()
+                .active_buffer()
+                .map(|b| b.rope.len_lines())
+                .unwrap_or(1);
+            (c.show_line_numbers, lc)
+        };
+        let local_left = editor_left_offset(show_ln, lc);
+        let plans = editor::split::plan_panes(&sv.layout, cw, ch, local_left, 8.0, 1);
+        let pl = plans.iter().find(|p| p.active)?;
+        Some((cx + pl.clip.0 as f32, cy + pl.clip.1 as f32, pl.clip.2 as f32, pl.clip.3 as f32))
+    }
+
+    /// ed-17b2c: mouse wheel over an UNFOCUSED split pane scrolls that
+    /// pane's own view (clamped to its viewport); true when it consumed the
+    /// wheel. Active pane / unsplit / no pane under the pointer -> false.
+    fn wheel_scroll_inactive_pane(&mut self, dy: f32, dx: f32) -> bool {
+        if self.split_views.is_none() || (dy == 0.0 && dx == 0.0) {
+            return false;
+        }
+        let Some((cx0, cy0, cw, ch)) = self.split_container() else {
+            return false;
+        };
+        let Some((s, content_h, max_w)) = self
+            .gpu
+            .as_ref()
+            .map(|g| (g.scale_factor, g.last_content_h, g.cached_max_line_w))
+        else {
+            return false;
+        };
+        let px = self.cursor_pos.0 / s - cx0;
+        let py = self.cursor_pos.1 / s - cy0;
+        if px < 0.0 || py < 0.0 {
+            return false;
+        }
+        let (word_wrap, line_h, show_ln) = {
+            let c = self.config.borrow();
+            (c.word_wrap, c.line_height, c.show_line_numbers)
+        };
+        let lc = self
             .workspace
             .borrow()
             .active_buffer()
             .map(|b| b.rope.len_lines())
             .unwrap_or(1);
-        let editor_left = sb_w + editor_left_offset(c.show_line_numbers, line_count);
-        let top = tab_bar_top(c.show_menu_bar) + TAB_BAR_HEIGHT;
-        let content_bottom =
-            (logical_h - STATUS_BAR_HEIGHT).max(editor_top(c.show_menu_bar) + c.line_height);
-        let w = (logical_w - SCROLLBAR_W - editor_left).max(0.0).max(1.0) as u32;
-        let h = (content_bottom - top).max(0.0).max(1.0) as u32;
-        Some((editor_left, top, w, h))
+        let local_left = editor_left_offset(show_ln, lc);
+        let Some(sv) = self.split_views.as_mut() else {
+            return false;
+        };
+        let Some(target) = sv.layout.pane_at(px as u32, py as u32, cw, ch) else {
+            return false;
+        };
+        if target == sv.layout.active {
+            return false;
+        }
+        let plans = editor::split::plan_panes(&sv.layout, cw, ch, local_left, 8.0, 1);
+        let Some(pl) = plans.iter().find(|p| p.pane == target) else {
+            return false;
+        };
+        let view_h = (pl.clip.3 as f32 - 16.0).max(line_h);
+        let view_w = (pl.clip.2 as f32 - local_left - 12.0).max(100.0);
+        if let Some(v) = sv.view_mut(target) {
+            let (y, x) = editor::split::clamp_pane_scroll(
+                (v.scroll_y + dy).max(0.0),
+                if word_wrap { 0.0 } else { (v.scroll_x + dx).max(0.0) },
+                content_h,
+                max_w,
+                view_h,
+                view_w,
+                line_h,
+                word_wrap,
+            );
+            v.scroll_y = y;
+            v.scroll_x = x;
+        }
+        self.ensure_cursor_visible = false;
+        self.request_redraw();
+        true
+    }
+
+    /// ed-17b2c: unfocused panes' state for the renderer (None = unsplit).
+    fn split_draw_state(&self) -> Option<SplitDraw> {
+        let sv = self.split_views.as_ref()?;
+        let ws = self.workspace.borrow();
+        let b = ws.active_buffer()?;
+        let lc = b.rope.len_lines();
+        let panes = sv
+            .layout
+            .panes()
+            .into_iter()
+            .filter(|&p| p != sv.layout.active)
+            .filter_map(|p| {
+                let v = sv.view(p)?;
+                let caret = v.caret_char_idx(b);
+                let line = b.rope.char_to_line(caret.min(b.rope.len_chars()));
+                let line = line.min(lc.saturating_sub(1));
+                let line_start_b = b.char_idx_to_render_byte(b.rope.line_to_char(line));
+                let caret_b = b.char_idx_to_render_byte(caret);
+                let sel = v.selection_char_range(b).map(|(a, z)| {
+                    (b.char_idx_to_render_byte(a), b.char_idx_to_render_byte(z))
+                });
+                Some(InactivePane {
+                    pane: p,
+                    caret_line: line,
+                    caret_byte_in_line: caret_b.saturating_sub(line_start_b),
+                    sel,
+                    scroll_y: v.scroll_y,
+                    scroll_x: v.scroll_x,
+                })
+            })
+            .collect();
+        Some(SplitDraw { layout: sv.layout.clone(), panes })
     }
 
     /// ed-17b1: copy the Buffer's live caret/selection/scroll into the
@@ -8064,6 +8422,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if show_sb && lx < SIDEBAR_WIDTH {
                     let max_sb = (self.workspace.borrow().sidebar_items.len() as f32 * SIDEBAR_ROW_H - vp_h).max(0.0);
                     self.sidebar_scroll_y = (self.sidebar_scroll_y + vert_dy).clamp(0.0, max_sb);
+                } else if self.wheel_scroll_inactive_pane(vert_dy, dx) {
+                    // ed-17b2c: the wheel scrolled the unfocused pane under
+                    // the pointer (its own scroll), focus unchanged.
                 } else {
                     let mut ws = self.workspace.borrow_mut();
                     if let Some(term) = ws.active_terminal_mut() {
@@ -8189,6 +8550,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                         }
                     }
+                    let split_pane = self.split_active_rect();
                     let (lc, sy, sx, ends_nl) = self
                         .workspace
                         .borrow()
@@ -8202,7 +8564,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if let Some((line, byte_in_line)) = self
                         .gpu
                         .as_ref()
-                        .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, true))
+                        .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, true, split_pane))
                     {
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                             if let Some((al, ac)) = self.column_drag_anchor {
@@ -8387,6 +8749,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 // Right-click inside editor -> open Editor Floating Menu (FTM)
                 let show_ln = self.config.borrow().show_line_numbers;
+                let split_pane = self.split_active_rect();
                 let (lc, sy, sx, ends_nl) = self
                     .workspace
                     .borrow()
@@ -8400,7 +8763,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
+                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
                 {
                     let mut ws = self.workspace.borrow_mut();
                     if let Some(buf) = ws.active_buffer_mut() {
@@ -8455,6 +8818,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 // Middle-click inside editor -> start Sublime Text column/box selection
                 let show_ln = self.config.borrow().show_line_numbers;
+                let split_pane = self.split_active_rect();
                 let (lc, sy, sx, ends_nl) = self
                     .workspace
                     .borrow()
@@ -8468,7 +8832,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
+                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
                 {
                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                         let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
@@ -9023,6 +9387,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 // Editor click -> move cursor / start drag selection
                 let show_ln = self.config.borrow().show_line_numbers;
+                let split_pane = self.split_active_rect();
                 let (lc, sy, sx, ends_nl) = self
                     .workspace
                     .borrow()
@@ -9036,7 +9401,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false))
+                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
                 {
                     let shift = self.modifiers.shift_key();
                     let ctrl_mod = self.modifiers.control_key();
@@ -10574,6 +10939,18 @@ impl PyroApp {
         // the active tab is someone else's (switched/closed), before any of
         // its state could be applied or drawn.
         self.split_validate();
+        // ed-17b2c: per-pane draw state + the active pane's wrap width, set
+        // BEFORE the cache key is compared (compute_cache_key reads it).
+        let split_draw = self.split_draw_state();
+        let split_wrap = self.split_active_rect().and_then(|(_, _, pw, _)| {
+            let c = self.config.borrow();
+            let lc = self.workspace.borrow().active_buffer().map(|b| b.rope.len_lines()).unwrap_or(1);
+            let local_left = editor_left_offset(c.show_line_numbers, lc);
+            Some(((pw - local_left) - 12.0).max(100.0))
+        });
+        if let Some(g) = self.gpu.as_mut() {
+            g.split_wrap_w = split_wrap;
+        }
         let ws = self.workspace.borrow();
         let tabs = ws.tab_titles();
         let active_buf = ws.active_buffer();
@@ -10688,7 +11065,7 @@ impl PyroApp {
                 &extra_cursors,
                 bookmarks,
                 &find_highlights,
-                self.split_views.as_ref().map(|sv| &sv.layout),
+                split_draw.as_ref(),
                 &mut cur_scroll_y,
                 &mut cur_scroll_x,
                 ensure_vis,
@@ -11711,6 +12088,126 @@ mod tests {
             format_key_chord(true, false, false, &Key::Character("l".into())).as_deref(),
             Some("ctrl+l")
         );
+    }
+
+    // ---- ed-17b2c: unfocused split pane overlay (selection + dim caret) ----
+
+    fn run_at(line_i: usize, top: f32, start: usize, text: &str) -> VisualRunInfo {
+        // 10px-wide glyphs, 20px rows; one glyph per char, bytes == chars.
+        let glyphs = text
+            .char_indices()
+            .map(|(i, c)| (start + i, start + i + c.len_utf8(), i as f32 * 10.0, 10.0))
+            .collect();
+        VisualRunInfo {
+            line_i,
+            start,
+            end: start + text.len(),
+            last_start: start,
+            line_top: top,
+            line_height: 20.0,
+            glyphs,
+        }
+    }
+
+    fn pane_fixture() -> (Vec<VisualRunInfo>, Vec<usize>) {
+        // three lines: "hello" / "world!" / "tail"
+        (
+            vec![
+                run_at(0, 0.0, 0, "hello"),
+                run_at(1, 20.0, 0, "world!"),
+                run_at(2, 40.0, 0, "tail"),
+            ],
+            vec![0, 6, 13],
+        )
+    }
+
+    fn geom(scroll_y: f32, scroll_x: f32) -> PaneGeom {
+        PaneGeom {
+            left: 100.0,
+            top: 10.0,
+            clip_l: 96.0,
+            clip_r: 300.0,
+            clip_t: 0.0,
+            clip_b: 70.0,
+            scroll_x,
+            scroll_y,
+        }
+    }
+
+    fn inactive(line: usize, byte: usize, sel: Option<(usize, usize)>) -> InactivePane {
+        InactivePane { pane: 1, caret_line: line, caret_byte_in_line: byte, sel, scroll_y: 0.0, scroll_x: 0.0 }
+    }
+
+    #[test]
+    fn pane_overlay_caret_lands_in_the_panes_own_rect_dimmed() {
+        let (runs, starts) = pane_fixture();
+        let r = pane_overlay_rects(&runs, &starts, &inactive(1, 3, None), &geom(0.0, 0.0), false, [1.0, 1.0, 1.0]);
+        assert_eq!(r.len(), 1);
+        // line 1 row top = 10 + 20, glyph 3 at x = 100 + 30
+        assert_eq!((r[0].x, r[0].y, r[0].w, r[0].h), (130.0, 30.0, 2.0, 20.0));
+        assert!(r[0].color[3] < 0.5, "unfocused caret is dimmed");
+    }
+
+    #[test]
+    fn pane_overlay_scroll_moves_content_independently() {
+        let (runs, starts) = pane_fixture();
+        let a = pane_overlay_rects(&runs, &starts, &inactive(1, 0, None), &geom(0.0, 0.0), false, [1.0; 3]);
+        let b = pane_overlay_rects(&runs, &starts, &inactive(1, 0, None), &geom(20.0, 0.0), false, [1.0; 3]);
+        assert_eq!(a[0].y - b[0].y, 20.0);
+        // horizontal scroll shifts x (caret at col 4 -> x = 100 + 40 - 30)
+        let c = pane_overlay_rects(&runs, &starts, &inactive(0, 4, None), &geom(0.0, 30.0), false, [1.0; 3]);
+        assert_eq!(c[0].x, 110.0);
+    }
+
+    #[test]
+    fn pane_overlay_clips_to_the_pane_rect() {
+        let (runs, starts) = pane_fixture();
+        // Scrolled so the caret row is above the pane top: no caret rect.
+        let above = pane_overlay_rects(&runs, &starts, &inactive(0, 0, None), &geom(40.0, 0.0), false, [1.0; 3]);
+        assert!(above.is_empty());
+        // Row half below the pane bottom is clipped to it.
+        let g = PaneGeom { clip_b: 45.0, ..geom(0.0, 0.0) };
+        let half = pane_overlay_rects(&runs, &starts, &inactive(1, 0, None), &g, false, [1.0; 3]);
+        assert_eq!(half.len(), 1);
+        assert!(half[0].y + half[0].h <= 45.0 + 1e-3);
+        // Caret scrolled out to the right of the pane: dropped, not drawn over the neighbour.
+        let right = pane_overlay_rects(&runs, &starts, &inactive(1, 5, None), &PaneGeom { clip_r: 140.0, ..geom(0.0, 0.0) }, false, [1.0; 3]);
+        assert!(right.is_empty());
+        // Selection is clamped to the clip's right edge.
+        let g = PaneGeom { clip_r: 130.0, ..geom(0.0, 0.0) };
+        let sel = pane_overlay_rects(&runs, &starts, &inactive(2, 0, Some((0, 5))), &g, false, [1.0; 3]);
+        assert!(sel.iter().all(|r| r.x >= g.clip_l && r.x + r.w <= g.clip_r + 1e-3), "sel rects out of clip");
+    }
+
+    #[test]
+    fn pane_overlay_selection_spans_lines_and_uses_global_bytes() {
+        let (runs, starts) = pane_fixture();
+        // global bytes 3..9 = "lo\n" tail of line 0 ("lo") + "wor" of line 1 ("world!" starts at 6)
+        let r = pane_overlay_rects(&runs, &starts, &inactive(2, 0, Some((3, 9))), &geom(0.0, 0.0), false, [1.0; 3]);
+        let sels: Vec<_> = r.iter().filter(|x| x.h > 0.0 && x.w > 2.0).collect();
+        assert_eq!(sels.len(), 2, "want 2 selection rects, got {}", r.len());
+        // line 0: glyphs 3..5 -> x 130..150
+        assert_eq!((sels[0].x, sels[0].w), (130.0, 20.0));
+        // line 1: glyphs 0..3 -> x 100..130
+        assert_eq!((sels[1].x, sels[1].w), (100.0, 30.0));
+        // selection is dimmer than the focused pane's (0.75)
+        assert!(sels[0].color[3] < 0.75);
+    }
+
+    #[test]
+    fn pane_overlay_empty_body_still_shows_a_caret_stub() {
+        let runs = vec![VisualRunInfo { line_i: 0, start: 0, end: 0, last_start: 0, line_top: 0.0, line_height: 20.0, glyphs: vec![] }];
+        let r = pane_overlay_rects(&runs, &[0], &inactive(0, 0, None), &geom(0.0, 0.0), true, [1.0; 3]);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].x, r[0].w), (100.0, 2.0));
+    }
+
+    #[test]
+    fn split_container_matches_what_hit_testing_uses() {
+        // Whole editor area: right of the sidebar, left of the scrollbar,
+        // between the tab bar and the status bar. Never zero-sized.
+        assert_eq!(split_container_px(1200.0, 726.0, 64.0, 220.0), (970, 662));
+        assert_eq!(split_container_px(0.0, 0.0, 64.0, 220.0), (1, 1));
     }
 
     #[test]
