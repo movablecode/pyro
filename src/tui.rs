@@ -225,8 +225,172 @@ fn clip_line(x1: f32, y1: f32, x2: f32, y2: f32, w: f32, h: f32) -> Option<(f32,
     None
 }
 
+// ---- g-03b: pixel layer RENDER pass (pure geometry) ----
+
+/// One paint-ready primitive of the pixel layer, produced by
+/// [`layout_px_cmds`] at draw time: clipped to the TUI bounds, colors
+/// resolved to pixels, and converted from LOGICAL to PHYSICAL px
+/// (DPI scaling happens once here — the paint pass only blits).
+/// Coordinates are physical px relative to the TUI origin.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PxPrim {
+    /// Solid physical-px rect (DPI-scaled extents, at least 1px on each axis).
+    FillRect { x: f32, y: f32, w: f32, h: f32, color: [u8; 3] },
+    /// 1px dots (rect outlines, lines, circles) at integer physical px.
+    Points { pts: Vec<(i32, i32)>, color: [u8; 3] },
+    /// Text whose top-left sits at (x, y); `size` is the PHYSICAL font px.
+    Text { x: f32, y: f32, size: f32, text: String, color: [u8; 3] },
+}
+
+fn px_color(cmd: &PxCommand) -> TuiColor {
+    match cmd {
+        PxCommand::Rect { color, .. }
+        | PxCommand::FillRect { color, .. }
+        | PxCommand::Line { color, .. }
+        | PxCommand::Circle { color, .. }
+        | PxCommand::Text { color, .. } => *color,
+    }
+}
+
+/// Turn a recorded command list into paint-ready primitives: commands are
+/// clipped against the TUI's logical bounds `(0,0)-(tui_w,tui_h)` (invisible
+/// ones dropped, see [`PxCommand::clipped`]), colors resolved through
+/// [`TuiColor::rgb`] (palette stays themeable, RGB stays literal), and every
+/// length scaled by the window scale factor `s`. Outlines become 1 PHYSICAL px
+/// so charts stay crisp on HiDPI instead of smearing across logical cells.
+pub fn layout_px_cmds(
+    cmds: &[PxCommand],
+    tui_w: f32,
+    tui_h: f32,
+    s: f32,
+) -> Vec<PxPrim> {
+    let mut prims = Vec::new();
+    if !(tui_w > 0.0) || !(tui_h > 0.0) || !(s > 0.0) || !s.is_finite() {
+        return prims;
+    }
+    for cmd in cmds {
+        let Some(c) = cmd.clipped(tui_w, tui_h) else { continue };
+        let color = px_color(&c).rgb();
+        match c {
+            PxCommand::Rect { x, y, w, h, .. } => {
+                let (x, y) = (x * s, y * s);
+                let (w, h) = ((w * s).max(1.0), (h * s).max(1.0));
+                prims.push(PxPrim::FillRect { x, y, w, h: 1.0, color });
+                prims.push(PxPrim::FillRect { x, y: y + h, w, h: 1.0, color });
+                prims.push(PxPrim::FillRect { x, y, w: 1.0, h, color });
+                prims.push(PxPrim::FillRect { x: x + w, y, w: 1.0, h, color });
+            }
+            PxCommand::FillRect { x, y, w, h, .. } => {
+                prims.push(PxPrim::FillRect {
+                    x: x * s,
+                    y: y * s,
+                    w: (w * s).max(1.0),
+                    h: (h * s).max(1.0),
+                    color,
+                });
+            }
+            PxCommand::Line { x1, y1, x2, y2, .. } => {
+                let pts = bresenham_points(
+                    (x1 * s).round() as i32,
+                    (y1 * s).round() as i32,
+                    (x2 * s).round() as i32,
+                    (y2 * s).round() as i32,
+                );
+                if !pts.is_empty() {
+                    prims.push(PxPrim::Points { pts, color });
+                }
+            }
+            PxCommand::Circle { cx, cy, r, .. } => {
+                let pts = midpoint_circle_points(
+                    (cx * s).round() as i32,
+                    (cy * s).round() as i32,
+                    (r * s).round() as i32,
+                );
+                if !pts.is_empty() {
+                    prims.push(PxPrim::Points { pts, color });
+                }
+            }
+            PxCommand::Text { x, y, ref text, size, .. } => {
+                prims.push(PxPrim::Text {
+                    x: x * s,
+                    y: y * s,
+                    size: (size * s).max(1.0),
+                    text: text.clone(),
+                    color,
+                });
+            }
+        }
+    }
+    prims
+}
+
+/// Integer line rasterizer (Xiaolin Wu's ancestor): every point on the 8-way
+/// Bresenham segment, BOTH endpoints included, consecutive points always
+/// touching (Chebyshev distance 1). A point line returns exactly that point.
+pub fn bresenham_points(mut x0: i32, mut y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    let dx = (x1 - x0).abs();
+    let dy = -((y1 - y0).abs());
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut pts = Vec::new();
+    loop {
+        pts.push((x0, y0));
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    pts
+}
+
+/// Integer circle rasterizer (midpoint algorithm): the 8-symmetric outline
+/// points, in sweep order; duplicates at the 45° octant borders are possible
+/// (painting a pixel twice is harmless). `r == 0` is a single pixel.
+pub fn midpoint_circle_points(cx: i32, cy: i32, r: i32) -> Vec<(i32, i32)> {
+    if r < 0 {
+        return Vec::new();
+    }
+    if r == 0 {
+        return vec![(cx, cy)];
+    }
+    let mut pts = Vec::new();
+    let (mut x, mut y) = (r, 0i32);
+    let mut err = 1 - r;
+    while x >= y {
+        for (dx, dy) in [
+            (x, y),
+            (y, x),
+            (-x, y),
+            (-y, x),
+            (x, -y),
+            (y, -x),
+            (-x, -y),
+            (-y, -x),
+        ] {
+            pts.push((cx + dx, cy + dy));
+        }
+        y += 1;
+        if err < 0 {
+            err += 2 * y + 1;
+        } else {
+            x -= 1;
+            err += 2 * (y - x) + 1;
+        }
+    }
+    pts
+}
+
 /// g-01: a cell color is either a themeable palette index (0-15, resolved
-/// through [`dos_color`] at paint time, so a future theme stays in charge)
+/// through [`dos_color`] at paint time, so a future theme stays in charge
 /// or a fixed RGB triple. Existing plugins pass plain numbers and are
 /// unaffected; `"#rrggbb"` strings and `pyro.tui.rgb(r, g, b)` opt into RGB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -908,5 +1072,167 @@ mod tests {
         assert!(PxCommand::Text { x: 10.0, y: 10.0, text: "x".into(), size: 0.0, color: c }
             .clipped(100.0, 100.0)
             .is_none());
+    }
+
+    // ---- g-03b: render-pass layout (clip + DPI + colors) ----
+
+    fn px_cmds_all(prims: &[PxPrim]) -> bool {
+        !prims.is_empty()
+    }
+
+    #[test]
+    fn g03b_layout_empty_and_guards() {
+        let c = TuiColor::Palette(7);
+        assert!(layout_px_cmds(&[], 100.0, 100.0, 1.0).is_empty());
+        let cmds = vec![PxCommand::FillRect { x: 1.0, y: 1.0, w: 2.0, h: 2.0, color: c }];
+        // No usable bounds/scale = nothing to paint (never a divide-by-zero).
+        assert!(layout_px_cmds(&cmds, 0.0, 100.0, 1.0).is_empty());
+        assert!(layout_px_cmds(&cmds, 100.0, 100.0, 0.0).is_empty());
+        assert!(layout_px_cmds(&cmds, 100.0, 100.0, f32::NAN).is_empty());
+    }
+
+    #[test]
+    fn g03b_layout_fillrect_scales_and_resolves_colors() {
+        let pal = PxCommand::FillRect { x: 10.0, y: 20.0, w: 30.0, h: 40.0, color: TuiColor::Palette(2) };
+        let prims = layout_px_cmds(&[pal], 100.0, 100.0, 2.0);
+        assert_eq!(
+            prims,
+            vec![PxPrim::FillRect {
+                x: 20.0,
+                y: 40.0,
+                w: 60.0,
+                h: 80.0,
+                color: dos_color(2),
+            }],
+            "physical = logical x scale; palette resolves like cells"
+        );
+        let rgb = PxCommand::FillRect {
+            x: 0.0,
+            y: 0.0,
+            w: 5.0,
+            h: 5.0,
+            color: TuiColor::Rgb([1, 2, 3]),
+        };
+        let prims = layout_px_cmds(&[rgb], 100.0, 100.0, 1.0);
+        assert!(matches!(prims[0], PxPrim::FillRect { color, .. } if color == [1, 2, 3]));
+        // A sliver never vanishes: minimum 1 physical px on each axis.
+        let thin = PxCommand::FillRect { x: 0.0, y: 0.0, w: 0.2, h: 0.2, color: TuiColor::Palette(7) };
+        let prims = layout_px_cmds(&[thin], 100.0, 100.0, 1.0);
+        assert!(matches!(prims[0], PxPrim::FillRect { w, h, .. } if w >= 1.0 && h >= 1.0));
+    }
+
+    #[test]
+    fn g03b_layout_clips_and_drops_like_commands_clipped() {
+        let c = TuiColor::Palette(9);
+        // Fully outside -> no primitive at all.
+        let out = PxCommand::FillRect { x: -60.0, y: -60.0, w: 50.0, h: 50.0, color: c };
+        assert!(layout_px_cmds(&[out], 100.0, 100.0, 1.0).is_empty());
+        // Half outside -> shrunk to the bounds, then DPI-scaled.
+        let edge = PxCommand::FillRect { x: -10.0, y: 90.0, w: 50.0, h: 50.0, color: c };
+        let prims = layout_px_cmds(&[edge], 100.0, 100.0, 2.0);
+        assert_eq!(
+            prims,
+            vec![PxPrim::FillRect { x: 0.0, y: 180.0, w: 80.0, h: 20.0, color: dos_color(9) }]
+        );
+        // A line fully off the right edge is dropped; one crossing the edge
+        // comes back at the clipped endpoints.
+        let o = PxCommand::Line { x1: 150.0, y1: 10.0, x2: 200.0, y2: 20.0, color: c };
+        assert!(layout_px_cmds(&[o], 100.0, 100.0, 1.0).is_empty());
+        let x = PxCommand::Line { x1: 50.0, y1: 50.0, x2: 150.0, y2: 50.0, color: c };
+        let prims = layout_px_cmds(&[x], 100.0, 100.0, 1.0);
+        let PxPrim::Points { pts, .. } = &prims[0] else { panic!("line -> points") };
+        assert_eq!(*pts.last().unwrap(), (100, 50), "clipped at the right edge");
+    }
+
+    #[test]
+    fn g03b_rect_outline_becomes_four_bars() {
+        let r = PxCommand::Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, color: TuiColor::Palette(1) };
+        let prims = layout_px_cmds(&[r], 100.0, 100.0, 1.0);
+        assert_eq!(prims.len(), 4, "top/bottom/left/right bars");
+        assert!(prims.iter().all(|p| matches!(p, PxPrim::FillRect { .. })));
+        assert!(prims.iter().all(|p| match p {
+            PxPrim::FillRect { w, h, .. } => *w == 1.0 || *h == 1.0,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn g03b_bresenham_is_dense_and_endpoint_exact() {
+        let p = bresenham_points(0, 0, 10, 0);
+        assert_eq!(p.first(), Some(&(0, 0)));
+        assert_eq!(p.last(), Some(&(10, 0)));
+        assert_eq!(p.len(), 11);
+        // Single point.
+        assert_eq!(bresenham_points(5, 5, 5, 5), vec![(5, 5)]);
+        // Steep + reversed: always contiguous, both endpoints hit exactly.
+        for (x0, y0, x1, y1) in [(0, 0, 3, 17), (17, 3, 0, 0), (10, 10, -6, 2), (0, 0, 7, 7)] {
+            let p = bresenham_points(x0, y0, x1, y1);
+            assert_eq!(p.first(), Some(&(x0, y0)));
+            assert_eq!(p.last(), Some(&(x1, y1)));
+            for w in p.windows(2) {
+                let dx = (w[1].0 - w[0].0).abs();
+                let dy = (w[1].1 - w[0].1).abs();
+                assert!(dx <= 1 && dy <= 1 && dx + dy > 0, "gap in {x0},{y0}->{x1},{y1}");
+            }
+        }
+    }
+
+    #[test]
+    fn g03b_circle_points_stay_on_the_radius() {
+        // r == 0 is one pixel; negative is nothing.
+        assert_eq!(midpoint_circle_points(3, 4, 0), vec![(3, 4)]);
+        assert!(midpoint_circle_points(3, 4, -1).is_empty());
+        let pts = midpoint_circle_points(50, 50, 10);
+        assert!(pts.len() >= 5 * 10, "an r=10 circle draws its whole rim (8 x ~0.71r)");
+        for (x, y) in &pts {
+            let dx = (*x - 50) as f64;
+            let dy = (*y - 50) as f64;
+            let d = (dx * dx + dy * dy).sqrt();
+            assert!((d - 10.0).abs() <= 1.0, "({x},{y}) off the rim: {d}");
+        }
+        // 8-way symmetry: a point at (r, 0) and its mirrors exist.
+        assert!(pts.contains(&(60, 50)) && pts.contains(&(40, 50)));
+        assert!(pts.contains(&(50, 60)) && pts.contains(&(50, 40)));
+    }
+
+    #[test]
+    fn g03b_text_prim_takes_physical_size_and_keeps_negative_origin() {
+        let t = PxCommand::Text {
+            x: -5.0,
+            y: 12.0,
+            text: "AAPL".into(),
+            size: 16.0,
+            color: TuiColor::Rgb([250, 250, 250]),
+        };
+        let prims = layout_px_cmds(&[t], 100.0, 100.0, 1.5);
+        assert_eq!(
+            prims,
+            vec![PxPrim::Text {
+                x: -7.5,
+                y: 18.0,
+                size: 24.0,
+                text: "AAPL".into(),
+                color: [250, 250, 250],
+            }],
+            "partially visible negative origins stay; font size follows DPI"
+        );
+        // Fully off the right/bottom edge -> dropped (like clipped()).
+        let off = PxCommand::Text { x: 100.0, y: 5.0, text: "x".into(), size: 16.0, color: TuiColor::Palette(7) };
+        assert!(layout_px_cmds(&[off], 100.0, 100.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn g03b_order_is_preserved_and_colors_never_shared_wrong() {
+        let cmds = vec![
+            PxCommand::FillRect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, color: TuiColor::Rgb([10, 0, 0]) },
+            PxCommand::Line { x1: 0.0, y1: 0.0, x2: 4.0, y2: 0.0, color: TuiColor::Rgb([0, 20, 0]) },
+            PxCommand::Circle { cx: 50.0, cy: 50.0, r: 5.0, color: TuiColor::Rgb([0, 0, 30]) },
+        ];
+        let prims = layout_px_cmds(&cmds, 100.0, 100.0, 1.0);
+        assert!(px_cmds_all(&prims));
+        assert_eq!(prims.len(), 3);
+        assert!(matches!(&prims[0], PxPrim::FillRect { color, .. } if *color == [10, 0, 0]));
+        assert!(matches!(&prims[1], PxPrim::Points { color, .. } if *color == [0, 20, 0]));
+        assert!(matches!(&prims[2], PxPrim::Points { color, .. } if *color == [0, 0, 30]));
     }
 }

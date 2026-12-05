@@ -64,7 +64,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{IncrementalHighlightCache, SyntaxEngine};
 use theme::{discover_color_schemes, discover_ui_themes, ensure_default_themes, UiTheme};
-use tui::{dos_color, PopupTui};
+use tui::{dos_color, PopupTui, PxPrim};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -2685,9 +2685,13 @@ fn render_tui_to_frame(
         frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
         font_system, swash_cache, tui_buffer, glyph_cache,
     );
-    // g-03/g-04: the per-TUI pixel draw pass slots in HERE - after the cell
-    // backgrounds, lines and glyphs, clipped to the TUI rect
+    // g-03b: the per-TUI pixel draw pass — after the cell backgrounds, lines
+    // and glyphs, clipped to the TUI rect
     // `(tx0, ty0, cols * cell_w, rows * cell_h)` in logical px (scale `s`).
+    paint_tui_pixel_layer(
+        frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
+        font_system, swash_cache, tui_buffer,
+    );
 }
 
 /// Font the fixed grids draw with (the glyph cache is built for this family).
@@ -2804,6 +2808,104 @@ fn paint_tui_text(
                 (tx0 + g.col as f32 * cell_w) * s, oy,
                 cells[g.col].fg.rgb(),
             );
+        }
+    }
+}
+
+/// g-03b: the pixel layer on top of the cells (charts over tables).
+/// Commands are recorded in LOGICAL px; [`crate::tui::layout_px_cmds`]
+/// clips them to the TUI bounds, resolves colors, and scales to physical
+/// px — DPI is handled there, once, and this pass only blits.
+fn paint_tui_pixel_layer(
+    frame: &mut [u32],
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    cell_w: f32,
+    cell_h: f32,
+    tui: &PopupTui,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    shaper: &mut TextBuffer,
+) {
+    if tui.px_cmds.is_empty() {
+        return;
+    }
+    let tui_w = tui.cols as f32 * cell_w;
+    let tui_h = tui.rows as f32 * cell_h;
+    let tui_clip = ClipBounds {
+        left: (tx0 * s) as i32,
+        top: (ty0 * s) as i32,
+        right: ((tx0 + tui_w) * s) as i32,
+        bottom: ((ty0 + tui_h) * s) as i32,
+    };
+    let prims = crate::tui::layout_px_cmds(&tui.px_cmds, tui_w, tui_h, s);
+    let ox = tx0 * s;
+    let oy = ty0 * s;
+    let pw = tui_w * s;
+    let ph = tui_h * s;
+    for prim in prims {
+        match prim {
+            PxPrim::FillRect { x, y, w, h, color } => fill_rect(
+                frame, bw, bh,
+                &Rect {
+                    x: ox + x,
+                    y: oy + y,
+                    w,
+                    h,
+                    color: [
+                        color[0] as f32 / 255.0,
+                        color[1] as f32 / 255.0,
+                        color[2] as f32 / 255.0,
+                        1.0,
+                    ],
+                },
+            ),
+            PxPrim::Points { pts, color } => {
+                let col = [
+                    color[0] as f32 / 255.0,
+                    color[1] as f32 / 255.0,
+                    color[2] as f32 / 255.0,
+                    1.0,
+                ];
+                for (px, py) in pts {
+                    // Lines/rects arrive pre-clipped; circles only had
+                    // the bounding-box test, so the pixel-exact cut
+                    // happens right here (keeps paint inside the TUI).
+                    if px < 0 || py < 0 || (px as f32) >= pw || (py as f32) >= ph {
+                        continue;
+                    }
+                    fill_rect(
+                        frame, bw, bh,
+                        &Rect { x: ox + px as f32, y: oy + py as f32, w: 1.0, h: 1.0, color: col },
+                    );
+                }
+            }
+            PxPrim::Text { x, y, size, text, color } => {
+                // Physical font size + scale 1.0: the layout itself runs
+                // in device px, so HiDPI text never reuses cell metrics.
+                // (The glyph cache's own misses set metrics themselves.)
+                shaper.set_metrics(font_system, Metrics::new(size, size * 1.25));
+                shaper.set_size(font_system, None, None);
+                shaper.set_text(
+                    font_system,
+                    &text,
+                    Attrs::new().family(Family::Name(TUI_FONT_FAMILY)),
+                    Shaping::Advanced,
+                );
+                shaper.shape_until_scroll(font_system, false);
+                draw_text_buffer(
+                    frame, bw, bh, font_system, swash_cache,
+                    shaper,
+                    ox + x,
+                    oy + y,
+                    1.0,
+                    TextColor::rgb(color[0], color[1], color[2]),
+                    tui_clip,
+                );
+            }
         }
     }
 }
