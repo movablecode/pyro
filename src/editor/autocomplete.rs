@@ -214,6 +214,29 @@ fn starts_with_case_sensitive(word: &str, prefix: &str) -> bool {
         && word.chars().count() > prefix.chars().count()
 }
 
+/// Should the UI offer the popup for this caret context? One gate for the
+/// ed-19b wiring: a long-enough prefix, a single caret, an editable buffer,
+/// and no active selection (ed-19a gates plus the caret-state preconditions).
+pub fn should_offer(prefix: &str, single_caret: bool, editable: bool, no_selection: bool) -> bool {
+    single_caret && editable && no_selection && should_show(prefix)
+}
+
+/// Move the highlighted popup row Up (`down == false`) / Down (`down == true`),
+/// wrapping around the ends (Sublime-style). Empty lists stay at 0.
+pub fn move_selection(len: usize, selected: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let selected = selected.min(len - 1);
+    if down {
+        (selected + 1) % len
+    } else if selected == 0 {
+        len - 1
+    } else {
+        selected - 1
+    }
+}
+
 /// One ranked completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -398,6 +421,32 @@ mod tests {
         assert_eq!(c.suffix_for("aa"), Some("1"));
         let mixed = dict_from(&[("Sublimer", 1)]).rank("sub", 9);
         assert_eq!(mixed[0].suffix_for("sub"), None);
+    }
+
+    #[test]
+    fn should_offer_gates_the_ui_context() {
+        assert!(should_offer("su", true, true, true));
+        // every caret/editability gate closes the popup regardless of prefix
+        assert!(!should_offer("su", false, true, true)); // multi-caret
+        assert!(!should_offer("su", true, false, true)); // read-only preview
+        assert!(!should_offer("su", true, true, false)); // active selection
+        // short prefix alone is not enough
+        assert!(!should_offer("s", true, true, true));
+        assert!(!should_offer("", true, true, true));
+    }
+
+    #[test]
+    fn move_selection_wraps_both_ways() {
+        assert_eq!(move_selection(3, 0, true), 1);
+        assert_eq!(move_selection(3, 1, true), 2);
+        assert_eq!(move_selection(3, 2, true), 0); // wrap down
+        assert_eq!(move_selection(3, 0, false), 2); // wrap up
+        assert_eq!(move_selection(3, 2, false), 1);
+        // single row and stale/empty selections are safe
+        assert_eq!(move_selection(1, 0, true), 0);
+        assert_eq!(move_selection(1, 5, false), 0);
+        assert_eq!(move_selection(0, 0, true), 0);
+        assert_eq!(move_selection(4, 9, true), 0); // clamped then moves
     }
 
     #[test]

@@ -802,6 +802,8 @@ impl GpuState {
         modal: Option<&ModalDialog>,
         palette: Option<&CommandPalette>,
         search_bar: Option<&SearchBar>,
+        // ed-19b: autocomplete popup anchored at the caret (None = closed).
+        completion: Option<&CompletionPopup>,
         pending_chord: Option<&str>,
         available_update: Option<&str>,
         pnt_notice: Option<&str>,
@@ -2147,6 +2149,76 @@ impl GpuState {
                         (dy + i as f32 * DROPDOWN_ITEM_HEIGHT + 3.0) * s,
                         TextColor::rgb(225, 232, 240),
                         ClipBounds { left: (dx * s) as i32, top: (dy * s) as i32, right: ((dx + DROPDOWN_WIDTH) * s) as i32, bottom: ((dy + total_h) * s) as i32 },
+                    ));
+                }
+            }
+        } else if let Some(cmp) = completion {
+            // ed-19b: autocomplete candidates anchored right below the caret
+            // they were built for (flipped above when near the bottom edge),
+            // clamped to the editor area; rows reuse the dropdown pool.
+            if let (Some((caret_line_top, run_h)), Some(caret_x_glyph)) = (cursor_local_y, cursor_local_x) {
+                let row_h = 22.0_f32;
+                let pad = 9.0_f32;
+                let max_chars = cmp
+                    .candidates
+                    .iter()
+                    .map(|c| c.word.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(6) as f32;
+                let box_w = (max_chars * MODAL_MONO_CHAR_PX + 2.0 * pad)
+                    .clamp(120.0, 340.0)
+                    .min((logical_w - 32.0).max(80.0));
+                let box_h = row_h * cmp.candidates.len() as f32 + 6.0;
+                let caret_x = editor_draw_x + caret_x_glyph;
+                let caret_top = editor_top_val + caret_line_top - cur_scroll_y;
+                let mut bx = caret_x;
+                if bx + box_w > editor_clip_right - 4.0 {
+                    bx = (editor_clip_right - 4.0 - box_w).max(8.0);
+                }
+                bx = bx.max(editor_clip_left + 4.0);
+                let mut by = caret_top + run_h + 2.0;
+                if by + box_h > content_bottom - 4.0 {
+                    by = (caret_top - box_h - 2.0).max(clip_top_y + 4.0);
+                }
+                let sel = cmp.selected.min(cmp.candidates.len().saturating_sub(1));
+                let mut orects = vec![
+                    Rect { x: bx - 1.0, y: by - 1.0, w: box_w + 2.0, h: box_h + 2.0, color: [0.20, 0.55, 0.85, 0.9] },
+                    Rect { x: bx, y: by, w: box_w, h: box_h, color: [0.012, 0.014, 0.019, 0.98] },
+                ];
+                if !cmp.candidates.is_empty() {
+                    orects.push(Rect {
+                        x: bx + 2.0,
+                        y: by + 3.0 + sel as f32 * row_h,
+                        w: box_w - 4.0,
+                        h: row_h - 2.0,
+                        color: [0.05, 0.14, 0.28, 1.0],
+                    });
+                }
+                for r in orects {
+                    overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
+                }
+                while self.dropdown_buffers.len() < cmp.candidates.len() {
+                    let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+                    buf.set_size(&mut self.font_system, Some(box_w - 2.0 * pad + 4.0), Some(row_h));
+                    self.dropdown_buffers.push(buf);
+                }
+                for (i, cand) in cmp.candidates.iter().enumerate() {
+                    let buf = &mut self.dropdown_buffers[i];
+                    buf.set_size(&mut self.font_system, Some(box_w - 2.0 * pad + 4.0), Some(row_h));
+                    buf.set_text(
+                        &mut self.font_system,
+                        &cand.word,
+                        Attrs::new().family(Family::Name("Fira Code")),
+                        Shaping::Advanced,
+                    );
+                    buf.shape_until_scroll(&mut self.font_system, false);
+                    overlay_draws.push((
+                        i,
+                        (bx + pad) * s,
+                        (by + 3.0 + i as f32 * row_h + 1.0) * s,
+                        if i == sel { TextColor::rgb(255, 255, 255) } else { TextColor::rgb(195, 205, 218) },
+                        ClipBounds { left: (bx * s) as i32, top: (by * s) as i32, right: ((bx + box_w) * s) as i32, bottom: ((by + box_h) * s) as i32 },
                     ));
                 }
             }
@@ -3974,6 +4046,19 @@ struct SearchBar {
     match_pos: (usize, usize),
 }
 
+/// ed-19b: the caret-anchored autocomplete popup rendering the ed-19a model.
+/// The anchor records the caret the candidate list was built for, so any
+/// caret/buffer move the popup did not handle itself (mouse click, command,
+/// tab switch) dismisses it before it is drawn.
+struct CompletionPopup {
+    prefix: String,
+    candidates: Vec<editor::autocomplete::Candidate>,
+    selected: usize,
+    anchor_buf: usize,
+    anchor_line: usize,
+    anchor_col: usize,
+}
+
 /// ed-10 hot exit: minimum gap between throttled session snapshots.
 const HOT_EXIT_DEBOUNCE_MS: u128 = 2000;
 
@@ -4053,6 +4138,8 @@ struct PyroApp {
     palette: Option<CommandPalette>,
     previous_theme_backup: Option<(String, String)>,
     search_bar: Option<SearchBar>,
+    /// ed-19b: word-autocompletion popup open over the editor (None = closed).
+    completion: Option<CompletionPopup>,
     last_search_query: String,
     /// ed-15b2: search term captured when the Replace in Files query palette
     /// submits; consumed by the replace-with palette's Enter handler.
@@ -4225,6 +4312,7 @@ impl PyroApp {
             palette: None,
             previous_theme_backup: None,
             search_bar: None,
+            completion: None,
             last_search_query: String::new(),
             pending_replace_query: String::new(),
             context_menu: None,
@@ -10109,6 +10197,61 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
 
+                // ed-19b: while the autocomplete popup is open it owns these
+                // keys: Tab/Enter accept, Up/Down reselect (wrapping), Esc
+                // dismisses. Typing/backspace/delete fall through to the edit
+                // arms and re-filter the list afterwards; any other key
+                // (navigation, commands) dismisses the popup first.
+                let mut completion_refilter = false;
+                if self.completion.is_some() {
+                    let plain = !ctrl && !alt;
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Tab | NamedKey::Enter) if plain && !shift => {
+                            self.completion_accept();
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowDown) if plain => {
+                            if let Some(c) = &mut self.completion {
+                                let n = c.candidates.len();
+                                c.selected = editor::autocomplete::move_selection(n, c.selected, true);
+                            }
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowUp) if plain => {
+                            if let Some(c) = &mut self.completion {
+                                let n = c.candidates.len();
+                                c.selected = editor::autocomplete::move_selection(n, c.selected, false);
+                            }
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            self.completion = None;
+                            self.request_redraw();
+                            return;
+                        }
+                        Key::Named(NamedKey::Backspace | NamedKey::Delete | NamedKey::Space) => {
+                            completion_refilter = plain;
+                        }
+                        Key::Character(text) => {
+                            completion_refilter = plain && !text.chars().any(|ch| ch.is_control());
+                        }
+                        _ => {}
+                    }
+                    if !completion_refilter {
+                        self.completion = None;
+                    }
+                } else if !ctrl
+                    && !alt
+                    && matches!(&event.logical_key, Key::Character(text) if !text.chars().any(|ch| ch.is_control()))
+                {
+                    // ed-19b: plain typing also seeds the first offer; the
+                    // model itself decides whether the prefix qualifies.
+                    completion_refilter = true;
+                }
+
                 let line_h = self.config.borrow().line_height;
                 let tab_size = self.config.borrow().tab_size;
                 let mut edited = false;
@@ -10351,6 +10494,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if edited {
                     self.workspace.borrow_mut().promote_active_preview();
                 }
+                // ed-19b: re-run the model on the caret's new prefix after
+                // every keystroke that edits (opens, refilters, or closes).
+                if completion_refilter {
+                    self.completion_refresh();
+                }
                 self.request_redraw();
             }
             WindowEvent::Moved(pos) => {
@@ -10473,6 +10621,14 @@ impl PyroApp {
         };
         let ensure_vis = self.ensure_cursor_visible;
         self.ensure_cursor_visible = false;
+        // ed-19b: a popup that lost its caret (mouse click, command, tab
+        // switch) is gone before it is drawn.
+        let completion_stale = self.completion.as_ref().map_or(false, |c| {
+            c.anchor_buf != buf_id || c.anchor_line != cursor_line || c.anchor_col != cursor_col
+        });
+        if completion_stale {
+            self.completion = None;
+        }
         let shot_path = if self.gpu.as_ref().map_or(false, |g| g.width >= 400 && g.height >= 300) {
             self.screenshot_out.take()
         } else {
@@ -10543,6 +10699,7 @@ impl PyroApp {
                 self.modal.as_ref(),
                 self.palette.as_ref(),
                 self.search_bar.as_ref(),
+                self.completion.as_ref(),
                 self.pending_chord.as_deref(),
                 self.available_update.as_deref(),
                 self.pnt_status_notice.as_deref(),
@@ -10564,6 +10721,75 @@ impl PyroApp {
             buf.scroll_x = cur_scroll_x;
         }
         shot_path.is_some()
+    }
+
+    /// ed-19b: rebuild the autocomplete popup from the caret's current prefix
+    /// using the ed-19a model (single caret, editable buffer, no selection).
+    /// Closes the popup when the prefix is too short or nothing matches.
+    fn completion_refresh(&mut self) {
+        let ws = self.workspace.borrow();
+        let Some(buf) = ws.active_buffer() else {
+            self.completion = None;
+            return;
+        };
+        let prefix = buf
+            .get_line_text(buf.cursor_line)
+            .map(|line| editor::autocomplete::prefix_at_line(&line, buf.cursor_col))
+            .unwrap_or_default();
+        let candidates = if editor::autocomplete::should_offer(
+            &prefix,
+            buf.cursor_count() == 1,
+            !buf.is_read_only(),
+            buf.selected_range().is_none(),
+        ) {
+            ws.autocomplete_dictionary()
+                .rank(&prefix, editor::autocomplete::MAX_CANDIDATES)
+        } else {
+            Vec::new()
+        };
+        if candidates.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let anchor = (buf.id, buf.cursor_line, buf.cursor_col);
+        self.completion = Some(CompletionPopup {
+            prefix,
+            candidates,
+            selected: 0,
+            anchor_buf: anchor.0,
+            anchor_line: anchor.1,
+            anchor_col: anchor.2,
+        });
+    }
+
+    /// ed-19b: insert the selected candidate at the caret. Same-case matches
+    /// append only the suffix; a spelling with different casing replaces the
+    /// whole prefix (delete_word_left removes exactly the word-prefix the
+    /// model matched, undo still collapses to few steps).
+    fn completion_accept(&mut self) {
+        let Some(popup) = self.completion.take() else {
+            return;
+        };
+        let Some(cand) = popup.candidates.get(popup.selected) else {
+            return;
+        };
+        let mut ws = self.workspace.borrow_mut();
+        if !ws
+            .active_buffer()
+            .is_some_and(|b| b.id == popup.anchor_buf && b.cursor_count() == 1)
+        {
+            return;
+        }
+        if let Some(buf) = ws.active_buffer_mut() {
+            match cand.suffix_for(&popup.prefix) {
+                Some(suffix) => buf.insert_str(suffix),
+                None => {
+                    buf.delete_word_left();
+                    buf.insert_str(&cand.word);
+                }
+            }
+        }
+        ws.promote_active_preview();
     }
 }
 
