@@ -147,7 +147,7 @@ cache (8192 glyphs / 16 MiB cap, typically well under 100 KiB in use), and
 blitted per cell with the cell's colour. Consequences for plugins:
 
 - Redrawing a TUI every frame (`set_interval`, immediate-mode boards/charts)
-  costs blits, not text layout; a full 80x24 repaint is ~5x faster than the
+  costs blits, not text layout; a warm 80x24 repaint is ~4x faster (about 2x at 2.0 HiDPI scale) than the
   old per-span shaping.
 - Every character owns its cell: glyph *i* of a row sits at `col * 8.4` px,
   so text lines up exactly with cell backgrounds, boxes and lines. CJK /
