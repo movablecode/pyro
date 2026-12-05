@@ -58,6 +58,9 @@ pub struct TerminalSession {
     pub search_matches: Vec<(usize, usize, usize)>,
     pub search_current: usize,
     pub grid: Vec<Vec<TermCell>>,
+    /// g-04: pixel-layer command list of this Workarea TUI (logical px
+    /// relative to the tab's grid origin), drawn over the cells.
+    pub px_cmds: Vec<crate::tui::PxCommand>,
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
     alt_cursor: (usize, usize),
@@ -142,6 +145,7 @@ impl TerminalSession {
             search_matches: Vec::new(),
             search_current: 0,
             grid: vec![vec![TermCell::default(); cols]; rows],
+            px_cmds: Vec::new(),
             scrollback: VecDeque::new(),
             alt_grid: None,
             alt_cursor: (0, 0),

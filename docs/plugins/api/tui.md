@@ -23,6 +23,8 @@
 - `pyro.tui.hline(x, y, len, fg, bg)` — Draws a horizontal line.
 - `pyro.tui.vline(x, y, len, fg, bg)` — Draws a vertical line.
 - `pyro.tui.rgb(r, g, b)` — Returns an RGB color as a `"#rrggbb"` string (channels clamped to `0..255`), accepted everywhere a color is. See [Truecolor Colors](#truecolor-colors).
+- `pyro.tui.rgba(r, g, b, a)` — Like `rgb`, plus an opacity `a` in `0.0..1.0`; returns `"#rrggbbaa"`. Only the [pixel layer](#pixel-layer) honors alpha. See [Alpha](#alpha).
+- `pyro.tui.px.*` — the anti-aliased pixel layer (shapes, polylines, rounded rects, alpha, PNG images). See [Pixel Layer](#pixel-layer). A Workarea TUI gets the same calls from `pyro.term.px(id)`.
 
 ## Timers & Redraw Scheduling
 
@@ -109,32 +111,132 @@ never multiply by the scale factor). The list is stateless like the grid:
 `pyro.tui.clear()` drops it together with the cells, so the redraw loop
 stays *clear -> draw*.
 
-- `pyro.tui.px.rect(x, y, w, h[, color])` — 1px rectangle outline.
-- `pyro.tui.px.fill_rect(x, y, w, h[, color])` — filled rectangle.
-- `pyro.tui.px.line(x1, y1, x2, y2[, color])` — straight line.
-- `pyro.tui.px.circle(cx, cy, r[, color])` — circle outline.
+Shapes are rasterized **anti-aliased** on the CPU with
+[tiny-skia](https://github.com/linebender/tiny-skia) and composited over the
+cells in command order (text prims too — a later shape covers an earlier
+label and vice versa). A frame with an empty list pays nothing: no layout, no
+pixmap. The list is clipped to the TUI's rect; commands completely outside
+are dropped.
+
+Cost (optimized build, 120x36-cell TUI = 1008 x 720 logical px): a chart-like
+list of two 200-point polylines, 60 bars and 8 grid lines adds about
+**3.8 ms per frame at scale 1 and 9.7 ms at scale 2** on top of the cell
+paint — comfortably inside a 30 fps redraw budget. Cost scales with the
+covered pixel area, not with the command count.
+
+Basic shapes (since the first pixel-layer release):
+
+- `pyro.tui.px.rect(x, y, w, h[, color])` — 1px rectangle outline (pixel-crisp, not anti-aliased).
+- `pyro.tui.px.fill_rect(x, y, w, h[, color])` — filled rectangle (integer rects are pixel-crisp; fractional edges are anti-aliased).
+- `pyro.tui.px.line(x1, y1, x2, y2[, color[, width]])` — anti-aliased straight line. `width` is in logical px; omitted or `0` = a 1 *physical* pixel hairline (always crisp, also on HiDPI). Axis-aligned lines are pixel-snapped so a 1px grid line is one solid pixel row, not two half-gray ones.
+- `pyro.tui.px.circle(cx, cy, r[, color])` — anti-aliased circle outline, 1 physical px.
 - `pyro.tui.px.text(x, y, text[, size][, color])` — pixel-space text
   (`size` in px, default `16`), for labels between grid rows.
 
+New with tiny-skia (g-04):
+
+- `pyro.tui.px.fill_circle(cx, cy, r[, color])` — filled anti-aliased circle (dots, markers, discs).
+- `pyro.tui.px.round_rect(x, y, w, h, radius[, color[, width]])` — rounded-rectangle outline. The stroke is drawn **inside** the given rect (CSS border-box), so integer rects and widths stay crisp. `width` in logical px (omitted/`0` = 1 physical px). `radius` is clamped to half the shorter side (a pill). A ring is `round_rect(cx - r, cy - r, 2 * r, 2 * r, r, color, width)`.
+- `pyro.tui.px.fill_round_rect(x, y, w, h, radius[, color])` — filled rounded rectangle (badges, cards, panels).
+- `pyro.tui.px.polyline(points[, color[, width[, closed]]])` — stroked line through many points; `closed = true` also joins the last point back to the first (polygon outline). Round joins, round caps once `width >= 2` physical px. `points` is either a flat array `{x1, y1, x2, y2, ...}` (cheapest — use this for chart series) or an array of pairs `{{x1, y1}, {x2, y2}, ...}`. Up to 100000 points; an odd flat count or a non-number raises.
+- `pyro.tui.px.fill_polygon(points[, color])` — filled polygon (same `points` spellings; implicitly closed, non-zero winding) — area charts, arrows.
+- `pyro.tui.px.image(src, x, y[, w[, h[, alpha]]])` — draws a PNG (see [Images](#images)); returns `true`, or `false, message` when the image can't be used.
+- `pyro.tui.px.load_image(path)` — loads/decodes a PNG once and returns `handle, width, height` (or `nil, message`).
+- `pyro.tui.px.free_image(handle)` — releases a handle (returns `true` if it was live).
+- `pyro.tui.px.clear()` — drops only the pixel list (cells stay); `pyro.tui.clear()` still drops both.
+- `pyro.tui.px.size()` — logical `w, h` of the area the commands are relative to (same numbers as `pyro.tui.size_px()` for a Popup TUI).
+
 Colors accept everything cell colors accept — palette index, `"#rrggbb"`, or
-`pyro.tui.rgb(...)` — and default to palette `7` when omitted. Coordinates
-must be finite numbers; `NaN`/`inf` raises instead of poisoning the frame.
-Commands that fall completely outside the TUI are dropped when drawn; the
-renderer clips the rest to the TUI's rect.
+`pyro.tui.rgb(...)` — plus alpha (below), and default to palette `7` when
+omitted. Coordinates must be finite numbers with magnitude at most
+`1000000`; `NaN`/`inf`/out-of-range raises instead of poisoning the frame. A
+single TUI holds at most 200000 pixel commands per frame (`clear()` resets).
 
 ```lua
 pyro.tui.clear()
 -- ... paint the cell table (prices, headers) first ...
 local w, h = pyro.tui.size_px()
-pyro.tui.px.line(0, h * 0.6, w, h * 0.6, 8)          -- axis
-local prev
+local px = pyro.tui.px
+px.fill_round_rect(0, h * 0.5, w, h * 0.5, 10, "#161b22")   -- panel
+px.line(0, h * 0.75, w, h * 0.75, "#ffffff26")                -- grid line (alpha)
+local flat = {}
 for i, price in ipairs(prices) do
-  local x = (i - 1) * w / (#prices - 1)
-  local y = h - (price - lo) / (hi - lo) * h * 0.4
-  if prev then pyro.tui.px.line(prev[1], prev[2], x, y, "#56d364") end
-  prev = { x, y }
+  flat[#flat + 1] = (i - 1) * w / (#prices - 1)
+  flat[#flat + 1] = h - (price - lo) / (hi - lo) * h * 0.4
+end
+px.polyline(flat, "#56d364", 2)                               -- 2px AA series
+px.fill_circle(flat[#flat - 1], flat[#flat], 4, "#56d364")   -- last-price dot
+```
+
+### Alpha
+
+Pixel-layer colors may carry opacity: write `"#rrggbbaa"` (e.g.
+`"#56d36433"` = 20% green) or use `pyro.tui.rgba(r, g, b, a)` with
+`a` in `0.0..1.0`. Palette indices and `"#rrggbb"` stay fully opaque, and
+existing calls are unaffected. Translucent shapes blend over whatever is
+below them (cells, earlier shapes, other alpha shapes). `image` takes its
+opacity as a 6th argument. Cell colors (`print`, `fill`, ...) remain strict
+`"#rrggbb"` — an 8-digit string there is still an error. **Limitation:** the
+alpha of a `text` command is not applied (pixel text is always opaque); use an
+alpha-free color or draw a translucent shape behind it.
+
+### Images
+
+`image(src, x, y[, w[, h[, alpha]]])` draws a PNG into the logical rect
+`(x, y, w, h)`. `src` is a path string or a `load_image` handle. With neither
+`w` nor `h` the image is drawn at its natural pixel size in logical px; with
+one of them the other follows the aspect ratio. Scaling is bilinear;
+transparency in the PNG blends over the layer below.
+
+- **Sandboxed paths.** Only `.png` files whose real path (symlinks and `..`
+  resolved) lies under the plugins directory or the current working
+  directory (the project) are readable; anything else returns
+  `false, "permission denied: ..."`. Relative paths resolve against the
+  working directory. Files over 16 MiB or larger than 4096 x 4096 px are
+  refused.
+- **Decode cache.** Each file is decoded once into a bounded in-memory cache
+  (64 images / 96 MiB, least-recently-used out) and re-decoded automatically
+  when its mtime or size changes — calling `image(path, ...)` every frame
+  is cheap. `load_image` handles (at most 64 live) additionally pin an image
+  so the lookup is a table index; free them with `free_image`.
+- A bad source type or a non-positive size raises; a missing/denied/corrupt
+  file never raises (`false, message`) so a plugin can fall back to drawing a
+  shape instead.
+
+### Workarea TUI
+
+A Workarea TUI (`pyro.tui.open { kind = "workarea" }` / `pyro.term.create`)
+has its own pixel layer, drawn over the tab's cells and glyphs (under the
+cursor and scrollbar) and clipped to the cell grid
+`cols * 8.4` x `rows * 20` logical px at the tab's origin:
+
+```lua
+local id = pyro.tui.open { kind = "workarea", title = "chart",
+  on_resize = function(id, cols, rows) redraw(id, cols, rows) end }
+local function redraw(id, cols, rows)
+  local px = pyro.term.px(id)       -- same functions as pyro.tui.px
+  px.clear()                        -- (or pyro.term.clear(id), which also clears the cells)
+  local w, h = px.size()            -- == cols * 8.4, rows * 20
+  px.polyline({0, h, w * 0.5, h * 0.2, w, h * 0.6}, "#56d364", 2)
 end
 ```
+
+`pyro.term.px(id)` returns the table (errors for an unknown tab; once the tab
+is closed its table's calls raise). `px.clear()` and `pyro.term.clear(id)`
+both drop the layer; `pyro.term.write` does not touch it, so a text-only
+update keeps the chart. The list lives with the tab: switching tabs and back
+shows it again, no redraw needed.
+
+### Migration notes (g-03 -> g-04)
+
+- Outlines/lines/circles are now anti-aliased (they used to be integer
+  Bresenham dots); hairlines stay 1 physical px wide (axis-aligned ones are
+  pixel-snapped, so grid lines stay crisp) and the `rect` outline keeps its old
+  crisp 4-bar geometry.
+- Colors are now exact: the first pixel-layer release brightened every
+  color (an `"#161b22"` panel came out gray-blue) because already-sRGB bytes
+  went through a linear-to-sRGB conversion. Charts tuned against that look
+  will appear darker/more saturated now — that is the color you asked for.
 
 
 ## Text Rendering (glyph cache)

@@ -99,22 +99,352 @@ fn tui_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
     }
 }
 
-/// g-03a: pixel-layer color argument — same accepted values as the cell
-/// colors, but nil defaults to the text palette color (7) so plugins can
-/// omit the color of a chart annotation.
+/// g-03a/g-04: pixel-layer color argument — the cell-color spellings (palette
+/// 0-15, `"#rrggbb"`) plus `"#rrggbbaa"` for per-command alpha; nil defaults
+/// to the text palette color (7) so plugins can omit the color of a chart
+/// annotation. Palette indices stay opaque.
 fn tui_px_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
     match v {
         LuaValue::Nil => Ok(crate::tui::TuiColor::Palette(7)),
+        LuaValue::String(s) => crate::tui::TuiColor::parse_hex_px(&s.to_string_lossy())
+            .map_err(mlua::Error::RuntimeError),
         v => tui_color_arg(v),
     }
 }
 
-/// Raised when a pixel command carries NaN/inf coordinates: the command
-/// list must stay paintable, so a poisoned command is refused, never stored.
-fn px_finite_err() -> mlua::Error {
-    mlua::Error::RuntimeError(
-        "TUI px coordinates must be finite numbers (NaN/inf refused)".to_string(),
-    )
+/// g-04: where a pixel-layer API table records its commands — the Popup TUI
+/// (`pyro.tui.px`) or one Workarea TUI tab (`pyro.term.px(id)`). Both tables
+/// are built by the same [`build_px_table`], so they cannot drift.
+#[derive(Clone)]
+enum PxSink {
+    Popup(Rc<RefCell<PopupTui>>),
+    Term(Rc<RefCell<Workspace>>, usize),
+}
+
+impl PxSink {
+    fn with_list<R>(&self, f: impl FnOnce(&mut Vec<crate::tui::PxCommand>) -> R) -> LuaResult<R> {
+        match self {
+            PxSink::Popup(t) => Ok(f(&mut t.borrow_mut().px_cmds)),
+            PxSink::Term(ws, id) => match ws.borrow_mut().terminal_by_id_mut(*id) {
+                Some(t) => Ok(f(&mut t.px_cmds)),
+                None => Err(mlua::Error::RuntimeError(format!("unknown Workarea TUI id {id}"))),
+            },
+        }
+    }
+
+    fn push(&self, cmd: crate::tui::PxCommand) -> LuaResult<()> {
+        self.with_list(|l| crate::tui::px_push(l, cmd))?
+            .map_err(|m| mlua::Error::RuntimeError(m.to_string()))
+    }
+
+    /// Logical extent of the TUI the commands are relative to.
+    fn size_px(&self) -> LuaResult<(f32, f32)> {
+        match self {
+            PxSink::Popup(t) => Ok(t.borrow().size_px()),
+            PxSink::Term(ws, id) => match ws.borrow_mut().terminal_by_id_mut(*id) {
+                Some(t) => Ok((
+                    t.cols as f32 * crate::tui::PX_CELL_W,
+                    t.rows as f32 * crate::tui::PX_CELL_H,
+                )),
+                None => Err(mlua::Error::RuntimeError(format!("unknown Workarea TUI id {id}"))),
+            },
+        }
+    }
+}
+
+/// g-04: polyline vertices from a Lua table — either a flat array
+/// `{x1, y1, x2, y2, ...}` (cheapest for 100s of chart points) or an array
+/// of `{x, y}` pairs. Anything else is a Lua error naming both spellings.
+fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
+    let bad = || {
+        mlua::Error::RuntimeError(
+            "TUI px points must be {x1, y1, x2, y2, ...} or {{x, y}, ...} of finite numbers".to_string(),
+        )
+    };
+    let n = t.raw_len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let num = |v: LuaValue| -> Option<f32> {
+        match v {
+            LuaValue::Integer(i) => Some(i as f32),
+            LuaValue::Number(f) => Some(f as f32),
+            _ => None,
+        }
+    };
+    let first: LuaValue = t.raw_get(1)?;
+    let mut pts = Vec::new();
+    match first {
+        LuaValue::Table(_) => {
+            if n > crate::tui::PX_MAX_POLY_POINTS {
+                return Err(bad());
+            }
+            pts.reserve(n);
+            for i in 1..=n {
+                let p: Table = match t.raw_get(i)? {
+                    LuaValue::Table(p) => p,
+                    _ => return Err(bad()),
+                };
+                let x = num(p.raw_get(1)?).ok_or_else(bad)?;
+                let y = num(p.raw_get(2)?).ok_or_else(bad)?;
+                pts.push((x, y));
+            }
+        }
+        _ => {
+            if n % 2 != 0 || n / 2 > crate::tui::PX_MAX_POLY_POINTS {
+                return Err(bad());
+            }
+            pts.reserve(n / 2);
+            let mut i = 1;
+            while i < n {
+                let x = num(t.raw_get(i)?).ok_or_else(bad)?;
+                let y = num(t.raw_get(i + 1)?).ok_or_else(bad)?;
+                pts.push((x, y));
+                i += 2;
+            }
+        }
+    }
+    Ok(pts)
+}
+
+/// g-04: `image()` source — a path string (sandboxed + decode-cached) or a
+/// handle returned by `load_image`.
+fn px_image_arg(src: &LuaValue) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
+    match src {
+        LuaValue::String(s) => Ok(crate::pixel_layer::load_image(
+            &s.to_string_lossy(),
+            &crate::pixel_layer::default_image_roots(),
+        )),
+        LuaValue::Integer(i) if *i >= 0 => Ok(crate::pixel_layer::handle_get(*i as u32)
+            .ok_or_else(|| format!("unknown or freed image handle {i}"))),
+        LuaValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => {
+            Ok(crate::pixel_layer::handle_get(*n as u32)
+                .ok_or_else(|| format!("unknown or freed image handle {n}")))
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "image source must be a .png path or a load_image() handle (got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Build the `px` API table for one sink. Coordinates are LOGICAL px
+/// relative to the TUI origin; colors accept palette 0-15, `"#rrggbb"`,
+/// `"#rrggbbaa"`, `pyro.tui.rgb()` / `pyro.tui.rgba()` (nil = palette 7).
+fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
+    use crate::tui::PxCommand as C;
+    let px_tbl = lua.create_table()?;
+
+    let s = sink.clone();
+    px_tbl.set(
+        "rect",
+        lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::Rect { x: x as f32, y: y as f32, w: w as f32, h: h as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_rect",
+        lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::FillRect { x: x as f32, y: y as f32, w: w as f32, h: h as f32, color })
+        })?,
+    )?;
+    // line(x1, y1, x2, y2, color [, width]): anti-aliased; width in logical
+    // px (omitted/0 = 1 physical px hairline).
+    let s = sink.clone();
+    px_tbl.set(
+        "line",
+        lua.create_function(
+            move |_, (x1, y1, x2, y2, c, width): (f64, f64, f64, f64, LuaValue, Option<f64>)| {
+                let color = tui_px_color_arg(c)?;
+                let width = width.unwrap_or(0.0);
+                if width > 0.0 {
+                    s.push(C::Poly {
+                        pts: vec![(x1 as f32, y1 as f32), (x2 as f32, y2 as f32)],
+                        closed: false,
+                        width: width as f32,
+                        color,
+                    })
+                } else {
+                    s.push(C::Line { x1: x1 as f32, y1: y1 as f32, x2: x2 as f32, y2: y2 as f32, color })
+                }
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "circle",
+        lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::Circle { cx: cx as f32, cy: cy as f32, r: r as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_circle",
+        lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            s.push(C::FillCircle { cx: cx as f32, cy: cy as f32, r: r as f32, color })
+        })?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "text",
+        lua.create_function(
+            move |_, (x, y, text, size, c): (f64, f64, String, Option<f64>, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                let size = size.unwrap_or(16.0).clamp(1.0, 200.0) as f32;
+                s.push(C::Text { x: x as f32, y: y as f32, text, size, color })
+            },
+        )?,
+    )?;
+    // round_rect(x, y, w, h, radius, color [, width]): outline drawn INSIDE
+    // the rect (CSS border-box); fill_round_rect(x, y, w, h, radius, color).
+    let s = sink.clone();
+    px_tbl.set(
+        "round_rect",
+        lua.create_function(
+            move |_, (x, y, w, h, r, c, width): (f64, f64, f64, f64, f64, LuaValue, Option<f64>)| {
+                let color = tui_px_color_arg(c)?;
+                s.push(C::RoundRect {
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    radius: r as f32,
+                    width: width.unwrap_or(0.0).max(0.0) as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_round_rect",
+        lua.create_function(
+            move |_, (x, y, w, h, r, c): (f64, f64, f64, f64, f64, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                s.push(C::FillRoundRect {
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    radius: r as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    // polyline(points, color [, width [, closed]]) / fill_polygon(points, color)
+    let s = sink.clone();
+    px_tbl.set(
+        "polyline",
+        lua.create_function(
+            move |_, (pts, c, width, closed): (Table, LuaValue, Option<f64>, Option<bool>)| {
+                let color = tui_px_color_arg(c)?;
+                let pts = px_points_arg(&pts)?;
+                s.push(C::Poly {
+                    pts,
+                    closed: closed.unwrap_or(false),
+                    width: width.unwrap_or(0.0).max(0.0) as f32,
+                    color,
+                })
+            },
+        )?,
+    )?;
+    let s = sink.clone();
+    px_tbl.set(
+        "fill_polygon",
+        lua.create_function(move |_, (pts, c): (Table, LuaValue)| {
+            let color = tui_px_color_arg(c)?;
+            let pts = px_points_arg(&pts)?;
+            s.push(C::FillPoly { pts, color })
+        })?,
+    )?;
+    // image(src, x, y [, w [, h [, alpha]]]) -> true | false, err
+    let s = sink.clone();
+    px_tbl.set(
+        "image",
+        lua.create_function(
+            move |_,
+                  (src, x, y, w, h, alpha): (LuaValue, f64, f64, Option<f64>, Option<f64>, Option<f64>)|
+                  -> LuaResult<(bool, Option<String>)> {
+                let img = match px_image_arg(&src)? {
+                    Ok(i) => i,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let (iw, ih) = (img.w as f64, img.h as f64);
+                let (w, h) = match (w, h) {
+                    (None, None) => (iw, ih),
+                    (Some(w), None) => (w, w * ih / iw),
+                    (None, Some(h)) => (h * iw / ih, h),
+                    (Some(w), Some(h)) => (w, h),
+                };
+                if !(w > 0.0 && h > 0.0) {
+                    return Err(mlua::Error::RuntimeError(
+                        "image width/height must be > 0".to_string(),
+                    ));
+                }
+                let alpha = alpha.unwrap_or(1.0);
+                s.push(C::Image {
+                    img: crate::pixel_layer::PxImageRef(img),
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    alpha: alpha.clamp(0.0, 1.0) as f32,
+                })?;
+                Ok((true, None))
+            },
+        )?,
+    )?;
+    // load_image(path) -> handle, w, h | nil, err   (decoded once, cached)
+    px_tbl.set(
+        "load_image",
+        lua.create_function(|lua, path: String| -> LuaResult<mlua::MultiValue> {
+            let fail = |lua: &Lua, e: String| -> LuaResult<mlua::MultiValue> {
+                Ok(mlua::MultiValue::from_vec(vec![
+                    LuaValue::Nil,
+                    LuaValue::String(lua.create_string(&e)?),
+                ]))
+            };
+            let img = match crate::pixel_layer::load_image(&path, &crate::pixel_layer::default_image_roots()) {
+                Ok(i) => i,
+                Err(e) => return fail(lua, e),
+            };
+            let (w, h) = (img.w as i64, img.h as i64);
+            match crate::pixel_layer::handle_new(img) {
+                Ok(id) => Ok(mlua::MultiValue::from_vec(vec![
+                    LuaValue::Integer(id as i64),
+                    LuaValue::Integer(w),
+                    LuaValue::Integer(h),
+                ])),
+                Err(e) => fail(lua, e),
+            }
+        })?,
+    )?;
+    px_tbl.set(
+        "free_image",
+        lua.create_function(|_, id: u32| Ok(crate::pixel_layer::handle_free(id)))?,
+    )?;
+    // clear(): drop only the pixel list (cells untouched).
+    let s = sink.clone();
+    px_tbl.set(
+        "clear",
+        lua.create_function(move |_, ()| s.with_list(|l| l.clear()))?,
+    )?;
+    // size() -> logical w, h of the TUI the commands are relative to.
+    let s = sink;
+    px_tbl.set(
+        "size",
+        lua.create_function(move |_, ()| {
+            let (w, h) = s.size_px()?;
+            Ok((w, h))
+        })?,
+    )?;
+    Ok(px_tbl)
 }
 
 /// Open a **Workarea TUI** tab: parse the shared option table and register the
@@ -1943,6 +2273,20 @@ impl LuaVm {
                 Ok(())
             })?,
         )?;
+        // g-04: pyro.term.px(term_id) -> the pixel-layer API table
+        // (same functions as pyro.tui.px) bound to one Workarea TUI tab.
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "px",
+            self.lua.create_function(move |lua, term_id: usize| {
+                if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "pyro.term.px: unknown Workarea TUI id {term_id}"
+                    )));
+                }
+                build_px_table(lua, PxSink::Term(ws_c.clone(), term_id))
+            })?,
+        )?;
         let ws_c = workspace.clone();
         term_tbl.set(
             "set_title",
@@ -1986,6 +2330,8 @@ impl LuaVm {
             self.lua.create_function(move |_, term_id: usize| {
                 if let Some(t) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
                     t.write_bytes(b"\x1b[2J\x1b[H");
+                    // g-04: clearing the tab clears its pixel layer too.
+                    t.px_cmds.clear();
                 }
                 Ok(())
             })?,
@@ -2181,77 +2527,30 @@ impl LuaVm {
                 ))
             })?,
         )?;
-        // g-03a: pyro.tui.px.* — the pixel-layer command list. Coordinates
-        // are LOGICAL px relative to the TUI origin; colors accept exactly
-        // what cell colors accept (palette 0-15, "#rrggbb", pyro.tui.rgb()),
-        // nil defaults to palette 7. `pyro.tui.clear()` drops the whole list
-        // along with the cells; the render pass draws it after the cells.
-        let px_tbl = self.lua.create_table()?;
-        let tui_c = tui.clone();
-        px_tbl.set(
-            "rect",
-            self.lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
-                let color = tui_px_color_arg(c)?;
-                if !tui_c.borrow_mut().px_rect(x as f32, y as f32, w as f32, h as f32, color) {
-                    return Err(px_finite_err());
-                }
-                Ok(())
+        // g-04: RGBA color constructor for the pixel layer: r, g, b clamp to
+        // 0-255 like rgb(); alpha is a 0.0-1.0 float (clamped, NaN -> 0).
+        // Returns the canonical "#rrggbbaa" string the px calls accept.
+        tui_tbl.set(
+            "rgba",
+            self.lua.create_function(|_, (r, g, b, a): (f64, f64, f64, f64)| {
+                Ok(format!(
+                    "#{:02x}{:02x}{:02x}{:02x}",
+                    crate::tui::TuiColor::clamp_channel(r),
+                    crate::tui::TuiColor::clamp_channel(g),
+                    crate::tui::TuiColor::clamp_channel(b),
+                    crate::tui::TuiColor::alpha_byte(a),
+                ))
             })?,
         )?;
+        // g-03a/g-04: pyro.tui.px.* — the pixel-layer command list (shapes,
+        // polylines, rounded rects, alpha, PNG images). Coordinates are
+        // LOGICAL px relative to the TUI origin. `pyro.tui.clear()` drops
+        // the whole list along with the cells; the render pass draws it
+        // after the cells. The Workarea TUI gets the same API through
+        // `pyro.term.px(id)`.
+        let px_tbl = build_px_table(&self.lua, PxSink::Popup(tui.clone()))?;
         let tui_c = tui.clone();
-        px_tbl.set(
-            "fill_rect",
-            self.lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
-                let color = tui_px_color_arg(c)?;
-                if !tui_c.borrow_mut().px_fill_rect(x as f32, y as f32, w as f32, h as f32, color) {
-                    return Err(px_finite_err());
-                }
-                Ok(())
-            })?,
-        )?;
-        let tui_c = tui.clone();
-        px_tbl.set(
-            "line",
-            self.lua.create_function(
-                move |_, (x1, y1, x2, y2, c): (f64, f64, f64, f64, LuaValue)| {
-                    let color = tui_px_color_arg(c)?;
-                    if !tui_c
-                        .borrow_mut()
-                        .px_line(x1 as f32, y1 as f32, x2 as f32, y2 as f32, color)
-                    {
-                        return Err(px_finite_err());
-                    }
-                    Ok(())
-                },
-            )?,
-        )?;
-        let tui_c = tui.clone();
-        px_tbl.set(
-            "circle",
-            self.lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
-                let color = tui_px_color_arg(c)?;
-                if !tui_c.borrow_mut().px_circle(cx as f32, cy as f32, r as f32, color) {
-                    return Err(px_finite_err());
-                }
-                Ok(())
-            })?,
-        )?;
-        let tui_c = tui.clone();
-        px_tbl.set(
-            "text",
-            self.lua.create_function(
-                move |_, (x, y, text, size, c): (f64, f64, String, Option<f64>, LuaValue)| {
-                    let color = tui_px_color_arg(c)?;
-                    let size = size.unwrap_or(16.0).clamp(1.0, 200.0) as f32;
-                    if !tui_c.borrow_mut().px_text(x as f32, y as f32, &text, size, color) {
-                        return Err(px_finite_err());
-                    }
-                    Ok(())
-                },
-            )?,
-        )?;
         tui_tbl.set("px", px_tbl)?;
-        let tui_c = tui.clone();
         tui_tbl.set(
             "clear",
             self.lua.create_function(move |_, (fg, bg): (LuaValue, LuaValue)| {
@@ -4756,6 +5055,249 @@ mod tests {
             .unwrap();
         assert!(err.contains("finite"), "error text: {err}");
         assert!(tui.borrow().px_cmds.is_empty(), "rejected commands store nothing");
+    }
+
+    fn g04_vm() -> (LuaVm, Rc<RefCell<Workspace>>, Rc<RefCell<PopupTui>>) {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+        (vm, ws, tui)
+    }
+
+    #[test]
+    fn test_g04_px_new_shapes_alpha_and_points_api() {
+        use crate::tui::{PxCommand, TuiColor};
+        let (vm, _ws, tui) = g04_vm();
+        vm.lua
+            .load(
+                r##"
+                local px = pyro.tui.px
+                px.line(0, 0, 10, 10, 9)                    -- legacy 5-arg call
+                px.line(0, 0, 10, 10, 9, 3)                 -- width
+                px.fill_circle(5, 5, 4, "#11223344")        -- alpha hex
+                px.round_rect(1, 2, 30, 20, 6, pyro.tui.rgba(255, 0, 0, 0.5), 2)
+                px.fill_round_rect(1, 2, 30, 20, 6, 4)
+                px.polyline({0, 0, 10, 5, 20, 0}, 11, 2)          -- flat points
+                px.polyline({{0, 0}, {10, 5}, {20, 0}}, 11, 1, true) -- pair points
+                px.fill_polygon({0, 0, 10, 0, 5, 9}, "#ff000080")
+            "##,
+            )
+            .exec()
+            .expect("new px calls must record");
+        let t = tui.borrow();
+        assert_eq!(t.px_cmds.len(), 8);
+        assert!(matches!(t.px_cmds[0], PxCommand::Line { .. }), "5-arg line stays a hairline Line");
+        match &t.px_cmds[1] {
+            PxCommand::Poly { pts, closed, width, color } => {
+                assert_eq!(pts.len(), 2);
+                assert!(!closed);
+                assert_eq!(*width, 3.0);
+                assert_eq!(*color, TuiColor::Palette(9));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            t.px_cmds[2],
+            PxCommand::FillCircle { cx: 5.0, cy: 5.0, r: 4.0, color: TuiColor::Rgba([0x11, 0x22, 0x33, 0x44]) }
+        );
+        match &t.px_cmds[3] {
+            PxCommand::RoundRect { radius, width, color, .. } => {
+                assert_eq!((*radius, *width), (6.0, 2.0));
+                assert_eq!(*color, TuiColor::Rgba([255, 0, 0, 128]), "rgba(): alpha 0.5 -> 128");
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(t.px_cmds[4], PxCommand::FillRoundRect { radius, .. } if radius == 6.0));
+        let flat = match &t.px_cmds[5] {
+            PxCommand::Poly { pts, closed, width, .. } => (pts.clone(), *closed, *width),
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(flat.0, vec![(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)]);
+        assert_eq!((flat.1, flat.2), (false, 2.0));
+        match &t.px_cmds[6] {
+            PxCommand::Poly { pts, closed, .. } => {
+                assert_eq!(pts, &flat.0, "flat and pair spellings agree");
+                assert!(*closed);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(&t.px_cmds[7], PxCommand::FillPoly { pts, color }
+            if pts.len() == 3 && *color == TuiColor::Rgba([255, 0, 0, 128])));
+        drop(t);
+
+        // rgba() spelling + clamping.
+        let s: String = vm.lua.load("return pyro.tui.rgba(300, -5, 128.9, 2)").eval().unwrap();
+        assert_eq!(s, "#ff0080ff");
+        let s: String = vm.lua.load("return pyro.tui.rgba(1, 2, 3, 0)").eval().unwrap();
+        assert_eq!(s, "#01020300");
+
+        // px.size() + px.clear() (pixel list only; cells survive).
+        let (w, h): (f64, f64) = vm.lua.load("return pyro.tui.px.size()").eval().unwrap();
+        let (ew, eh) = tui.borrow().size_px();
+        assert!((w - ew as f64).abs() < 0.01 && (h - eh as f64).abs() < 0.01);
+        tui.borrow_mut().print(0, 0, "keep", 7, 1);
+        vm.lua.load("pyro.tui.px.clear()").exec().unwrap();
+        assert!(tui.borrow().px_cmds.is_empty());
+        assert_eq!(tui.borrow().cells[0].ch, 'k', "px.clear leaves the cell grid alone");
+
+        // Bad inputs raise and store nothing.
+        for bad in [
+            r#"pyro.tui.px.polyline({1, 2, 3}, 7)"#,                 // odd flat count
+            r#"pyro.tui.px.polyline({{1, 2}, {3}}, 7)"#,              // short pair
+            r#"pyro.tui.px.polyline({1, "a", 3, 4}, 7)"#,             // non-number
+            r#"pyro.tui.px.fill_polygon({1, 2, 0/0, 4, 5, 6}, 7)"#,   // NaN
+            r##"pyro.tui.px.fill_circle(1, 1, 2, "#12345")"##,        // 5 hex digits
+            r#"pyro.tui.px.line(0, 0, 3e9, 0, 7)"#,                   // out of range
+        ] {
+            let ok: bool = vm.lua.load(format!("return not pcall(function() {bad} end)")).eval().unwrap();
+            assert!(ok, "must be rejected: {bad}");
+        }
+        assert!(tui.borrow().px_cmds.is_empty(), "rejected commands store nothing");
+    }
+
+    #[test]
+    fn test_g04_px_image_sandbox_decode_cache_and_handles() {
+        use crate::tui::PxCommand;
+        let (vm, _ws, tui) = g04_vm();
+        let cwd = std::env::current_dir().unwrap();
+        let inside = cwd.join(format!("g04_img_test_{}", std::process::id()));
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = std::env::temp_dir().join(format!("g04_img_out_{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let mk = |p: &std::path::Path, w: u32, h: u32| {
+            let mut img = image::RgbaImage::new(w, h);
+            for px in img.pixels_mut() {
+                *px = image::Rgba([10, 20, 30, 255]);
+            }
+            img.save_with_format(p, image::ImageFormat::Png).unwrap();
+        };
+        mk(&inside.join("ok.png"), 8, 4);
+        mk(&outside.join("no.png"), 8, 4);
+        let (ip, op) = (inside.join("ok.png"), outside.join("no.png"));
+        vm.lua.globals().set("IN_PNG", ip.to_string_lossy().to_string()).unwrap();
+        vm.lua.globals().set("OUT_PNG", op.to_string_lossy().to_string()).unwrap();
+
+        // Inside the working dir: draws; w/h defaults; one-dimension keeps aspect.
+        vm.lua
+            .load(
+                r#"
+                local px = pyro.tui.px
+                assert(px.image(IN_PNG, 5, 6))                 -- natural 8x4
+                assert(px.image(IN_PNG, 0, 0, 16))              -- w only -> h = 8
+                assert(px.image(IN_PNG, 0, 0, nil, 2))          -- h only -> w = 4
+                assert(px.image(IN_PNG, 0, 0, 10, 10, 0.25))    -- explicit + alpha
+            "#,
+            )
+            .exec()
+            .expect("sandboxed image must draw");
+        {
+            let t = tui.borrow();
+            let dims: Vec<(f32, f32, f32)> = t
+                .px_cmds
+                .iter()
+                .map(|c| match c {
+                    PxCommand::Image { w, h, alpha, .. } => (*w, *h, *alpha),
+                    o => panic!("{o:?}"),
+                })
+                .collect();
+            assert_eq!(dims, vec![(8.0, 4.0, 1.0), (16.0, 8.0, 1.0), (4.0, 2.0, 1.0), (10.0, 10.0, 0.25)]);
+        }
+        // Denied outside the allowed roots: false + message, nothing recorded.
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(OUT_PNG, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert!(err.contains("permission denied"), "{err}");
+        assert_eq!(tui.borrow().px_cmds.len(), 4);
+        // load_image: handle + size inside, nil + err outside.
+        let (h, w, hh): (u32, u32, u32) = vm.lua.load("return pyro.tui.px.load_image(IN_PNG)").eval().unwrap();
+        assert_eq!((w, hh), (8, 4));
+        let (n, e): (LuaValue, String) = vm.lua.load("return pyro.tui.px.load_image(OUT_PNG)").eval().unwrap();
+        assert!(matches!(n, LuaValue::Nil) && e.contains("permission denied"));
+        vm.lua.globals().set("H", h).unwrap();
+        vm.lua.load("assert(pyro.tui.px.image(H, 1, 1, 8))").exec().unwrap();
+        assert_eq!(tui.borrow().px_cmds.len(), 5);
+        // free_image: the handle stops working (false + message, no crash).
+        let freed: bool = vm.lua.load("return pyro.tui.px.free_image(H)").eval().unwrap();
+        assert!(freed);
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(H, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok && err.contains("handle"), "{err}");
+        // Wrong source type / non-positive size raise.
+        for bad in ["pyro.tui.px.image({}, 0, 0)", "pyro.tui.px.image(IN_PNG, 0, 0, 0, 5)"] {
+            let rejected: bool = vm.lua.load(format!("return not pcall(function() {bad} end)")).eval().unwrap();
+            assert!(rejected, "{bad}");
+        }
+        // Not-a-png content under a .png name -> decode error, not a panic.
+        std::fs::write(inside.join("fake.png"), b"definitely not a png").unwrap();
+        vm.lua.globals().set("FAKE", inside.join("fake.png").to_string_lossy().to_string()).unwrap();
+        let (ok, err): (bool, String) = vm
+            .lua
+            .load("local ok, e = pyro.tui.px.image(FAKE, 0, 0) return ok, e")
+            .eval()
+            .unwrap();
+        assert!(!ok && err.contains("decode"), "{err}");
+        let _ = std::fs::remove_dir_all(&inside);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_g04_workarea_px_api_via_term_px() {
+        use crate::tui::{PxCommand, TuiColor};
+        let (vm, ws, tui) = g04_vm();
+        let id: usize = vm
+            .lua
+            .load(r#"return pyro.tui.open({ kind = "workarea", title = "chart", cols = 60, rows = 12 })"#)
+            .eval()
+            .unwrap();
+        vm.lua.globals().set("ID", id).unwrap();
+        vm.lua
+            .load(
+                r##"
+                local px = pyro.term.px(ID)
+                px.fill_rect(1, 2, 3, 4, "#102030")
+                px.polyline({0, 0, 50, 20, 100, 0}, 11, 2)
+                px.fill_circle(30, 30, 5, pyro.tui.rgba(1, 2, 3, 0.5))
+            "##,
+            )
+            .exec()
+            .expect("workarea px calls");
+        {
+            let w = ws.borrow();
+            let t = w.terminals.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.px_cmds.len(), 3);
+            assert_eq!(
+                t.px_cmds[0],
+                PxCommand::FillRect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: TuiColor::Rgb([0x10, 0x20, 0x30]) }
+            );
+        }
+        assert!(tui.borrow().px_cmds.is_empty(), "the Popup TUI list is untouched");
+        let (w, h): (f64, f64) = vm.lua.load("return pyro.term.px(ID).size()").eval().unwrap();
+        let (cols, rows) = {
+            let wb = ws.borrow();
+            let t = wb.terminals.iter().find(|t| t.id == id).unwrap();
+            (t.cols, t.rows)
+        };
+        assert!((w - cols as f64 * 8.4).abs() < 0.01 && (h - rows as f64 * 20.0).abs() < 0.01);
+        // px.clear() and pyro.term.clear(id) both drop the layer.
+        vm.lua.load("pyro.term.px(ID).clear()").exec().unwrap();
+        assert!(ws.borrow().terminals.iter().find(|t| t.id == id).unwrap().px_cmds.is_empty());
+        vm.lua.load("pyro.term.px(ID).fill_rect(0, 0, 5, 5, 7)").exec().unwrap();
+        vm.lua.load("pyro.term.clear(ID)").exec().unwrap();
+        assert!(ws.borrow().terminals.iter().find(|t| t.id == id).unwrap().px_cmds.is_empty());
+        // Unknown ids raise; a stale table errors once the tab is closed.
+        let rejected: bool = vm.lua.load("return not pcall(pyro.term.px, 99999)").eval().unwrap();
+        assert!(rejected);
+        vm.lua.load("PX = pyro.term.px(ID) pyro.term.close(ID)").exec().unwrap();
+        let rejected: bool = vm.lua.load("return not pcall(PX.fill_rect, 0, 0, 1, 1, 7)").eval().unwrap();
+        assert!(rejected, "closed tab refuses new commands");
     }
 
     #[test]

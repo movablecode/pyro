@@ -1,5 +1,7 @@
 use mlua::RegistryKey;
 
+use crate::pixel_layer::PxImageRef;
+
 /// Modern dark-themed 16-color TUI palette (RGB).
 pub fn dos_color(idx: u8) -> [u8; 3] {
     match idx & 0x0F {
@@ -78,38 +80,92 @@ pub const PX_CELL_H: f32 = 20.0;
 /// the character cells. Coordinates are LOGICAL pixels relative to the TUI
 /// origin (DPI scaling happens in the render pass, g-03b). The list is
 /// recorded per frame and cleared by `clear`, exactly like the cell grid.
+///
+/// g-04 adds rounded rects, filled circles, polylines/polygons and PNG
+/// images; colors may carry alpha (`TuiColor::Rgba`). Shapes render
+/// anti-aliased through tiny-skia (`crate::pixel_layer`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PxCommand {
-    /// 1px rectangle outline.
+    /// 1 physical-px rectangle outline.
     Rect { x: f32, y: f32, w: f32, h: f32, color: TuiColor },
     FillRect { x: f32, y: f32, w: f32, h: f32, color: TuiColor },
     Line { x1: f32, y1: f32, x2: f32, y2: f32, color: TuiColor },
-    /// Circle outline centered at (cx, cy).
+    /// Circle outline centered at (cx, cy), 1 physical px wide.
     Circle { cx: f32, cy: f32, r: f32, color: TuiColor },
     Text { x: f32, y: f32, text: String, size: f32, color: TuiColor },
+    /// g-04: rounded-rect outline; `width` in logical px (0 = 1 physical px).
+    RoundRect { x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: TuiColor },
+    FillRoundRect { x: f32, y: f32, w: f32, h: f32, radius: f32, color: TuiColor },
+    FillCircle { cx: f32, cy: f32, r: f32, color: TuiColor },
+    /// g-04: stroked polyline (or closed polygon outline); `width` logical px
+    /// (0 = 1 physical px).
+    Poly { pts: Vec<(f32, f32)>, closed: bool, width: f32, color: TuiColor },
+    /// g-04: filled polygon (implicitly closed, non-zero winding).
+    FillPoly { pts: Vec<(f32, f32)>, color: TuiColor },
+    /// g-04: decoded PNG scaled into the logical rect `(x, y, w, h)`;
+    /// `alpha` 0.0-1.0.
+    Image { img: PxImageRef, x: f32, y: f32, w: f32, h: f32, alpha: f32 },
+}
+
+/// Largest |coordinate| (logical px) a command may carry: tiny-skia's
+/// rasterizer works in fixed point, so absurd values are refused up front.
+pub const PX_COORD_LIMIT: f32 = 1.0e6;
+/// Most vertices one polyline/polygon command may carry.
+pub const PX_MAX_POLY_POINTS: usize = 100_000;
+/// Most commands one TUI's list may hold (a frame's worth of chart ink).
+pub const PX_MAX_COMMANDS: usize = 200_000;
+
+/// Append a command, enforcing finiteness/range and the list cap.
+pub fn px_push(list: &mut Vec<PxCommand>, cmd: PxCommand) -> Result<(), &'static str> {
+    if !cmd.is_finite() {
+        return Err("TUI px coordinates must be finite numbers within +-1000000 (NaN/inf refused)");
+    }
+    if list.len() >= PX_MAX_COMMANDS {
+        return Err("TUI pixel command list is full (200000 commands); call clear()");
+    }
+    list.push(cmd);
+    Ok(())
 }
 
 impl PxCommand {
-    /// Every coordinate (and text size) is a finite number: NaN/inf commands
-    /// are refused at record time so a plugin bug can never poison the list.
+    /// Every coordinate (and text size) is a finite number within
+    /// `PX_COORD_LIMIT`: NaN/inf/absurd commands are refused at record time
+    /// so a plugin bug can never poison the list.
     pub fn is_finite(&self) -> bool {
-        let ok = |v: f32| v.is_finite();
+        let ok = |v: f32| v.is_finite() && v.abs() <= PX_COORD_LIMIT;
         match self {
             Self::Rect { x, y, w, h, .. } | Self::FillRect { x, y, w, h, .. } => {
                 ok(*x) && ok(*y) && ok(*w) && ok(*h)
             }
             Self::Line { x1, y1, x2, y2, .. } => ok(*x1) && ok(*y1) && ok(*x2) && ok(*y2),
-            Self::Circle { cx, cy, r, .. } => ok(*cx) && ok(*cy) && ok(*r),
+            Self::Circle { cx, cy, r, .. } | Self::FillCircle { cx, cy, r, .. } => {
+                ok(*cx) && ok(*cy) && ok(*r)
+            }
             Self::Text { x, y, size, .. } => ok(*x) && ok(*y) && ok(*size),
+            Self::RoundRect { x, y, w, h, radius, width, .. } => {
+                ok(*x) && ok(*y) && ok(*w) && ok(*h) && ok(*radius) && ok(*width)
+            }
+            Self::FillRoundRect { x, y, w, h, radius, .. } => {
+                ok(*x) && ok(*y) && ok(*w) && ok(*h) && ok(*radius)
+            }
+            Self::Poly { pts, width, .. } => {
+                ok(*width) && pts.len() <= PX_MAX_POLY_POINTS && pts.iter().all(|p| ok(p.0) && ok(p.1))
+            }
+            Self::FillPoly { pts, .. } => {
+                pts.len() <= PX_MAX_POLY_POINTS && pts.iter().all(|p| ok(p.0) && ok(p.1))
+            }
+            Self::Image { x, y, w, h, alpha, .. } => {
+                ok(*x) && ok(*y) && ok(*w) && ok(*h) && alpha.is_finite()
+            }
         }
     }
 
     /// Clip against the TUI's pixel bounds `(0,0)-(w,h)`.
     /// `None` = provably invisible (dropped from the list); rects shrink to
     /// the intersection, lines to their Cohen-Sutherland segment inside the
-    /// bounds, circles/text keep their geometry (only their bounding box is
-    /// tested — the pixel-exact edge clip is the renderer's scissor).
-    #[cfg_attr(not(test), allow(dead_code))] // render pass consumes it in g-03b
+    /// bounds, everything else (circles, text, rounded rects, polylines,
+    /// images) keeps its geometry and is only bounding-box tested — the
+    /// pixel-exact edge clip is the renderer's pixmap/scissor.
     pub fn clipped(&self, w: f32, h: f32) -> Option<PxCommand> {
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || !self.is_finite() {
             return None;
@@ -124,11 +180,11 @@ impl PxCommand {
             Self::Line { x1, y1, x2, y2, color } => {
                 clip_line(x1, y1, x2, y2, w, h).map(|(x1, y1, x2, y2)| Self::Line { x1, y1, x2, y2, color })
             }
-            Self::Circle { cx, cy, r, color } => {
+            Self::Circle { cx, cy, r, .. } | Self::FillCircle { cx, cy, r, .. } => {
                 // Bounding-box intersection: a circle whose box misses the
                 // bounds paints nothing; anything else stays whole.
                 if r > 0.0 && cx + r > 0.0 && cx - r < w && cy + r > 0.0 && cy - r < h {
-                    Some(Self::Circle { cx, cy, r, color })
+                    Some(self.clone())
                 } else {
                     None
                 }
@@ -143,8 +199,53 @@ impl PxCommand {
                     None
                 }
             }
+            Self::RoundRect { x, y, w: rw, h: rh, width, .. } => {
+                let m = width.max(0.0) * 0.5 + 1.0;
+                bbox_hits(x.min(x + rw) - m, y.min(y + rh) - m, x.max(x + rw) + m, y.max(y + rh) + m, w, h)
+                    .then(|| self.clone())
+            }
+            Self::FillRoundRect { x, y, w: rw, h: rh, .. } => {
+                bbox_hits(x.min(x + rw), y.min(y + rh), x.max(x + rw), y.max(y + rh), w, h)
+                    .then(|| self.clone())
+            }
+            Self::Poly { ref pts, width, .. } => {
+                if pts.len() < 2 {
+                    return None;
+                }
+                let m = width.max(0.0) * 0.5 + 1.0;
+                let (x0, y0, x1, y1) = pts_bbox(pts);
+                bbox_hits(x0 - m, y0 - m, x1 + m, y1 + m, w, h).then(|| self.clone())
+            }
+            Self::FillPoly { ref pts, .. } => {
+                if pts.len() < 3 {
+                    return None;
+                }
+                let (x0, y0, x1, y1) = pts_bbox(pts);
+                bbox_hits(x0, y0, x1, y1, w, h).then(|| self.clone())
+            }
+            Self::Image { x, y, w: rw, h: rh, alpha, .. } => {
+                if alpha <= 0.0 || !(rw > 0.0 && rh > 0.0) {
+                    return None;
+                }
+                bbox_hits(x, y, x + rw, y + rh, w, h).then(|| self.clone())
+            }
         }
     }
+}
+
+fn bbox_hits(x0: f32, y0: f32, x1: f32, y1: f32, w: f32, h: f32) -> bool {
+    x1 > 0.0 && x0 < w && y1 > 0.0 && y0 < h
+}
+
+fn pts_bbox(pts: &[(f32, f32)]) -> (f32, f32, f32, f32) {
+    let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        b.0 = b.0.min(x);
+        b.1 = b.1.min(y);
+        b.2 = b.2.max(x);
+        b.3 = b.3.max(y);
+    }
+    b
 }
 
 /// Intersection of a rect (negative extents normalized) with `(0,0)-(w,h)`;
@@ -225,39 +326,104 @@ fn clip_line(x1: f32, y1: f32, x2: f32, y2: f32, w: f32, h: f32) -> Option<(f32,
     None
 }
 
-// ---- g-03b: pixel layer RENDER pass (pure geometry) ----
+// ---- g-03b/g-04: pixel layer RENDER pass (pure geometry) ----
+
+/// Geometry of one shape in PHYSICAL px relative to the TUI origin.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PxShape {
+    Rect { x: f32, y: f32, w: f32, h: f32 },
+    RoundRect { x: f32, y: f32, w: f32, h: f32, r: f32 },
+    Circle { cx: f32, cy: f32, r: f32 },
+    Poly { pts: Vec<(f32, f32)>, closed: bool },
+}
 
 /// One paint-ready primitive of the pixel layer, produced by
 /// [`layout_px_cmds`] at draw time: clipped to the TUI bounds, colors
-/// resolved to pixels, and converted from LOGICAL to PHYSICAL px
-/// (DPI scaling happens once here — the paint pass only blits).
+/// resolved to RGBA bytes, and converted from LOGICAL to PHYSICAL px
+/// (DPI scaling happens once here — the rasterizer only draws).
 /// Coordinates are physical px relative to the TUI origin.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PxPrim {
-    /// Solid physical-px rect (DPI-scaled extents, at least 1px on each axis).
-    FillRect { x: f32, y: f32, w: f32, h: f32, color: [u8; 3] },
-    /// 1px dots (rect outlines, lines, circles) at integer physical px.
-    Points { pts: Vec<(i32, i32)>, color: [u8; 3] },
+    /// Anti-aliased fill (axis-aligned integer rects stay pixel-crisp).
+    Fill { shape: PxShape, color: [u8; 4] },
+    /// Anti-aliased stroke, `width` in PHYSICAL px.
+    Stroke { shape: PxShape, width: f32, color: [u8; 4] },
+    /// Decoded image drawn into the physical rect.
+    Image { img: PxImageRef, x: f32, y: f32, w: f32, h: f32, alpha: f32 },
     /// Text whose top-left sits at (x, y); `size` is the PHYSICAL font px.
-    Text { x: f32, y: f32, size: f32, text: String, color: [u8; 3] },
+    /// (Text alpha is not applied by the glyph blitter; see tui.md.)
+    Text { x: f32, y: f32, size: f32, text: String, color: [u8; 4] },
 }
 
-fn px_color(cmd: &PxCommand) -> TuiColor {
+fn px_color(cmd: &PxCommand) -> Option<TuiColor> {
     match cmd {
         PxCommand::Rect { color, .. }
         | PxCommand::FillRect { color, .. }
         | PxCommand::Line { color, .. }
         | PxCommand::Circle { color, .. }
-        | PxCommand::Text { color, .. } => *color,
+        | PxCommand::Text { color, .. }
+        | PxCommand::RoundRect { color, .. }
+        | PxCommand::FillRoundRect { color, .. }
+        | PxCommand::FillCircle { color, .. }
+        | PxCommand::Poly { color, .. }
+        | PxCommand::FillPoly { color, .. } => Some(*color),
+        PxCommand::Image { .. } => None,
     }
+}
+
+fn rgba(c: TuiColor) -> [u8; 4] {
+    let [r, g, b] = c.rgb();
+    [r, g, b, c.alpha()]
+}
+
+/// Normalize negative extents to a positive-size rect.
+fn norm_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (x.min(x + w), y.min(y + h), w.abs(), h.abs())
+}
+
+/// Physical stroke width of a logical `width` (0 = 1 physical px hairline;
+/// never thinner than 1 physical px so charts stay visible on any DPI).
+fn stroke_phys(width: f32, s: f32) -> f32 {
+    if width <= 0.0 {
+        1.0
+    } else {
+        (width * s).clamp(1.0, 2000.0)
+    }
+}
+
+/// Pixel-snap one coordinate of an axis-aligned line so a stroke of
+/// `width` physical px covers whole pixel rows/columns (odd widths center
+/// on a pixel, even widths sit on a pixel edge) instead of smearing over two.
+pub fn snap_stroke_coord(c: f32, width: f32) -> f32 {
+    if (width.round() as i64) % 2 != 0 {
+        c.floor() + 0.5
+    } else {
+        c.round()
+    }
+}
+
+fn snapped_segment(a: (f32, f32), b: (f32, f32), width: f32) -> ((f32, f32), (f32, f32)) {
+    let (mut a, mut b) = (a, b);
+    if a.1 == b.1 {
+        let y = snap_stroke_coord(a.1, width);
+        a.1 = y;
+        b.1 = y;
+    }
+    if a.0 == b.0 {
+        let x = snap_stroke_coord(a.0, width);
+        a.0 = x;
+        b.0 = x;
+    }
+    (a, b)
 }
 
 /// Turn a recorded command list into paint-ready primitives: commands are
 /// clipped against the TUI's logical bounds `(0,0)-(tui_w,tui_h)` (invisible
 /// ones dropped, see [`PxCommand::clipped`]), colors resolved through
-/// [`TuiColor::rgb`] (palette stays themeable, RGB stays literal), and every
-/// length scaled by the window scale factor `s`. Outlines become 1 PHYSICAL px
-/// so charts stay crisp on HiDPI instead of smearing across logical cells.
+/// [`TuiColor::rgb`] (palette stays themeable, RGB stays literal, alpha kept),
+/// and every length scaled by the window scale factor `s`. Hairlines are 1
+/// PHYSICAL px so charts stay crisp on HiDPI instead of smearing across
+/// logical cells.
 pub fn layout_px_cmds(
     cmds: &[PxCommand],
     tui_w: f32,
@@ -268,47 +434,116 @@ pub fn layout_px_cmds(
     if !(tui_w > 0.0) || !(tui_h > 0.0) || !(s > 0.0) || !s.is_finite() {
         return prims;
     }
+    let fill_rect = |x: f32, y: f32, w: f32, h: f32, color: [u8; 4]| PxPrim::Fill {
+        shape: PxShape::Rect { x, y, w, h },
+        color,
+    };
     for cmd in cmds {
         let Some(c) = cmd.clipped(tui_w, tui_h) else { continue };
-        let color = px_color(&c).rgb();
+        let color = px_color(&c).map(rgba);
+        if let Some(col) = color {
+            if col[3] == 0 {
+                continue; // fully transparent: nothing to paint
+            }
+        }
+        let col = color.unwrap_or([0, 0, 0, 255]);
         match c {
             PxCommand::Rect { x, y, w, h, .. } => {
                 let (x, y) = (x * s, y * s);
                 let (w, h) = ((w * s).max(1.0), (h * s).max(1.0));
-                prims.push(PxPrim::FillRect { x, y, w, h: 1.0, color });
-                prims.push(PxPrim::FillRect { x, y: y + h, w, h: 1.0, color });
-                prims.push(PxPrim::FillRect { x, y, w: 1.0, h, color });
-                prims.push(PxPrim::FillRect { x: x + w, y, w: 1.0, h, color });
+                prims.push(fill_rect(x, y, w, 1.0, col));
+                prims.push(fill_rect(x, y + h, w, 1.0, col));
+                prims.push(fill_rect(x, y, 1.0, h, col));
+                prims.push(fill_rect(x + w, y, 1.0, h, col));
             }
             PxCommand::FillRect { x, y, w, h, .. } => {
-                prims.push(PxPrim::FillRect {
-                    x: x * s,
-                    y: y * s,
-                    w: (w * s).max(1.0),
-                    h: (h * s).max(1.0),
-                    color,
-                });
+                prims.push(fill_rect(x * s, y * s, (w * s).max(1.0), (h * s).max(1.0), col));
             }
             PxCommand::Line { x1, y1, x2, y2, .. } => {
-                let pts = bresenham_points(
-                    (x1 * s).round() as i32,
-                    (y1 * s).round() as i32,
-                    (x2 * s).round() as i32,
-                    (y2 * s).round() as i32,
-                );
-                if !pts.is_empty() {
-                    prims.push(PxPrim::Points { pts, color });
+                let (a, b) = ((x1 * s, y1 * s), (x2 * s, y2 * s));
+                if a == b {
+                    prims.push(fill_rect(a.0.floor(), a.1.floor(), 1.0, 1.0, col));
+                } else {
+                    let (a, b) = snapped_segment(a, b, 1.0);
+                    prims.push(PxPrim::Stroke {
+                        shape: PxShape::Poly { pts: vec![a, b], closed: false },
+                        width: 1.0,
+                        color: col,
+                    });
                 }
             }
             PxCommand::Circle { cx, cy, r, .. } => {
-                let pts = midpoint_circle_points(
-                    (cx * s).round() as i32,
-                    (cy * s).round() as i32,
-                    (r * s).round() as i32,
-                );
-                if !pts.is_empty() {
-                    prims.push(PxPrim::Points { pts, color });
+                let (cx, cy, r) = (cx * s, cy * s, r * s);
+                if r < 0.5 {
+                    prims.push(fill_rect(cx.floor(), cy.floor(), 1.0, 1.0, col));
+                } else {
+                    prims.push(PxPrim::Stroke {
+                        shape: PxShape::Circle { cx, cy, r },
+                        width: 1.0,
+                        color: col,
+                    });
                 }
+            }
+            PxCommand::FillCircle { cx, cy, r, .. } => {
+                prims.push(PxPrim::Fill {
+                    shape: PxShape::Circle { cx: cx * s, cy: cy * s, r: (r * s).max(0.5) },
+                    color: col,
+                });
+            }
+            PxCommand::RoundRect { x, y, w, h, radius, width, .. } => {
+                let (x, y, w, h) = norm_rect(x, y, w, h);
+                let (x, y, w, h, r) = (x * s, y * s, w * s, h * s, radius.max(0.0) * s);
+                let sw = stroke_phys(width, s);
+                // CSS border-box semantics: the outline sits INSIDE the
+                // given rect, so integer rects + integer widths stay crisp.
+                let (iw, ih) = (w - sw, h - sw);
+                if iw > 0.0 && ih > 0.0 {
+                    prims.push(PxPrim::Stroke {
+                        shape: PxShape::RoundRect {
+                            x: x + sw * 0.5,
+                            y: y + sw * 0.5,
+                            w: iw,
+                            h: ih,
+                            r: (r - sw * 0.5).max(0.0),
+                        },
+                        width: sw,
+                        color: col,
+                    });
+                } else if w > 0.0 && h > 0.0 {
+                    // Thicker than the rect itself: it is solid.
+                    prims.push(PxPrim::Fill { shape: PxShape::RoundRect { x, y, w, h, r }, color: col });
+                }
+            }
+            PxCommand::FillRoundRect { x, y, w, h, radius, .. } => {
+                let (x, y, w, h) = norm_rect(x, y, w, h);
+                let (w, h) = ((w * s).max(1.0), (h * s).max(1.0));
+                prims.push(PxPrim::Fill {
+                    shape: PxShape::RoundRect { x: x * s, y: y * s, w, h, r: radius.max(0.0) * s },
+                    color: col,
+                });
+            }
+            PxCommand::Poly { pts, closed, width, .. } => {
+                let sw = stroke_phys(width, s);
+                let mut pts: Vec<(f32, f32)> = pts.iter().map(|p| (p.0 * s, p.1 * s)).collect();
+                if pts.len() == 2 && !closed {
+                    let (a, b) = snapped_segment(pts[0], pts[1], sw);
+                    pts = vec![a, b];
+                }
+                prims.push(PxPrim::Stroke { shape: PxShape::Poly { pts, closed }, width: sw, color: col });
+            }
+            PxCommand::FillPoly { pts, .. } => {
+                let pts: Vec<(f32, f32)> = pts.iter().map(|p| (p.0 * s, p.1 * s)).collect();
+                prims.push(PxPrim::Fill { shape: PxShape::Poly { pts, closed: true }, color: col });
+            }
+            PxCommand::Image { img, x, y, w, h, alpha } => {
+                prims.push(PxPrim::Image {
+                    img,
+                    x: x * s,
+                    y: y * s,
+                    w: w * s,
+                    h: h * s,
+                    alpha: alpha.clamp(0.0, 1.0),
+                });
             }
             PxCommand::Text { x, y, ref text, size, .. } => {
                 prims.push(PxPrim::Text {
@@ -316,77 +551,12 @@ pub fn layout_px_cmds(
                     y: y * s,
                     size: (size * s).max(1.0),
                     text: text.clone(),
-                    color,
+                    color: col,
                 });
             }
         }
     }
     prims
-}
-
-/// Integer line rasterizer (Xiaolin Wu's ancestor): every point on the 8-way
-/// Bresenham segment, BOTH endpoints included, consecutive points always
-/// touching (Chebyshev distance 1). A point line returns exactly that point.
-pub fn bresenham_points(mut x0: i32, mut y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
-    let dx = (x1 - x0).abs();
-    let dy = -((y1 - y0).abs());
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    let mut pts = Vec::new();
-    loop {
-        pts.push((x0, y0));
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x0 += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y0 += sy;
-        }
-    }
-    pts
-}
-
-/// Integer circle rasterizer (midpoint algorithm): the 8-symmetric outline
-/// points, in sweep order; duplicates at the 45° octant borders are possible
-/// (painting a pixel twice is harmless). `r == 0` is a single pixel.
-pub fn midpoint_circle_points(cx: i32, cy: i32, r: i32) -> Vec<(i32, i32)> {
-    if r < 0 {
-        return Vec::new();
-    }
-    if r == 0 {
-        return vec![(cx, cy)];
-    }
-    let mut pts = Vec::new();
-    let (mut x, mut y) = (r, 0i32);
-    let mut err = 1 - r;
-    while x >= y {
-        for (dx, dy) in [
-            (x, y),
-            (y, x),
-            (-x, y),
-            (-y, x),
-            (x, -y),
-            (y, -x),
-            (-x, -y),
-            (-y, -x),
-        ] {
-            pts.push((cx + dx, cy + dy));
-        }
-        y += 1;
-        if err < 0 {
-            err += 2 * y + 1;
-        } else {
-            x -= 1;
-            err += 2 * (y - x) + 1;
-        }
-    }
-    pts
 }
 
 /// g-01: a cell color is either a themeable palette index (0-15, resolved
@@ -397,6 +567,9 @@ pub fn midpoint_circle_points(cx: i32, cy: i32, r: i32) -> Vec<(i32, i32)> {
 pub enum TuiColor {
     Palette(u8),
     Rgb([u8; 3]),
+    /// g-04: RGB + alpha, produced ONLY by the pixel layer's `"#rrggbbaa"` /
+    /// `pyro.tui.rgba()` spellings. Cells ignore the alpha (`rgb()` drops it).
+    Rgba([u8; 4]),
 }
 
 impl From<u8> for TuiColor {
@@ -412,6 +585,39 @@ impl TuiColor {
         match self {
             Self::Palette(idx) => dos_color(idx),
             Self::Rgb(rgb) => rgb,
+            Self::Rgba([r, g, b, _]) => [r, g, b],
+        }
+    }
+
+    /// g-04: opacity 0-255 (255 for palette/RGB colors).
+    pub fn alpha(self) -> u8 {
+        match self {
+            Self::Rgba([_, _, _, a]) => a,
+            _ => 255,
+        }
+    }
+
+    /// g-04: pixel-layer color string: `"#rrggbb"` or `"#rrggbbaa"`.
+    pub fn parse_hex_px(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        if let Some(hex) = t.strip_prefix('#') {
+            if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let v = u32::from_str_radix(hex, 16).expect("len/hexdigit checked");
+                return Ok(Self::Rgba([(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8]));
+            }
+        }
+        Self::parse_hex(s).map_err(|_| {
+            format!("invalid TUI color {s:?} (expected a palette index 0-15, \"#rrggbb\" or \"#rrggbbaa\")")
+        })
+    }
+
+    /// g-04: opacity as a canonical channel byte from a 0.0-1.0 float
+    /// (NaN -> 0, clamped, rounded) — shared by `pyro.tui.rgba`.
+    pub fn alpha_byte(a: f64) -> u8 {
+        if a.is_nan() {
+            0
+        } else {
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8
         }
     }
 
@@ -694,6 +900,8 @@ impl PopupTui {
     }
 
     // ---- g-03a: pixel layer (logical px relative to the TUI origin) ----
+    // (The Lua bindings record through `PxSink`/`px_push` since g-04; the
+    // typed helpers below stay as the Rust-side API the g-03a tests pin.)
 
     /// Pixel size of the whole TUI grid: `(cols * PX_CELL_W, rows * PX_CELL_H)`.
     pub fn size_px(&self) -> (f32, f32) {
@@ -705,22 +913,22 @@ impl PopupTui {
 
     /// Record one pixel command. Returns false (records nothing) for
     /// non-finite coordinates — the API layer turns that into a Lua error.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px(&mut self, cmd: PxCommand) -> bool {
-        if !cmd.is_finite() {
-            return false;
-        }
-        self.px_cmds.push(cmd);
-        true
+        px_push(&mut self.px_cmds, cmd).is_ok()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: TuiColor) -> bool {
         self.px(PxCommand::Rect { x, y, w, h, color })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: TuiColor) -> bool {
         self.px(PxCommand::FillRect { x, y, w, h, color })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px_line(
         &mut self,
         x1: f32,
@@ -732,10 +940,12 @@ impl PopupTui {
         self.px(PxCommand::Line { x1, y1, x2, y2, color })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px_circle(&mut self, cx: f32, cy: f32, r: f32, color: TuiColor) -> bool {
         self.px(PxCommand::Circle { cx, cy, r, color })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn px_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: TuiColor) -> bool {
         self.px(PxCommand::Text {
             x,
@@ -1076,10 +1286,6 @@ mod tests {
 
     // ---- g-03b: render-pass layout (clip + DPI + colors) ----
 
-    fn px_cmds_all(prims: &[PxPrim]) -> bool {
-        !prims.is_empty()
-    }
-
     #[test]
     fn g03b_layout_empty_and_guards() {
         let c = TuiColor::Palette(7);
@@ -1091,19 +1297,17 @@ mod tests {
         assert!(layout_px_cmds(&cmds, 100.0, 100.0, f32::NAN).is_empty());
     }
 
+    fn fill(x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) -> PxPrim {
+        PxPrim::Fill { shape: PxShape::Rect { x, y, w, h }, color: [color[0], color[1], color[2], 255] }
+    }
+
     #[test]
     fn g03b_layout_fillrect_scales_and_resolves_colors() {
         let pal = PxCommand::FillRect { x: 10.0, y: 20.0, w: 30.0, h: 40.0, color: TuiColor::Palette(2) };
         let prims = layout_px_cmds(&[pal], 100.0, 100.0, 2.0);
         assert_eq!(
             prims,
-            vec![PxPrim::FillRect {
-                x: 20.0,
-                y: 40.0,
-                w: 60.0,
-                h: 80.0,
-                color: dos_color(2),
-            }],
+            vec![fill(20.0, 40.0, 60.0, 80.0, dos_color(2))],
             "physical = logical x scale; palette resolves like cells"
         );
         let rgb = PxCommand::FillRect {
@@ -1114,11 +1318,11 @@ mod tests {
             color: TuiColor::Rgb([1, 2, 3]),
         };
         let prims = layout_px_cmds(&[rgb], 100.0, 100.0, 1.0);
-        assert!(matches!(prims[0], PxPrim::FillRect { color, .. } if color == [1, 2, 3]));
+        assert!(matches!(&prims[0], PxPrim::Fill { color, .. } if *color == [1, 2, 3, 255]));
         // A sliver never vanishes: minimum 1 physical px on each axis.
         let thin = PxCommand::FillRect { x: 0.0, y: 0.0, w: 0.2, h: 0.2, color: TuiColor::Palette(7) };
         let prims = layout_px_cmds(&[thin], 100.0, 100.0, 1.0);
-        assert!(matches!(prims[0], PxPrim::FillRect { w, h, .. } if w >= 1.0 && h >= 1.0));
+        assert!(matches!(&prims[0], PxPrim::Fill { shape: PxShape::Rect { w, h, .. }, .. } if *w >= 1.0 && *h >= 1.0));
     }
 
     #[test]
@@ -1130,18 +1334,17 @@ mod tests {
         // Half outside -> shrunk to the bounds, then DPI-scaled.
         let edge = PxCommand::FillRect { x: -10.0, y: 90.0, w: 50.0, h: 50.0, color: c };
         let prims = layout_px_cmds(&[edge], 100.0, 100.0, 2.0);
-        assert_eq!(
-            prims,
-            vec![PxPrim::FillRect { x: 0.0, y: 180.0, w: 80.0, h: 20.0, color: dos_color(9) }]
-        );
+        assert_eq!(prims, vec![fill(0.0, 180.0, 80.0, 20.0, dos_color(9))]);
         // A line fully off the right edge is dropped; one crossing the edge
         // comes back at the clipped endpoints.
         let o = PxCommand::Line { x1: 150.0, y1: 10.0, x2: 200.0, y2: 20.0, color: c };
         assert!(layout_px_cmds(&[o], 100.0, 100.0, 1.0).is_empty());
         let x = PxCommand::Line { x1: 50.0, y1: 50.0, x2: 150.0, y2: 50.0, color: c };
         let prims = layout_px_cmds(&[x], 100.0, 100.0, 1.0);
-        let PxPrim::Points { pts, .. } = &prims[0] else { panic!("line -> points") };
-        assert_eq!(*pts.last().unwrap(), (100, 50), "clipped at the right edge");
+        let PxPrim::Stroke { shape: PxShape::Poly { pts, .. }, .. } = &prims[0] else {
+            panic!("line -> stroked poly")
+        };
+        assert_eq!(pts.last().unwrap().0, 100.0, "clipped at the right edge");
     }
 
     #[test]
@@ -1149,50 +1352,10 @@ mod tests {
         let r = PxCommand::Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, color: TuiColor::Palette(1) };
         let prims = layout_px_cmds(&[r], 100.0, 100.0, 1.0);
         assert_eq!(prims.len(), 4, "top/bottom/left/right bars");
-        assert!(prims.iter().all(|p| matches!(p, PxPrim::FillRect { .. })));
         assert!(prims.iter().all(|p| match p {
-            PxPrim::FillRect { w, h, .. } => *w == 1.0 || *h == 1.0,
+            PxPrim::Fill { shape: PxShape::Rect { w, h, .. }, .. } => *w == 1.0 || *h == 1.0,
             _ => false,
         }));
-    }
-
-    #[test]
-    fn g03b_bresenham_is_dense_and_endpoint_exact() {
-        let p = bresenham_points(0, 0, 10, 0);
-        assert_eq!(p.first(), Some(&(0, 0)));
-        assert_eq!(p.last(), Some(&(10, 0)));
-        assert_eq!(p.len(), 11);
-        // Single point.
-        assert_eq!(bresenham_points(5, 5, 5, 5), vec![(5, 5)]);
-        // Steep + reversed: always contiguous, both endpoints hit exactly.
-        for (x0, y0, x1, y1) in [(0, 0, 3, 17), (17, 3, 0, 0), (10, 10, -6, 2), (0, 0, 7, 7)] {
-            let p = bresenham_points(x0, y0, x1, y1);
-            assert_eq!(p.first(), Some(&(x0, y0)));
-            assert_eq!(p.last(), Some(&(x1, y1)));
-            for w in p.windows(2) {
-                let dx = (w[1].0 - w[0].0).abs();
-                let dy = (w[1].1 - w[0].1).abs();
-                assert!(dx <= 1 && dy <= 1 && dx + dy > 0, "gap in {x0},{y0}->{x1},{y1}");
-            }
-        }
-    }
-
-    #[test]
-    fn g03b_circle_points_stay_on_the_radius() {
-        // r == 0 is one pixel; negative is nothing.
-        assert_eq!(midpoint_circle_points(3, 4, 0), vec![(3, 4)]);
-        assert!(midpoint_circle_points(3, 4, -1).is_empty());
-        let pts = midpoint_circle_points(50, 50, 10);
-        assert!(pts.len() >= 5 * 10, "an r=10 circle draws its whole rim (8 x ~0.71r)");
-        for (x, y) in &pts {
-            let dx = (*x - 50) as f64;
-            let dy = (*y - 50) as f64;
-            let d = (dx * dx + dy * dy).sqrt();
-            assert!((d - 10.0).abs() <= 1.0, "({x},{y}) off the rim: {d}");
-        }
-        // 8-way symmetry: a point at (r, 0) and its mirrors exist.
-        assert!(pts.contains(&(60, 50)) && pts.contains(&(40, 50)));
-        assert!(pts.contains(&(50, 60)) && pts.contains(&(50, 40)));
     }
 
     #[test]
@@ -1212,7 +1375,7 @@ mod tests {
                 y: 18.0,
                 size: 24.0,
                 text: "AAPL".into(),
-                color: [250, 250, 250],
+                color: [250, 250, 250, 255],
             }],
             "partially visible negative origins stay; font size follows DPI"
         );
@@ -1229,10 +1392,228 @@ mod tests {
             PxCommand::Circle { cx: 50.0, cy: 50.0, r: 5.0, color: TuiColor::Rgb([0, 0, 30]) },
         ];
         let prims = layout_px_cmds(&cmds, 100.0, 100.0, 1.0);
-        assert!(px_cmds_all(&prims));
         assert_eq!(prims.len(), 3);
-        assert!(matches!(&prims[0], PxPrim::FillRect { color, .. } if *color == [10, 0, 0]));
-        assert!(matches!(&prims[1], PxPrim::Points { color, .. } if *color == [0, 20, 0]));
-        assert!(matches!(&prims[2], PxPrim::Points { color, .. } if *color == [0, 0, 30]));
+        assert!(matches!(&prims[0], PxPrim::Fill { color, .. } if *color == [10, 0, 0, 255]));
+        assert!(matches!(&prims[1], PxPrim::Stroke { color, .. } if *color == [0, 20, 0, 255]));
+        assert!(matches!(&prims[2], PxPrim::Stroke { shape: PxShape::Circle { .. }, color, .. } if *color == [0, 0, 30, 255]));
+    }
+
+    // ---- g-04 ----
+
+    #[test]
+    fn g04_color_alpha_parsing() {
+        assert_eq!(TuiColor::parse_hex_px("#102030").unwrap(), TuiColor::Rgb([0x10, 0x20, 0x30]));
+        let c = TuiColor::parse_hex_px(" #10203080 ").unwrap();
+        assert_eq!(c, TuiColor::Rgba([0x10, 0x20, 0x30, 0x80]));
+        assert_eq!(c.alpha(), 0x80);
+        assert_eq!(c.rgb(), [0x10, 0x20, 0x30], "cells would drop the alpha");
+        assert_eq!(TuiColor::Palette(3).alpha(), 255);
+        assert_eq!(TuiColor::Rgb([1, 2, 3]).alpha(), 255);
+        for bad in ["#12", "#1234567", "#123456789", "#gggggggg", "red", ""] {
+            assert!(TuiColor::parse_hex_px(bad).is_err(), "{bad:?}");
+        }
+        // Cell colors stay strictly 6-digit (alpha has no meaning there).
+        assert!(TuiColor::parse_hex("#10203080").is_err());
+        assert_eq!(TuiColor::alpha_byte(0.5), 128);
+        assert_eq!(TuiColor::alpha_byte(2.0), 255);
+        assert_eq!(TuiColor::alpha_byte(-1.0), 0);
+        assert_eq!(TuiColor::alpha_byte(f64::NAN), 0);
+    }
+
+    #[test]
+    fn g04_layout_carries_alpha_and_drops_transparent() {
+        let half = TuiColor::Rgba([1, 2, 3, 100]);
+        let prims = layout_px_cmds(
+            &[PxCommand::FillRect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, color: half }],
+            50.0, 50.0, 1.0,
+        );
+        assert!(matches!(&prims[0], PxPrim::Fill { color, .. } if *color == [1, 2, 3, 100]));
+        let none = TuiColor::Rgba([1, 2, 3, 0]);
+        assert!(layout_px_cmds(
+            &[PxCommand::FillRect { x: 0.0, y: 0.0, w: 4.0, h: 4.0, color: none }],
+            50.0, 50.0, 1.0
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn g04_line_maps_to_stroked_poly_and_axis_lines_snap_to_pixels() {
+        let c = TuiColor::Palette(7);
+        // 1 physical px horizontal line at integer y: centered on the pixel row.
+        let prims = layout_px_cmds(
+            &[PxCommand::Line { x1: 10.0, y1: 20.0, x2: 50.0, y2: 20.0, color: c }],
+            100.0, 100.0, 1.0,
+        );
+        let PxPrim::Stroke { shape: PxShape::Poly { pts, closed }, width, .. } = &prims[0] else { panic!() };
+        assert!(!closed);
+        assert_eq!(*width, 1.0);
+        assert_eq!(pts[0].1, 20.5);
+        assert_eq!(pts[1].1, 20.5);
+        // Diagonals are NOT snapped.
+        let prims = layout_px_cmds(
+            &[PxCommand::Line { x1: 10.0, y1: 20.0, x2: 50.0, y2: 30.0, color: c }],
+            100.0, 100.0, 1.0,
+        );
+        let PxPrim::Stroke { shape: PxShape::Poly { pts, .. }, .. } = &prims[0] else { panic!() };
+        assert_eq!(pts[0], (10.0, 20.0));
+        // Snap rule: odd widths center on pixels, even widths on edges.
+        assert_eq!(snap_stroke_coord(7.2, 1.0), 7.5);
+        assert_eq!(snap_stroke_coord(7.2, 3.0), 7.5);
+        assert_eq!(snap_stroke_coord(7.6, 2.0), 8.0);
+        assert_eq!(snap_stroke_coord(7.4, 4.0), 7.0);
+        // A zero-length line stays one pixel (g-03b behavior).
+        let prims = layout_px_cmds(
+            &[PxCommand::Line { x1: 5.5, y1: 6.5, x2: 5.5, y2: 6.5, color: c }],
+            100.0, 100.0, 1.0,
+        );
+        assert_eq!(prims, vec![fill(5.0, 6.0, 1.0, 1.0, dos_color(7))]);
+    }
+
+    #[test]
+    fn g04_polyline_width_scales_with_dpi_and_hairline_stays_physical() {
+        let c = TuiColor::Palette(2);
+        let pts = vec![(0.0, 0.0), (10.0, 5.0), (20.0, 0.0)];
+        let wide = PxCommand::Poly { pts: pts.clone(), closed: false, width: 2.0, color: c };
+        let hair = PxCommand::Poly { pts: pts.clone(), closed: true, width: 0.0, color: c };
+        let p1 = layout_px_cmds(&[wide.clone()], 100.0, 100.0, 1.0);
+        let p2 = layout_px_cmds(&[wide], 100.0, 100.0, 2.0);
+        let p3 = layout_px_cmds(&[hair], 100.0, 100.0, 2.0);
+        assert!(matches!(&p1[0], PxPrim::Stroke { width, .. } if *width == 2.0));
+        let PxPrim::Stroke { width, shape: PxShape::Poly { pts, .. }, .. } = &p2[0] else { panic!() };
+        assert_eq!(*width, 4.0, "2 logical px = 4 physical at 2x");
+        assert_eq!(pts[1], (20.0, 10.0), "vertices scale");
+        assert!(matches!(&p3[0], PxPrim::Stroke { width, shape: PxShape::Poly { closed: true, .. }, .. } if *width == 1.0));
+    }
+
+    #[test]
+    fn g04_round_rect_outline_sits_inside_the_rect() {
+        let c = TuiColor::Palette(9);
+        let prims = layout_px_cmds(
+            &[PxCommand::RoundRect { x: 10.0, y: 10.0, w: 40.0, h: 20.0, radius: 6.0, width: 2.0, color: c }],
+            100.0, 100.0, 1.0,
+        );
+        let PxPrim::Stroke { shape: PxShape::RoundRect { x, y, w, h, r }, width, .. } = &prims[0] else {
+            panic!("{prims:?}")
+        };
+        assert_eq!((*x, *y, *w, *h, *width), (11.0, 11.0, 38.0, 18.0, 2.0), "inset by half the stroke");
+        assert_eq!(*r, 5.0, "radius follows the inset");
+        // Stroke thicker than the rect = solid fill of the whole rect.
+        let prims = layout_px_cmds(
+            &[PxCommand::RoundRect { x: 0.0, y: 0.0, w: 3.0, h: 3.0, radius: 1.0, width: 5.0, color: c }],
+            100.0, 100.0, 1.0,
+        );
+        assert!(matches!(&prims[0], PxPrim::Fill { shape: PxShape::RoundRect { w, .. }, .. } if *w == 3.0));
+        // Negative extents normalize; radius scales with DPI.
+        let prims = layout_px_cmds(
+            &[PxCommand::FillRoundRect { x: 30.0, y: 30.0, w: -20.0, h: -10.0, radius: 4.0, color: c }],
+            100.0, 100.0, 2.0,
+        );
+        assert_eq!(
+            prims,
+            vec![PxPrim::Fill {
+                shape: PxShape::RoundRect { x: 20.0, y: 40.0, w: 40.0, h: 20.0, r: 8.0 },
+                color: [dos_color(9)[0], dos_color(9)[1], dos_color(9)[2], 255],
+            }]
+        );
+    }
+
+    #[test]
+    fn g04_circles_fill_and_outline() {
+        let c = TuiColor::Palette(4);
+        let prims = layout_px_cmds(
+            &[
+                PxCommand::FillCircle { cx: 10.0, cy: 10.0, r: 5.0, color: c },
+                PxCommand::Circle { cx: 30.0, cy: 30.0, r: 5.0, color: c },
+            ],
+            100.0, 100.0, 2.0,
+        );
+        assert!(matches!(&prims[0], PxPrim::Fill { shape: PxShape::Circle { cx, cy, r }, .. }
+            if (*cx, *cy, *r) == (20.0, 20.0, 10.0)));
+        assert!(matches!(&prims[1], PxPrim::Stroke { shape: PxShape::Circle { r, .. }, width, .. }
+            if *r == 10.0 && *width == 1.0));
+        // Off-screen circles are dropped by the bbox test.
+        assert!(layout_px_cmds(
+            &[PxCommand::FillCircle { cx: -50.0, cy: 0.0, r: 5.0, color: c }],
+            100.0, 100.0, 1.0
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn g04_clipping_covers_the_new_variants() {
+        let c = TuiColor::Palette(7);
+        let poly_in = PxCommand::Poly { pts: vec![(10.0, 10.0), (20.0, 20.0)], closed: false, width: 1.0, color: c };
+        assert!(poly_in.clipped(100.0, 100.0).is_some());
+        let poly_out = PxCommand::Poly { pts: vec![(200.0, 10.0), (300.0, 20.0)], closed: false, width: 1.0, color: c };
+        assert!(poly_out.clipped(100.0, 100.0).is_none());
+        // A long segment crossing the box with both ends outside survives.
+        let cross = PxCommand::Poly { pts: vec![(-500.0, 50.0), (500.0, 50.0)], closed: false, width: 1.0, color: c };
+        assert!(cross.clipped(100.0, 100.0).is_some());
+        // A thick stroke whose center misses the box but whose body touches it stays.
+        let edge = PxCommand::Poly { pts: vec![(-2.0, 10.0), (-2.0, 40.0)], closed: false, width: 10.0, color: c };
+        assert!(edge.clipped(100.0, 100.0).is_some());
+        let thin_miss = PxCommand::Poly { pts: vec![(-20.0, 10.0), (-20.0, 40.0)], closed: false, width: 2.0, color: c };
+        assert!(thin_miss.clipped(100.0, 100.0).is_none());
+        // Degenerate vertex counts draw nothing.
+        assert!(PxCommand::Poly { pts: vec![(1.0, 1.0)], closed: false, width: 1.0, color: c }.clipped(9.0, 9.0).is_none());
+        assert!(PxCommand::FillPoly { pts: vec![(1.0, 1.0), (5.0, 5.0)], color: c }.clipped(9.0, 9.0).is_none());
+        assert!(PxCommand::FillPoly { pts: vec![(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)], color: c }.clipped(9.0, 9.0).is_some());
+        // Rounded rects.
+        let rr = |x: f32| PxCommand::FillRoundRect { x, y: 0.0, w: 10.0, h: 10.0, radius: 3.0, color: c };
+        assert!(rr(95.0).clipped(100.0, 100.0).is_some());
+        assert!(rr(100.0).clipped(100.0, 100.0).is_none());
+        assert!(rr(-10.0).clipped(100.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn g04_command_range_and_list_cap_guards() {
+        let c = TuiColor::Palette(7);
+        let mut list = Vec::new();
+        assert!(px_push(&mut list, PxCommand::FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: c }).is_ok());
+        // absurd magnitudes are refused (rasterizer safety), not clamped
+        assert!(px_push(&mut list, PxCommand::Line { x1: 0.0, y1: 0.0, x2: 2.0e6, y2: 0.0, color: c }).is_err());
+        assert!(px_push(&mut list, PxCommand::Poly { pts: vec![(0.0, f32::NAN), (1.0, 1.0)], closed: false, width: 1.0, color: c }).is_err());
+        assert!(px_push(&mut list, PxCommand::FillCircle { cx: 0.0, cy: 0.0, r: f32::INFINITY, color: c }).is_err());
+        assert_eq!(list.len(), 1);
+        let big = PxCommand::Poly { pts: vec![(0.0, 0.0); PX_MAX_POLY_POINTS + 1], closed: false, width: 1.0, color: c };
+        assert!(px_push(&mut list, big).is_err(), "vertex cap");
+        let mut full = vec![PxCommand::FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: c }; PX_MAX_COMMANDS];
+        assert!(px_push(&mut full, PxCommand::FillRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0, color: c }).is_err(), "list cap");
+    }
+
+    #[test]
+    fn g04_image_command_layout_scales_and_clamps_alpha() {
+        let d = std::env::temp_dir().join(format!("pyro_g04_tui_img_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("i.png");
+        image::RgbaImage::new(4, 2).save_with_format(&f, image::ImageFormat::Png).unwrap();
+        let img = PxImageRef(std::sync::Arc::new(crate::pixel_layer::decode_png(&std::fs::read(&f).unwrap()).unwrap()));
+        let cmd = PxCommand::Image { img: img.clone(), x: 5.0, y: 6.0, w: 8.0, h: 4.0, alpha: 3.0 };
+        let prims = layout_px_cmds(&[cmd], 100.0, 100.0, 2.0);
+        let PxPrim::Image { x, y, w, h, alpha, .. } = &prims[0] else { panic!() };
+        assert_eq!((*x, *y, *w, *h, *alpha), (10.0, 12.0, 16.0, 8.0, 1.0));
+        // Invisible images drop out.
+        assert!(PxCommand::Image { img: img.clone(), x: 5.0, y: 6.0, w: 8.0, h: 4.0, alpha: 0.0 }.clipped(100.0, 100.0).is_none());
+        assert!(PxCommand::Image { img, x: 200.0, y: 6.0, w: 8.0, h: 4.0, alpha: 1.0 }.clipped(100.0, 100.0).is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// DPI proof end-to-end through the real rasterizer: the SAME logical
+    /// command list at scale 1 and 2 covers the same fraction of the TUI.
+    #[test]
+    fn g04_dpi_scale_end_to_end_coverage() {
+        let cmds = vec![PxCommand::FillRect { x: 10.0, y: 10.0, w: 20.0, h: 10.0, color: TuiColor::Rgb([255, 255, 255]) }];
+        for s in [1.0f32, 1.5, 2.0] {
+            let (bw, bh) = ((100.0 * s) as u32, (60.0 * s) as u32);
+            let mut frame = vec![0u32; (bw * bh) as usize];
+            let prims = layout_px_cmds(&cmds, 100.0, 60.0, s);
+            crate::pixel_layer::paint_prims(
+                &mut frame, bw, bh, (0, 0, bw as i32, bh as i32), 0.0, 0.0, &prims,
+                &mut |_, _, _, _, _, _| {},
+            );
+            let lit = frame.iter().filter(|p| (**p & 0xFF) > 127).count() as f32;
+            let want = 20.0 * 10.0 * s * s;
+            assert!((lit - want).abs() / want < 0.12, "scale {s}: lit {lit} want ~{want}");
+        }
     }
 }

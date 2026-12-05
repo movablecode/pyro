@@ -21,6 +21,7 @@ Workarea entry point) is kept and is an alias for the `kind = "workarea"` path.
 | Shape | Fixed `cols` x `rows` grid | Variable — fills a tab's content area |
 | Where | Own OS window (`window: true`) or centered overlay on the main window (default) | A tab, like the SSH terminal tabs |
 | Drawing | Cell API: `pyro.tui.clear` / `print` / `fill` / `box` / `hline` / `vline` | ANSI bytes: `pyro.term.write(id, text)`, `pyro.term.clear(id)` |
+| Pixel layer (charts, images) | `pyro.tui.px.*` | `pyro.term.px(id).*` (same calls) — see [Pixel Layer](/plugins/api/tui#pixel-layer) |
 | Input | `on_key(ev)` with decoded keys (`{ key, text, ctrl, shift, alt }`) | `on_input(id, bytes)` — raw terminal input bytes |
 | Resize | None — the grid never changes size | `on_resize(id, cols, rows)` on every content-area change |
 | Returns | `nil` | The new tab id (number) |

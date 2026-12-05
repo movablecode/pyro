@@ -10,6 +10,7 @@ mod keymap;
 mod lua_vm;
 mod menu;
 mod package_mgr;
+mod pixel_layer;
 mod plugin_manifest;
 mod pnt;
 mod sftp;
@@ -64,7 +65,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use syntax::{IncrementalHighlightCache, SyntaxEngine};
 use theme::{discover_color_schemes, discover_ui_themes, ensure_default_themes, UiTheme};
-use tui::{dos_color, PopupTui, PxPrim};
+use tui::{dos_color, PopupTui};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -2812,10 +2813,13 @@ fn paint_tui_text(
     }
 }
 
-/// g-03b: the pixel layer on top of the cells (charts over tables).
+/// g-03b/g-04: the pixel layer on top of the cells (charts over tables).
 /// Commands are recorded in LOGICAL px; [`crate::tui::layout_px_cmds`]
 /// clips them to the TUI bounds, resolves colors, and scales to physical
-/// px — DPI is handled there, once, and this pass only blits.
+/// px — DPI is handled there, once — then [`crate::pixel_layer::paint_prims`]
+/// rasterizes shapes anti-aliased through tiny-skia and composites them
+/// over the frame (text prims are shaped here, in command order). An empty
+/// list returns before anything is laid out or allocated.
 fn paint_tui_pixel_layer(
     frame: &mut [u32],
     bw: u32,
@@ -2830,84 +2834,66 @@ fn paint_tui_pixel_layer(
     swash_cache: &mut SwashCache,
     shaper: &mut TextBuffer,
 ) {
-    if tui.px_cmds.is_empty() {
+    paint_px_commands(
+        frame, bw, bh, s, tx0, ty0,
+        tui.cols as f32 * cell_w, tui.rows as f32 * cell_h,
+        &tui.px_cmds, font_system, swash_cache, shaper,
+    );
+}
+
+/// Shared by the Popup TUI and the Workarea TUI (terminal tab): draw a
+/// pixel command list into the logical rect `(tx0, ty0, tui_w, tui_h)`.
+fn paint_px_commands(
+    frame: &mut [u32],
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    tui_w: f32,
+    tui_h: f32,
+    cmds: &[crate::tui::PxCommand],
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    shaper: &mut TextBuffer,
+) {
+    if cmds.is_empty() {
         return;
     }
-    let tui_w = tui.cols as f32 * cell_w;
-    let tui_h = tui.rows as f32 * cell_h;
-    let tui_clip = ClipBounds {
-        left: (tx0 * s) as i32,
-        top: (ty0 * s) as i32,
-        right: ((tx0 + tui_w) * s) as i32,
-        bottom: ((ty0 + tui_h) * s) as i32,
-    };
-    let prims = crate::tui::layout_px_cmds(&tui.px_cmds, tui_w, tui_h, s);
-    let ox = tx0 * s;
-    let oy = ty0 * s;
-    let pw = tui_w * s;
-    let ph = tui_h * s;
-    for prim in prims {
-        match prim {
-            PxPrim::FillRect { x, y, w, h, color } => fill_rect(
-                frame, bw, bh,
-                &Rect {
-                    x: ox + x,
-                    y: oy + y,
-                    w,
-                    h,
-                    color: [
-                        color[0] as f32 / 255.0,
-                        color[1] as f32 / 255.0,
-                        color[2] as f32 / 255.0,
-                        1.0,
-                    ],
-                },
-            ),
-            PxPrim::Points { pts, color } => {
-                let col = [
-                    color[0] as f32 / 255.0,
-                    color[1] as f32 / 255.0,
-                    color[2] as f32 / 255.0,
-                    1.0,
-                ];
-                for (px, py) in pts {
-                    // Lines/rects arrive pre-clipped; circles only had
-                    // the bounding-box test, so the pixel-exact cut
-                    // happens right here (keeps paint inside the TUI).
-                    if px < 0 || py < 0 || (px as f32) >= pw || (py as f32) >= ph {
-                        continue;
-                    }
-                    fill_rect(
-                        frame, bw, bh,
-                        &Rect { x: ox + px as f32, y: oy + py as f32, w: 1.0, h: 1.0, color: col },
-                    );
-                }
-            }
-            PxPrim::Text { x, y, size, text, color } => {
-                // Physical font size + scale 1.0: the layout itself runs
-                // in device px, so HiDPI text never reuses cell metrics.
-                // (The glyph cache's own misses set metrics themselves.)
-                shaper.set_metrics(font_system, Metrics::new(size, size * 1.25));
-                shaper.set_size(font_system, None, None);
-                shaper.set_text(
-                    font_system,
-                    &text,
-                    Attrs::new().family(Family::Name(TUI_FONT_FAMILY)),
-                    Shaping::Advanced,
-                );
-                shaper.shape_until_scroll(font_system, false);
-                draw_text_buffer(
-                    frame, bw, bh, font_system, swash_cache,
-                    shaper,
-                    ox + x,
-                    oy + y,
-                    1.0,
-                    TextColor::rgb(color[0], color[1], color[2]),
-                    tui_clip,
-                );
-            }
-        }
+    let clip = (
+        (tx0 * s) as i32,
+        (ty0 * s) as i32,
+        ((tx0 + tui_w) * s) as i32,
+        ((ty0 + tui_h) * s) as i32,
+    );
+    let tui_clip = ClipBounds { left: clip.0, top: clip.1, right: clip.2, bottom: clip.3 };
+    let prims = crate::tui::layout_px_cmds(cmds, tui_w, tui_h, s);
+    if prims.is_empty() {
+        return;
     }
+    crate::pixel_layer::paint_prims(
+        frame, bw, bh, clip, tx0 * s, ty0 * s, &prims,
+        &mut |frame, x, y, size, text, color| {
+            // Physical font size + scale 1.0: the layout itself runs
+            // in device px, so HiDPI text never reuses cell metrics.
+            // (The glyph cache's own misses set metrics themselves.)
+            shaper.set_metrics(font_system, Metrics::new(size, size * 1.25));
+            shaper.set_size(font_system, None, None);
+            shaper.set_text(
+                font_system,
+                text,
+                Attrs::new().family(Family::Name(TUI_FONT_FAMILY)),
+                Shaping::Advanced,
+            );
+            shaper.shape_until_scroll(font_system, false);
+            draw_text_buffer(
+                frame, bw, bh, font_system, swash_cache,
+                shaper, x, y, 1.0,
+                TextColor::rgb(color[0], color[1], color[2]),
+                tui_clip,
+            );
+        },
+    );
 }
 
 fn render_terminal_to_frame(
@@ -3092,6 +3078,15 @@ fn render_terminal_to_frame(
             );
         }
     }
+
+    // g-04: the Workarea TUI's pixel layer — over the cells and glyphs,
+    // under the cursor/IME/search chrome; clipped to the cell grid rect
+    // `(tx0, ty0, cols * cell_w, rows * cell_h)` like the Popup TUI's.
+    paint_px_commands(
+        frame, bw, bh, s, tx0, ty0,
+        (term.cols as f32 * cell_w).min(term_w), (term.rows as f32 * cell_h).min(term_h),
+        &term.px_cmds, font_system, swash_cache, term_buffer,
+    );
 
     if term.cursor_visible && term.scroll_offset == 0 && term.cursor_row < term.rows {
         let cx = tx0 + (term.cursor_col.min(term.cols.saturating_sub(1)) as f32 * cell_w);
@@ -13229,15 +13224,15 @@ mod g02_bench {
 
     /// Font stack without a window: bundled fonts (+ one OS CJK face when
     /// present, so wide-char fallback is exercised).
-    struct Rig {
-        fs: FontSystem,
-        swash: SwashCache,
-        buf: TextBuffer,
-        cache: GlyphCache,
+    pub(super) struct Rig {
+        pub(super) fs: FontSystem,
+        pub(super) swash: SwashCache,
+        pub(super) buf: TextBuffer,
+        pub(super) cache: GlyphCache,
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut db = fontdb::Database::new();
             db.load_font_data(include_bytes!("../assets/fonts/FiraCode-Regular.ttf").to_vec());
             db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
@@ -13388,5 +13383,263 @@ mod g02_bench {
         render_tui_to_frame(&mut frame, bw, bh, 1.0, 8.0, 8.0, 8.4, 20.0, &tui,
             &mut cold_gpu.fs, &mut cold_gpu.swash, &mut cold_gpu.buf, &mut cold_gpu.cache);
         println!("G02BENCH cold first frame 80x24 (cache empty): {:.3} ms (setup {:.1} ms), {} glyphs", t0.elapsed().as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, cold_gpu.cache.len());
+    }
+}
+
+/// g-04: pixel layer through the REAL paint passes (Popup TUI + Workarea
+/// TUI) and a frame-time bench for chart-like command lists.
+#[cfg(test)]
+mod g04_px {
+    use super::g02_bench::Rig;
+    use super::*;
+    use crate::tui::{PxCommand, TuiColor};
+    use std::time::Instant;
+
+    fn white() -> TuiColor {
+        TuiColor::Rgb([255, 255, 255])
+    }
+
+    fn px(frame: &[u32], bw: u32, x: u32, y: u32) -> u32 {
+        frame[(y * bw + x) as usize] & 0x00FF_FFFF
+    }
+
+    fn popup(cols: usize, rows: usize, cmds: Vec<PxCommand>) -> PopupTui {
+        let mut t = PopupTui::new();
+        t.open(cols, rows, false, "g04".into(), None);
+        t.clear(7, 1);
+        t.px_cmds = cmds;
+        t
+    }
+
+    fn render_popup(tui: &PopupTui, s: f32, rig: &mut Rig, bw: u32, bh: u32) -> Vec<u32> {
+        let mut frame = vec![0x00_0A_0B_0Cu32; (bw * bh) as usize];
+        render_tui_to_frame(
+            &mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, tui,
+            &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache,
+        );
+        frame
+    }
+
+    #[test]
+    fn g04_popup_draws_shapes_clipped_to_the_tui_rect_at_both_scales() {
+        let mut rig = Rig::new();
+        for s in [1.0f32, 2.0] {
+            let (bw, bh) = ((400.0 * s) as u32, (300.0 * s) as u32);
+            // 20 cols x 10 rows = 168 x 200 logical px; the rect overshoots both edges.
+            let tui = popup(20, 10, vec![PxCommand::FillRect { x: 70.0, y: 60.0, w: 500.0, h: 500.0, color: white() }]);
+            let frame = render_popup(&tui, s, &mut rig, bw, bh);
+            // TUI origin (8,8): logical px (75,70) is inside, (84+8+1, ..) is outside.
+            let inside = px(&frame, bw, ((8.0 + 80.0) * s) as u32, ((8.0 + 70.0) * s) as u32);
+            assert_eq!(inside, 0x00FF_FFFF, "scale {s}: inside the TUI rect");
+            let right_out = px(&frame, bw, ((8.0 + 168.0 + 3.0) * s) as u32, ((8.0 + 70.0) * s) as u32);
+            assert_ne!(right_out, 0x00FF_FFFF, "scale {s}: clipped at the right edge");
+            let bottom_out = px(&frame, bw, ((8.0 + 80.0) * s) as u32, ((8.0 + 200.0 + 3.0) * s) as u32);
+            assert_ne!(bottom_out, 0x00FF_FFFF, "scale {s}: clipped at the bottom edge");
+            let left_of = px(&frame, bw, ((8.0 + 60.0) * s) as u32, ((8.0 + 70.0) * s) as u32);
+            assert_ne!(left_of, 0x00FF_FFFF, "scale {s}: the rect starts at x=70");
+        }
+    }
+
+    #[test]
+    fn g04_popup_alpha_blends_over_cells_and_empty_list_changes_nothing() {
+        let mut rig = Rig::new();
+        let (bw, bh) = (300u32, 260u32);
+        let base = popup(20, 10, vec![]);
+        let plain = render_popup(&base, 1.0, &mut rig, bw, bh);
+        let half = popup(
+            20, 10,
+            vec![PxCommand::FillRect { x: 2.0, y: 2.0, w: 30.0, h: 30.0, color: TuiColor::Rgba([255, 255, 255, 128]) }],
+        );
+        let blended = render_popup(&half, 1.0, &mut rig, bw, bh);
+        let (p, b) = (px(&plain, bw, 8 + 20, 8 + 20), px(&blended, bw, 8 + 20, 8 + 20));
+        assert_ne!(p, b);
+        let ch = |v: u32, sh: u32| ((v >> sh) & 0xFF) as i32;
+        for sh in [16, 8, 0] {
+            let want = (ch(p, sh) + 255) / 2;
+            assert!((ch(b, sh) - want).abs() <= 2, "channel {sh}: {} vs {want}", ch(b, sh));
+        }
+        // Pixels outside the shape equal the no-pixel-layer render.
+        assert_eq!(px(&plain, bw, 8 + 60, 8 + 60), px(&blended, bw, 8 + 60, 8 + 60));
+        // Empty list == identical frames (the pass is a no-op).
+        let again = render_popup(&base, 1.0, &mut rig, bw, bh);
+        assert_eq!(plain, again);
+    }
+
+    #[test]
+    fn g04_popup_text_prim_and_shapes_keep_command_order() {
+        let mut rig = Rig::new();
+        let (bw, bh) = (300u32, 260u32);
+        // A big blue rect painted AFTER the text must cover the text pixels.
+        let tui = popup(20, 10, vec![
+            PxCommand::Text { x: 4.0, y: 4.0, text: "HELLO".into(), size: 24.0, color: white() },
+            PxCommand::FillRect { x: 0.0, y: 0.0, w: 80.0, h: 40.0, color: TuiColor::Rgb([0, 0, 255]) },
+        ]);
+        let frame = render_popup(&tui, 1.0, &mut rig, bw, bh);
+        for y in 8..48u32 {
+            for x in 8..88u32 {
+                assert_eq!(px(&frame, bw, x, y), 0x0000_00FF, "({x},{y}) rect hides earlier text");
+            }
+        }
+        // Reverse order: the text shows over the rect.
+        let tui = popup(20, 10, vec![
+            PxCommand::FillRect { x: 0.0, y: 0.0, w: 80.0, h: 40.0, color: TuiColor::Rgb([0, 0, 255]) },
+            PxCommand::Text { x: 4.0, y: 4.0, text: "HELLO".into(), size: 24.0, color: white() },
+        ]);
+        let frame = render_popup(&tui, 1.0, &mut rig, bw, bh);
+        let lit = (8..48u32).flat_map(|y| (8..88u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| px(&frame, bw, x, y) != 0x0000_00FF)
+            .count();
+        assert!(lit > 40, "text pixels survive on top of the rect ({lit})");
+    }
+
+    fn workarea_frame(term: &TerminalSession, s: f32, rig: &mut Rig, bw: u32, bh: u32) -> Vec<u32> {
+        let mut frame = vec![0x00_0A_0B_0Cu32; (bw * bh) as usize];
+        let theme = theme::UiTheme::default();
+        let (tw, th) = (term.cols as f32 * 8.4, term.rows as f32 * 20.0);
+        render_terminal_to_frame(
+            &mut frame, bw, bh, s, 20.0, 10.0, tw, th, term, &theme,
+            &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache, "",
+        );
+        frame
+    }
+
+    #[test]
+    fn g04_workarea_tui_renders_the_pixel_layer_and_clips_to_its_grid() {
+        let mut rig = Rig::new();
+        for s in [1.0f32, 2.0] {
+            let (bw, bh) = ((600.0 * s) as u32, (300.0 * s) as u32);
+            let mut term = TerminalSession::new(1, "wa", 40, 10);
+            let none = workarea_frame(&term, s, &mut rig, bw, bh);
+            term.px_cmds = vec![
+                PxCommand::FillRect { x: 10.0, y: 10.0, w: 4000.0, h: 40.0, color: white() },
+                PxCommand::FillRoundRect { x: 20.0, y: 80.0, w: 60.0, h: 30.0, radius: 8.0, color: TuiColor::Rgb([255, 0, 0]) },
+            ];
+            let frame = workarea_frame(&term, s, &mut rig, bw, bh);
+            // grid origin (20,10): rect interior at logical (20+30, 10+30)
+            assert_eq!(px(&frame, bw, (50.0 * s) as u32, (40.0 * s) as u32), 0x00FF_FFFF, "scale {s}");
+            // grid is 40*8.4 = 336 wide -> x = 20+336 = 356 is the clip edge
+            assert_ne!(px(&frame, bw, (360.0 * s) as u32, (40.0 * s) as u32), 0x00FF_FFFF, "clipped right");
+            assert_eq!(px(&frame, bw, (340.0 * s) as u32, (40.0 * s) as u32), 0x00FF_FFFF, "up to the edge");
+            // rounded corner: the very corner pixel stays background, the center is red
+            let red = px(&frame, bw, (20.0 + 50.0) as u32 * s as u32, ((10.0 + 95.0) * s) as u32);
+            assert_eq!(red, 0x00FF_0000);
+            let corner = px(&frame, bw, ((20.0 + 20.0) * s) as u32, ((10.0 + 80.0) * s) as u32);
+            assert_eq!(corner, px(&none, bw, ((20.0 + 20.0) * s) as u32, ((10.0 + 80.0) * s) as u32), "AA round corner leaves the extreme corner");
+        }
+    }
+
+    /// Chart-like list: 2 polylines x 200 pts + 60 bars + gridlines + labels-free.
+    fn chart_cmds(w: f32, h: f32) -> Vec<PxCommand> {
+        let mut v = Vec::new();
+        for i in 0..8 {
+            let y = h * (i as f32 + 1.0) / 9.0;
+            v.push(PxCommand::Line { x1: 0.0, y1: y, x2: w, y2: y, color: TuiColor::Rgba([255, 255, 255, 40]) });
+        }
+        for b in 0..60 {
+            let bw = w / 60.0;
+            let bh = 10.0 + ((b * 37) % 50) as f32;
+            v.push(PxCommand::FillRect { x: b as f32 * bw + 1.0, y: h - bh, w: bw - 2.0, h: bh, color: TuiColor::Rgba([86, 211, 100, 160]) });
+        }
+        for (k, col) in [[56u8, 139, 253], [248, 81, 73]].iter().enumerate() {
+            let pts: Vec<(f32, f32)> = (0..200)
+                .map(|i| {
+                    let x = w * i as f32 / 199.0;
+                    let y = h * 0.5 + (h * 0.3) * ((i as f32 * 0.07 + k as f32).sin());
+                    (x, y)
+                })
+                .collect();
+            v.push(PxCommand::Poly { pts, closed: false, width: 1.5, color: TuiColor::Rgb(*col) });
+        }
+        v
+    }
+
+    /// Where the pixel-layer time goes (layout / per-kind raster / composite).
+    #[test]
+    #[ignore]
+    fn g04_bench_split() {
+        use crate::tui::PxPrim;
+        for &s in &[1.0f32, 2.0] {
+            let (tw, th) = (120.0 * 8.4, 36.0 * 20.0);
+            let cmds = chart_cmds(tw, th);
+            let (pw, ph) = ((tw * s) as u32, (th * s) as u32);
+            let mut pm = tiny_skia::Pixmap::new(pw, ph).unwrap();
+            let mut frame = vec![0u32; (pw * ph) as usize];
+            let tf = tiny_skia::Transform::identity();
+            let n = 100;
+            let t = Instant::now();
+            let mut prims = vec![];
+            for _ in 0..n {
+                prims = crate::tui::layout_px_cmds(&cmds, tw, th, s);
+            }
+            let layout = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            let (mut lines, mut bars, mut polys) = (0.0, 0.0, 0.0);
+            for _ in 0..n {
+                for p in &prims {
+                    let t = Instant::now();
+                    crate::pixel_layer::draw_prim(&mut pm, p, tf);
+                    let d = t.elapsed().as_secs_f64() * 1e3;
+                    match p {
+                        PxPrim::Stroke { shape: crate::tui::PxShape::Poly { pts, .. }, .. } if pts.len() > 2 => polys += d,
+                        PxPrim::Stroke { .. } => lines += d,
+                        _ => bars += d,
+                    }
+                }
+                pm.fill(tiny_skia::Color::TRANSPARENT);
+            }
+            let t = Instant::now();
+            for _ in 0..n {
+                crate::pixel_layer::composite_pixmap(&mut frame, pw, &pm, 0, 0);
+            }
+            let comp = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            let t = Instant::now();
+            for _ in 0..n {
+                pm.fill(tiny_skia::Color::TRANSPARENT);
+            }
+            let clr = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            println!(
+                "G04SPLIT scale {s}: layout {layout:.3} ms | raster: gridlines {:.3} bars {:.3} polylines {:.3} | composite(empty-ish) {comp:.3} | pixmap clear {clr:.3}",
+                lines / n as f64, bars / n as f64, polys / n as f64
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn g04_bench() {
+        let mut rig = Rig::new();
+        for &s in &[1.0f32, 2.0] {
+            let (cols, rows) = (120usize, 36usize);
+            let (tw, th) = (cols as f32 * 8.4, rows as f32 * 20.0);
+            let tui = popup(cols, rows, chart_cmds(tw, th));
+            let (bw, bh) = (((tw + 16.0) * s) as u32, ((th + 16.0) * s) as u32);
+            let mut frame = vec![0u32; (bw * bh) as usize];
+            let empty = popup(cols, rows, vec![]);
+            let (mut with, mut without, mut layer_only) = (vec![], vec![], vec![]);
+            for _ in 0..3 {
+                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+            }
+            for _ in 0..200 {
+                let t = Instant::now();
+                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &empty, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+                without.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = Instant::now();
+                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+                with.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = Instant::now();
+                paint_tui_pixel_layer(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf);
+                layer_only.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let med = |mut v: Vec<f64>| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                (v[v.len() / 2], v[v.len() * 95 / 100])
+            };
+            let (a, ap) = med(without);
+            let (b, bp) = med(with);
+            let (c, cp) = med(layer_only);
+            println!(
+                "G04BENCH {cols}x{rows} cells, frame {bw}x{bh}, scale {s}, {} cmds: pixel layer alone med {c:.3} p95 {cp:.3} ms | full frame empty-list med {a:.3} p95 {ap:.3} | full frame with chart med {b:.3} p95 {bp:.3} ms",
+                tui.px_cmds.len()
+            );
+        }
     }
 }
