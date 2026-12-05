@@ -228,6 +228,129 @@ impl SplitLayout {
         out
     }
 
+    /// ed-17b2b: divider grab for the mouse. Walks split nodes in exactly
+    /// the order `dividers()` pushes its bars (parent before children), so
+    /// the returned index indexes the vec from `dividers(w, h, t)`. A point
+    /// within `slack` px of a child boundary (either side) grabs it; when
+    /// nested boundaries are both in range (tiny containers) the nearest
+    /// one wins. None when nothing is close enough (or outside w x h).
+    pub fn divider_at(&self, x: u32, y: u32, w: u32, h: u32, slack: u32) -> Option<usize> {
+        // Local coordinates are SIGNED: a point outside a child's half
+        // must never grab that child's dividers (saturating subtraction
+        // would wrap it back inside).
+        fn walk(
+            node: &Node,
+            x: i64,
+            y: i64,
+            w: u32,
+            h: u32,
+            slack: u32,
+            idx: &mut usize,
+            best: &mut Option<(u32, usize)>,
+        ) {
+            if let Node::Split { direction, first_pct, first, second } = node {
+                let mine = *idx;
+                *idx += 1;
+                if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                    let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                    let dist = match *direction {
+                        Direction::LeftRight => (x - fw as i64).unsigned_abs() as u32,
+                        Direction::TopBottom => (y - fh as i64).unsigned_abs() as u32,
+                    };
+                    if dist <= slack && best.map_or(true, |(bd, _)| dist < bd) {
+                        *best = Some((dist, mine));
+                    }
+                }
+                // Child coordinates are child-container local (like pane_at):
+                // an LR split offsets its children on x, a TB split on y.
+                let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                match *direction {
+                    Direction::LeftRight => {
+                        walk(first, x, y, fw, h, slack, idx, best);
+                        walk(second, x - fw as i64, y, w - fw, h, slack, idx, best);
+                    }
+                    Direction::TopBottom => {
+                        walk(first, x, y, w, fh, slack, idx, best);
+                        walk(second, x, y - fh as i64, w, h - fh, slack, idx, best);
+                    }
+                }
+            }
+        }
+        if x >= w || y >= h {
+            return None;
+        }
+        let mut idx = 0;
+        let mut best: Option<(u32, usize)> = None;
+        walk(&self.root, x as i64, y as i64, w, h, slack, &mut idx, &mut best);
+        best.map(|(_, i)| i)
+    }
+
+    /// ed-17b2b: drag-resize. Sets the split at hit `index` (from
+    /// `divider_at`, same container size) so its boundary follows the
+    /// pointer point (x, y): `first_pct` = point / axis, clamped to
+    /// MIN_PCT..=MAX_PCT, so the divider lands under the cursor (within
+    /// pixel rounding). Returns whether the fraction changed.
+    pub fn divider_drag(&mut self, x: u32, y: u32, w: u32, h: u32, index: usize) -> bool {
+        // Descend along the pointer path, but consume divider indices for
+        // skipped subtrees too (indices are pre-order over ALL splits).
+        fn walk<'a>(
+            node: &'a mut Node,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            idx: &mut usize,
+            index: usize,
+        ) -> Option<(&'a mut u32, Direction, u32, u32)> {
+            if let Node::Split { direction, first_pct, first, second } = node {
+                let mine = *idx;
+                *idx += 1;
+                if mine == index {
+                    return Some((first_pct, *direction, w, h));
+                }
+                let (fw, fh) = split_size(w, h, *direction, *first_pct);
+                match *direction {
+                    Direction::LeftRight => {
+                        if x < fw {
+                            walk(first, x, y, fw, h, idx, index)
+                        } else {
+                            *idx += count_splits(first);
+                            walk(second, x - fw, y, w - fw, h, idx, index)
+                        }
+                    }
+                    Direction::TopBottom => {
+                        if y < fh {
+                            walk(first, x, y, w, fh, idx, index)
+                        } else {
+                            *idx += count_splits(first);
+                            walk(second, x, y - fh, w, h - fh, idx, index)
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        let mut idx = 0;
+        match walk(&mut self.root, x, y, w, h, &mut idx, index) {
+            Some((pct, dir, axis_w, axis_h)) => {
+                let (axis, point) =
+                    if dir == Direction::LeftRight { (axis_w, x) } else { (axis_h, y) };
+                if axis < 2 {
+                    return false;
+                }
+                let want =
+                    (point as i64 * 100 / axis as i64).clamp(MIN_PCT as i64, MAX_PCT as i64) as u32;
+                if want != *pct {
+                    *pct = want;
+                    return true;
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Pane under a container point; None outside the container. A point
     /// exactly on a divider belongs to the second side.
     pub fn pane_at(&self, x: u32, y: u32, w: u32, h: u32) -> Option<u32> {
@@ -318,6 +441,14 @@ fn fill_rects(node: &Node, r: Rect, out: &mut Vec<Rect>) {
 
 fn leaf_is(node: &Node, pane: u32) -> bool {
     matches!(node, Node::Leaf { pane: p } if *p == pane)
+}
+
+/// Number of split nodes in a subtree (divider-index arithmetic).
+fn count_splits(node: &Node) -> usize {
+    match node {
+        Node::Leaf { .. } => 0,
+        Node::Split { first, second, .. } => 1 + count_splits(first) + count_splits(second),
+    }
 }
 
 fn contains_node(node: &Node, pane: u32) -> bool {
@@ -435,6 +566,35 @@ impl PaneView {
         buf.scroll_x = self.scroll_x;
     }
 
+    /// ed-17b2c: this pane's caret as a char index into `buf` (clamped to
+    /// the buffer, line end excludes the line break).
+    pub fn caret_char_idx(&self, buf: &Buffer) -> usize {
+        let lines = buf.rope.len_lines();
+        let line = self.cursor_line.min(lines.saturating_sub(1));
+        let start = buf.rope.line_to_char(line);
+        let l = buf.rope.line(line);
+        let mut len = l.len_chars();
+        if len > 0 && l.char(len - 1) == '\n' {
+            len -= 1;
+            if len > 0 && l.char(len - 1) == '\r' {
+                len -= 1;
+            }
+        }
+        start + self.cursor_col.min(len)
+    }
+
+    /// ed-17b2c: this pane's selection as an ordered char range (None when
+    /// there is no anchor or it sits on the caret).
+    pub fn selection_char_range(&self, buf: &Buffer) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?.min(buf.rope.len_chars());
+        let caret = self.caret_char_idx(buf);
+        match anchor.cmp(&caret) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Less => Some((anchor, caret)),
+            std::cmp::Ordering::Greater => Some((caret, anchor)),
+        }
+    }
+
     /// Clamp caret/scroll to a buffer with `total_lines` shown in a
     /// `view_rows`-row viewport, keeping the caret visible (scrolling the
     /// view only as far as needed).
@@ -508,6 +668,107 @@ impl SplitViews {
     pub fn buffer_of(&self, pane: u32) -> Option<u32> {
         self.buffers.get(&pane).copied()
     }
+}
+
+/// ed-17b2c: render plan of ONE pane. Everything is container-relative
+/// pixels (the container is the whole editor area: gutter included, the
+/// scrollbar excluded). The renderer paints each pane's gutter + text
+/// inside `clip`, so panes never bleed into each other or over a divider.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanePlan {
+    pub pane: u32,
+    pub active: bool,
+    /// Pane cell exactly as `rects()` tiles it.
+    pub cell: Rect,
+    /// Paint clip: the cell minus the divider bar on its right/bottom edge.
+    pub clip: (u32, u32, u32, u32),
+    /// Where the pane's text origin sits (left = after its own gutter, top
+    /// = clip top + the editor's top padding).
+    pub text_left: f32,
+    pub text_top: f32,
+    /// Visible text width/height (viewport) inside the clip.
+    pub text_w: f32,
+    pub text_h: f32,
+}
+
+/// Plan every pane of `layout` inside a `w` x `h` container. `gutter_w` is
+/// the width reserved at each pane's left for line numbers (0 = none),
+/// `pad_left` the extra left padding of the text (the unsplit editor's
+/// own left margin is part of `gutter_w`), `pad_top` the top padding,
+/// `divider` the bar thickness (same value passed to `dividers`).
+pub fn plan_panes(
+    layout: &SplitLayout,
+    w: u32,
+    h: u32,
+    gutter_w: f32,
+    pad_top: f32,
+    divider: u32,
+) -> Vec<PanePlan> {
+    let bars = layout.dividers(w, h, divider);
+    layout
+        .rects(w, h)
+        .into_iter()
+        .map(|cell| {
+            let (mut cw, mut ch) = (cell.w, cell.h);
+            for &(bx, by, bw, bh) in &bars {
+                let overlaps = bx < cell.x + cell.w
+                    && bx + bw > cell.x
+                    && by < cell.y + cell.h
+                    && by + bh > cell.y;
+                if !overlaps {
+                    continue;
+                }
+                if bw <= bh {
+                    // vertical bar on the pane's right edge
+                    if bx >= cell.x {
+                        cw = cw.min(bx - cell.x);
+                    }
+                } else if by >= cell.y {
+                    ch = ch.min(by - cell.y);
+                }
+            }
+            let text_w = (cw as f32 - gutter_w).max(0.0);
+            let text_h = (ch as f32 - pad_top).max(0.0);
+            PanePlan {
+                pane: cell.pane,
+                active: cell.pane == layout.active,
+                cell,
+                clip: (cell.x, cell.y, cw, ch),
+                text_left: cell.x as f32 + gutter_w,
+                text_top: cell.y as f32 + pad_top,
+                text_w,
+                text_h,
+            }
+        })
+        .collect()
+}
+
+/// Clamp a pane's pixel scroll to its own viewport (independent of every
+/// other pane showing the same buffer).
+pub fn clamp_pane_scroll(
+    scroll_y: f32,
+    scroll_x: f32,
+    content_h: f32,
+    max_line_w: f32,
+    viewport_h: f32,
+    viewport_w: f32,
+    line_h: f32,
+    word_wrap: bool,
+) -> (f32, f32) {
+    let max_y = (content_h - viewport_h + line_h).max(0.0);
+    let y = scroll_y.clamp(0.0, max_y);
+    let x = if word_wrap {
+        0.0
+    } else {
+        scroll_x.clamp(0.0, (max_line_w - viewport_w + 24.0).max(0.0))
+    };
+    (y, x)
+}
+
+/// Does text-run row `[line_top, line_top+line_h)` (content coordinates)
+/// intersect a pane viewport scrolled to `scroll_y` and `viewport_h` tall?
+pub fn row_visible(line_top: f32, line_h: f32, scroll_y: f32, viewport_h: f32) -> bool {
+    line_top + line_h > scroll_y && line_top < scroll_y + viewport_h
 }
 
 #[cfg(test)]
@@ -702,6 +963,87 @@ mod tests {
     }
 
     #[test]
+    fn divider_at_grabs_the_nearest_boundary_within_slack() {
+        let l = split2(Direction::LeftRight);
+        // Boundary at x=50 in a 100-wide container.
+        assert_eq!(l.divider_at(49, 10, 100, 50, 4), Some(0)); // left side
+        assert_eq!(l.divider_at(52, 10, 100, 50, 4), Some(0)); // right side
+        assert_eq!(l.divider_at(46, 10, 100, 50, 4), Some(0)); // 4px = edge
+        assert_eq!(l.divider_at(45, 10, 100, 50, 4), None); // out of range
+        assert_eq!(l.divider_at(101, 10, 100, 50, 8), None); // outside
+        assert_eq!(SplitLayout::new().divider_at(0, 0, 100, 50, 4), None); // single pane
+        // Nested: outer LR (index 0, x=50) + inner TB in the right half
+        // (index 1, boundary y=25 within the child). Local child coords:
+        // the inner boundary must NOT leak onto the left half.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        assert_eq!(l.divider_at(49, 25, 100, 50, 4), Some(0)); // outer only
+        assert_eq!(l.divider_at(70, 25, 100, 50, 4), Some(1)); // inner
+        assert_eq!(l.divider_at(70, 22, 100, 50, 4), Some(1)); // within slack
+        assert_eq!(l.divider_at(70, 20, 100, 50, 4), None); // 5px away
+        assert_eq!(l.divider_at(2, 25, 100, 50, 4), None); // not the inner one
+        // Both in range: nearest wins (outer at x=50 d=2, inner y=25 d=1).
+        assert_eq!(l.divider_at(52, 26, 100, 50, 4), Some(1));
+        assert_eq!(l.divider_at(51, 21, 100, 50, 4), Some(0));
+        // Deep child offsets are real: split the LEFT half top/bottom.
+        let mut l = split2(Direction::LeftRight);
+        l.split(0, Direction::TopBottom); // inner boundary y=25, x<50
+        assert_eq!(l.divider_at(10, 24, 100, 50, 4), Some(1));
+        assert_eq!(l.divider_at(90, 25, 100, 50, 4), None); // right half has none
+    }
+
+    #[test]
+    fn divider_drag_follows_the_pointer_clamped() {
+        let mut l = split2(Direction::LeftRight);
+        // 100-wide container: pct = point * 100 / 100, so the boundary lands
+        // exactly on the pointer for x in the clamp window.
+        assert!(l.divider_drag(70, 10, 100, 10, 0));
+        assert_eq!(l.rects(100, 10)[0].w, 70);
+        assert!(l.divider_drag(30, 10, 100, 10, 0));
+        assert_eq!(l.rects(100, 10)[0].w, 30);
+        assert!(!l.divider_drag(30, 10, 100, 10, 0)); // no move, no change
+        assert!(l.divider_drag(0, 10, 100, 10, 0)); // clamps at MIN_PCT
+        assert_eq!(l.rects(100, 10)[0].w, 10);
+        assert!(l.divider_drag(99, 10, 100, 10, 0)); // clamps at MAX_PCT
+        assert_eq!(l.rects(100, 10)[0].w, 90);
+        // Monotone across the whole grab range.
+        for x in 10..=90 {
+            l.divider_drag(x, 5, 100, 10, 0);
+            assert_eq!(l.rects(100, 10)[0].w, x as u32, "boundary follows x={x}");
+        }
+        // TopBottom uses the y axis.
+        let mut l = split2(Direction::TopBottom);
+        assert!(l.divider_drag(60, 160, 100, 200, 0));
+        assert_eq!(l.rects(100, 200)[0].h, 160);
+        // Nested: drag the INNER divider only (index from divider_at),
+        // pointer in child-local coords; the outer boundary never moves.
+        let mut l = split2(Direction::LeftRight);
+        l.split(1, Direction::TopBottom);
+        let idx = l.divider_at(70, 25, 100, 50, 4).unwrap();
+        assert!(l.divider_drag(70, 10, 100, 50, idx));
+        let r = l.rects(100, 50);
+        assert_eq!(r[0].w, 50); // outer untouched
+        assert_eq!(r[1].h, 10); // inner: 20% of 50
+        // Index past the divider list / single pane: no-op.
+        assert!(!l.divider_drag(70, 10, 100, 50, 99));
+        assert!(!SplitLayout::new().divider_drag(0, 0, 100, 50, 0));
+        // Degenerate containers never divide by zero.
+        assert!(!split2(Direction::LeftRight).divider_drag(0, 0, 1, 1, 0));
+    }
+
+    #[test]
+    fn drag_then_hit_test_stay_consistent() {
+        // After a drag, divider_at must still find the divider at its NEW
+        // position (and pane_at must agree with the resized rects).
+        let mut l = split2(Direction::LeftRight);
+        l.divider_drag(80, 10, 100, 10, 0);
+        assert_eq!(l.divider_at(79, 5, 100, 10, 3), Some(0));
+        assert_eq!(l.divider_at(81, 5, 100, 10, 3), Some(0));
+        assert_eq!(l.pane_at(79, 5, 100, 10), Some(0));
+        assert_eq!(l.pane_at(81, 5, 100, 10), Some(1));
+    }
+
+    #[test]
     fn views_carry_pixel_scroll_per_pane() {
         let mut sv = SplitViews::new(7);
         let mut buf = Buffer::new(7);
@@ -739,5 +1081,179 @@ mod tests {
         let mut e = PaneView { cursor_line: 3, scroll_row: 3, ..PaneView::new() };
         e.clamp_to_view(0, 0);
         assert_eq!((e.cursor_line, e.scroll_row), (0, 0));
+    }
+
+    // ---- ed-17b2c: per-pane render planning ----
+
+    #[test]
+    fn plan_single_pane_fills_container_minus_gutter() {
+        let l = SplitLayout::new();
+        let p = plan_panes(&l, 400, 300, 50.0, 8.0, 1);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].active);
+        assert_eq!(p[0].clip, (0, 0, 400, 300)); // no divider, no shrink
+        assert_eq!((p[0].text_left, p[0].text_top), (50.0, 8.0));
+        assert_eq!((p[0].text_w, p[0].text_h), (350.0, 292.0));
+    }
+
+    #[test]
+    fn plan_left_right_each_pane_has_own_rect_gutter_and_clip() {
+        let l = split2(Direction::LeftRight); // 50% of 400 -> 200/200
+        let p = plan_panes(&l, 400, 300, 50.0, 8.0, 1);
+        assert_eq!(p.len(), 2);
+        // First pane: clip stops at the divider bar (x = 199).
+        assert_eq!(p[0].clip, (0, 0, 199, 300));
+        assert_eq!(p[0].text_left, 50.0);
+        assert_eq!(p[0].text_w, 149.0);
+        // Second pane starts at 200 and has ITS OWN gutter at 200..250.
+        assert_eq!(p[1].clip, (200, 0, 200, 300));
+        assert_eq!(p[1].text_left, 250.0);
+        assert_eq!(p[1].text_w, 150.0);
+        assert!(p[0].active && !p[1].active);
+        // Clips never overlap and never cover the bar column.
+        assert!(p[0].clip.0 + p[0].clip.2 <= p[1].clip.0);
+    }
+
+    #[test]
+    fn plan_top_bottom_clips_bottom_edge_and_pads_each_top() {
+        let l = split2(Direction::TopBottom); // 300 -> 150/150
+        let p = plan_panes(&l, 400, 300, 0.0, 8.0, 1);
+        assert_eq!(p[0].clip, (0, 0, 400, 149));
+        assert_eq!(p[1].clip, (0, 150, 400, 150));
+        assert_eq!((p[0].text_top, p[1].text_top), (8.0, 158.0));
+        assert_eq!((p[0].text_h, p[1].text_h), (141.0, 142.0));
+    }
+
+    #[test]
+    fn plan_nested_split_tiles_without_overlap() {
+        let mut l = SplitLayout::new();
+        l.split(0, Direction::LeftRight).unwrap();
+        l.split(1, Direction::TopBottom).unwrap();
+        let p = plan_panes(&l, 400, 300, 40.0, 8.0, 1);
+        assert_eq!(p.len(), 3);
+        for (i, a) in p.iter().enumerate() {
+            let (ax, ay, aw, ah) = a.clip;
+            // inside the container
+            assert!(ax + aw <= 400 && ay + ah <= 300);
+            for b in &p[i + 1..] {
+                let (bx, by, bw, bh) = b.clip;
+                let disjoint = ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay;
+                assert!(disjoint, "{a:?} overlaps {b:?}");
+            }
+            assert!(a.text_w >= 0.0 && a.text_h >= 0.0);
+        }
+        // Right column's two panes both start at x=200 and own a gutter there.
+        assert_eq!(p[1].text_left, 240.0);
+        assert_eq!(p[2].text_left, 240.0);
+    }
+
+    #[test]
+    fn plan_tiny_container_never_underflows() {
+        let l = split2(Direction::LeftRight);
+        for (w, h) in [(0, 0), (1, 1), (2, 3), (30, 10)] {
+            for pl in plan_panes(&l, w, h, 50.0, 8.0, 1) {
+                assert!(pl.text_w >= 0.0 && pl.text_h >= 0.0);
+                assert!(pl.clip.0 + pl.clip.2 <= w.max(1) + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_follows_resize_and_focus() {
+        let mut l = split2(Direction::LeftRight);
+        l.adjust(0, 20); // pane 0 grows
+        let p = plan_panes(&l, 400, 300, 0.0, 0.0, 1);
+        assert!(p[0].cell.w > 200 && p[1].cell.w < 200);
+        l.focus_next();
+        let p = plan_panes(&l, 400, 300, 0.0, 0.0, 1);
+        assert!(!p[0].active && p[1].active);
+    }
+
+    #[test]
+    fn pane_scroll_clamps_independently() {
+        // Same content (1000px tall, 600px wide), two different viewports.
+        let tall = clamp_pane_scroll(5000.0, 0.0, 1000.0, 600.0, 400.0, 300.0, 20.0, true);
+        let short = clamp_pane_scroll(5000.0, 0.0, 1000.0, 600.0, 100.0, 300.0, 20.0, true);
+        assert_eq!(tall.0, 620.0); // content - viewport + one line
+        assert_eq!(short.0, 920.0);
+        assert_ne!(tall.0, short.0);
+        // Negative scroll floors at zero; wrap pins x at 0.
+        assert_eq!(clamp_pane_scroll(-5.0, 99.0, 1000.0, 600.0, 400.0, 300.0, 20.0, true), (0.0, 0.0));
+        // No wrap: x clamps to its own viewport width.
+        assert_eq!(clamp_pane_scroll(0.0, 900.0, 1000.0, 600.0, 400.0, 300.0, 20.0, false).1, 324.0);
+        // Short content never scrolls.
+        assert_eq!(clamp_pane_scroll(50.0, 50.0, 30.0, 10.0, 400.0, 300.0, 20.0, false), (0.0, 0.0));
+    }
+
+    #[test]
+    fn row_visibility_is_per_pane_scroll() {
+        // A row at content y=500 is visible in a pane scrolled there,
+        // invisible in a pane still at the top: independent scroll.
+        assert!(row_visible(500.0, 20.0, 480.0, 100.0));
+        assert!(!row_visible(500.0, 20.0, 0.0, 100.0));
+        // Boundary: a row ending exactly at the viewport top is out.
+        assert!(!row_visible(80.0, 20.0, 100.0, 100.0));
+        assert!(row_visible(81.0, 20.0, 100.0, 100.0));
+        // Starting exactly at the viewport bottom is out.
+        assert!(!row_visible(200.0, 20.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn same_buffer_two_panes_keep_independent_caret_and_scroll_in_plan_inputs() {
+        // The renderer draws the caret/selection of every pane from ITS
+        // PaneView: two panes on one buffer, different carets + scroll.
+        let mut sv = SplitViews::new(3);
+        let p1 = sv.split(0, Direction::LeftRight).unwrap();
+        {
+            let v = sv.view_mut(0).unwrap();
+            v.cursor_line = 2;
+            v.scroll_y = 0.0;
+        }
+        {
+            let v = sv.view_mut(p1).unwrap();
+            v.cursor_line = 40;
+            v.cursor_col = 5;
+            v.selection_anchor = Some(10);
+            v.scroll_y = 800.0;
+        }
+        assert_eq!(sv.buffer_of(0), sv.buffer_of(p1));
+        let (a, b) = (*sv.view(0).unwrap(), *sv.view(p1).unwrap());
+        assert_ne!(a.cursor_line, b.cursor_line);
+        assert_ne!(a.scroll_y, b.scroll_y);
+        assert_eq!(a.selection_anchor, None);
+        assert_eq!(b.selection_anchor, Some(10));
+        // Both panes are planned, only the focused one is `active`.
+        let plans = plan_panes(&sv.layout, 400, 300, 40.0, 8.0, 1);
+        assert_eq!(plans.iter().filter(|p| p.active).count(), 1);
+        assert_eq!(plans.iter().find(|p| p.active).unwrap().pane, 0);
+    }
+
+    #[test]
+    fn pane_view_caret_and_selection_resolve_against_the_buffer() {
+        let mut buf = Buffer::new(1);
+        buf.insert_str("hello\r\nworld\nx");
+        let mut v = PaneView::new();
+        v.cursor_line = 1;
+        v.cursor_col = 3;
+        assert_eq!(v.caret_char_idx(&buf), 6 + 3 + 1); // "hello\r\n" = 7 chars
+        v.cursor_col = 99; // clamps to the line end, before the break
+        assert_eq!(v.caret_char_idx(&buf), 7 + 5);
+        v.cursor_line = 0;
+        v.cursor_col = 99; // CRLF line: before the \r
+        assert_eq!(v.caret_char_idx(&buf), 5);
+        v.cursor_line = 99; // past EOF: last line
+        v.cursor_col = 0;
+        assert_eq!(v.caret_char_idx(&buf), buf.rope.len_chars() - 1);
+        // selection: ordered both ways, none when anchor == caret
+        v.cursor_line = 1;
+        v.cursor_col = 2;
+        v.selection_anchor = Some(1);
+        assert_eq!(v.selection_char_range(&buf), Some((1, 9)));
+        v.selection_anchor = Some(12);
+        assert_eq!(v.selection_char_range(&buf), Some((9, 12)));
+        v.selection_anchor = Some(9);
+        assert_eq!(v.selection_char_range(&buf), None);
+        v.selection_anchor = None;
+        assert_eq!(v.selection_char_range(&buf), None);
     }
 }

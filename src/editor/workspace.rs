@@ -1,4 +1,5 @@
 use crate::config::{ProjectConfig, SessionState, SessionTab};
+use crate::editor::autocomplete;
 use crate::editor::buffer::{Buffer, ReloadChoice};
 use crate::editor::filetree;
 use crate::editor::treeops;
@@ -72,7 +73,8 @@ pub struct SidebarItem {
 }
 
 /// ed-14: In-memory most-recently-opened file list (MRU, most-recent first).
-/// Powers Ctrl+P recency ranking only; persistence is ed-18's job.
+/// Powers Ctrl+P recency ranking; ed-18 persists it through the session file
+/// (rebuild via [`RecentFiles::from_saved`], which prunes missing entries).
 #[derive(Debug, Default, Clone)]
 pub struct RecentFiles {
     paths: Vec<PathBuf>,
@@ -107,6 +109,28 @@ impl RecentFiles {
     /// MRU order, separator-normalized (for palette ranking).
     pub fn snapshot(&self) -> Vec<String> {
         self.paths.iter().map(|p| path_key(p)).collect()
+    }
+
+    /// ed-18: rebuild the MRU from a saved session list. Front stays most
+    /// recent; separator-style duplicates collapse, empty entries are skipped,
+    /// entries `exists` rejects (deleted while the editor was closed) are
+    /// pruned, and the list is capped at [`RECENT_FILES_CAP`].
+    pub fn from_saved(paths: &[String], mut exists: impl FnMut(&Path) -> bool) -> Self {
+        let mut rf = RecentFiles::default();
+        for raw in paths {
+            if raw.is_empty() || rf.rank(Path::new(raw)).is_some() {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            if !exists(&p) {
+                continue;
+            }
+            rf.paths.push(p);
+            if rf.paths.len() >= RECENT_FILES_CAP {
+                break;
+            }
+        }
+        rf
     }
 
     /// ed-16b1: a rename on disk moves every remembered path at/under `old`
@@ -624,6 +648,7 @@ impl Workspace {
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            recent_files: self.recent_files.snapshot(),
             tabs,
         }
     }
@@ -645,6 +670,9 @@ impl Workspace {
         if let Some(pf) = session.project_file {
             self.project_file = Some(PathBuf::from(pf));
         }
+        // ed-18: rebuild the persisted recent-files MRU, pruning entries that
+        // vanished from disk while the editor was closed.
+        self.recent_files = RecentFiles::from_saved(&session.recent_files, |p| p.exists());
         if session.tabs.is_empty() {
             return;
         }
@@ -869,6 +897,35 @@ impl Workspace {
     /// ed-12: Display title of a buffer by id (for the change prompt).
     pub fn buffer_title_by_id(&self, buffer_id: usize) -> Option<String> {
         self.buffers.iter().find(|b| b.id == buffer_id).map(|b| b.title())
+    }
+
+    /// ed-19a: word dictionary for autocomplete, harvested from every open
+    /// buffer. The active buffer's words are marked current-buffer and carry
+    /// their line distance to the caret (recency); other open buffers
+    /// contribute words without position. ed-19b turns a caret prefix into a
+    /// popup via [`autocomplete::Dictionary::rank`].
+    pub fn autocomplete_dictionary(&self) -> autocomplete::Dictionary {
+        let mut dict = autocomplete::Dictionary::new();
+        let active_id = self.active_buffer().map(|b| b.id);
+        let caret_line = self.active_buffer().map(|b| b.cursor_line).unwrap_or(0);
+        for buf in &self.buffers {
+            if dict.is_full() {
+                break;
+            }
+            let in_current = Some(buf.id) == active_id;
+            for (i, line) in buf.rope.lines().enumerate() {
+                let text = std::borrow::Cow::<str>::from(line);
+                dict.add_line(
+                    &text,
+                    in_current,
+                    if in_current { Some(i.abs_diff(caret_line)) } else { None },
+                );
+                if dict.is_full() {
+                    break;
+                }
+            }
+        }
+        dict
     }
 
     /// Collects all non-excluded files across project folders (or project_root) for Goto Anything (Ctrl+P).
@@ -1162,6 +1219,58 @@ mod tests {
         // Normalized snapshot for the palette, and lookup across styles.
         assert_eq!(rf.snapshot(), vec!["crate/src/main.rs"]);
         assert_eq!(rf.rank(Path::new("crate/src/main.rs")), Some(0));
+    }
+
+    #[test]
+    fn ed18_from_saved_prunes_missing_dedupes_and_caps() {
+        // Fake filesystem: only the /keep/* subtree exists.
+        let exists = |p: &Path| p.to_string_lossy().starts_with("/keep/");
+        let saved = vec![
+            "/keep/a.rs".to_string(),
+            String::new(),           // empty entries are skipped
+            "/gone/b.rs".to_string(), // pruned: missing on disk
+            "\\keep\\a.rs".to_string(), // separator-style duplicate of the front entry
+            "/keep/c.rs".to_string(),
+        ];
+        let rf = RecentFiles::from_saved(&saved, exists);
+        assert_eq!(rf.snapshot(), vec!["/keep/a.rs", "/keep/c.rs"]);
+        assert_eq!(rf.rank(Path::new("/keep/c.rs")), Some(1));
+        // A longer saved file still lands capped at the front, oldest dropped.
+        let many: Vec<String> =
+            (0..RECENT_FILES_CAP + 5).map(|i| format!("/keep/f{i}.rs")).collect();
+        let rf = RecentFiles::from_saved(&many, exists);
+        assert_eq!(rf.len(), RECENT_FILES_CAP);
+        assert_eq!(rf.rank(Path::new("/keep/f0.rs")), Some(0));
+        assert_eq!(rf.rank(Path::new(&format!("/keep/f{}.rs", RECENT_FILES_CAP + 4))), None);
+    }
+
+    #[test]
+    fn ed18_recent_files_survive_session_roundtrip_and_prune_missing() {
+        let tmp = std::env::temp_dir()
+            .join(format!("pyro_test_recent_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = tmp.join("a.rs");
+        let b = tmp.join("b.rs");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let mut ws = Workspace::new(None);
+        ws.recent_files.touch(&a);
+        ws.recent_files.touch(&b);
+        let session = ws.to_session(&tmp);
+        assert_eq!(session.recent_files.len(), 2);
+        assert!(session.recent_files[0].ends_with("b.rs"), "MRU order persisted");
+        assert!(session.recent_files[1].ends_with("a.rs"));
+
+        // b is deleted while the editor is closed; restore prunes it.
+        std::fs::remove_file(&b).unwrap();
+        let mut ws2 = Workspace::new(None);
+        ws2.restore_session(session);
+        assert_eq!(ws2.recent_files.len(), 1);
+        assert_eq!(ws2.recent_files.rank(&a), Some(0));
+        assert_eq!(ws2.recent_files.rank(&b), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1693,5 +1802,48 @@ mod tests {
         );
         assert!(!ws.sidebar_items.iter().any(|i| i.name == "note.md"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_autocomplete_dictionary_spans_open_buffers() {
+        let mut ws = Workspace::new(None);
+        ws.buffers[0].rope = Rope::from("crates compile quickly\nrustc rustc\n");
+        ws.buffers[0].cursor_line = 1;
+        let mut b2 = Buffer::new(99);
+        b2.rope = Rope::from("zebra fromother\nrustc\n");
+        ws.buffers.push(b2);
+
+        let dict = ws.autocomplete_dictionary();
+        let words = |p: &str| -> Vec<String> {
+            dict.rank(p, autocomplete::MAX_CANDIDATES)
+                .into_iter()
+                .map(|c| c.word)
+                .collect()
+        };
+        // word only in the active buffer, and word only in the other open buffer
+        assert_eq!(words("comp"), vec!["compile"]);
+        assert_eq!(words("from"), vec!["fromother"]);
+        assert_eq!(words("zebr"), vec!["zebra"]);
+        // merged across buffers: rustc occurs 3x total; the typed word itself
+        // never ranks, a strict prefix does
+        assert!(words("rustc").is_empty());
+        assert_eq!(words("rust"), vec!["rustc"]);
+    }
+
+    #[test]
+    fn test_autocomplete_dictionary_marks_current_buffer() {
+        let mut ws = Workspace::new(None);
+        ws.buffers[0].rope = Rope::from("nearword\n");
+        ws.buffers[0].cursor_line = 0;
+        let mut b2 = Buffer::new(77);
+        b2.rope = Rope::from("farqword\n");
+        ws.buffers.push(b2);
+
+        let dict = ws.autocomplete_dictionary();
+        let n = dict.rank("near", 9)[0].score;
+        let f = dict.rank("farq", 9)[0].score;
+        // same length, same frequency: the caret-buffer mark + distance-0
+        // recency is exactly the difference
+        assert_eq!(n - f, autocomplete::CURRENT_BUFFER_BONUS + autocomplete::RECENCY_WINDOW);
     }
 }

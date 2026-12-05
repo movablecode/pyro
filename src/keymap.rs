@@ -769,12 +769,15 @@ mod tests {
         for line in crate::config::DEFAULT_KEYBINDINGS_MOON.lines() {
             if let Some(rest) = line.trim().strip_prefix("[\"") {
                 if let Some((key, tail)) = rest.split_once("\"]") {
-                    if let Some(v) = tail
+                    let v = tail
                         .trim()
                         .strip_prefix(": \"")
-                        .and_then(|r| r.strip_suffix('"'))
-                    {
-                        shipped.push((key.to_string(), v.to_string()));
+                        .and_then(|r| r.strip_suffix('"'));
+                    if let Some(v) = v {
+                        // ed-17b2a: keys with a backslash are Lua string
+                        // literals in the shipped file ("ctrl+\\"), the
+                        // pairs table spells the parsed key (ctrl+\).
+                        shipped.push((key.replace("\\\\", "\\"), v.to_string()));
                     }
                 }
             }

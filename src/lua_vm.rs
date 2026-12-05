@@ -3783,6 +3783,11 @@ impl LuaVm {
                 state.folders.push(item?);
             }
         }
+        if let Ok(recent_tbl) = tbl.get::<Table>("recent_files") {
+            for item in recent_tbl.sequence_values::<String>() {
+                state.recent_files.push(item?);
+            }
+        }
         if let Ok(tabs_tbl) = tbl.get::<Table>("tabs") {
             for item in tabs_tbl.sequence_values::<Table>() {
                 let t = item?;
@@ -4003,6 +4008,7 @@ mod tests {
             last_dir: Some("/tmp".into()),
             project_file: Some("/tmp/proj \\ \"x\".pyro-project".into()),
             folders: vec!["/tmp/a".into(), "/tmp/b b".into()],
+            recent_files: vec!["/tmp/b b/x.rs".into(), "C:\\we\"ird.txt".into()],
             tabs: vec![
                 crate::config::SessionTab {
                     path: Some("/tmp/n\u{e9}st\tname.txt".into()),
@@ -4039,6 +4045,7 @@ mod tests {
             Some("/tmp/proj \\ \"x\".pyro-project")
         );
         assert_eq!(back.folders, state.folders);
+        assert_eq!(back.recent_files, state.recent_files);
         assert_eq!(back.tabs.len(), 3);
         assert_eq!(back.tabs[0].path.as_deref(), Some("/tmp/n\u{e9}st\tname.txt"));
         assert!(back.tabs[0].dirty);

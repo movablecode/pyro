@@ -213,6 +213,11 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+t"]: "transpose"
   ["ctrl+]"]: "indent_lines"
   ["ctrl+["]: "unindent_lines"
+  ["ctrl+\\"]: "split_right"
+  ["ctrl+alt+\\"]: "split_down"
+  ["ctrl+alt+left"]: "focus_prev_pane"
+  ["ctrl+alt+right"]: "focus_next_pane"
+  ["ctrl+alt+w"]: "close_pane"
   ["alt+f3"]: "select_all_occurrences"
   ["alt+q"]: "wrap_lines"
   ["ctrl+alt+m"]: "toggle_menu_bar"
@@ -312,6 +317,15 @@ pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+t", "transpose"),
         ("ctrl+]", "indent_lines"),
         ("ctrl+[", "unindent_lines"),
+        // ed-17b2a: split view chords over the ed-17b1 commands. No
+        // shift+punctuation chord for split-down (shift+\ is layout-
+        // dependent), so down gets ctrl+alt+\\; panes cycle with
+        // ctrl+alt+arrows and close with ctrl+alt+w.
+        ("ctrl+\\", "split_right"),
+        ("ctrl+alt+\\", "split_down"),
+        ("ctrl+alt+left", "focus_prev_pane"),
+        ("ctrl+alt+right", "focus_next_pane"),
+        ("ctrl+alt+w", "close_pane"),
         ("alt+f3", "select_all_occurrences"),
         ("alt+q", "wrap_lines"),
         ("ctrl+alt+m", "toggle_menu_bar"),
@@ -467,6 +481,9 @@ pub struct SessionState {
     pub last_dir: Option<String>,
     pub project_file: Option<String>,
     pub folders: Vec<String>,
+    /// ed-18: persisted recent-files MRU (most-recent first, capped).
+    /// Rebuilt through RecentFiles::from_saved, which prunes missing entries.
+    pub recent_files: Vec<String>,
     pub tabs: Vec<SessionTab>,
 }
 
@@ -632,6 +649,11 @@ pub fn session_file_text(session: &SessionState) -> String {
     }
     out.push_str("    folders = {\n");
     for f in &session.folders {
+        let _ = writeln!(out, "        {},", lua_quote(f));
+    }
+    out.push_str("    },\n");
+    out.push_str("    recent_files = {\n");
+    for f in &session.recent_files {
         let _ = writeln!(out, "        {},", lua_quote(f));
     }
     out.push_str("    },\n");
@@ -1172,6 +1194,7 @@ mod tests {
             last_dir: None,
             project_file: None,
             folders: vec![],
+            recent_files: vec![],
             tabs: vec![SessionTab {
                 path: Some("we\"ird.txt".into()),
                 dirty: true,
