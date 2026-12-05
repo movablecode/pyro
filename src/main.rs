@@ -385,7 +385,14 @@ impl GpuState {
         db.load_font_data(include_bytes!("../assets/fonts/Hack-Regular.ttf").to_vec());
         db.load_font_data(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
         db.set_monospace_family("JetBrains Mono");
-        if !bundled_fonts_only {
+        if bundled_fonts_only {
+            // Headless shot mode loads no OS fonts (deterministic output). An
+            // explicit PYRO_SHOT_CJK_FONT=<file> opts one fallback face in, so
+            // CJK glyphs can be proven in screenshots.
+            if let Ok(p) = std::env::var("PYRO_SHOT_CJK_FONT") {
+                let _ = db.load_font_file(p);
+            }
+        } else {
             for fallback_path in [
                 r"C:\Windows\Fonts\malgun.ttf",
                 "/System/Library/Fonts/AppleSDGothicNeo.ttc",
