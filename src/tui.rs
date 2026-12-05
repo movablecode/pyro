@@ -68,6 +68,163 @@ pub struct TuiCell {
     pub bg: TuiColor,
 }
 
+/// g-03a: logical pixels per TUI cell. The paint pass uses these same
+/// numbers (`paint_tui` in main.rs), so `pyro.tui.size_px()` reports exactly
+/// what the renderer lays out.
+pub const PX_CELL_W: f32 = 8.4;
+pub const PX_CELL_H: f32 = 20.0;
+
+/// g-03a: one command of a TUI's pixel layer — the draw list rendered AFTER
+/// the character cells. Coordinates are LOGICAL pixels relative to the TUI
+/// origin (DPI scaling happens in the render pass, g-03b). The list is
+/// recorded per frame and cleared by `clear`, exactly like the cell grid.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PxCommand {
+    /// 1px rectangle outline.
+    Rect { x: f32, y: f32, w: f32, h: f32, color: TuiColor },
+    FillRect { x: f32, y: f32, w: f32, h: f32, color: TuiColor },
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: TuiColor },
+    /// Circle outline centered at (cx, cy).
+    Circle { cx: f32, cy: f32, r: f32, color: TuiColor },
+    Text { x: f32, y: f32, text: String, size: f32, color: TuiColor },
+}
+
+impl PxCommand {
+    /// Every coordinate (and text size) is a finite number: NaN/inf commands
+    /// are refused at record time so a plugin bug can never poison the list.
+    pub fn is_finite(&self) -> bool {
+        let ok = |v: f32| v.is_finite();
+        match self {
+            Self::Rect { x, y, w, h, .. } | Self::FillRect { x, y, w, h, .. } => {
+                ok(*x) && ok(*y) && ok(*w) && ok(*h)
+            }
+            Self::Line { x1, y1, x2, y2, .. } => ok(*x1) && ok(*y1) && ok(*x2) && ok(*y2),
+            Self::Circle { cx, cy, r, .. } => ok(*cx) && ok(*cy) && ok(*r),
+            Self::Text { x, y, size, .. } => ok(*x) && ok(*y) && ok(*size),
+        }
+    }
+
+    /// Clip against the TUI's pixel bounds `(0,0)-(w,h)`.
+    /// `None` = provably invisible (dropped from the list); rects shrink to
+    /// the intersection, lines to their Cohen-Sutherland segment inside the
+    /// bounds, circles/text keep their geometry (only their bounding box is
+    /// tested — the pixel-exact edge clip is the renderer's scissor).
+    #[cfg_attr(not(test), allow(dead_code))] // render pass consumes it in g-03b
+    pub fn clipped(&self, w: f32, h: f32) -> Option<PxCommand> {
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || !self.is_finite() {
+            return None;
+        }
+        match *self {
+            Self::Rect { x, y, w: rw, h: rh, color } => {
+                clip_rect(x, y, rw, rh, w, h).map(|(x, y, w, h)| Self::Rect { x, y, w, h, color })
+            }
+            Self::FillRect { x, y, w: rw, h: rh, color } => {
+                clip_rect(x, y, rw, rh, w, h).map(|(x, y, w, h)| Self::FillRect { x, y, w, h, color })
+            }
+            Self::Line { x1, y1, x2, y2, color } => {
+                clip_line(x1, y1, x2, y2, w, h).map(|(x1, y1, x2, y2)| Self::Line { x1, y1, x2, y2, color })
+            }
+            Self::Circle { cx, cy, r, color } => {
+                // Bounding-box intersection: a circle whose box misses the
+                // bounds paints nothing; anything else stays whole.
+                if r > 0.0 && cx + r > 0.0 && cx - r < w && cy + r > 0.0 && cy - r < h {
+                    Some(Self::Circle { cx, cy, r, color })
+                } else {
+                    None
+                }
+            }
+            Self::Text { ref x, ref y, ref size, .. } => {
+                // Text grows right/down from its origin, so only a fully
+                // out-the-right/bottom origin can drop it; negative origins
+                // are partially visible and stay.
+                if size > &0.0 && x < &w && y < &h {
+                    Some(self.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Intersection of a rect (negative extents normalized) with `(0,0)-(w,h)`;
+/// `None` when the result is empty.
+fn clip_rect(x: f32, y: f32, w: f32, h: f32, bw: f32, bh: f32) -> Option<(f32, f32, f32, f32)> {
+    let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
+    let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
+    let (x0, x1) = (x0.clamp(0.0, bw), x1.clamp(0.0, bw));
+    let (y0, y1) = (y0.clamp(0.0, bh), y1.clamp(0.0, bh));
+    if x1 > x0 && y1 > y0 {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+/// Cohen-Sutherland segment clip against `(0,0)-(w,h)`; `None` when the
+/// whole segment is outside. A degenerate point survives only inside.
+fn clip_line(x1: f32, y1: f32, x2: f32, y2: f32, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+    fn code(x: f32, y: f32, w: f32, h: f32) -> u8 {
+        let mut c = 0u8;
+        // The boundary itself counts as inside (clipped endpoints land on
+        // it exactly); left/top exclusive like pixel grids, inclusive of
+        // the far edge so the CS loop terminates.
+        if x < 0.0 {
+            c |= 1;
+        } else if x > w {
+            c |= 2;
+        }
+        if y < 0.0 {
+            c |= 4;
+        } else if y > h {
+            c |= 8;
+        }
+        c
+    }
+    let (mut x1, mut y1, mut x2, mut y2) = (x1, y1, x2, y2);
+    // Interpolation runs along the original segment direction; when an
+    // outcode names a horizontal boundary dy is provably nonzero (an
+    // endpoint outside it with dy == 0 would share a bit with the other
+    // endpoint's code and already have been rejected), likewise dx.
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let (mut c1, mut c2) = (code(x1, y1, w, h), code(x2, y2, w, h));
+    for _ in 0..16 {
+        if c1 | c2 == 0 {
+            return Some((x1, y1, x2, y2));
+        }
+        if c1 & c2 != 0 {
+            return None;
+        }
+        // Intersect the outside endpoint with one boundary named by its
+        // outcode (bottom, top, right, left — any works; the loop repeats).
+        let (nx, ny, nc) = if c1 != 0 {
+            (x1, y1, c1)
+        } else {
+            (x2, y2, c2)
+        };
+        let (x, y) = if nc & 8 != 0 {
+            (nx + dx * (h - ny) / dy, h)
+        } else if nc & 4 != 0 {
+            (nx + dx * -ny / dy, 0.0)
+        } else if nc & 2 != 0 {
+            (w, ny + dy * (w - nx) / dx)
+        } else {
+            (0.0, ny + dy * -nx / dx)
+        };
+        if c1 != 0 {
+            x1 = x;
+            y1 = y;
+            c1 = code(x1, y1, w, h);
+        } else {
+            x2 = x;
+            y2 = y;
+            c2 = code(x2, y2, w, h);
+        }
+    }
+    None
+}
+
 /// g-01: a cell color is either a themeable palette index (0-15, resolved
 /// through [`dos_color`] at paint time, so a future theme stays in charge)
 /// or a fixed RGB triple. Existing plugins pass plain numbers and are
@@ -179,6 +336,8 @@ pub struct PopupTui {
     pub cells: Vec<TuiCell>,
     pub boxes: Vec<TuiBox>,
     pub lines: Vec<TuiLine>,
+    /// g-03a: pixel-layer command list, rendered after the cells (g-03b).
+    pub px_cmds: Vec<PxCommand>,
     pub on_key_cb: Option<RegistryKey>,
 }
 
@@ -198,6 +357,7 @@ impl PopupTui {
             cells: vec![TuiCell::default(); cols * rows],
             boxes: Vec::new(),
             lines: Vec::new(),
+            px_cmds: Vec::new(),
             on_key_cb: None,
         }
     }
@@ -215,6 +375,7 @@ impl PopupTui {
         self.cells = vec![TuiCell::default(); self.cols * self.rows];
         self.boxes.clear();
         self.lines.clear();
+        self.px_cmds.clear();
         self.on_key_cb = on_key_cb;
         self.is_window = is_window;
         self.window_title = title;
@@ -253,6 +414,7 @@ impl PopupTui {
         self.context = None;
         self.boxes.clear();
         self.lines.clear();
+        self.px_cmds.clear();
     }
 
     pub fn clear(&mut self, fg: impl Into<TuiColor>, bg: impl Into<TuiColor>) {
@@ -263,6 +425,7 @@ impl PopupTui {
         });
         self.boxes.clear();
         self.lines.clear();
+        self.px_cmds.clear();
     }
 
     pub fn fill(
@@ -364,6 +527,59 @@ impl PopupTui {
             fg: fg.into(),
             double_line,
         });
+    }
+
+    // ---- g-03a: pixel layer (logical px relative to the TUI origin) ----
+
+    /// Pixel size of the whole TUI grid: `(cols * PX_CELL_W, rows * PX_CELL_H)`.
+    pub fn size_px(&self) -> (f32, f32) {
+        (
+            self.cols as f32 * PX_CELL_W,
+            self.rows as f32 * PX_CELL_H,
+        )
+    }
+
+    /// Record one pixel command. Returns false (records nothing) for
+    /// non-finite coordinates — the API layer turns that into a Lua error.
+    pub fn px(&mut self, cmd: PxCommand) -> bool {
+        if !cmd.is_finite() {
+            return false;
+        }
+        self.px_cmds.push(cmd);
+        true
+    }
+
+    pub fn px_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: TuiColor) -> bool {
+        self.px(PxCommand::Rect { x, y, w, h, color })
+    }
+
+    pub fn px_fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: TuiColor) -> bool {
+        self.px(PxCommand::FillRect { x, y, w, h, color })
+    }
+
+    pub fn px_line(
+        &mut self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: TuiColor,
+    ) -> bool {
+        self.px(PxCommand::Line { x1, y1, x2, y2, color })
+    }
+
+    pub fn px_circle(&mut self, cx: f32, cy: f32, r: f32, color: TuiColor) -> bool {
+        self.px(PxCommand::Circle { cx, cy, r, color })
+    }
+
+    pub fn px_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: TuiColor) -> bool {
+        self.px(PxCommand::Text {
+            x,
+            y,
+            text: text.to_string(),
+            size,
+            color,
+        })
     }
 }
 
@@ -493,5 +709,204 @@ mod tests {
         assert!(tui.boxes.is_empty() && tui.lines.is_empty());
         assert_eq!(tui.cells[0].bg, TuiColor::Rgb([1, 2, 3]));
         assert_eq!(tui.cells[0].fg, TuiColor::Palette(7));
+    }
+
+    // ---- g-03a: pixel layer (command list, clipping, clear semantics) ----
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn g03a_px_command_list_records_all_shapes_in_order() {
+        let mut tui = PopupTui::new();
+        assert!(tui.px_rect(1.0, 2.0, 3.0, 4.0, TuiColor::Palette(9)));
+        let hex = TuiColor::parse_hex("#102030").unwrap();
+        assert!(tui.px_fill_rect(5.0, 6.0, 7.0, 8.0, hex));
+        assert!(tui.px_line(0.0, 0.0, 100.0, 50.0, TuiColor::Rgb([1, 2, 3])));
+        assert!(tui.px_circle(50.0, 50.0, 25.0, TuiColor::Palette(7)));
+        assert!(tui.px_text(3.0, 4.0, "label", 12.0, TuiColor::Palette(15)));
+        let cmds = &tui.px_cmds;
+        assert_eq!(cmds.len(), 5, "one entry per call, in call order");
+        assert_eq!(
+            cmds[0],
+            PxCommand::Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: TuiColor::Palette(9) }
+        );
+        assert_eq!(
+            cmds[1],
+            PxCommand::FillRect { x: 5.0, y: 6.0, w: 7.0, h: 8.0, color: hex }
+        );
+        assert_eq!(
+            cmds[2],
+            PxCommand::Line { x1: 0.0, y1: 0.0, x2: 100.0, y2: 50.0, color: TuiColor::Rgb([1, 2, 3]) }
+        );
+        assert_eq!(
+            cmds[3],
+            PxCommand::Circle { cx: 50.0, cy: 50.0, r: 25.0, color: TuiColor::Palette(7) }
+        );
+        assert_eq!(
+            cmds[4],
+            PxCommand::Text {
+                x: 3.0,
+                y: 4.0,
+                text: "label".into(),
+                size: 12.0,
+                color: TuiColor::Palette(15),
+            }
+        );
+    }
+
+    #[test]
+    fn g03a_px_list_shares_the_clear_semantics_of_the_cell_grid() {
+        let mut tui = PopupTui::new();
+        tui.px_rect(1.0, 1.0, 2.0, 2.0, TuiColor::Palette(7));
+        tui.clear(7u8, 1u8);
+        assert!(tui.px_cmds.is_empty(), "clear() drops the pixel list with the cells");
+
+        tui.px_circle(5.0, 5.0, 2.0, TuiColor::Palette(7));
+        tui.close();
+        assert!(tui.px_cmds.is_empty(), "close() drops it too");
+
+        tui.px_text(0.0, 0.0, "x", 16.0, TuiColor::Palette(7));
+        tui.open(30, 12, false, "t".into(), None);
+        assert!(tui.px_cmds.is_empty(), "a fresh open must never inherit commands");
+    }
+
+    #[test]
+    fn g03a_px_refuses_non_finite_commands() {
+        let mut tui = PopupTui::new();
+        assert!(!tui.px_rect(f32::NAN, 0.0, 1.0, 1.0, TuiColor::Palette(7)));
+        assert!(!tui.px_fill_rect(0.0, 0.0, f32::INFINITY, 1.0, TuiColor::Palette(7)));
+        assert!(!tui.px_line(0.0, 0.0, f32::NEG_INFINITY, 1.0, TuiColor::Palette(7)));
+        assert!(!tui.px_circle(0.0, 0.0, f32::NAN, TuiColor::Palette(7)));
+        assert!(!tui.px_text(0.0, f32::NAN, "x", 16.0, TuiColor::Palette(7)));
+        assert!(tui.px_cmds.is_empty(), "a refused command stores nothing");
+    }
+
+    #[test]
+    fn g03a_size_px_tracks_the_grid() {
+        let mut tui = PopupTui::new(); // 84 x 26 default
+        let (w, h) = tui.size_px();
+        assert!(near(w, 84.0 * PX_CELL_W) && near(h, 26.0 * PX_CELL_H));
+        tui.open(100, 30, false, "t".into(), None);
+        let (w, h) = tui.size_px();
+        assert!(near(w, 840.0) && near(h, 600.0));
+    }
+
+    #[test]
+    fn g03a_clipping_shrinks_rects() {
+        let c = TuiColor::Palette(7);
+        // Fully inside: geometry untouched.
+        let r = PxCommand::Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0, color: c }
+            .clipped(100.0, 100.0)
+            .unwrap();
+        assert_eq!(r, PxCommand::Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0, color: c });
+        // Overhanging top-left: shrinks to the corner.
+        let r = PxCommand::FillRect { x: -10.0, y: -10.0, w: 50.0, h: 50.0, color: c }
+            .clipped(100.0, 100.0)
+            .unwrap();
+        assert_eq!(r, PxCommand::FillRect { x: 0.0, y: 0.0, w: 40.0, h: 40.0, color: c });
+        // Overhanging bottom-right.
+        let r = PxCommand::Rect { x: 90.0, y: 90.0, w: 50.0, h: 50.0, color: c }
+            .clipped(100.0, 100.0)
+            .unwrap();
+        assert_eq!(r, PxCommand::Rect { x: 90.0, y: 90.0, w: 10.0, h: 10.0, color: c });
+        // Fully outside / zero-area: dropped.
+        assert!(PxCommand::FillRect { x: -60.0, y: -60.0, w: 50.0, h: 50.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        assert!(PxCommand::FillRect { x: 10.0, y: 10.0, w: 0.0, h: 50.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        // Negative extents normalize before clipping.
+        let r = PxCommand::Rect { x: 50.0, y: 50.0, w: -20.0, h: -20.0, color: c }
+            .clipped(100.0, 100.0)
+            .unwrap();
+        assert_eq!(r, PxCommand::Rect { x: 30.0, y: 30.0, w: 20.0, h: 20.0, color: c });
+        // Degenerate bounds drop everything.
+        assert!(PxCommand::Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0, color: c }
+            .clipped(0.0, 100.0)
+            .is_none());
+    }
+
+    #[test]
+    fn g03a_clipping_clips_lines_to_the_bounds() {
+        let c = TuiColor::Palette(7);
+        let clipped = |x1, y1, x2, y2| {
+            PxCommand::Line { x1, y1, x2, y2, color: c }.clipped(100.0, 100.0)
+        };
+        // Inside: untouched.
+        assert_eq!(
+            clipped(10.0, 10.0, 20.0, 30.0),
+            Some(PxCommand::Line { x1: 10.0, y1: 10.0, x2: 20.0, y2: 30.0, color: c })
+        );
+        // Fully outside one side: dropped (all four sides).
+        assert!(clipped(110.0, 10.0, 120.0, 20.0).is_none());
+        assert!(clipped(-30.0, 10.0, -20.0, 20.0).is_none());
+        assert!(clipped(10.0, -30.0, 20.0, -20.0).is_none());
+        assert!(clipped(10.0, 110.0, 20.0, 120.0).is_none());
+        // Crossing horizontally: ends land on the boundary.
+        let r = clipped(-10.0, 50.0, 110.0, 50.0).unwrap();
+        if let PxCommand::Line { x1, y1, x2, y2, .. } = r {
+            assert!(near(x1, 0.0) && near(y1, 50.0) && near(x2, 100.0) && near(y2, 50.0));
+        } else {
+            panic!("line clip must stay a line");
+        }
+        // Diagonal through the whole grid: corners of the bounds.
+        let r = clipped(-10.0, -10.0, 110.0, 110.0).unwrap();
+        if let PxCommand::Line { x1, y1, x2, y2, .. } = r {
+            assert!(near(x1, 0.0) && near(y1, 0.0) && near(x2, 100.0) && near(y2, 100.0));
+        } else {
+            panic!("line clip must stay a line");
+        }
+        // Partially outside: the visible part survives on the right edge.
+        let r = clipped(80.0, 0.0, 120.0, 40.0).unwrap();
+        if let PxCommand::Line { x1, y1, x2, y2, .. } = r {
+            assert!(near(x1, 80.0) && near(y1, 0.0) && near(x2, 100.0) && near(y2, 20.0));
+        } else {
+            panic!("line clip must stay a line");
+        }
+        // Degenerate points: inside survives, outside drops.
+        assert!(clipped(10.0, 10.0, 10.0, 10.0).is_some());
+        assert!(clipped(200.0, 200.0, 200.0, 200.0).is_none());
+    }
+
+    #[test]
+    fn g03a_clipping_drops_invisible_circles_and_text() {
+        let c = TuiColor::Palette(7);
+        // Circles keep their geometry (edge clipping is the scissor's job)
+        // but provably-off-grid ones drop.
+        assert!(PxCommand::Circle { cx: 10.0, cy: 10.0, r: 5.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_some());
+        assert!(PxCommand::Circle { cx: 110.0, cy: 50.0, r: 5.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        assert!(
+            PxCommand::Circle { cx: 98.0, cy: 50.0, r: 5.0, color: c }
+                .clipped(100.0, 100.0)
+                .is_some(),
+            "a circle touching the grid from outside paints an arc"
+        );
+        assert!(PxCommand::Circle { cx: 50.0, cy: 50.0, r: 0.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        // Text grows right/down: only a fully out-the-right/bottom origin
+        // (or a non-positive size) drops; negative origins stay visible.
+        assert!(PxCommand::Text { x: 10.0, y: 10.0, text: "x".into(), size: 16.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_some());
+        assert!(PxCommand::Text { x: 100.0, y: 10.0, text: "x".into(), size: 16.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        assert!(PxCommand::Text { x: 10.0, y: 100.0, text: "x".into(), size: 16.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
+        assert!(PxCommand::Text { x: -5.0, y: -5.0, text: "x".into(), size: 16.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_some());
+        assert!(PxCommand::Text { x: 10.0, y: 10.0, text: "x".into(), size: 0.0, color: c }
+            .clipped(100.0, 100.0)
+            .is_none());
     }
 }

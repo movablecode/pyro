@@ -99,6 +99,24 @@ fn tui_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
     }
 }
 
+/// g-03a: pixel-layer color argument — same accepted values as the cell
+/// colors, but nil defaults to the text palette color (7) so plugins can
+/// omit the color of a chart annotation.
+fn tui_px_color_arg(v: LuaValue) -> LuaResult<crate::tui::TuiColor> {
+    match v {
+        LuaValue::Nil => Ok(crate::tui::TuiColor::Palette(7)),
+        v => tui_color_arg(v),
+    }
+}
+
+/// Raised when a pixel command carries NaN/inf coordinates: the command
+/// list must stay paintable, so a poisoned command is refused, never stored.
+fn px_finite_err() -> mlua::Error {
+    mlua::Error::RuntimeError(
+        "TUI px coordinates must be finite numbers (NaN/inf refused)".to_string(),
+    )
+}
+
 /// Open a **Workarea TUI** tab: parse the shared option table and register the
 /// plugin callbacks. One implementation behind both entry points —
 /// `pyro.term.create` (the legacy name, kept working) and
@@ -2138,6 +2156,17 @@ impl LuaVm {
                 Ok((t.cols, t.rows))
             })?,
         )?;
+        // g-03a: logical pixel extent of the TUI plus the cell size, so a
+        // plugin can lay the pixel layer out without hardcoding metrics.
+        let tui_c = tui.clone();
+        tui_tbl.set(
+            "size_px",
+            self.lua.create_function(move |_, ()| {
+                let t = tui_c.borrow();
+                let (w, h) = t.size_px();
+                Ok((w, h, crate::tui::PX_CELL_W, crate::tui::PX_CELL_H))
+            })?,
+        )?;
         // g-01: RGB color constructor. It returns the same "#rrggbb" string the
         // color arguments accept, so values round-trip through plain Lua data.
         // Out-of-range numbers clamp (NaN/inf-safe); every channel truncates.
@@ -2152,6 +2181,76 @@ impl LuaVm {
                 ))
             })?,
         )?;
+        // g-03a: pyro.tui.px.* — the pixel-layer command list. Coordinates
+        // are LOGICAL px relative to the TUI origin; colors accept exactly
+        // what cell colors accept (palette 0-15, "#rrggbb", pyro.tui.rgb()),
+        // nil defaults to palette 7. `pyro.tui.clear()` drops the whole list
+        // along with the cells; the render pass draws it after the cells.
+        let px_tbl = self.lua.create_table()?;
+        let tui_c = tui.clone();
+        px_tbl.set(
+            "rect",
+            self.lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                if !tui_c.borrow_mut().px_rect(x as f32, y as f32, w as f32, h as f32, color) {
+                    return Err(px_finite_err());
+                }
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        px_tbl.set(
+            "fill_rect",
+            self.lua.create_function(move |_, (x, y, w, h, c): (f64, f64, f64, f64, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                if !tui_c.borrow_mut().px_fill_rect(x as f32, y as f32, w as f32, h as f32, color) {
+                    return Err(px_finite_err());
+                }
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        px_tbl.set(
+            "line",
+            self.lua.create_function(
+                move |_, (x1, y1, x2, y2, c): (f64, f64, f64, f64, LuaValue)| {
+                    let color = tui_px_color_arg(c)?;
+                    if !tui_c
+                        .borrow_mut()
+                        .px_line(x1 as f32, y1 as f32, x2 as f32, y2 as f32, color)
+                    {
+                        return Err(px_finite_err());
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        let tui_c = tui.clone();
+        px_tbl.set(
+            "circle",
+            self.lua.create_function(move |_, (cx, cy, r, c): (f64, f64, f64, LuaValue)| {
+                let color = tui_px_color_arg(c)?;
+                if !tui_c.borrow_mut().px_circle(cx as f32, cy as f32, r as f32, color) {
+                    return Err(px_finite_err());
+                }
+                Ok(())
+            })?,
+        )?;
+        let tui_c = tui.clone();
+        px_tbl.set(
+            "text",
+            self.lua.create_function(
+                move |_, (x, y, text, size, c): (f64, f64, String, Option<f64>, LuaValue)| {
+                    let color = tui_px_color_arg(c)?;
+                    let size = size.unwrap_or(16.0).clamp(1.0, 200.0) as f32;
+                    if !tui_c.borrow_mut().px_text(x as f32, y as f32, &text, size, color) {
+                        return Err(px_finite_err());
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        tui_tbl.set("px", px_tbl)?;
         let tui_c = tui.clone();
         tui_tbl.set(
             "clear",
@@ -4552,6 +4651,111 @@ mod tests {
                 .unwrap();
             assert!(ok, "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn test_g03a_px_layer_lua_api() {
+        use crate::tui::{PxCommand, TuiColor};
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+
+        // All five shapes, colors in every accepted spelling; omitted color
+        // defaults to palette 7 and omitted text size to 16 px.
+        vm.lua
+            .load(
+                r##"
+                pyro.tui.px.rect(1, 2, 3, 4, 9)
+                pyro.tui.px.fill_rect(5, 6, 7, 8, "#102030")
+                pyro.tui.px.line(0, 0, 100, 50, pyro.tui.rgb(1, 2, 3))
+                pyro.tui.px.circle(50, 50, 25)
+                pyro.tui.px.text(3, 400, "label")
+            "##,
+            )
+            .exec()
+            .expect("px commands must record without a window");
+        {
+            let t = tui.borrow();
+            assert_eq!(t.px_cmds.len(), 5);
+            assert_eq!(
+                t.px_cmds[0],
+                PxCommand::Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0, color: TuiColor::Palette(9) }
+            );
+            assert_eq!(
+                t.px_cmds[1],
+                PxCommand::FillRect {
+                    x: 5.0,
+                    y: 6.0,
+                    w: 7.0,
+                    h: 8.0,
+                    color: TuiColor::Rgb([0x10, 0x20, 0x30])
+                }
+            );
+            assert_eq!(
+                t.px_cmds[2],
+                PxCommand::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 100.0,
+                    y2: 50.0,
+                    color: TuiColor::Rgb([1, 2, 3])
+                }
+            );
+            assert_eq!(
+                t.px_cmds[3],
+                PxCommand::Circle { cx: 50.0, cy: 50.0, r: 25.0, color: TuiColor::Palette(7) }
+            );
+            match &t.px_cmds[4] {
+                PxCommand::Text { x, y, text, size, color } => {
+                    assert_eq!((*x, *y, text.as_str(), *size, *color), (3.0, 400.0, "label", 16.0, TuiColor::Palette(7)));
+                }
+                other => panic!("expected text, got {other:?}"),
+            }
+        }
+
+        // size_px: logical extent first, then the cell size, so plugins
+        // never hardcode renderer metrics.
+        let (w, h, cw, ch): (f64, f64, f64, f64) =
+            vm.lua.load("return pyro.tui.size_px()").eval().unwrap();
+        let t = tui.borrow();
+        let (ew, eh) = t.size_px();
+        assert!((w - ew as f64).abs() < 0.01 && (h - eh as f64).abs() < 0.01);
+        assert!((cw - 8.4).abs() < 0.01 && (ch - 20.0).abs() < 0.01);
+        drop(t);
+
+        // clear() drops the pixel list together with the cells.
+        vm.lua.load("pyro.tui.clear()").exec().unwrap();
+        assert!(tui.borrow().px_cmds.is_empty());
+        assert_eq!(tui.borrow().cells[0].fg, TuiColor::Palette(7));
+
+        // Bad colors and non-finite coordinates error and store nothing.
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.px.rect, 0, 0, 1, 1, "redd")
+                assert(not ok, "bad color must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("#rrggbb"), "error text: {err}");
+        let err: String = vm
+            .lua
+            .load(
+                r#"
+                local ok, msg = pcall(pyro.tui.px.line, 0/0, 0, 1, 1, 7)
+                assert(not ok, "NaN coordinates must error")
+                return tostring(msg)
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(err.contains("finite"), "error text: {err}");
+        assert!(tui.borrow().px_cmds.is_empty(), "rejected commands store nothing");
     }
 
     #[test]

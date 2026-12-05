@@ -2602,8 +2602,8 @@ impl GpuState {
         }
 
         if tui.active && !tui.is_window && !modal.map_or(false, |m| m.help_dialog) {
-            let cell_w = 8.4_f32;
-            let cell_h = 20.0_f32;
+            let cell_w = crate::tui::PX_CELL_W;
+            let cell_h = crate::tui::PX_CELL_H;
             let tui_w = tui.cols as f32 * cell_w;
             let tui_h = tui.rows as f32 * cell_h;
             let logical_h = bh as f32 / s;
@@ -2803,8 +2803,8 @@ fn render_terminal_to_frame(
     term_buffer: &mut TextBuffer,
     ime_preedit: &str,
 ) {
-    let cell_w = 8.4_f32;
-    let cell_h = 20.0_f32;
+    let cell_w = crate::tui::PX_CELL_W;
+    let cell_h = crate::tui::PX_CELL_H;
     fill_rect(
         frame,
         bw,
@@ -7659,8 +7659,8 @@ impl PyroApp {
             self.tui_window = None;
         }
         if want_open {
-            let cell_w = 8.4_f32;
-            let cell_h = 20.0_f32;
+            let cell_w = crate::tui::PX_CELL_W;
+            let cell_h = crate::tui::PX_CELL_H;
             let lw = (cols as f32 * cell_w).ceil() as f64;
             let lh = (rows as f32 * cell_h).ceil() as f64;
             if let Some(tw) = &self.tui_window {
@@ -8349,8 +8349,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 .unwrap_or_else(|| dos_color(1));
                             frame.fill(rgba_to_u32(bg_rgb[0], bg_rgb[1], bg_rgb[2]));
                             let s = tw.scale_factor;
-                            let cell_w = 8.4_f32;
-                            let cell_h = 20.0_f32;
+                            let cell_w = crate::tui::PX_CELL_W;
+                            let cell_h = crate::tui::PX_CELL_H;
                             let lw = tw.width as f32 / s;
                             let lh = tw.height as f32 / s;
                             let tx0 = ((lw - tui_ref.cols as f32 * cell_w) * 0.5).max(0.0);

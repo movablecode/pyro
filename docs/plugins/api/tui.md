@@ -15,6 +15,7 @@
 - `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
 - `pyro.tui.close()` — Closes the active TUI window.
 - `pyro.tui.size()` — Returns the current `{ cols, rows }` dimensions.
+- `pyro.tui.size_px()` — Returns `w, h, cell_w, cell_h`: the TUI's extent in **logical pixels** and the pixel size of one cell (currently `8.4 x 20`), for laying out the pixel layer.
 - `pyro.tui.clear(fg, bg)` — Clears the TUI buffer with foreground/background colors (palette index `0..15` or `"#rrggbb"`; defaults `7`/`1`).
 - `pyro.tui.print(x, y, text, fg, bg)` — Draws text at 1-based `(x, y)` coordinates.
 - `pyro.tui.fill(x, y, w, h, ch, fg, bg)` — Fills a rectangle with a character and color pair.
@@ -98,4 +99,40 @@ pyro.tui.print(1, 2, "-1.1%", loss, 1)     -- RGB fg on a palette bg is fine
 
 Anything else (a table, `"red"`, a malformed hex like `"#ff88"`) raises a Lua
 error instead of silently painting black, so typos surface immediately.
+
+## Pixel Layer
+
+Cells cover text; charts need pixels. `pyro.tui.px.*` records a per-frame
+**command list** drawn after the character cells, in **logical pixels**
+relative to the TUI origin (DPI scaling happens inside the renderer — you
+never multiply by the scale factor). The list is stateless like the grid:
+`pyro.tui.clear()` drops it together with the cells, so the redraw loop
+stays *clear -> draw*.
+
+- `pyro.tui.px.rect(x, y, w, h[, color])` — 1px rectangle outline.
+- `pyro.tui.px.fill_rect(x, y, w, h[, color])` — filled rectangle.
+- `pyro.tui.px.line(x1, y1, x2, y2[, color])` — straight line.
+- `pyro.tui.px.circle(cx, cy, r[, color])` — circle outline.
+- `pyro.tui.px.text(x, y, text[, size][, color])` — pixel-space text
+  (`size` in px, default `16`), for labels between grid rows.
+
+Colors accept everything cell colors accept — palette index, `"#rrggbb"`, or
+`pyro.tui.rgb(...)` — and default to palette `7` when omitted. Coordinates
+must be finite numbers; `NaN`/`inf` raises instead of poisoning the frame.
+Commands that fall completely outside the TUI are dropped when drawn; the
+renderer clips the rest to the TUI's rect.
+
+```lua
+pyro.tui.clear()
+-- ... paint the cell table (prices, headers) first ...
+local w, h = pyro.tui.size_px()
+pyro.tui.px.line(0, h * 0.6, w, h * 0.6, 8)          -- axis
+local prev
+for i, price in ipairs(prices) do
+  local x = (i - 1) * w / (#prices - 1)
+  local y = h - (price - lo) / (hi - lo) * h * 0.4
+  if prev then pyro.tui.px.line(prev[1], prev[2], x, y, "#56d364") end
+  prev = { x, y }
+end
+```
 
