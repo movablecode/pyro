@@ -5,8 +5,11 @@
 -- (deterministic fake tick series, color choice, pixel mappers, table rows,
 -- formatters); g-05b adds the live Workarea TUI: an ANSI cell table redrawn
 -- statelessly from a coalesced (<= 30 fps) app timer that stops when paused
--- or closed (idle = no CPU). The pixel-layer chart/volume overlay lands with
--- g-05b2 (it needs the Workarea pixel overlay first). Loading this module
+-- or closed (idle = no CPU). g-05b2 adds the pixel-layer chart/volume
+-- overlay: a chart pane on the Workarea TUI pixel layer (pyro.term.px(id),
+-- g-04) with grid, axis labels, a px.line price line from Chart.line_points
+-- and truecolor volume bars from Chart.volume_bars, repainted statelessly
+-- (px.clear + all commands) on the same coalesced frame. Loading this module
 -- without a global `pyro` stays a side-effect-free pure Chart module.
 
 Chart = {}
@@ -153,7 +156,8 @@ Chart.volume_bars = (ticks, scale, key) ->
     if type(v) == "number" and v > 0
       cx = if n == 1 then (left + right) / 2 else left + slot * (i - 0.5)
       h = math.min(math.max(v / maxv, 0), 1) * (bottom - top)
-      table.insert bars, { x: cx - w / 2, y: bottom - h, w: w, h: h }
+      table.insert bars, { x: cx - w / 2, y: bottom - h, w: w, h: h,
+        dir: tick.dir, color: Chart.pick_color(tick.dir or 0) }
   return bars
 
 --------------------------------------------------------------------------
@@ -275,6 +279,165 @@ Chart.status_text = (opts) ->
   return txt
 
 --------------------------------------------------------------------------
+-- g-05b2: pure helpers for the Workarea TUI pixel chart (drawn through the
+-- g-04 pixel layer, pyro.term.px(id)). Split, layout, axes, and painting
+-- are deterministic; paint_chart() takes the px table (a recorder in the
+-- mlua tests) so the chart needs no UI. Clearing the px list per frame
+-- stays the UI's job. No pyro.* calls in this section.
+--------------------------------------------------------------------------
+
+-- Fixed table-pane width (its rows are ~36 columns); the chart takes the
+-- rest. Below the minimums there is no room for a readable chart + axes,
+-- so the board falls back to the full-width cell table.
+Chart.CHART_MIN_COLS = 84
+Chart.CHART_MIN_ROWS = 10
+Chart.CHART_TABLE_W = 40
+
+-- Horizontal split for a cols x rows Workarea TUI:
+-- { chart, chart_cols, table_cols } (chart_cols 0 when the chart hides).
+Chart.pane_split = (cols, rows) ->
+  c = math.floor(tonumber(cols) or 0)
+  r = math.floor(tonumber(rows) or 0)
+  if c < Chart.CHART_MIN_COLS or r < Chart.CHART_MIN_ROWS or c - Chart.CHART_TABLE_W < 44
+    return { chart: false, chart_cols: 0, table_cols: math.max(c, 0) }
+  { chart: true, chart_cols: c - Chart.CHART_TABLE_W, table_cols: Chart.CHART_TABLE_W }
+
+-- The newest n ticks, oldest -> newest (the chart window). Never mutates.
+Chart.recent_ticks = (ticks, n) ->
+  list = ticks or {}
+  n = math.floor(tonumber(n) or 0)
+  return {} if n <= 0
+  out = {}
+  for i = math.max(1, #list - n + 1), #list
+    table.insert out, list[i]
+  return out
+
+-- Panel layout in logical px inside a w x h chart region (origin top-left):
+-- price labels in the left margin, the line chart above, the volume band
+-- under it, x tick labels in the bottom padding. nil = too small to draw.
+Chart.chart_layout = (w, h, opts) ->
+  opts = opts or {}
+  w = tonumber(w) or 0
+  h = tonumber(h) or 0
+  return nil if w < 200 or h < 90
+  label_w = tonumber(opts.label_w) or 58
+  pad_right = tonumber(opts.pad_right) or 10
+  pad_top = tonumber(opts.pad_top) or 10
+  pad_bottom = tonumber(opts.pad_bottom) or 22
+  gap = tonumber(opts.gap) or 8
+  vol_frac = tonumber(opts.volume_frac) or 0.22
+  vol_h = math.max(10, math.floor((h - pad_top - pad_bottom - gap) * vol_frac))
+  vol_bottom = h - pad_bottom
+  vol_top = vol_bottom - vol_h
+  return nil if vol_top - gap <= pad_top + 10
+  {
+    plot_left: label_w, plot_right: w - pad_right
+    plot_top: pad_top, plot_bottom: vol_top - gap
+    vol_left: label_w, vol_right: w - pad_right
+    vol_top: vol_top, vol_bottom: vol_bottom
+  }
+
+-- Evenly spaced axis lines bottom (y_min) -> top (y_max); each entry is
+-- { value, y } with y from scale_y (screen y grows DOWN). count is clamped
+-- to 1..12; a flat domain yields one centered line; no domain -> none.
+Chart.grid_lines = (y_min, y_max, top, bottom, count) ->
+  if type(y_min) != "number" or type(y_max) != "number" or y_min != y_min or y_max != y_max
+    return {}
+  lines = {}
+  if y_max == y_min
+    table.insert lines, { value: y_min, y: (top + bottom) / 2 }
+    return lines
+  n = math.floor(tonumber(count) or 5)
+  n = math.max(1, math.min(12, n))
+  for i = 1, n
+    frac = if n == 1 then 0.5 else (i - 1) / (n - 1)
+    v = y_min + (y_max - y_min) * frac
+    table.insert lines, { value: v, y: Chart.scale_y(v, y_min, y_max, top, bottom) }
+  return lines
+
+-- Up to `want` evenly spread 1-based tick indices for x labels, always
+-- starting at the first tick; appends the last tick when the leftover gap
+-- is at least half a step (so labels never crowd the right edge).
+Chart.x_label_indices = (n_ticks, want) ->
+  n = math.floor(tonumber(n_ticks) or 0)
+  return {} if n <= 0
+  k = math.max(2, math.floor(tonumber(want) or 4))
+  step = math.max(1, math.ceil(n / k))
+  out = {}
+  i = 1
+  while i <= n
+    table.insert out, i
+    i += step
+  if out[#out] != n and n - out[#out] >= math.ceil(step / 2)
+    table.insert out, n
+  return out
+
+-- Paint one chart frame through a px API table (the pyro.term.px(id) shape
+-- or a test recorder). Drawn in order: panel background + border, price
+-- grid lines + labels, volume bars (px.fill_rect from Chart.volume_bars,
+-- truecolor by tick.dir), x-label grid + tick numbers, the price line
+-- (px.line from consecutive Chart.line_points) and a last-price marker +
+-- label. Returns true when it painted; a too-small panel, no ticks, or a
+-- missing px table record nothing. The caller px.clear()s once per frame.
+Chart.paint_chart = (px, ticks, opts) ->
+  opts = opts or {}
+  return false if px == nil
+  lay = Chart.chart_layout(opts.w, opts.h, opts)
+  ticks = ticks or {}
+  return false if not lay or #ticks == 0
+  x0 = tonumber(opts.x0) or 0
+  y0 = tonumber(opts.y0) or 0
+  w = tonumber(opts.w) or 0
+  h = tonumber(opts.h) or 0
+  digits = tonumber(opts.digits) or 2
+  grid_col = "#30363d"
+  label_col = "#8b949e"
+  px.fill_rect x0, y0, w, h, "#161b22"
+  px.rect x0 + 1, y0 + 1, w - 2, h - 2, grid_col
+  -- price domain with headroom, then the horizontal grid + price labels
+  mn, mx = Chart.ticks_extent ticks, "price"
+  y_min, y_max = Chart.pad_domain(mn, mx, 0.05)
+  plot = {
+    left: lay.plot_left, right: lay.plot_right
+    top: lay.plot_top, bottom: lay.plot_bottom
+    y_min: y_min, y_max: y_max
+  }
+  grid = Chart.grid_lines(y_min, y_max, plot.top, plot.bottom,
+    math.floor((lay.plot_bottom - lay.plot_top) / 46))
+  for g in *grid
+    gy = y0 + g.y
+    px.line x0 + lay.plot_left, gy, x0 + lay.plot_right, gy, grid_col
+    px.text x0 + 4, math.max(y0 + 1, gy - 14), Chart.fmt_price(g.value, digits), 12, label_col
+  -- volume band: bars from Chart.volume_bars, colored by tick.dir
+  _, max_vol = Chart.ticks_extent ticks, "volume"
+  for b in *Chart.volume_bars(ticks, {
+    left: lay.vol_left, right: lay.vol_right
+    top: lay.vol_top, bottom: lay.vol_bottom
+    max_volume: max_vol
+  })
+    px.fill_rect x0 + b.x, y0 + b.y, b.w, b.h, b.color or Chart.COLORS.flat
+  px.line x0 + lay.vol_left, y0 + lay.vol_bottom, x0 + lay.vol_right, y0 + lay.vol_bottom, grid_col
+  -- x labels (tick numbers) with faint vertical grid lines
+  for i in *Chart.x_label_indices(#ticks, math.floor((lay.plot_right - lay.plot_left) / 90))
+    lx = Chart.scale_x(i, #ticks, lay.plot_left, lay.plot_right)
+    if lx
+      px.line x0 + lx, y0 + lay.plot_top, x0 + lx, y0 + lay.plot_bottom, "#21262d"
+      t = ticks[i].t
+      if t != nil
+        px.text lx - 12, y0 + h - 16, tostring(math.floor(t)), 12, label_col
+  -- the price line: one px.line per consecutive point pair, colored by the
+  -- window's overall trend (green up / red down / grey flat)
+  line_col = opts.line_color or Chart.pick_color((ticks[#ticks].price or 0) - (ticks[1].price or 0))
+  pts = Chart.line_points ticks, plot, "price"
+  for i = 2, #pts
+    px.line x0 + pts[i - 1].x, y0 + pts[i - 1].y, x0 + pts[i].x, y0 + pts[i].y, line_col
+  if #pts > 0
+    last = pts[#pts]
+    px.circle x0 + last.x, y0 + last.y, 3, line_col
+    px.text x0 + lay.plot_left + 8, y0 + 2, Chart.fmt_price(ticks[#ticks].price, digits), 14, line_col
+  return true
+
+--------------------------------------------------------------------------
 -- g-05b: the live UI. One command opens a Workarea TUI (tab-filling ANSI
 -- grid, on_resize) showing the fake quote table; an app-scoped pyro.timer
 -- drives coalesced stateless redraws and simply stops while paused or when
@@ -285,6 +448,7 @@ if pyro and pyro.command
   MIN_FRAME_MS = 40 -- 25 fps ceiling: redraws never exceed 30 fps
   TICK_MS = 500 -- fake feed: one new tick per 500 ms while running
   MAX_CATCHUP = 8
+  CHART_TICKS = 60 -- the pixel chart shows the newest 60 ticks
 
   app =
     term_id: nil
@@ -301,15 +465,21 @@ if pyro and pyro.command
     return unless app.term_id and app.series
     cols = math.max(app.cols, 60)
     rows = math.max(app.rows, 6)
+    split = Chart.pane_split cols, rows
+    table_w = if split.chart then split.table_cols else cols
+    pad_left = if split.chart then string.rep(" ", split.chart_cols) else ""
     list_h = math.max(1, rows - 3) -- header, column header, footer
     first = app.series.ticks[1]
     list_rows = Chart.table_rows app.series, limit: list_h
     buf = { "\x1b[?25l\x1b[H" }
-    hdr = " TUI CHART DEMO (fake feed) | seed 42 | pixel chart: g-05b2 "
+    -- g-05b2: the pixel chart takes the left pane when the tab is wide
+    -- enough; the banner says what is actually on screen.
+    note = if split.chart then "pixel chart live" else "pixel chart: widen (min 84x10)"
+    hdr = " TUI CHART DEMO (fake feed) | seed 42 | #{note} "
     table.insert buf, "\x1b[1;37;44m" .. Chart.pad(hdr, cols) .. "\x1b[0m\x1b[K\r\n"
-    table.insert buf, "\x1b[1;36m" .. Chart.pad("   T        Price       Chg       Vol", cols) .. "\x1b[0m\x1b[K\r\n"
+    table.insert buf, "\x1b[1;36m" .. pad_left .. Chart.pad("   T        Price       Chg       Vol", table_w) .. "\x1b[0m\x1b[K\r\n"
     for r in *list_rows
-      table.insert buf, Chart.render_row(r, cols) .. "\x1b[K\r\n"
+      table.insert buf, pad_left .. Chart.render_row(r, table_w) .. "\x1b[K\r\n"
     for i = #list_rows + 1, list_h
       table.insert buf, "\x1b[K\r\n"
     foot = Chart.status_text
@@ -321,6 +491,20 @@ if pyro and pyro.command
       base: first and first.price
       width: cols
     table.insert buf, "\x1b[1;32m" .. foot .. "\x1b[0m\x1b[K"
+    -- g-05b2: the Workarea TUI pixel layer is redrawn statelessly exactly
+    -- like the cells: px.clear() once per frame, then every command again,
+    -- on the same coalesced (<= 30 fps) schedule. The px size() is the
+    -- renderer's own cols*8.4 x rows*20, so logical px cannot drift.
+    if split.chart
+      pcall ->
+        px = pyro.term.px app.term_id
+        px.clear!
+        pw, ph = px.size!
+        cw, chh = pw / cols, ph / rows
+        Chart.paint_chart px, Chart.recent_ticks(app.series.ticks, CHART_TICKS),
+          x0: 0, y0: 2 * chh, w: split.chart_cols * cw, h: (rows - 3) * chh
+    else
+      pcall -> pyro.term.px(app.term_id).clear!
     pyro.term.write app.term_id, table.concat(buf)
 
   step = ->

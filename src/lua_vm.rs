@@ -9341,4 +9341,146 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_tui_chart_demo_pixel_chart_helpers() {
+        // g-05b2: the tui-chart-demo pixel chart — pure pane split, chart
+        // layout, axis grid, x labels, dir-colored volume bars, and
+        // paint_chart() driving an injected px table (the pyro.term.px(id)
+        // shape from g-04) — is deterministic MoonScript. Prove it with a
+        // command recorder, plus the UI wiring contract for the pixel layer.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let plugin_path = concat!(env!("CARGO_MANIFEST_DIR"), "/plugins/tui_chart_demo.moon");
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local src = pyro.fs.read_text(...)
+                local Chart = assert(ms.loadstring(src, "@px_chart_test")().Chart,
+                  "plugin must export Chart")
+
+                -- pane_split: wide = chart pane + fixed table, narrow/short = table only
+                local sp = Chart.pane_split(100, 30)
+                assert(sp.chart and sp.chart_cols + sp.table_cols == 100, "split tiles the width")
+                assert(sp.table_cols >= 40 and sp.chart_cols >= 44, "both panes usable")
+                local sn = Chart.pane_split(80, 30)
+                assert(not sn.chart and sn.chart_cols == 0 and sn.table_cols == 80, "narrow = table only")
+                assert(not Chart.pane_split(100, 6).chart, "short = table only")
+                assert(Chart.pane_split(84, 10).chart, "minimum size paints the chart")
+                assert(not Chart.pane_split(83, 30).chart, "one column under the minimum")
+                assert(not Chart.pane_split(nil, nil).chart, "junk safe")
+
+                -- recent_ticks: newest window, order kept, clamps, no mutation
+                local lst = {}
+                for i = 1, 10 do table.insert(lst, { t = i }) end
+                local rt = Chart.recent_ticks(lst, 4)
+                assert(#rt == 4 and rt[1].t == 7 and rt[4].t == 10, "recent tail oldest->newest")
+                assert(#Chart.recent_ticks(lst, 50) == 10, "window larger than feed")
+                assert(#Chart.recent_ticks(lst, 0) == 0 and #Chart.recent_ticks(nil, 5) == 0, "clamps + nil")
+                assert(#lst == 10, "input untouched")
+
+                -- chart_layout: plot above the volume band inside the panel
+                local lay = Chart.chart_layout(500, 300)
+                assert(lay and lay.plot_left >= 40, "layout for panel size")
+                assert(lay.plot_right < 500 and lay.plot_bottom < lay.vol_top, "plot rect + gap over volume")
+                assert(lay.vol_top < lay.vol_bottom and lay.vol_bottom <= 300, "volume band above x labels")
+                assert(Chart.chart_layout(150, 300) == nil, "too narrow -> no chart")
+                assert(Chart.chart_layout(500, 60) == nil, "too short -> no chart")
+
+                -- grid_lines: evenly spaced, min value at the bottom (y grows down)
+                local gl = Chart.grid_lines(100, 200, 10, 110, 3)
+                assert(#gl == 3 and gl[1].value == 100 and gl[3].value == 200, "values spread bottom->top")
+                assert(gl[1].y == 110 and gl[3].y == 10, "min maps to bottom, max to top")
+                assert(#Chart.grid_lines(0, 1, 0, 100, 0) == 1, "count clamped up")
+                assert(#Chart.grid_lines(0, 1, 0, 100, 99) == 12, "count clamped down")
+                local fg = Chart.grid_lines(50, 50, 0, 100, 5)
+                assert(#fg == 1 and fg[1].y == 50, "flat domain: one centered line")
+                assert(#Chart.grid_lines(nil, 1, 0, 10, 3) == 0, "no domain no lines")
+
+                -- x_label_indices: ascending, starts at 1, stays inside the window
+                local xi = Chart.x_label_indices(60, 4)
+                assert(xi[1] == 1 and #xi >= 3, "spread starts at the first tick")
+                local ascending = true
+                for i = 2, #xi do ascending = ascending and xi[i] > xi[i - 1] end
+                assert(ascending and xi[#xi] <= 60, "ascending inside the window")
+                assert(#Chart.x_label_indices(0, 5) == 0, "no ticks no labels")
+                local x3 = Chart.x_label_indices(3, 10)
+                assert(x3[1] == 1 and x3[2] == 2 and x3[3] == 3, "dense window labels every tick")
+
+                -- volume bars carry the tick-dir truecolor (g-01 hex, for px.fill_rect)
+                local bars = Chart.volume_bars({ { volume = 100, dir = 1 },
+                  { volume = 50, dir = -1 }, { volume = 9, dir = 0 } },
+                  { left = 0, right = 30, top = 0, bottom = 20, max_volume = 100 })
+                assert(#bars == 3, "three bars")
+                assert(bars[1].color == Chart.COLORS.up and bars[2].color == Chart.COLORS.down
+                  and bars[3].color == Chart.COLORS.flat, "bar color follows tick.dir")
+
+                -- paint_chart drives an injected px table (recorder)
+                local function recorder(into)
+                  local px = {}
+                  for _, name in ipairs({ "rect", "fill_rect", "line", "circle", "text" }) do
+                    px[name] = function(...) table.insert(into, { n = name, a = { ... } }) end
+                  end
+                  return px
+                end
+                local function count(ops, name)
+                  local c = 0
+                  for _, o in ipairs(ops) do if o.n == name then c = c + 1 end end
+                  return c
+                end
+                local ser = Chart.new_series { seed = 7, start = 100 }
+                Chart.simulate(ser, 40)
+                local ops = {}
+                local painted = Chart.paint_chart(recorder(ops), Chart.recent_ticks(ser.ticks, 40),
+                  { x0 = 0, y0 = 40, w = 500, h = 300 })
+                assert(painted, "paints a frame")
+                assert(ops[1].n == "fill_rect" and ops[1].a[2] == 40, "panel bg painted at the offset")
+                assert(count(ops, "fill_rect") >= 1 + 39, "bg + one bar per tick")
+                assert(count(ops, "line") >= 39, "price line from consecutive points")
+                assert(count(ops, "text") >= 4, "axis + price labels")
+                assert(count(ops, "circle") == 1, "last-price marker")
+                local hex = "^#%x%x%x%x%x%x$"
+                for _, o in ipairs(ops) do
+                  if o.n ~= "text" then
+                    for _, v in ipairs(o.a) do
+                      assert(type(v) ~= "string" or v:match(hex),
+                        o.n .. " shape color must be #rrggbb, got " .. tostring(v))
+                    end
+                  end
+                end
+                local labelled = false
+                for _, o in ipairs(ops) do
+                  if o.n == "text" and o.a[3]:match("^%d+%.%d%d$") then labelled = true end
+                end
+                assert(labelled, "price axis labels are formatted prices")
+                -- stateless refusals emit no commands at all
+                local none = {}
+                assert(Chart.paint_chart(recorder(none), {}, { x0 = 0, y0 = 0, w = 500, h = 300 }) == false,
+                  "no ticks no paint")
+                assert(Chart.paint_chart(recorder(none), Chart.recent_ticks(ser.ticks, 40),
+                  { x0 = 0, y0 = 0, w = 100, h = 50 }) == false, "tiny panel paints nothing")
+                assert(#none == 0, "refusals record nothing")
+                assert(Chart.paint_chart(nil, { { price = 1 } }, { w = 500, h = 300 }) == false,
+                  "nil px table safe")
+
+                -- wiring contract: the UI really uses the g-04 Workarea pixel layer
+                assert(src:find("pyro.term.px app.term_id", 1, true), "pixel layer via pyro.term.px(id)")
+                assert(src:find("px.clear!", 1, true), "px list cleared every frame")
+                assert(src:find("Chart.paint_chart px", 1, true), "UI paints through the pure helper")
+                assert(src:find("Chart.recent_ticks(app.series.ticks, CHART_TICKS)", 1, true), "bounded chart window")
+                assert(not src:find("pixel chart: g-05b2", 1, true), "placeholder banner replaced")
+                assert(src:find("pixel chart live", 1, true), "banner says live when the chart shows")
+                return "ok"
+                "##,
+            )
+            .call(plugin_path.to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+    }
 }
