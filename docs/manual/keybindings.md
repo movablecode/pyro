@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 21 contexts.
+Audit result: **0** same-context conflict(s) across 22 contexts.
 
 No context binds the same key twice.
 
@@ -28,6 +28,7 @@ No context binds the same key twice.
 - [FTP/SFTP Overwrite Prompt](#workarea.ftp_sftp.overwrite) - Workarea TUI, 5 keys
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
 - [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 2 keys
+- [TUI Chart Demo (fake quotes)](#workarea.tui_chart_demo) - Workarea TUI, 2 keys
 - [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
 - [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
 - [SSH Site Manager (host form)](#popup.ssh_terminal.form) - Popup TUI, 6 keys
@@ -307,6 +308,17 @@ No context binds the same key twice.
 | --- | --- |
 | Any key | Send the keystroke to the remote shell untouched |
 | R / Enter | (only after a drop) reconnect the session |
+
+## TUI Chart Demo (fake quotes)
+
+- Context id: `workarea.tui_chart_demo`
+- Kind: Workarea TUI
+- Handled in: `plugins/tui_chart_demo.moon` (`on_key`; open with command `tui_chart_demo:open`)
+
+| Key | Action |
+| --- | --- |
+| p | Pause / resume the ticker (timer stops while paused) |
+| q / Esc | Close the demo tab |
 
 ## SSH Site Manager (host list)
 

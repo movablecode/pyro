@@ -9231,4 +9231,114 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_tui_chart_demo_workarea_ui_helpers_and_wiring() {
+        // g-05b: the Workarea TUI layer of the tui-chart-demo plugin — ANSI
+        // truecolor row drawing, redraw coalescing, tick pacing, status text —
+        // is pure MoonScript (mlua-tested), and the bundled registration +
+        // command/context wiring is proven against the shipped files.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_chart_ui_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+
+        // Bundled registration: ensure_plugins_in_dir ships the demo as a
+        // builtin package, and the manifest exposes the single command.
+        let init = tmp_dir.join("builtin/tui_chart_demo/init.moon");
+        let manifest = tmp_dir.join("builtin/tui_chart_demo/pyro-plugin.moon");
+        assert!(init.exists(), "bundled tui_chart_demo init.moon");
+        let manifest_src = std::fs::read_to_string(&manifest).unwrap();
+        assert!(manifest_src.contains("name: \"tui_chart_demo\""), "manifest name");
+        assert!(
+            manifest_src.contains("tui_chart_demo:open"),
+            "manifest command"
+        );
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local src = pyro.fs.read_text(...)
+                local Chart = assert(ms.loadstring(src, "@chart_ui_test")().Chart,
+                  "plugin must export Chart")
+                local esc = string.char(27)
+
+                -- sgr_fg: g-01 "#rrggbb" -> 24-bit terminal fg; junk -> nil
+                assert(Chart.sgr_fg("#2ea043") == esc .. "[38;2;46;160;67m", "sgr exact")
+                assert(Chart.sgr_fg("#2EA043") == esc .. "[38;2;46;160;67m", "sgr case-insensitive")
+                assert(Chart.sgr_fg("red") == nil, "sgr rejects words")
+                assert(Chart.sgr_fg("#12345") == nil, "sgr rejects short hex")
+                assert(Chart.sgr_fg(7) == nil, "sgr ignores palette numbers (terminal side)")
+                assert(Chart.sgr_fg(nil) == nil, "sgr nil")
+
+                -- pad: exact-width plain text
+                assert(Chart.pad("abc", 5) == "abc  ", "pad right")
+                assert(Chart.pad("abcdef", 3) == "abc", "pad truncates")
+                assert(Chart.pad(nil, 4) == "    ", "pad nil")
+                assert(Chart.pad("x", 0) == "", "pad zero width")
+
+                -- render_row: SGR + fixed columns + reset, full width
+                local row = { t = 7, price_text = "101.23", pct_text = "+1.23%",
+                  volume_text = "1.2K", color = "#cf222e" }
+                local sgr = Chart.sgr_fg("#cf222e")
+                local reset = esc .. "[0m"
+                local line = Chart.render_row(row, 40)
+                assert(line:sub(1, #sgr) == sgr, "row starts with its color")
+                assert(line:sub(-#reset) == reset, "row resets at the end")
+                local body = line:sub(#sgr + 1, -#reset - 1)
+                assert(#body == 40, "row padded to the exact width")
+                assert(body:find("101.23", 1, true) and body:find("+1.23%", 1, true)
+                  and body:find("1.2K", 1, true), "row carries price/chg/vol")
+                local plain = Chart.render_row({ t = 1, price_text = "1.00",
+                  pct_text = "0", volume_text = "5", color = "not-a-color" }, 20)
+                assert(plain:sub(1, 1) ~= esc and #plain == 20, "unknown color stays uncolored")
+                assert(Chart.render_row({}, 10) ~= nil, "empty row survives")
+
+                -- frame_due: coalesce redraws to the frame budget (<= 30 fps)
+                assert(Chart.frame_due(0, nil, 40) == true, "first frame is always due")
+                assert(Chart.frame_due(40, 0, 40) == true, "exact interval is due")
+                assert(Chart.frame_due(39, 0, 40) == false, "too early")
+                assert(Chart.frame_due(100, 40, 40) == true, "late frame is due")
+                assert(Chart.frame_due(nil, 10, 40) == false, "no clock never draws")
+
+                -- ticks_to_advance: pacing + catch-up clamp
+                assert(Chart.ticks_to_advance(40, 500, 8) == 0, "short frame adds nothing")
+                assert(Chart.ticks_to_advance(500, 500, 8) == 1, "one full period")
+                assert(Chart.ticks_to_advance(1100, 500, 8) == 2, "two periods")
+                assert(Chart.ticks_to_advance(12000, 500, 8) == 8, "catch-up clamps")
+                assert(Chart.ticks_to_advance(-5, 500, 8) == 0, "negative elapsed")
+                assert(Chart.ticks_to_advance(500, 0, 8) == 0, "zero period guard")
+
+                -- status_text: mode + fps cap + tick + price, padded when asked
+                local s = Chart.status_text({ paused = true, min_frame_ms = 40, t = 12,
+                  price = 100, base = 100, width = 30 })
+                assert(s:find("PAUSED", 1, true) and s:find("25fps", 1, true), "paused status")
+                assert(#s == 30, "status padded to width")
+                local s2 = Chart.status_text({ paused = false, t = 3, price = 1, base = 2 })
+                assert(s2:find("RUNNING", 1, true) and s2:find("q:close", 1, true), "running status")
+
+                -- wiring contract: what the Rust-side audits and F1 rely on
+                assert(src:find('kind: "workarea"', 1, true), "Workarea TUI kind is explicit")
+                assert(src:find('context: "workarea.tui_chart_demo"', 1, true), "F1 help context")
+                assert(src:find("pyro.timer.every MIN_FRAME_MS, step", 1, true), "coalesced redraw timer")
+                assert(src:find('bytes == "p" or bytes == "P"', 1, true), "pause key")
+                assert(src:find("pyro.term.close tid", 1, true), "close drops the tab")
+                assert(src:find('pyro.command "open", open_ui', 1, true), "command registration")
+                assert(src:find("if pyro and pyro.command", 1, true), "pure loads have no side effects")
+                return "ok"
+                "##,
+            )
+            .call(init.to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
