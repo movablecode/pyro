@@ -6911,6 +6911,65 @@ mod tests {
     }
 
     #[test]
+    fn test_st05_bracket_ops_acceptance() {
+        // st-05 acceptance in one walk: Ctrl+M jump to matching bracket,
+        // Ctrl+Shift+M select to matching bracket, Ctrl+Shift+J expand to
+        // indentation. All three were already implemented and wired in the
+        // default key bindings; this pins the three default chords AND walks
+        // the buffer semantics end to end (a rename/chord drift fails here).
+        for (chord, cmd) in [
+            ("ctrl+m", "jump_to_matching_bracket"),
+            ("ctrl+shift+m", "select_to_matching_bracket"),
+            ("ctrl+shift+j", "expand_selection_to_indentation"),
+        ] {
+            assert_eq!(
+                crate::config::DEFAULT_KEYBINDING_PAIRS
+                    .iter()
+                    .find(|(k, _)| *k == chord)
+                    .map(|(_, v)| *v),
+                Some(cmd),
+                "default key binding for {chord}"
+            );
+        }
+
+        let mut buf = Buffer::new(1);
+        buf.set_text("fn f() {\n    if a {\n        g(1);\n    }\n}");
+        // Ctrl+M from the outer '{' (line 0 col 7) lands ON the matching '}'
+        // (line 4 col 0), and back again.
+        buf.set_cursor_clamped(0, 7);
+        assert!(buf.jump_to_matching_bracket(false));
+        assert_eq!((buf.cursor_line, buf.cursor_col), (4, 0));
+        assert!(buf.jump_to_matching_bracket(false));
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 7));
+        // from INSIDE a nested pair the NEAREST enclosing bracket answers,
+        // not the outer one: caret on the '(' of g(1) -> its ')'
+        buf.set_cursor_clamped(2, 9);
+        assert!(buf.jump_to_matching_bracket(false));
+        assert_eq!((buf.cursor_line, buf.cursor_col), (2, 11));
+        // no brackets anywhere -> no-op, no cursor theft
+        buf.set_text("no brackets");
+        buf.set_cursor_clamped(0, 3);
+        assert!(!buf.jump_to_matching_bracket(false));
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 3));
+
+        // Ctrl+Shift+M from the outer '{': the selection spans to the '}'
+        // (anchor stays on '{'; the range excludes the destination bracket).
+        buf.set_text("fn f() {\n    if a {\n        g(1);\n    }\n}");
+        buf.set_cursor_clamped(0, 7);
+        assert!(buf.jump_to_matching_bracket(true));
+        let sel = buf.selected_text().expect("extend jump selects");
+        assert!(sel.starts_with("{\n") && sel.contains("g(1);") && sel.ends_with("    }\n"), "{sel:?}");
+        assert_eq!((buf.cursor_line, buf.cursor_col), (4, 0));
+
+        // Ctrl+Shift+J from a caret deep in the block selects exactly the
+        // deepest indent run (line 2 only; the indent-4 lines break upward
+        // and downward), indent included, on top of the live selection.
+        buf.set_cursor_clamped(2, 12);
+        assert!(buf.expand_selection_to_indentation());
+        assert_eq!(buf.selected_text().as_deref(), Some("        g(1);"));
+    }
+
+    #[test]
     fn test_ctrl_click_adds_independent_carets() {
         let mut buf = Buffer::new(1);
         buf.set_text("ab\ncd");
