@@ -196,3 +196,29 @@ host-key check + connect sequence re-runs); every other key is a no-op, so you
 cannot mistype into a dead tab. Each press starts a fresh attempt — if the
 server is still down you get the red `Failed to start SSH: ...` line and can
 press `Enter` again later. Closing the tab closes the underlying SSH process.
+
+## Multiple sessions, renaming, and closing
+
+Every destination opens in its **own tab**, and the same host (even the same
+user@host twice) can be open as many times as you like. The tab carries a
+per-session counter, so two sessions to `build-01` read like `ssh build-01
+#1` and `ssh build-01 #2`.
+
+| Key | Behaviour |
+| --- | --- |
+| `F2` (inside an SSH tab) | Rename the tab: type the new name, `Enter` to apply (`pyro.term.set_title`), `Esc` to keep the old one. |
+| `Ctrl+W` | Close the tab. If a live SSH session is still running, a confirm popup appears first. |
+
+``` SSH Close Confirm
+[pyro] Close "ssh build-01"? The session is still live.
+
+The ssh process is killed when the tab closes.
+   [y / Enter] Close   [N / Esc] Keep open
+```
+
+Answering `y`/`Enter` closes the tab and kills the underlying `ssh` process;
+`N`/`Esc` (or any other key) leaves the session running. The confirm only
+appears while a session is **live**: a disconnected/reconnect-banner tab
+closes without being asked, and a buffer tab's dirty-file confirm behaves
+exactly as before. Renaming does not touch the destination file — it is a
+tab label only.
