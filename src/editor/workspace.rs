@@ -1083,7 +1083,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != self.active_tab)
-            .map(|(_, t)| t.clone())
+            .map(|(_, t)| *t)
             .collect();
         for t in &to_record {
             self.record_closed_tab(t);

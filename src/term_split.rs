@@ -204,7 +204,7 @@ impl Layout {
             Some(id) => Some(*id),
             None => after.last().copied(),
         };
-        Some(self.focus?)
+        self.focus
     }
 
     /// Tile (0, 0, width, height) into per-pane rects.

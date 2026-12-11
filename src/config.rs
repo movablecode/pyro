@@ -984,7 +984,7 @@ fn title_visible(rect: &PxRect, monitors: &[MonitorGeometry]) -> bool {
     monitors.iter().any(|m| {
         strip
             .intersection(&PxRect::monitor(m))
-            .map_or(false, |i| i.w >= need_w && i.h >= strip_h)
+            .is_some_and(|i| i.w >= need_w && i.h >= strip_h)
     })
 }
 

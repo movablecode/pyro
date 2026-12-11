@@ -89,7 +89,7 @@ impl Dictionary {
             return;
         }
         let len = word.chars().count();
-        if len < MIN_WORD_LEN || len > MAX_WORD_LEN {
+        if !(MIN_WORD_LEN..=MAX_WORD_LEN).contains(&len) {
             return;
         }
         self.scanned += 1;

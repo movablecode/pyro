@@ -245,7 +245,7 @@ pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<(), String> {
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -263,7 +263,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -277,7 +277,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let c_pad = chunk[2] == b'=';
@@ -873,24 +873,22 @@ pub fn load_plugins_lock(compiler_lua: &Lua, plugins_dir: &Path) -> Vec<LockEntr
         let Ok(pkgs) = tbl.get::<LuaTable>("packages") else {
             return Ok(out);
         };
-        for item in pkgs.sequence_values::<LuaTable>() {
-            if let Ok(pt) = item {
-                let name = pt.get::<String>("name").unwrap_or_default();
-                let version = pt.get::<String>("version").unwrap_or_default();
-                if name.is_empty() || version.is_empty() {
-                    continue;
-                }
-                out.push(LockEntry {
-                    name,
-                    version,
-                    repo: pt.get::<String>("repo").unwrap_or_default(),
-                    tag: pt.get::<String>("tag").unwrap_or_default(),
-                    sha256: pt.get::<String>("sha256").unwrap_or_default(),
-                    source: pt
-                        .get::<String>("source")
-                        .unwrap_or_else(|_| "official".into()),
-                });
+        for pt in pkgs.sequence_values::<LuaTable>().flatten() {
+            let name = pt.get::<String>("name").unwrap_or_default();
+            let version = pt.get::<String>("version").unwrap_or_default();
+            if name.is_empty() || version.is_empty() {
+                continue;
             }
+            out.push(LockEntry {
+                name,
+                version,
+                repo: pt.get::<String>("repo").unwrap_or_default(),
+                tag: pt.get::<String>("tag").unwrap_or_default(),
+                sha256: pt.get::<String>("sha256").unwrap_or_default(),
+                source: pt
+                    .get::<String>("source")
+                    .unwrap_or_else(|_| "official".into()),
+            });
         }
         Ok(out)
     })

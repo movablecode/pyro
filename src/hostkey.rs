@@ -423,7 +423,7 @@ pub fn accepts_answer(answer: &str) -> bool {
 
 /// Mismatch override: only the full word `yes` (never a bare `y`).
 pub fn override_answer(answer: &str) -> bool {
-    answer.trim().to_ascii_lowercase() == "yes"
+    answer.trim().eq_ignore_ascii_case("yes")
 }
 
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
@@ -461,7 +461,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn b64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let mut n: u32 = 0;
         for (i, b) in chunk.iter().enumerate() {

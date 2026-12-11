@@ -140,7 +140,7 @@ impl SyntaxEngine {
         let mut line_idx = 0_usize;
 
         for line in LinesWithEndings::from(text) {
-            let hit = cache.lines.get(line_idx).map_or(false, |c| {
+            let hit = cache.lines.get(line_idx).is_some_and(|c| {
                 c.line_text == line && c.start_parse == cur_parse && c.start_hl == cur_hl
             });
             if hit {

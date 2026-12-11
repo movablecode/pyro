@@ -177,7 +177,7 @@ impl SplitLayout {
     /// Pane rects filling (0,0,w,h). Rounding: the first child gets
     /// floor(size * pct / 100), kept at >= 1px while the container has
     /// >= 2px; the second gets the remainder, so rects always tile the
-    /// container exactly (nested splits too).
+    /// > container exactly (nested splits too).
     pub fn rects(&self, w: u32, h: u32) -> Vec<Rect> {
         let mut out = Vec::new();
         fill_rects(&self.root, Rect { pane: u32::MAX, x: 0, y: 0, w, h }, &mut out);
@@ -257,7 +257,7 @@ impl SplitLayout {
                         Direction::LeftRight => (x - fw as i64).unsigned_abs() as u32,
                         Direction::TopBottom => (y - fh as i64).unsigned_abs() as u32,
                     };
-                    if dist <= slack && best.map_or(true, |(bd, _)| dist < bd) {
+                    if dist <= slack && best.is_none_or(|(bd, _)| dist < bd) {
                         *best = Some((dist, mine));
                     }
                 }
@@ -471,10 +471,10 @@ fn replace_leaf(node: &mut Node, pane: u32, new: Node) -> bool {
         }
         Node::Split { first, second, .. } => {
             if leaf_is(first, pane) {
-                *first = Box::new(new);
+                **first = new;
                 true
             } else if leaf_is(second, pane) {
-                *second = Box::new(new);
+                **second = new;
                 true
             } else if replace_leaf(first, pane, new.clone()) {
                 true
@@ -508,7 +508,7 @@ fn remove_leaf(node: &mut Node, pane: u32) -> bool {
 
 /// Nearest ancestor split of `pane`: its `first_pct` and whether the pane
 /// hangs on the second side (so the caller can flip the drag sign).
-fn find_pct<'a>(node: &'a mut Node, pane: u32) -> Option<(&'a mut u32, bool)> {
+fn find_pct(node: &mut Node, pane: u32) -> Option<(&mut u32, bool)> {
     match node {
         Node::Leaf { .. } => None,
         Node::Split { first_pct, first, second, .. } => {

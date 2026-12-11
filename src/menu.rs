@@ -188,10 +188,8 @@ pub fn hit_collapsed_menu_btn(show_menu_bar: bool, x: f32, y: f32) -> bool {
     if show_menu_bar {
         return false;
     }
-    x >= COLLAPSED_BTN_X
-        && x <= COLLAPSED_BTN_X + COLLAPSED_BTN_W
-        && y >= 4.0
-        && y <= TAB_BAR_HEIGHT - 4.0
+    (COLLAPSED_BTN_X..=COLLAPSED_BTN_X + COLLAPSED_BTN_W).contains(&x)
+        && (4.0..=TAB_BAR_HEIGHT - 4.0).contains(&y)
 }
 
 pub fn hit_collapsed_root_item(x: f32, y: f32) -> Option<usize> {

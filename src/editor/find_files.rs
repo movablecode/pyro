@@ -176,7 +176,7 @@ pub fn collect_files(root: &Path, opts: &FindOptions) -> Vec<(String, PathBuf)> 
     if root.is_dir() {
         walk(root, root, 0, opts, &mut out);
     }
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by_key(|a| a.0.to_lowercase());
     out
 }
 

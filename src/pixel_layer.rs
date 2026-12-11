@@ -89,7 +89,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<PxImage, String> {
         return Err("empty image".to_string());
     }
     let mut data = rgba.into_raw();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a != 255 {
             px[0] = div255(px[0] as u32 * a) as u8;
@@ -290,7 +290,7 @@ pub fn handle_free(id: u32) -> bool {
 // ------------------------------------------------------------ rasterizer ---
 
 /// Circular-arc control-point constant for cubic Béziers.
-const KAPPA: f32 = 0.552_284_75;
+const KAPPA: f32 = 0.552_284_8;
 
 /// Path of a rounded rect; `r` is clamped to half the shorter side.
 pub fn round_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<SkPath> {

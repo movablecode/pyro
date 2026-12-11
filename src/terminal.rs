@@ -750,8 +750,8 @@ impl TerminalSession {
                     match mode {
                         25 => self.cursor_visible = true,
                         2004 => self.bracketed_paste = true,
-                        1049 | 47 | 1047 => {
-                            if self.alt_grid.is_none() {
+                        1049 | 47 | 1047
+                            if self.alt_grid.is_none() => {
                                 self.alt_cursor = (self.cursor_col, self.cursor_row);
                                 let old = std::mem::replace(
                                     &mut self.grid,
@@ -761,7 +761,6 @@ impl TerminalSession {
                                 self.cursor_col = 0;
                                 self.cursor_row = 0;
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -1055,7 +1054,7 @@ impl TerminalSession {
             self.scroll_offset = off;
             return;
         }
-        self.scroll_offset = if vrow < sb_len { sb_len - vrow } else { 0 };
+        self.scroll_offset = sb_len.saturating_sub(vrow);
     }
 
     /// Set the query, refresh matches, and jump the viewport to the first hit.

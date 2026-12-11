@@ -727,7 +727,7 @@ impl GpuState {
         let t_idx = target_idx as usize;
         let target_x = preferred_x.unwrap_or(cur_x);
         let target_run = &runs[t_idx];
-        let has_next_same_line = runs.get(t_idx + 1).map_or(false, |r| r.line_i == target_run.line_i);
+        let has_next_same_line = runs.get(t_idx + 1).is_some_and(|r| r.line_i == target_run.line_i);
         let best_byte = Self::pick_byte_at_x(target_run, target_x, has_next_same_line);
         Some((target_run.line_i, best_byte, target_x))
     }
@@ -789,7 +789,7 @@ impl GpuState {
         };
         let target_x = preferred_x.unwrap_or(cur_x);
         let target_run = &runs[target_idx];
-        let has_next_same_line = runs.get(target_idx + 1).map_or(false, |r| r.line_i == target_run.line_i);
+        let has_next_same_line = runs.get(target_idx + 1).is_some_and(|r| r.line_i == target_run.line_i);
         let best_byte = Self::pick_byte_at_x(target_run, target_x, has_next_same_line);
         let scroll_delta = target_run.line_top - cur_top;
         Some((target_run.line_i, best_byte, target_x, scroll_delta))
@@ -830,11 +830,10 @@ impl GpuState {
             .find(|&(_, ch)| ch != ' ' && ch != '\t')
             .map(|(i, _)| i)
             .unwrap_or(0);
-        if !is_first_run_of_line {
-            if cursor_byte_in_line != run.start {
+        if !is_first_run_of_line
+            && cursor_byte_in_line != run.start {
                 return Some((cursor_line, run.start));
             }
-        }
         // Smart Home: toggle between first non-whitespace char and column 0
         if indent_byte > 0 && cursor_byte_in_line != indent_byte {
             Some((cursor_line, indent_byte))
@@ -854,7 +853,7 @@ impl GpuState {
     ) -> Option<(usize, usize, bool)> {
         let (cur_idx, _) = Self::find_visual_cursor(runs, cursor_line, cursor_byte_in_line)?;
         let run = &runs[cur_idx];
-        let has_next_same_line = runs.get(cur_idx + 1).map_or(false, |r| r.line_i == cursor_line);
+        let has_next_same_line = runs.get(cur_idx + 1).is_some_and(|r| r.line_i == cursor_line);
         if !has_next_same_line {
             return Some((cursor_line, run.end, true));
         }
@@ -1590,8 +1589,8 @@ impl GpuState {
                 }
             }
 
-            if run.line_i == cursor_line {
-                if cursor_rect.is_none() || cursor_byte_in_line >= run.start {
+            if run.line_i == cursor_line
+                && (cursor_rect.is_none() || cursor_byte_in_line >= run.start) {
                     let mut cx = editor_draw_x;
                     for &(gs, _, gx, gw) in &run.glyphs {
                         if cursor_byte_in_line <= gs {
@@ -1612,7 +1611,6 @@ impl GpuState {
                         });
                     }
                 }
-            }
 
             for &(ex_line, ex_cbyte_in_line, ex_sel) in extra_cursors {
                 if let Some((sel_start, sel_end)) = ex_sel {
@@ -2502,13 +2500,13 @@ impl GpuState {
         frame.fill(bg_u32);
 
         for r in &scaled_rects {
-            fill_rect(&mut frame, bw, bh, r);
+            fill_rect(frame, bw, bh, r);
         }
 
         if cfg.show_menu_bar {
             for (idx, m) in TOP_MENUS.iter().enumerate() {
                 draw_text_buffer(
-                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                     &self.menu_buffers[idx], (m.x + 8.0) * s, 4.0 * s, s,
                     TextColor::rgb(210, 218, 228),
                     ClipBounds { left: (m.x * s) as i32, top: 0, right: ((m.x + m.w) * s) as i32, bottom: (MENU_BAR_HEIGHT * s) as i32 },
@@ -2516,7 +2514,7 @@ impl GpuState {
             }
         } else {
             draw_text_buffer(
-                &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.collapsed_btn_buffer, (sb_w + COLLAPSED_BTN_X + 9.0) * s, 7.0 * s, s,
                 TextColor::rgb(220, 228, 238),
                 ClipBounds { left: ((sb_w + COLLAPSED_BTN_X) * s) as i32, top: 0, right: ((sb_w + COLLAPSED_BTN_X + COLLAPSED_BTN_W) * s) as i32, bottom: (TAB_BAR_HEIGHT * s) as i32 },
@@ -2525,7 +2523,7 @@ impl GpuState {
         for (idx, &x) in tab_positions.iter().enumerate() {
             let active = tabs[idx].1;
             draw_text_buffer(
-                &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.tab_buffers[idx], (x + 12.0) * s, (tbar_top + 8.0) * s, s,
                 if active { TextColor::rgb(235, 240, 248) } else { TextColor::rgb(140, 150, 165) },
                 ClipBounds { left: (x * s) as i32, top: (tbar_top * s) as i32, right: ((x + tab_w - 6.0) * s) as i32, bottom: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32 },
@@ -2534,7 +2532,7 @@ impl GpuState {
         let content_bottom_px = (content_bottom * s) as i32;
         if cfg.show_sidebar {
             draw_text_buffer(
-                &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.sidebar_buffer, 8.0 * s, (sb_top + 8.0 - sidebar_scroll_y) * s, s,
                 TextColor::rgb(185, 196, 210),
                 ClipBounds { left: 0, top: (sb_top * s) as i32, right: ((SIDEBAR_WIDTH - 4.0) * s) as i32, bottom: content_bottom_px },
@@ -2547,7 +2545,7 @@ impl GpuState {
             let term_h = (content_bottom - term_y).max(20.0);
             if term_panes.is_empty() {
                 render_terminal_to_frame(
-                    &mut frame,
+                    frame,
                     bw,
                     bh,
                     s,
@@ -2583,7 +2581,7 @@ impl GpuState {
                 let cell_h = crate::tui::PX_CELL_H;
                 for (pane, px, py, pw, ph) in term_panes {
                     render_terminal_to_frame(
-                        &mut frame,
+                        frame,
                         bw,
                         bh,
                         s,
@@ -2604,14 +2602,14 @@ impl GpuState {
         } else {
             if cfg.show_line_numbers {
                 draw_text_buffer(
-                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                     &self.gutter_buffer, (ed_gutter_x + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
                     TextColor::rgb(105, 118, 138),
                     ClipBounds { left: (ed_gutter_x * s) as i32, top: (clip_top_y * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: (ed_bottom * s) as i32 },
                 );
             }
             draw_text_buffer(
-                &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.editor_buffer, editor_draw_x * s, (editor_top_val - cur_scroll_y) * s, s,
                 TextColor::rgb(225, 230, 238),
                 ClipBounds { left: (editor_clip_left * s) as i32, top: (clip_top_y * s) as i32, right: (editor_clip_right * s) as i32, bottom: (ed_bottom * s) as i32 },
@@ -2621,7 +2619,7 @@ impl GpuState {
             for d in &pane_text_draws {
                 if let Some((gx, gy, cl, ct, cr, cb)) = d.gutter {
                     draw_text_buffer(
-                        &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                        frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                         &self.gutter_buffer, gx * s, gy * s, s,
                         TextColor::rgb(105, 118, 138),
                         ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
@@ -2629,7 +2627,7 @@ impl GpuState {
                 }
                 let (tx, ty, cl, ct, cr, cb) = d.text;
                 draw_text_buffer(
-                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                     &self.editor_buffer, tx * s, ty * s, s,
                     TextColor::rgb(225, 230, 238),
                     ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
@@ -2637,21 +2635,21 @@ impl GpuState {
             }
         }
         draw_text_buffer(
-            &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+            frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
             &self.status_buffer, 12.0 * s, (status_y + 3.0) * s, s,
             TextColor::rgb(175, 188, 206),
             ClipBounds { left: 0, top: (status_y * s) as i32, right: bw as i32, bottom: bh as i32 },
         );
 
         for r in &overlay_rects_scaled {
-            fill_rect(&mut frame, bw, bh, r);
+            fill_rect(frame, bw, bh, r);
         }
         if !cfg.show_menu_bar && collapsed_menu_open {
             let rx = sb_w + COLLAPSED_BTN_X;
             for (idx, _) in TOP_MENUS.iter().enumerate() {
                 let ry = TAB_BAR_HEIGHT + (idx as f32 * DROPDOWN_ITEM_HEIGHT);
                 draw_text_buffer(
-                    &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                     &self.collapsed_root_buffers[idx], (rx + 10.0) * s, (ry + 3.0) * s, s,
                     TextColor::rgb(225, 232, 240),
                     ClipBounds { left: (rx * s) as i32, top: (TAB_BAR_HEIGHT * s) as i32, right: ((rx + COLLAPSED_ROOT_W) * s) as i32, bottom: ((TAB_BAR_HEIGHT + TOP_MENUS.len() as f32 * DROPDOWN_ITEM_HEIGHT) * s) as i32 },
@@ -2660,12 +2658,12 @@ impl GpuState {
         }
         for (buf_idx, left, top, col, clip) in overlay_draws {
             draw_text_buffer(
-                &mut frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
+                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
                 &self.dropdown_buffers[buf_idx], left, top, s, col, clip,
             );
         }
 
-        if tui.active && !tui.is_window && !modal.map_or(false, |m| m.help_dialog) {
+        if tui.active && !tui.is_window && !modal.is_some_and(|m| m.help_dialog) {
             let cell_w = crate::tui::PX_CELL_W;
             let cell_h = crate::tui::PX_CELL_H;
             let tui_w = tui.cols as f32 * cell_w;
@@ -2674,12 +2672,12 @@ impl GpuState {
             let tx0 = ((logical_w - tui_w) * 0.5).max(8.0);
             let ty0 = ((logical_h - tui_h) * 0.5).max(8.0);
 
-            fill_rect(&mut frame, bw, bh, &Rect {
+            fill_rect(frame, bw, bh, &Rect {
                 x: (tx0 + 6.0) * s, y: (ty0 + 6.0) * s, w: tui_w * s, h: tui_h * s,
                 color: [0.0, 0.0, 0.0, 0.55],
             });
             render_tui_to_frame(
-                &mut frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
+                frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
                 &mut self.font_system, &mut self.swash_cache, &mut self.tui_buffer,
                 &mut self.glyph_cache,
             );
@@ -5277,7 +5275,7 @@ impl PyroApp {
         let cached = crate::package_mgr::load_cached_index(&cache_dir);
         let stale = cached
             .as_ref()
-            .map_or(true, |(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
+            .is_none_or(|(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
         if stale && self.event_proxy.is_some() {
             self.spawn_index_refresh(false);
         }
@@ -5343,7 +5341,7 @@ impl PyroApp {
         let cached = crate::package_mgr::load_cached_index(&cache_dir);
         let stale = cached
             .as_ref()
-            .map_or(true, |(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
+            .is_none_or(|(_, m)| crate::package_mgr::is_cache_stale(m, ttl, now));
         if stale && self.event_proxy.is_some() {
             self.spawn_index_refresh(false);
         }
@@ -5915,12 +5913,11 @@ impl PyroApp {
             self.request_redraw();
             return;
         }
-        if choice == CloseChoice::Save {
-            if !self.save_active_buffer_interactive() {
+        if choice == CloseChoice::Save
+            && !self.save_active_buffer_interactive() {
                 self.request_redraw();
                 return;
             }
-        }
         self.modal = None;
         self.modal_dragging = false;
         match action {
@@ -6847,7 +6844,7 @@ impl PyroApp {
             .workspace
             .borrow()
             .active_buffer()
-            .map_or(false, |b| b.is_read_only())
+            .is_some_and(|b| b.is_read_only())
         {
             self.request_redraw();
             return true;
@@ -8550,7 +8547,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        if self.tui_window.as_ref().map_or(false, |tw| tw.window.id() == window_id) {
+        if self.tui_window.as_ref().is_some_and(|tw| tw.window.id() == window_id) {
             match event {
                 WindowEvent::CloseRequested => {
                     self.tui.borrow_mut().close();
@@ -10501,7 +10498,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 // from keys at most ~every 2s; focus-in sweeps run unthrottled.
                 if self
                     .last_external_check
-                    .map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2))
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
                 {
                     self.last_external_check = Some(std::time::Instant::now());
                     if self.sweep_external_changes() {
@@ -11231,11 +11228,11 @@ impl PyroApp {
         // ed-17b2c: per-pane draw state + the active pane's wrap width, set
         // BEFORE the cache key is compared (compute_cache_key reads it).
         let split_draw = self.split_draw_state();
-        let split_wrap = self.split_active_rect().and_then(|(_, _, pw, _)| {
+        let split_wrap = self.split_active_rect().map(|(_, _, pw, _)| {
             let c = self.config.borrow();
             let lc = self.workspace.borrow().active_buffer().map(|b| b.rope.len_lines()).unwrap_or(1);
             let local_left = editor_left_offset(c.show_line_numbers, lc);
-            Some(((pw - local_left) - 12.0).max(100.0))
+            ((pw - local_left) - 12.0).max(100.0)
         });
         if let Some(g) = self.gpu.as_mut() {
             g.split_wrap_w = split_wrap;
@@ -11275,7 +11272,7 @@ impl PyroApp {
             .unwrap_or_else(|| (0, 0, 1, true, false, 0, 0, 0, None, 0, false, "UTF-8", None, Vec::new(), 0.0, 0.0));
         let body_text = {
             let cfg = self.config.borrow();
-            let need_text = self.gpu.as_ref().map_or(false, |g| {
+            let need_text = self.gpu.as_ref().is_some_and(|g| {
                 g.compute_cache_key(buf_id, edit_version, preedit_hash, file_path, line_count, &cfg)
                     != g.editor_cache_key
             });
@@ -11291,13 +11288,13 @@ impl PyroApp {
         self.ensure_cursor_visible = false;
         // ed-19b: a popup that lost its caret (mouse click, command, tab
         // switch) is gone before it is drawn.
-        let completion_stale = self.completion.as_ref().map_or(false, |c| {
+        let completion_stale = self.completion.as_ref().is_some_and(|c| {
             c.anchor_buf != buf_id || c.anchor_line != cursor_line || c.anchor_col != cursor_col
         });
         if completion_stale {
             self.completion = None;
         }
-        let shot_path = if self.gpu.as_ref().map_or(false, |g| g.width >= 400 && g.height >= 300) {
+        let shot_path = if self.gpu.as_ref().is_some_and(|g| g.width >= 400 && g.height >= 300) {
             self.screenshot_out.take()
         } else {
             None
@@ -11807,7 +11804,7 @@ fn encode_terminal_key_bytes(key: &Key, text: Option<&str>, ctrl: bool, shift: b
         }
         Key::Character(c) if ctrl && !alt => {
             let ch = c.chars().next().unwrap_or('\0').to_ascii_lowercase();
-            if ('a'..='z').contains(&ch) {
+            if ch.is_ascii_lowercase() {
                 bytes.push((ch as u8) - b'a' + 1);
             }
         }

@@ -868,7 +868,7 @@ impl Buffer {
         before_anchor: Option<usize>,
         group_id: u64,
     ) {
-        if self.clean_undo_len.map_or(false, |cl| cl > self.undo_stack.len()) {
+        if self.clean_undo_len.is_some_and(|cl| cl > self.undo_stack.len()) {
             self.clean_undo_len = None;
         }
         self.redo_stack.clear();
@@ -916,7 +916,7 @@ impl Buffer {
         };
         let mut last_cursor = None;
         let mut last_anchor = None;
-        while self.undo_stack.last().map_or(false, |e| e.group_id == top_gid) {
+        while self.undo_stack.last().is_some_and(|e| e.group_id == top_gid) {
             let entry = self.undo_stack.pop().unwrap();
             let ins_chars = entry.inserted.chars().count();
             if ins_chars > 0 {
@@ -947,7 +947,7 @@ impl Buffer {
         };
         let mut last_cursor = None;
         let mut last_anchor = None;
-        while self.redo_stack.last().map_or(false, |e| e.group_id == top_gid) {
+        while self.redo_stack.last().is_some_and(|e| e.group_id == top_gid) {
             let entry = self.redo_stack.pop().unwrap();
             let rem_chars = entry.removed.chars().count();
             if rem_chars > 0 {
@@ -1139,7 +1139,7 @@ impl Buffer {
             // ed-06: typing at all carets groups exactly like single-caret typing
             // (a typed word is one undo step); replacements and pastes stay alone.
             let is_single_word_char = s.chars().count() == 1
-                && s.chars().next().map_or(false, |c| !c.is_whitespace());
+                && s.chars().next().is_some_and(|c| !c.is_whitespace());
             let kind = if is_single_word_char && !self.any_selection() {
                 LastEditKind::InsertWordChar
             } else {
@@ -1149,7 +1149,7 @@ impl Buffer {
             return;
         }
         let is_single_word_char = s.chars().count() == 1
-            && s.chars().next().map_or(false, |c| !c.is_whitespace());
+            && s.chars().next().is_some_and(|c| !c.is_whitespace());
         let kind = if is_single_word_char && self.selected_range().is_none() {
             LastEditKind::InsertWordChar
         } else {
@@ -1197,7 +1197,7 @@ impl Buffer {
                 let len = self.rope.len_chars();
                 let mut list = self.all_cursors_sorted();
                 let any_hop = list.iter().any(|(c, a, _)| {
-                    a.map_or(true, |anc| anc == *c) && *c < len && self.rope.char(*c) == ch
+                    a.is_none_or(|anc| anc == *c) && *c < len && self.rope.char(*c) == ch
                 });
                 if any_hop {
                     let gid = self.alloc_group_id(LastEditKind::None);
@@ -1206,7 +1206,7 @@ impl Buffer {
                     let ch_s = ch.to_string();
                     for i in (0..list.len()).rev() {
                         let (c, a, _) = list[i];
-                        let has_sel = a.map_or(false, |anc| anc != c);
+                        let has_sel = a.is_some_and(|anc| anc != c);
                         if !has_sel && c < len && self.rope.char(c) == ch {
                             list[i].0 = c + 1;
                             list[i].1 = None;
@@ -1306,7 +1306,7 @@ impl Buffer {
             let gid = self.alloc_group_id(LastEditKind::None);
             let before_cursor = (self.cursor_line, self.cursor_col);
             let before_anchor = self.selection_anchor;
-            let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
+            let was_forward = before_anchor.is_none_or(|a| a <= self.cursor_char_idx());
             let open_s = open_c.to_string();
             let close_s = close_c.to_string();
             self.rope.insert(end, &close_s);
@@ -1992,7 +1992,7 @@ impl Buffer {
                     gid,
                 );
             }
-            let was_forward = self.selection_anchor.map_or(true, |a| a <= self.cursor_char_idx());
+            let was_forward = self.selection_anchor.is_none_or(|a| a <= self.cursor_char_idx());
             if was_forward {
                 self.selection_anchor = Some(anchor_pos);
                 self.set_cursor_from_char_idx(cursor_pos);
@@ -2650,7 +2650,7 @@ impl Buffer {
             self.rope.remove(block_start..block_end);
             self.rope.insert(block_start, &inserted);
             if had_sel {
-                let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
+                let was_forward = before_anchor.is_none_or(|a| a <= self.cursor_char_idx());
                 let ns = sel_start.saturating_sub(swap_shift);
                 let ne = sel_end.saturating_sub(swap_shift);
                 if was_forward {
@@ -2678,7 +2678,7 @@ impl Buffer {
             self.rope.remove(block_start..block_end);
             self.rope.insert(block_start, &inserted);
             if had_sel {
-                let was_forward = before_anchor.map_or(true, |a| a <= self.cursor_char_idx());
+                let was_forward = before_anchor.is_none_or(|a| a <= self.cursor_char_idx());
                 let ns = sel_start + swap_shift;
                 let ne = sel_end + swap_shift;
                 if was_forward {
@@ -4418,11 +4418,10 @@ impl Buffer {
             }
         }
         let prev = (s, e);
-        if self.expand_selection_to_indentation() {
-            if self.selected_range() != Some(prev) {
+        if self.expand_selection_to_indentation()
+            && self.selected_range() != Some(prev) {
                 return true;
             }
-        }
         self.select_all();
         true
     }

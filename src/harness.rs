@@ -258,12 +258,12 @@ impl SynKey {
             }
         };
         let named = |s: &'static str| Some(s.as_bytes().to_vec());
-        let plain = self.ctrl == false && self.alt == false && self.shift == false;
+        let plain = !self.ctrl && !self.alt && !self.shift;
         match self.kind {
             SynKind::Char(c) => {
                 if self.ctrl && !self.alt {
                     let code = match c.to_ascii_lowercase() {
-                        c if ('a'..='z').contains(&c) => (c as u8) - b'a' + 1,
+                        c if c.is_ascii_lowercase() => (c as u8) - b'a' + 1,
                         c if ('1'..='9').contains(&c) => (c as u8) - b'0',
                         '/' => 0x1f,
                         ']' => 0x1d,

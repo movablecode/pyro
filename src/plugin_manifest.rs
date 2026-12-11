@@ -213,16 +213,14 @@ pub fn load_permission_approvals(
     };
     with_sandboxed_moon_table(compiler_lua, "@permission_approvals.moon", &src, |tbl| {
         let mut out = HashMap::new();
-        for pair in tbl.pairs::<String, LuaTable>() {
-            if let Ok((plugin_id, perms_tbl)) = pair {
-                let perms = ManifestPermissions {
-                    net: perms_tbl.get::<bool>("net").unwrap_or(false),
-                    ffi: perms_tbl.get::<bool>("ffi").unwrap_or(false),
-                    fs: perms_tbl.get::<bool>("fs").unwrap_or(false),
-                    process: perms_tbl.get::<bool>("process").unwrap_or(false),
-                };
-                out.insert(plugin_id, perms);
-            }
+        for (plugin_id, perms_tbl) in tbl.pairs::<String, LuaTable>().flatten() {
+            let perms = ManifestPermissions {
+                net: perms_tbl.get::<bool>("net").unwrap_or(false),
+                ffi: perms_tbl.get::<bool>("ffi").unwrap_or(false),
+                fs: perms_tbl.get::<bool>("fs").unwrap_or(false),
+                process: perms_tbl.get::<bool>("process").unwrap_or(false),
+            };
+            out.insert(plugin_id, perms);
         }
         Ok(out)
     })
@@ -407,20 +405,18 @@ pub fn load_bus_grants(compiler_lua: &Lua, plugins_root: &Path) -> Vec<BusGrant>
     };
     with_sandboxed_moon_table(compiler_lua, "@grants.moon", &src, |tbl| {
         let mut out = Vec::new();
-        for item in tbl.sequence_values::<LuaTable>() {
-            if let Ok(gt) = item {
-                let subscriber = gt.get::<String>("subscriber").unwrap_or_default();
-                let topic_pattern = gt.get::<String>("topic_pattern").unwrap_or_default();
-                let publisher = gt.get::<String>("publisher").unwrap_or_default();
-                let granted_at = gt.get::<u64>("granted_at").unwrap_or(0);
-                if !subscriber.is_empty() && !topic_pattern.is_empty() && !publisher.is_empty() {
-                    out.push(BusGrant {
-                        subscriber,
-                        topic_pattern,
-                        publisher,
-                        granted_at,
-                    });
-                }
+        for gt in tbl.sequence_values::<LuaTable>().flatten() {
+            let subscriber = gt.get::<String>("subscriber").unwrap_or_default();
+            let topic_pattern = gt.get::<String>("topic_pattern").unwrap_or_default();
+            let publisher = gt.get::<String>("publisher").unwrap_or_default();
+            let granted_at = gt.get::<u64>("granted_at").unwrap_or(0);
+            if !subscriber.is_empty() && !topic_pattern.is_empty() && !publisher.is_empty() {
+                out.push(BusGrant {
+                    subscriber,
+                    topic_pattern,
+                    publisher,
+                    granted_at,
+                });
             }
         }
         Ok(out)

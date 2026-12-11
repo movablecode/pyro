@@ -42,7 +42,7 @@ pub fn route_key(ctrl: bool, shift: bool, alt: bool, key_name: &str, text: Optio
         return Cmd::FocusPrev;
     }
     if ctrl && key_name == "Char" {
-        let ch = text.map(|t| t.chars().next()).flatten().map(|c| c.to_ascii_lowercase());
+        let ch = text.and_then(|t| t.chars().next()).map(|c| c.to_ascii_lowercase());
         if shift && !alt {
             return match ch {
                 Some('d') => Cmd::SplitH,

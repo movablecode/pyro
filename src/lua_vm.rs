@@ -205,7 +205,7 @@ fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
             }
         }
         _ => {
-            if n % 2 != 0 || n / 2 > crate::tui::PX_MAX_POLY_POINTS {
+            if !n.is_multiple_of(2) || n / 2 > crate::tui::PX_MAX_POLY_POINTS {
                 return Err(bad());
             }
             pts.reserve(n / 2);
@@ -1113,7 +1113,7 @@ impl LuaVm {
         for (pat, vis) in &spec.exports {
             if topic_matches(pat, topic) {
                 let score = pat.len();
-                if best.map_or(true, |(b_score, _)| score > b_score) {
+                if best.is_none_or(|(b_score, _)| score > b_score) {
                     best = Some((score, *vis));
                 }
             }
@@ -3005,7 +3005,7 @@ impl LuaVm {
                 let canon = std::fs::canonicalize(&p).unwrap_or(p);
                 let out = canon
                     .parent()
-                    .map(|pp| clean_display_path(pp));
+                    .map(clean_display_path);
                 Ok(out)
             })?,
         )?;
@@ -3266,10 +3266,8 @@ impl LuaVm {
                 let program: Option<String> = opts.get("program").ok();
                 let mut extra_args = Vec::new();
                 if let Ok(t) = opts.get::<Table>("extra_args") {
-                    for pair in t.sequence_values::<String>() {
-                        if let Ok(s) = pair {
-                            extra_args.push(s);
-                        }
+                    for s in t.sequence_values::<String>().flatten() {
+                        extra_args.push(s);
                     }
                 }
                 // ssh-09a: local_forwards = { "8080:db:3306", ... } — the
@@ -3278,10 +3276,8 @@ impl LuaVm {
                 let mut forwards = Vec::new();
                 if let Ok(t) = opts.get::<Table>("local_forwards") {
                     let mut specs = Vec::new();
-                    for pair in t.sequence_values::<String>() {
-                        if let Ok(s) = pair {
-                            specs.push(s);
-                        }
+                    for s in t.sequence_values::<String>().flatten() {
+                        specs.push(s);
                     }
                     match crate::portforward::parse_specs(&specs) {
                         Ok(f) => forwards = f,
@@ -3293,10 +3289,8 @@ impl LuaVm {
                 let mut remote_forwards = Vec::new();
                 if let Ok(t) = opts.get::<Table>("remote_forwards") {
                     let mut specs = Vec::new();
-                    for pair in t.sequence_values::<String>() {
-                        if let Ok(s) = pair {
-                            specs.push(s);
-                        }
+                    for s in t.sequence_values::<String>().flatten() {
+                        specs.push(s);
                     }
                     match crate::portforward::parse_remote_specs(&specs) {
                         Ok(f) => remote_forwards = f,
@@ -4094,11 +4088,9 @@ impl LuaVm {
         let Ok(meta) = pyro_tbl.get::<Table>("_command_meta") else {
             return out;
         };
-        for pair in meta.pairs::<String, Table>() {
-            if let Ok((id, info)) = pair {
-                let desc = info.get::<String>("desc").unwrap_or_default();
-                out.push((id, desc));
-            }
+        for (id, info) in meta.pairs::<String, Table>().flatten() {
+            let desc = info.get::<String>("desc").unwrap_or_default();
+            out.push((id, desc));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -4225,23 +4217,21 @@ impl LuaVm {
         let Ok(bindings) = pyro_tbl.get::<Table>("_bindings") else {
             return map;
         };
-        for pair in bindings.pairs::<String, mlua::Value>() {
-            if let Ok((chord, val)) = pair {
-                match val {
-                    mlua::Value::String(s) => {
-                        if let Ok(cmd) = s.to_str() {
-                            map.insert(chord, cmd.to_string());
-                        }
+        for (chord, val) in bindings.pairs::<String, mlua::Value>().flatten() {
+            match val {
+                mlua::Value::String(s) => {
+                    if let Ok(cmd) = s.to_str() {
+                        map.insert(chord, cmd.to_string());
                     }
-                    mlua::Value::Function(_) => {
-                        let cmd_name = format!("__lua_bind:{chord}");
-                        if let Ok(cmds) = pyro_tbl.get::<Table>("_commands") {
-                            let _ = cmds.set(cmd_name.as_str(), val);
-                            map.insert(chord, cmd_name);
-                        }
-                    }
-                    _ => {}
                 }
+                mlua::Value::Function(_) => {
+                    let cmd_name = format!("__lua_bind:{chord}");
+                    if let Ok(cmds) = pyro_tbl.get::<Table>("_commands") {
+                        let _ = cmds.set(cmd_name.as_str(), val);
+                        map.insert(chord, cmd_name);
+                    }
+                }
+                _ => {}
             }
         }
         map
@@ -4610,20 +4600,18 @@ impl LuaVm {
         }
         if let Ok(channels_tbl) = tbl.get::<Table>("plugin_indexes") {
             let mut channels = Vec::new();
-            for item in channels_tbl.sequence_values::<Table>() {
-                if let Ok(ch) = item {
-                    let name = ch.get::<String>("name").unwrap_or_default();
-                    let url = ch.get::<String>("url").unwrap_or_default();
-                    let pubkey = ch.get::<Option<String>>("pubkey").ok().flatten().filter(|s| !s.trim().is_empty());
-                    let allow_unsigned = ch.get::<bool>("allow_unsigned").unwrap_or(false);
-                    if !name.trim().is_empty() && !url.trim().is_empty() {
-                        channels.push(crate::config::PluginIndexChannel {
-                            name,
-                            url,
-                            pubkey,
-                            allow_unsigned,
-                        });
-                    }
+            for ch in channels_tbl.sequence_values::<Table>().flatten() {
+                let name = ch.get::<String>("name").unwrap_or_default();
+                let url = ch.get::<String>("url").unwrap_or_default();
+                let pubkey = ch.get::<Option<String>>("pubkey").ok().flatten().filter(|s| !s.trim().is_empty());
+                let allow_unsigned = ch.get::<bool>("allow_unsigned").unwrap_or(false);
+                if !name.trim().is_empty() && !url.trim().is_empty() {
+                    channels.push(crate::config::PluginIndexChannel {
+                        name,
+                        url,
+                        pubkey,
+                        allow_unsigned,
+                    });
                 }
             }
             cfg.plugin_indexes = channels;
