@@ -976,6 +976,10 @@ impl GpuState {
         hover_editor_fm: Option<usize>,
         tui: &PopupTui,
         active_terminal: Option<&TerminalSession>,
+        // term-02b2: split-pane terminal tabs — every pane's session with its
+        // `(x, y, w, h)` cell rect inside the tab's grid (empty = the normal
+        // single-session paint of `active_terminal`).
+        term_panes: &[(&TerminalSession, u32, u32, u32, u32)],
         ime_preedit: &str,
         screenshot_out: Option<&Path>,
         cfg: &PyroConfig,
@@ -2541,23 +2545,62 @@ impl GpuState {
             let term_y = tbar_top + TAB_BAR_HEIGHT + 4.0;
             let term_w = (logical_w - term_x - 8.0).max(40.0);
             let term_h = (content_bottom - term_y).max(20.0);
-            render_terminal_to_frame(
-                &mut frame,
-                bw,
-                bh,
-                s,
-                term_x,
-                term_y,
-                term_w,
-                term_h,
-                term,
-                &self.ui_theme,
-                &mut self.font_system,
-                &mut self.swash_cache,
-                &mut self.tui_buffer,
-                &mut self.glyph_cache,
-                ime_preedit,
-            );
+            if term_panes.is_empty() {
+                render_terminal_to_frame(
+                    &mut frame,
+                    bw,
+                    bh,
+                    s,
+                    term_x,
+                    term_y,
+                    term_w,
+                    term_h,
+                    term,
+                    &self.ui_theme,
+                    &mut self.font_system,
+                    &mut self.swash_cache,
+                    &mut self.tui_buffer,
+                    &mut self.glyph_cache,
+                    ime_preedit,
+                );
+            } else {
+                // term-02b2: split tab — stamp every pane at its rect; the
+                // 1-cell gutters between rects keep the divider color so the
+                // split reads at a glance (same cells compose_grid reserves).
+                fill_rect(
+                    frame,
+                    bw,
+                    bh,
+                    &Rect {
+                        x: term_x * s,
+                        y: term_y * s,
+                        w: term_w * s,
+                        h: term_h * s,
+                        color: self.ui_theme.sidebar_bg,
+                    },
+                );
+                let cell_w = crate::tui::PX_CELL_W;
+                let cell_h = crate::tui::PX_CELL_H;
+                for (pane, px, py, pw, ph) in term_panes {
+                    render_terminal_to_frame(
+                        &mut frame,
+                        bw,
+                        bh,
+                        s,
+                        term_x + *px as f32 * cell_w,
+                        term_y + *py as f32 * cell_h,
+                        *pw as f32 * cell_w,
+                        *ph as f32 * cell_h,
+                        pane,
+                        &self.ui_theme,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        &mut self.tui_buffer,
+                        &mut self.glyph_cache,
+                        ime_preedit,
+                    );
+                }
+            }
         } else {
             if cfg.show_line_numbers {
                 draw_text_buffer(
@@ -4986,8 +5029,31 @@ impl PyroApp {
             tid
         };
         if let Some(tid) = term_id {
-            self.lua_vm.emit_term_close(tid);
+            self.emit_term_close_tab(tid);
         }
+    }
+
+    /// term-02b2: tear the plugin side of a closing terminal tab down: first
+    /// every split pane PTY that died with the group (ids `close_tab_at`
+    /// parked), then the tab's own session (drops the callback table).
+    fn emit_term_close_tab(&mut self, tid: usize) {
+        let panes = self.workspace.borrow_mut().drain_closed_group_panes(tid);
+        for pane in panes {
+            self.lua_vm.emit_term_pane_close(tid, pane);
+        }
+        self.lua_vm.emit_term_close(tid);
+    }
+
+    /// term-02b2: feed stdin to a terminal pane. Callbacks are registered
+    /// under the tab id; the event carries the focused pane's session id so
+    /// the plugin can route split panes to the right PTY.
+    fn emit_term_input_focused(&self, pane_id: usize, data: &[u8]) {
+        let tab_tid = self
+            .workspace
+            .borrow()
+            .active_terminal_tab_id()
+            .unwrap_or(pane_id);
+        self.lua_vm.emit_term_input_as(tab_tid, pane_id, data);
     }
 
     fn request_close_tab(&mut self, idx: usize) {
@@ -5083,7 +5149,7 @@ impl PyroApp {
                 tids
             };
             for tid in closed_terms {
-                self.lua_vm.emit_term_close(tid);
+                self.emit_term_close_tab(tid);
             }
             self.preferred_visual_x = None;
             self.save_session();
@@ -5136,7 +5202,7 @@ impl PyroApp {
                 tids
             };
             for tid in closed_terms {
-                self.lua_vm.emit_term_close(tid);
+                self.emit_term_close_tab(tid);
             }
             self.preferred_visual_x = None;
             self.save_session();
@@ -5702,7 +5768,14 @@ impl PyroApp {
             })
             .unwrap_or(false);
         self.lua_vm
-            .emit_term_input(tid, &terminal::paste_send_bytes(text, bracketed));
+            .emit_term_input_as(
+                self.workspace
+                    .borrow()
+                    .active_terminal_tab_id()
+                    .unwrap_or(tid),
+                tid,
+                &terminal::paste_send_bytes(text, bracketed),
+            );
         self.request_redraw();
     }
 
@@ -5790,7 +5863,7 @@ impl PyroApp {
                     tid
                 };
                 if let Some(tid) = closed_tid {
-                    self.lua_vm.emit_term_close(tid);
+                    self.emit_term_close_tab(tid);
                 }
                 self.request_close_other_tabs();
                 return;
@@ -5809,7 +5882,7 @@ impl PyroApp {
                     (ws.tabs.iter().position(|t| t.kind == keep_kind), tid)
                 };
                 if let Some(tid) = closed_tid {
-                    self.lua_vm.emit_term_close(tid);
+                    self.emit_term_close_tab(tid);
                 }
                 if let Some(idx) = anchor_idx {
                     self.request_close_tabs_to_right(idx);
@@ -9618,7 +9691,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             term.clear_selection();
                         }
                         if !text.is_empty() {
-                            self.lua_vm.emit_term_input(tid, text.as_bytes());
+                            self.emit_term_input_focused(tid, text.as_bytes());
                         }
                     } else {
                         self.workspace.borrow_mut().promote_active_preview();
@@ -10444,6 +10517,68 @@ impl ApplicationHandler<UserEvent> for PyroApp {
 
                 let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
                 if let Some(tid) = active_tid {
+                    // term-02b2: the split-pane group chords (Ctrl+Shift+D/O/W
+                    // to split or close a pane, Alt+Left/Right to cycle panes)
+                    // belong to the tab's pane group, not the shell. A tab
+                    // without a group only consumes the split chords when its
+                    // plugin registered `on_pane_open` (it must launch a PTY
+                    // into the new pane); everything else reaches the shell.
+                    let group_key_name = match &event.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => Some("Left"),
+                        Key::Named(NamedKey::ArrowRight) => Some("Right"),
+                        Key::Character(_) => Some("Char"),
+                        _ => None,
+                    };
+                    if let Some(gkey) = group_key_name {
+                        let tab_tid_opt = self.workspace.borrow().active_terminal_tab_id();
+                        if let Some(tab_tid) = tab_tid_opt {
+                            let split_supported = self.lua_vm.term_supports_panes(tab_tid);
+                            let outcome = self.workspace.borrow_mut().terminal_group_key(
+                                tab_tid,
+                                ctrl,
+                                shift,
+                                alt,
+                                gkey,
+                                event.text.as_deref(),
+                                split_supported,
+                            );
+                            if let Some(outcome) = outcome {
+                                use editor::workspace::TermGroupOutcome;
+                                match outcome {
+                                    TermGroupOutcome::Nothing => {}
+                                    TermGroupOutcome::Opened { pane_sess, cols, rows, resized } => {
+                                        for (sid, w, h) in resized {
+                                            self.lua_vm.emit_term_resize_as(tab_tid, sid, w, h);
+                                        }
+                                        // The tab's plugin launches the shell
+                                        // into the new pane. A refused or
+                                        // errored handler leaves an empty
+                                        // pane (close chord reaps it).
+                                        self.lua_vm
+                                            .emit_term_pane_open(tab_tid, pane_sess, cols, rows);
+                                    }
+                                    TermGroupOutcome::Closed { pane_sess, tab_closed, resized } => {
+                                        if tab_closed {
+                                            // Workspace already closed the tab
+                                            // (its last pane died): kill the
+                                            // last PTY, then every pane that
+                                            // died with it, then the tab.
+                                            self.lua_vm.emit_term_pane_close(tab_tid, pane_sess);
+                                            self.emit_term_close_tab(tab_tid);
+                                            self.save_session();
+                                        } else {
+                                            self.lua_vm.emit_term_pane_close(tab_tid, pane_sess);
+                                            for (sid, w, h) in resized {
+                                                self.lua_vm.emit_term_resize_as(tab_tid, sid, w, h);
+                                            }
+                                        }
+                                    }
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                        }
+                    }
                     if let Some(chord) = format_key_chord(ctrl, shift, alt, &event.logical_key) {
                         if let Some(cmd) = self.key_bindings.get(&chord).cloned() {
                             let is_global_nav = matches!(
@@ -10604,7 +10739,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             term.scroll_offset = 0;
                             term.clear_selection();
                         }
-                        self.lua_vm.emit_term_input(tid, &bytes);
+                        self.emit_term_input_focused(tid, &bytes);
                         self.request_redraw();
                     }
                     return;
@@ -10988,22 +11123,40 @@ impl PyroApp {
             let new_cols = (term_w / 8.4).floor().max(10.0) as usize;
             let new_rows = (term_h / 20.0).floor().max(2.0) as usize;
             let mut ws_mut = self.workspace.borrow_mut();
-            if let Some(term) = ws_mut.active_terminal_mut() {
-                if term.cols != new_cols || term.rows != new_rows {
-                    let tid = term.id;
-                    term.resize(new_cols, new_rows);
-                    Some((tid, new_cols, new_rows))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            // term-02b2: a split tab re-tiles its group; every pane whose
+            // cells changed gets its own resize event. Plain tabs keep the
+            // single-session path (None = active tab has no group).
+            let term_resize_events: Option<(Option<usize>, Vec<(usize, usize, usize)>)> =
+                match ws_mut.resize_active_group(new_cols, new_rows) {
+                    Some(changes) => {
+                        let tab_tid = ws_mut.active_terminal_tab_id();
+                        Some((tab_tid, changes))
+                    }
+                    None => {
+                        if let Some(term) = ws_mut.active_terminal_mut() {
+                            if term.cols != new_cols || term.rows != new_rows {
+                                let tid = term.id;
+                                term.resize(new_cols, new_rows);
+                                Some((None, vec![(tid, new_cols, new_rows)]))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+            term_resize_events
         } else {
             None
         };
-        if let Some((tid, cols, rows)) = term_resize_event {
-            self.lua_vm.emit_term_resize(tid, cols, rows);
+        if let Some((tab_tid, changes)) = term_resize_event {
+            for (tid, cols, rows) in changes {
+                match tab_tid {
+                    Some(tab) => self.lua_vm.emit_term_resize_as(tab, tid, cols, rows),
+                    None => self.lua_vm.emit_term_resize(tid, cols, rows),
+                }
+            }
         }
         let preedit_hash = if self.ime_preedit.is_empty() {
             0
@@ -11034,6 +11187,8 @@ impl PyroApp {
         }
         let ws = self.workspace.borrow();
         let tabs = ws.tab_titles();
+        // term-02b2: split panes of the ACTIVE tab, if any (empty otherwise).
+        let term_panes = ws.active_group_panes();
         let active_buf = ws.active_buffer();
         let file_path = active_buf.and_then(|b| b.path.as_deref());
         let bookmarks = active_buf.map(|b| &b.bookmarks).unwrap_or(empty_bm);
@@ -11169,6 +11324,7 @@ impl PyroApp {
                 self.hover_editor_fm,
                 &self.tui.borrow(),
                 ws.active_terminal(),
+                &term_panes,
                 &self.ime_preedit,
                 shot_path.as_deref(),
                 &cfg,

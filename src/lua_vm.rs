@@ -82,6 +82,14 @@ struct WorkareaTuiCallbacks {
     /// `pyro.term.close` itself (possibly after asking the user) or leave the
     /// tab open. No handler (or a false return) = plain immediate close.
     on_close_request: Option<RegistryKey>,
+    /// term-02b2: split-pane terminal tabs. Called `(pane_id, cols, rows)`
+    /// when a group chord splits a NEW pane into this tab's grid; the plugin
+    /// must launch its shell into `pane_id` and route the pane's input by
+    /// that id inside this tab's `on_input` (the app tags every input,
+    /// resize, and close event with the SPLIT PANE's session id while the
+    /// callbacks stay registered under the tab). Absent = this tab's plugin
+    /// cannot split (the chords fall through to the shell).
+    on_pane_open: Option<RegistryKey>,
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
@@ -473,6 +481,7 @@ fn open_workarea_tui(
         on_resize: None,
         on_close: None,
         on_close_request: None,
+        on_pane_open: None,
         context: None,
     };
     if let Some(t) = opts {
@@ -510,6 +519,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_close_request") {
             cb.on_close_request = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_pane_open") {
+            cb.on_pane_open = Some(lua.create_registry_value(f)?);
         }
         if let Ok(s) = t.get::<String>("context") {
             if !s.trim().is_empty() {
@@ -734,16 +746,27 @@ impl LuaVm {
         self.xfer_mgr.borrow_mut().set_wake_callback(wake_cb);
     }
 
+    /// Unsplit convenience: `pane_id = cb_id` (see `emit_term_input_as`).
+    #[cfg_attr(not(test), allow(dead_code))] // the app routes via *_as; tests + harness use this
     pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
+        self.emit_term_input_as(term_id, term_id, data);
+    }
+
+    /// term-02b2: feed stdin to a terminal pane. The callback is registered
+    /// under `cb_id` (the TAB's id); the event carries `pane_id` (the focused
+    /// split pane's session id, == `cb_id` when unsplit). The plugin routes
+    /// `pane_id` to the right PTY; ids beyond its own tab are announced by
+    /// `on_pane_open`.
+    pub fn emit_term_input_as(&self, cb_id: usize, pane_id: usize, data: &[u8]) {
         let cb_opt = self
             .workarea_callbacks
             .borrow()
-            .get(&term_id)
+            .get(&cb_id)
             .and_then(|c| c.on_input.as_ref())
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         if let Some(f) = cb_opt {
             if let Ok(s) = self.lua.create_string(data) {
-                if let Err(e) = f.call::<()>((term_id, s)) {
+                if let Err(e) = f.call::<()>((pane_id, s)) {
                     eprintln!("[pyro.term] on_input error: {e}");
                 }
             }
@@ -751,14 +774,19 @@ impl LuaVm {
     }
 
     pub fn emit_term_resize(&self, term_id: usize, cols: usize, rows: usize) {
+        self.emit_term_resize_as(term_id, term_id, cols, rows);
+    }
+
+    /// term-02b2: `on_resize` under `cb_id` tagged with split pane `pane_id`.
+    pub fn emit_term_resize_as(&self, cb_id: usize, pane_id: usize, cols: usize, rows: usize) {
         let cb_opt = self
             .workarea_callbacks
             .borrow()
-            .get(&term_id)
+            .get(&cb_id)
             .and_then(|c| c.on_resize.as_ref())
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         if let Some(f) = cb_opt {
-            if let Err(e) = f.call::<()>((term_id, cols, rows)) {
+            if let Err(e) = f.call::<()>((pane_id, cols, rows)) {
                 eprintln!("[pyro.term] on_resize error: {e}");
             }
         }
@@ -771,6 +799,23 @@ impl LuaVm {
                 if let Err(e) = f.call::<()>(term_id) {
                     eprintln!("[pyro.term] on_close error: {e}");
                 }
+            }
+        }
+    }
+
+    /// term-02b2: one split pane died while its tab lives. The tab's
+    /// `on_close(pane_id)` kills that pane's PTY; the callback table stays
+    /// registered under `cb_id` for the surviving panes.
+    pub fn emit_term_pane_close(&self, cb_id: usize, pane_id: usize) {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&cb_id)
+            .and_then(|c| c.on_close.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        if let Some(f) = cb_opt {
+            if let Err(e) = f.call::<()>(pane_id) {
+                eprintln!("[pyro.term] on_close (pane {pane_id}) error: {e}");
             }
         }
     }
@@ -791,6 +836,40 @@ impl LuaVm {
                 Ok(handled) => handled,
                 Err(e) => {
                     eprintln!("[pyro.term] on_close_request error: {e}");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// term-02b2: does this Workarea TUI tab's plugin support split panes
+    /// (registered `on_pane_open`)? The app only consumes the split chords
+    /// for tabs that answer yes; everything else passes keys to the shell.
+    pub fn term_supports_panes(&self, term_id: usize) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_pane_open.as_ref())
+            .is_some()
+    }
+
+    /// term-02b2: a group chord split a new pane into the tab owned by
+    /// `tab_tid`. Ask its plugin to launch a shell into the pane session
+    /// `pane_id` at `cols x rows` (and route input for `pane_id` inside
+    /// `on_input`). False = no handler / handler error.
+    pub fn emit_term_pane_open(&self, tab_tid: usize, pane_id: usize, cols: usize, rows: usize) -> bool {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&tab_tid)
+            .and_then(|c| c.on_pane_open.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        match cb_opt {
+            Some(f) => match f.call::<()>((pane_id, cols, rows)) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("[pyro.term] on_pane_open error: {e}");
                     false
                 }
             },
@@ -2806,6 +2885,10 @@ impl LuaVm {
             -- terminal tab fed by the PTY connect path with a program
             -- override (no host involved). Bytes flow both ways; closing the
             -- tab closes the shell, and an exiting shell says so in the tab.
+            -- term-02b2: the tab opts into split panes (on_pane_open) and
+            -- keys every PTY conn by the SESSION id its events carry: the
+            -- tab's own shell under the tab id, one shell per split pane
+            -- under the announced pane id (program override connect).
             function pyro.term_profiles.open(profile_id)
               local prof
               if profile_id == nil or profile_id == "" then
@@ -2818,41 +2901,67 @@ impl LuaVm {
               if not prof then
                 return nil, "no such terminal profile: " .. tostring(profile_id)
               end
-              local sess = { closed = false }
-              local tid = pyro.tui.open({
+              local sess = { closed = false } -- tab teardown latch
+              local conns = {}                -- session id -> PTY conn id
+              local function shell_for(id, cols, rows)
+                local cid, err = pyro.ssh.connect({
+                  program = prof.program,
+                  extra_args = prof.args,
+                  cols = cols,
+                  rows = rows,
+                  on_data = function(_, data)
+                    if not sess.closed then pyro.term.write(id, data) end
+                  end,
+                  on_close = function()
+                    conns[id] = nil
+                    if not sess.closed then
+                      pyro.term.write(id, "\27[90m[pyro] shell exited.\27[0m\r\n")
+                    end
+                  end,
+                })
+                if cid then conns[id] = cid end
+                return cid, err
+              end
+              -- Declare tid BEFORE the callbacks: on_close compares against
+              -- it, and a closure inside `local tid = pyro.tui.open({...})`
+              -- would capture the GLOBAL instead of this local.
+              local tid
+              tid = pyro.tui.open({
                 kind = "workarea",
                 title = "shell:" .. prof.id,
                 context = "workarea.term_profiles",
                 cols = 100,
                 rows = 30,
-                on_input = function(_, bytes)
-                  if sess.conn_id then pyro.ssh.send(sess.conn_id, bytes) end
+                on_input = function(id, bytes)
+                  local cid = conns[id]
+                  if cid then pyro.ssh.send(cid, bytes) end
                 end,
-                on_close = function()
-                  sess.closed = true
-                  if sess.conn_id then pyro.ssh.close(sess.conn_id) end
+                on_resize = function(id, cols, rows)
+                  local cid = conns[id]
+                  if cid then pyro.ssh.resize(cid, cols, rows) end
                 end,
-              })
-              local cid, err = pyro.ssh.connect({
-                program = prof.program,
-                extra_args = prof.args,
-                cols = 100,
-                rows = 30,
-                on_data = function(_, data)
-                  if not sess.closed then pyro.term.write(tid, data) end
+                on_pane_open = function(pane_id, cols, rows)
+                  local cid, err = shell_for(pane_id, cols, rows)
+                  if not cid then
+                    pyro.term.write(pane_id, "\27[31m[pyro] Could not start " .. prof.name .. ": " .. tostring(err) .. "\27[0m\r\n")
+                  end
                 end,
-                on_close = function()
-                  sess.conn_id = nil
-                  if not sess.closed then
-                    pyro.term.write(tid, "\27[90m[pyro] shell exited.\27[0m\r\n")
+                on_close = function(id)
+                  local cid = conns[id]
+                  if cid then conns[id] = nil pyro.ssh.close(cid) end
+                  if id == tid then
+                    -- The tab dies: reap every pane shell still running.
+                    sess.closed = true
+                    for _, c in pairs(conns) do pyro.ssh.close(c) end
+                    conns = {}
                   end
                 end,
               })
+              local cid, err = shell_for(tid, 100, 30)
               if not cid then
                 pyro.term.write(tid, "\27[31m[pyro] Could not start " .. prof.name .. ": " .. tostring(err) .. "\27[0m\r\n")
                 return nil, err
               end
-              sess.conn_id = cid
               return tid, cid
             end
         "#;
@@ -5041,6 +5150,58 @@ mod tests {
         }
         assert_eq!(got.as_deref(), Some("ECHO:hello_pnt"));
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_term_pane_open_and_id_tagged_routing() {
+        // term-02b2: the app splits a tab's grid into panes but keeps ONE
+        // callback table per tab. The plugin opts in with `on_pane_open`
+        // (it must launch a PTY shell into the announced pane id) and then
+        // routes input/resize/close events by the id tag they carry.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let id: f64 = vm
+            .lua
+            .load(
+                r#"
+                _ev = {}
+                local id = pyro.term.create({
+                    title = "term-02b2",
+                    cols = 80,
+                    rows = 24,
+                    on_input = function(tid, data) table.insert(_ev, "in:" .. tostring(tid) .. ":" .. #data) end,
+                    on_resize = function(tid, c, r) table.insert(_ev, "rs:" .. tostring(tid) .. ":" .. c .. "x" .. r) end,
+                    on_close = function(tid) table.insert(_ev, "close:" .. tostring(tid)) end,
+                    on_pane_open = function(tid, c, r) table.insert(_ev, "open:" .. tostring(tid) .. ":" .. c .. "x" .. r) end,
+                })
+                return id
+            "#,
+            )
+            .eval()
+            .expect("term.create with on_pane_open");
+        let tid = id as usize;
+        assert!(vm.term_supports_panes(tid), "on_pane_open opts the tab into splits");
+        assert!(!vm.term_supports_panes(tid + 77), "unknown tabs never split");
+
+        // The group chord split a new pane (session 777) under this tab.
+        assert!(vm.emit_term_pane_open(tid, 777, 40, 24));
+        // Survivors were re-tiled: the app tags the resize with the PANE id.
+        vm.emit_term_resize_as(tid, tid, 39, 24);
+        // Bytes typed while the pane is focused carry the pane's id.
+        vm.emit_term_input_as(tid, 777, b"ls\r");
+        // The pane died; its PTY close is tagged, the tab's callback survives.
+        vm.emit_term_pane_close(tid, 777);
+        vm.emit_term_input_as(tid, tid, b"x");
+
+        let seen: String = vm.lua.load("return table.concat(_ev, '|')").eval().unwrap();
+        let t = tid.to_string();
+        let expect =
+            format!("open:777:40x24|rs:{t}:39x24|in:777:3|close:777|in:{t}:1");
+        assert_eq!(seen, expect, "pane events tagged by id, callbacks registered under the tab");
     }
 
     #[test]
@@ -9058,6 +9219,79 @@ mod tests {
             }
             assert!(gone, "closing the session tears the profile shell down");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_term_profiles_split_panes_launch_their_own_shells() {
+        // term-02b2: the local-terminal tab opts into split panes.
+        // on_pane_open launches its OWN PTY shell for the announced pane id,
+        // a pane close reaps only that shell, and the tab close reaps the
+        // rest (program-override connect per pane, keyed by session id).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                assert(pyro.term_profiles.detect()[1], "CI hosts ship at least one profile")
+                _t02_tid = pyro.term_profiles.open(nil)
+                assert(_t02_tid, "open() launches the tab shell")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let tid = vm.lua.load("return _t02_tid").eval::<f64>().unwrap() as usize;
+        assert!(vm.term_supports_panes(tid), "profile tabs opt into splits");
+
+        // A group chord split pane 9001 into the tab: a SECOND shell launches
+        // for it (the app announces the pane session id, the plugin connects).
+        assert!(vm.emit_term_pane_open(tid, 9001, 40, 24), "on_pane_open fires");
+        let n = vm
+            .lua
+            .load("return #pyro.ssh.list()")
+            .call::<usize>(())
+            .unwrap();
+        assert_eq!(n, 2, "tab shell + pane shell are separate PTYs");
+
+        // The pane dies (Ctrl+Shift+W): only its shell is reaped.
+        vm.emit_term_pane_close(tid, 9001);
+        let mut left = 2;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(15) {
+            vm.dispatch_pnt_events();
+            left = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            if left == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(left, 1, "pane close reaps only the pane's shell");
+        assert!(vm.term_supports_panes(tid), "tab callbacks survive a pane close");
+
+        // The tab dies: every remaining shell goes with it.
+        vm.emit_term_close(tid);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(15) {
+            vm.dispatch_pnt_events();
+            left = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            if left == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("tab close must reap every shell (left {left})");
     }
 
     #[test]

@@ -92,6 +92,12 @@ impl Group {
         self.layout.focus()
     }
 
+    /// Per-pane tab rects `(id, x, y, w, h)` in visual order at the group's
+    /// current size (term-02b2: the render path stamps each pane at its x/y).
+    pub fn rects(&self) -> Vec<(u32, u32, u32, u32, u32)> {
+        self.layout.rects(self.cols, self.rows)
+    }
+
     /// Current per-pane sizes `(id, w, h)` in visual order, dividers included.
     pub fn sizes(&self) -> Vec<(u32, u32, u32)> {
         self.layout
