@@ -403,28 +403,24 @@ impl Buffer {
 
     /// Sublime Text `Ctrl+U` (`soft_undo`): steps back through cursor/selection history before falling back to `undo`.
     pub fn soft_undo(&mut self) -> bool {
-        if let Some(top) = self.soft_undo_stack.last() {
-            if top.edit_version == self.edit_version {
-                let snap = self.soft_undo_stack.pop().unwrap();
-                let cur = self.snapshot_cursor_state();
-                self.soft_redo_stack.push(cur);
-                self.restore_cursor_state(snap);
-                return true;
-            }
+        let ev = self.edit_version;
+        if let Some(snap) = self.soft_undo_stack.pop_if(|top| top.edit_version == ev) {
+            let cur = self.snapshot_cursor_state();
+            self.soft_redo_stack.push(cur);
+            self.restore_cursor_state(snap);
+            return true;
         }
         self.undo()
     }
 
     /// Sublime Text `Ctrl+Shift+U` (`soft_redo`): steps forward through cursor/selection history before falling back to `redo`.
     pub fn soft_redo(&mut self) -> bool {
-        if let Some(top) = self.soft_redo_stack.last() {
-            if top.edit_version == self.edit_version {
-                let snap = self.soft_redo_stack.pop().unwrap();
-                let cur = self.snapshot_cursor_state();
-                self.soft_undo_stack.push(cur);
-                self.restore_cursor_state(snap);
-                return true;
-            }
+        let ev = self.edit_version;
+        if let Some(snap) = self.soft_redo_stack.pop_if(|top| top.edit_version == ev) {
+            let cur = self.snapshot_cursor_state();
+            self.soft_undo_stack.push(cur);
+            self.restore_cursor_state(snap);
+            return true;
         }
         self.redo()
     }
@@ -1456,9 +1452,9 @@ impl Buffer {
                 let delta = inserted.chars().count() as isize - (de - ds) as isize;
                 list[i].0 = ds + cur_off;
                 list[i].1 = None;
-                for j in (i + 1)..list.len() {
-                    list[j].0 = (list[j].0 as isize + delta).max(0) as usize;
-                    if let Some(ref mut aj) = list[j].1 {
+                for e in list[(i + 1)..].iter_mut() {
+                    e.0 = (e.0 as isize + delta).max(0) as usize;
+                    if let Some(ref mut aj) = e.1 {
                         *aj = (*aj as isize + delta).max(0) as usize;
                     }
                 }
@@ -1608,9 +1604,9 @@ impl Buffer {
                     let delta = de - ds;
                     list[i].0 = ds;
                     list[i].1 = None;
-                    for j in (i + 1)..list.len() {
-                        list[j].0 = list[j].0.saturating_sub(delta);
-                        if let Some(ref mut aj) = list[j].1 {
+                    for e in list[(i + 1)..].iter_mut() {
+                        e.0 = e.0.saturating_sub(delta);
+                        if let Some(ref mut aj) = e.1 {
                             *aj = aj.saturating_sub(delta);
                         }
                     }

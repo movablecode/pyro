@@ -431,7 +431,10 @@ pub fn layout_px_cmds(
     s: f32,
 ) -> Vec<PxPrim> {
     let mut prims = Vec::new();
-    if !(tui_w > 0.0) || !(tui_h > 0.0) || !(s > 0.0) || !s.is_finite() {
+    // h-02c1: partial_cmp guard — same truth table as the old `!(v > 0.0)`
+    // (NaN compares to None, so it is rejected), but lint-clean.
+    let gt0 = |v: f32| v.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
+    if !gt0(tui_w) || !gt0(tui_h) || !gt0(s) || !s.is_finite() {
         return prims;
     }
     let fill_rect = |x: f32, y: f32, w: f32, h: f32, color: [u8; 4]| PxPrim::Fill {
@@ -643,9 +646,8 @@ impl TuiColor {
 
     /// Clamp-to-byte helper shared by `pyro.tui.rgb` (`NaN`/`-inf` -> 0, `inf` -> 255).
     pub fn clamp_channel(v: f64) -> u8 {
-        if v.is_nan() {
-            0
-        } else if v <= 0.0 {
+        // h-02c1: NaN and non-positive clamp identically (merged arms).
+        if v.is_nan() || v <= 0.0 {
             0
         } else if v >= 255.0 {
             255

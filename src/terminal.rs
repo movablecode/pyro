@@ -625,8 +625,8 @@ impl TerminalSession {
                 match mode {
                     0 => {
                         if let Some(row) = self.grid.get_mut(self.cursor_row) {
-                            for c in self.cursor_col..self.cols {
-                                row[c] = blank;
+                            if let Some(tail) = row.get_mut(self.cursor_col..) {
+                                tail.fill(blank);
                             }
                         }
                         for r in (self.cursor_row + 1)..self.rows {
@@ -638,8 +638,8 @@ impl TerminalSession {
                             self.grid[r].fill(blank);
                         }
                         if let Some(row) = self.grid.get_mut(self.cursor_row) {
-                            for c in 0..=self.cursor_col.min(self.cols - 1) {
-                                row[c] = blank;
+                            if let Some(head) = row.get_mut(..=self.cursor_col.min(self.cols - 1)) {
+                                head.fill(blank);
                             }
                         }
                     }
@@ -657,13 +657,13 @@ impl TerminalSession {
                 if let Some(row) = self.grid.get_mut(self.cursor_row) {
                     match mode {
                         0 => {
-                            for c in self.cursor_col..self.cols {
-                                row[c] = blank;
+                            if let Some(tail) = row.get_mut(self.cursor_col..) {
+                                tail.fill(blank);
                             }
                         }
                         1 => {
-                            for c in 0..=self.cursor_col.min(self.cols - 1) {
-                                row[c] = blank;
+                            if let Some(head) = row.get_mut(..=self.cursor_col.min(self.cols - 1)) {
+                                head.fill(blank);
                             }
                         }
                         2 => row.fill(blank),
@@ -732,8 +732,8 @@ impl TerminalSession {
                 let blank = self.blank_cell();
                 if let Some(row) = self.grid.get_mut(self.cursor_row) {
                     let end = (self.cursor_col + n).min(row.len());
-                    for c in self.cursor_col..end {
-                        row[c] = blank;
+                    if let Some(span) = row.get_mut(self.cursor_col..end) {
+                        span.fill(blank);
                     }
                 }
             }

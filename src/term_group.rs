@@ -30,10 +30,10 @@ pub enum Cmd {
 /// term-02b chord map for local-terminal tabs:
 /// - Ctrl+Shift+D  split focused pane right · Ctrl+Shift+O  split down
 /// - Ctrl+Shift+W  close focused pane      · Alt+Left/Right focus prev/next
-/// Everything else is shell input (Ctrl+Shift+W etc. are chosen to avoid
-/// the editor chords the terminal tab never sees; the terminal tab owns
-/// its keys while focused). `key_name`/`text` are the fields
-/// `tui_key_event_fields` produces, so the caller normalizes nothing extra.
+///     Everything else is shell input (Ctrl+Shift+W etc. are chosen to avoid
+///     the editor chords the terminal tab never sees; the terminal tab owns
+///     its keys while focused). `key_name`/`text` are the fields
+///     `tui_key_event_fields` produces, so the caller normalizes nothing extra.
 pub fn route_key(ctrl: bool, shift: bool, alt: bool, key_name: &str, text: Option<&str>) -> Cmd {
     if key_name == "Right" && alt && !ctrl {
         return Cmd::FocusNext;

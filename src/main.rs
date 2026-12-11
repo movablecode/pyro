@@ -9538,14 +9538,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             _ => 1,
                         };
                         self.last_editor_click = Some((now, r, c, click_count));
-                        if click_count == 2 && term.select_word_at(r, c) {
-                            let txt = term.selected_text();
-                            drop(ws);
-                            if !txt.is_empty() {
-                                let _ = self.clipboard.set_text(&txt);
-                            }
-                            self.mouse_dragging = false;
-                        } else if click_count == 3 && term.select_line_at(r) {
+                        // h-02c1: word- and line-select branches were identical
+                        // (clippy::if_same_then_else); || keeps the short-circuit
+                        // order — word only tried on double-click, line only on triple.
+                        if (click_count == 2 && term.select_word_at(r, c))
+                            || (click_count == 3 && term.select_line_at(r))
+                        {
                             let txt = term.selected_text();
                             drop(ws);
                             if !txt.is_empty() {
