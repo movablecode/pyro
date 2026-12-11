@@ -6870,6 +6870,47 @@ mod tests {
     }
 
     #[test]
+    fn test_st04_line_ops_quartet_acceptance() {
+        // st-04 acceptance in one walk: Ctrl+Shift+Up/Down swap (multi-line
+        // selection AND multi-cursor), Ctrl+J join, Ctrl+Shift+K delete line,
+        // F9 sort / Ctrl+F9 case-sensitive sort.
+        let mut buf = Buffer::new(1);
+        buf.set_text("1\n2\n3\n4\n5");
+        buf.move_to_line_byte(1, 0, false);
+        buf.move_to_line_byte(2, 1, true); // multi-line selection "2\n3"
+        buf.move_lines_vertical(true); // Ctrl+Shift+Up
+        assert_eq!(buf.rope.to_string(), "2\n3\n1\n4\n5");
+
+        // multi-cursor: carets spanning a block move the block as one unit
+        // (the semantics test_multi_cursor_move_lines_vertical pins)
+        buf.set_text("x\nc\ny\nz");
+        buf.move_to_line_byte(1, 0, false);
+        assert!(buf.add_cursor_vertical(2)); // carets on "c" and "z"
+        buf.move_lines_vertical(true);
+        assert_eq!(buf.rope.to_string(), "c\ny\nz\nx");
+
+        // Ctrl+Shift+K deletes the caret's whole line
+        buf.set_text("keep\ndrop\nstay");
+        buf.move_to_line_byte(1, 2, false);
+        buf.delete_line();
+        assert_eq!(buf.rope.to_string(), "keep\nstay");
+
+        // Ctrl+J joins with whitespace collapse
+        buf.set_text("alpha\n    beta");
+        buf.set_cursor_clamped(0, 0);
+        buf.join_lines();
+        assert_eq!(buf.rope.to_string(), "alpha beta");
+
+        // F9 is case-insensitive; Ctrl+F9 is byte-order case-sensitive
+        buf.set_text("b\nA\na\nB");
+        assert!(buf.sort_lines());
+        assert_eq!(buf.rope.to_string(), "A\na\nB\nb");
+        buf.set_text("b\nA\na\nB");
+        assert!(buf.sort_lines_case_sensitive());
+        assert_eq!(buf.rope.to_string(), "A\nB\na\nb");
+    }
+
+    #[test]
     fn test_ctrl_click_adds_independent_carets() {
         let mut buf = Buffer::new(1);
         buf.set_text("ab\ncd");
