@@ -22,6 +22,7 @@ mod sftp;
 mod shot;
 mod ssh;
 mod syntax;
+mod term_profiles;
 mod terminal;
 mod theme;
 mod tui;

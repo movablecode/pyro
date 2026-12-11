@@ -1254,6 +1254,7 @@ impl LuaVm {
                 view = {{}},
                 theme = {{}},
                 term = {{}},
+                term_profiles = {{}},
                 ssh = {{}},
                 hostkey = {{}},
                 sftp = {{}},
@@ -2792,6 +2793,89 @@ impl LuaVm {
         }
         let clear_interval: mlua::Function = tui_tbl.get("clear_interval")?;
         timer_tbl.set("cancel", clear_interval)?;
+
+        // --- pyro.term_profiles.* (term-01: local terminal profiles) ---
+        // Detection is the pure crate::term_profiles core; `open` below is
+        // defined in Lua because it only composes existing primitives -
+        // a Workarea TUI terminal tab + the PTY connect path with a program
+        // override - exactly like the SSH plugin runs remote shells.
+        let tp_tbl: Table = pyro_tbl.get("term_profiles")?;
+        const TERM_PROFILES_LUA: &str = r#"
+            -- term-01: launch a detected local shell in a NEW terminal tab.
+            -- open() reuses the SSH plugin's primitives: a Workarea TUI
+            -- terminal tab fed by the PTY connect path with a program
+            -- override (no host involved). Bytes flow both ways; closing the
+            -- tab closes the shell, and an exiting shell says so in the tab.
+            function pyro.term_profiles.open(profile_id)
+              local prof
+              if profile_id == nil or profile_id == "" then
+                prof = pyro.term_profiles.default_profile()
+              else
+                for _, p in ipairs(pyro.term_profiles.detect()) do
+                  if p.id == profile_id then prof = p break end
+                end
+              end
+              if not prof then
+                return nil, "no such terminal profile: " .. tostring(profile_id)
+              end
+              local sess = { closed = false }
+              local tid = pyro.tui.open({
+                kind = "workarea",
+                title = "shell:" .. prof.id,
+                context = "workarea.term_profiles",
+                cols = 100,
+                rows = 30,
+                on_input = function(_, bytes)
+                  if sess.conn_id then pyro.ssh.send(sess.conn_id, bytes) end
+                end,
+                on_close = function()
+                  sess.closed = true
+                  if sess.conn_id then pyro.ssh.close(sess.conn_id) end
+                end,
+              })
+              local cid, err = pyro.ssh.connect({
+                program = prof.program,
+                extra_args = prof.args,
+                cols = 100,
+                rows = 30,
+                on_data = function(_, data)
+                  if not sess.closed then pyro.term.write(tid, data) end
+                end,
+                on_close = function()
+                  sess.conn_id = nil
+                  if not sess.closed then
+                    pyro.term.write(tid, "\27[90m[pyro] shell exited.\27[0m\r\n")
+                  end
+                end,
+              })
+              if not cid then
+                pyro.term.write(tid, "\27[31m[pyro] Could not start " .. prof.name .. ": " .. tostring(err) .. "\27[0m\r\n")
+                return nil, err
+              end
+              sess.conn_id = cid
+              return tid, cid
+            end
+        "#;
+        tp_tbl.set(
+            "detect",
+            self.lua.create_function(|lua, ()| {
+                let profiles = crate::term_profiles::detect_real();
+                crate::term_profiles::to_lua(lua, &profiles)
+            })?,
+        )?;
+        tp_tbl.set(
+            "default_profile",
+            self.lua.create_function(|lua, ()| -> mlua::Result<mlua::Value> {
+                let profiles = crate::term_profiles::detect_real();
+                match crate::term_profiles::pick_default_real(&profiles) {
+                    Some(p) => Ok(mlua::Value::Table(crate::term_profiles::profile_to_lua(
+                        lua, p,
+                    )?)),
+                    None => Ok(mlua::Value::Nil),
+                }
+            })?,
+        )?;
+        self.lua.load(TERM_PROFILES_LUA).exec()?;
 
         // --- pyro.fs.* ---
         let fs_tbl: Table = pyro_tbl.get("fs")?;
@@ -8882,6 +8966,98 @@ mod tests {
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_term01_local_terminal_profiles_and_open() {
+        // term-01: pyro.term_profiles.detect/default_profile/open are core
+        // Lua API; rows are well-formed and id-unique, the default is one of
+        // them, an unknown profile id is refused with a reason, and (on
+        // unix) opening the default really launches a PTY shell session that
+        // pyro.ssh.close tears down. Detection itself is unit-tested with a
+        // fake probe in crate::term_profiles::tests.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local rows = pyro.term_profiles.detect()
+                assert(type(rows) == "table", "detect() -> table")
+                local seen = {}
+                for i = 1, #rows do
+                    local p = rows[i]
+                    assert(type(p.id) == "string" and p.id ~= "", "profile id")
+                    assert(type(p.name) == "string" and p.name ~= "", "display name")
+                    assert(type(p.program) == "string" and p.program ~= "", "program path")
+                    assert(type(p.args) == "table", "args is an array")
+                    assert(not seen[p.id], "one row per id: " .. p.id)
+                    seen[p.id] = true
+                end
+                local d = pyro.term_profiles.default_profile()
+                if d == nil then
+                    assert(#rows == 0, "default is nil only when nothing is detected")
+                else
+                    local hit = false
+                    for i = 1, #rows do if rows[i].id == d.id then hit = true end end
+                    assert(hit, "the default is one of the detected profiles")
+                end
+                assert(type(pyro.term_profiles.open) == "function", "open() registered")
+
+                -- Unknown profile id: refused with a reason (no tab is opened).
+                local bad, err = pyro.term_profiles.open("no-such-profile-xyz")
+                assert(bad == nil, "unknown id -> nil")
+                assert(tostring(err):find("no such terminal profile", 1, true), tostring(err))
+                return "ok"
+                "#,
+            )
+            .call(())
+            .unwrap();
+        assert_eq!(res, "ok");
+
+        #[cfg(unix)]
+        {
+            // Real launch + teardown of the detected default profile.
+            vm.lua
+                .load(
+                    r#"
+                    assert(pyro.term_profiles.detect()[1], "CI hosts ship at least one profile")
+                    _t01_tid, _t01_cid = pyro.term_profiles.open(nil)
+                    assert(_t01_tid, tostring(_t01_cid))
+                    assert(_t01_cid, "connect id returned")
+                    "#,
+                )
+                .exec()
+                .unwrap();
+            let n = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            assert!(n >= 1, "the profile shell is a live session");
+
+            vm.lua.load("pyro.ssh.close(_t01_cid)").exec().unwrap();
+            let start = std::time::Instant::now();
+            let mut gone = false;
+            while start.elapsed() < std::time::Duration::from_secs(15) {
+                vm.dispatch_pnt_events();
+                let n = vm
+                    .lua
+                    .load("return #pyro.ssh.list()")
+                    .call::<usize>(())
+                    .unwrap();
+                if n == 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(gone, "closing the session tears the profile shell down");
+        }
     }
 
     #[test]
