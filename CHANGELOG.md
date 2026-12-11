@@ -2,6 +2,18 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.9 (M4 SSH/terminal, interim)
+
+Interim release of milestone M4 progress (user request). Remaining M4 items (port forwarding, SFTP<->SSH cross-open, terminal profiles, split panes, docs) follow.
+
+### Added
+- ssh-04a/04b: host key checking - known_hosts store (comma lists, [host]:port, IPv6, comments); pre-dial key probe; first connect shows the fingerprint and asks [y/N]; a changed key is a hard warning and refused by default.
+- ssh-05: key-file and ssh-agent auth; passwords are never persisted (stored ones are scrubbed/migrated); password auto-type removed.
+- ssh-06: multiple SSH sessions as tabs, F2 rename, Ctrl+W close confirms while connected.
+- ssh-07: F3 session log to file (<config>/ssh-logs/ssh-<stamp>-<label>.log, one per tab; path shown in the tab).
+- ssh-08a: per-session charset (UTF-8 / EUC-KR) decoded in the terminal byte stream.
+- ssh-08b: wide-char audit - emoji/pictographs take two cells in the terminal grid like the editor.
+
 ## [2026-12-11] — v0.6.2 (M2 finish)
 
 ### Added
