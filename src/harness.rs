@@ -14,12 +14,22 @@
 //!
 //! Later sub-items extend this entry point to plugin TUIs (m2-01b) and
 //! Popup TUI flows (m2-01c).
+//!
+//! m2-01b added the Workarea TUI half: [`SynKey::workarea_bytes`] encodes a
+//! synthetic press as the raw bytes a Workarea TUI's `on_input(tid, bytes)`
+//! callback sees (xterm-style), and [`WorkareaHarness`] feeds those bytes
+//! into a real `pyro.term`-backed Workarea TUI tab with no window, capturing
+//! the rendered grid as plain text for assertions.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ropey::Rope;
 
 use crate::editor::buffer::Buffer;
+use crate::editor::workspace::Workspace;
+use crate::lua_vm::LuaVm;
 
 /// Named keys that can appear in a key chord or a plain key press,
 /// spelled exactly like `format_key_chord` emits them.
@@ -228,6 +238,90 @@ impl SynKey {
             SynKind::Char(c)
         };
         Some(SynKey { kind, ctrl, shift, alt })
+    }
+
+    /// m2-01b: the raw bytes a Workarea TUI's `on_input(tid, bytes)` callback
+    /// receives for this press — the same wire format bundled plugins parse
+    /// (e.g. ftp_sftp.moon compares against `"\x1b[A"`, `"\x1b[1;2A"`,
+    /// `"\x14"`, `"\r"`). Arrows/Home/End use xterm modifier sequences
+    /// (`CSI 1 ; <mods> <final>`, mods = 1 + shift + 2*alt + 4*ctrl);
+    /// function keys use the xterm `SS3`/`CSI ~` spellings. Returns None for
+    /// presses no terminal sends, so tests never silently feed empty input.
+    pub fn workarea_bytes(&self) -> Option<Vec<u8>> {
+        let csi = |final_: char| -> Vec<u8> {
+            let mods =
+                1 + u8::from(self.shift) + 2 * u8::from(self.alt) + 4 * u8::from(self.ctrl);
+            if mods == 1 {
+                format!("\x1b[{final_}").into_bytes()
+            } else {
+                format!("\x1b[1;{mods}{final_}").into_bytes()
+            }
+        };
+        let named = |s: &'static str| Some(s.as_bytes().to_vec());
+        let plain = self.ctrl == false && self.alt == false && self.shift == false;
+        match self.kind {
+            SynKind::Char(c) => {
+                if self.ctrl && !self.alt {
+                    let code = match c.to_ascii_lowercase() {
+                        c if ('a'..='z').contains(&c) => (c as u8) - b'a' + 1,
+                        c if ('1'..='9').contains(&c) => (c as u8) - b'0',
+                        '/' => 0x1f,
+                        ']' => 0x1d,
+                        _ => return None,
+                    };
+                    return Some(vec![code]);
+                }
+                if self.ctrl || self.alt {
+                    return None;
+                }
+                // A terminal delivers the SHIFTED glyph; plugins distinguish
+                // case (sftp-03: lowercase = this item, uppercase = all).
+                let c = if self.shift && c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                };
+                let mut v = Vec::new();
+                let mut buf = [0u8; 4];
+                v.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                Some(v)
+            }
+            SynKind::Named(n) => {
+                if self.alt {
+                    return None; // alt-modified names: no portable sequence
+                }
+                match n {
+                    SynNamed::Space if self.ctrl => Some(vec![0u8]),
+                    SynNamed::Space => named(" "),
+                    SynNamed::Tab => named("\t"),
+                    SynNamed::Enter => named("\r"),
+                    SynNamed::Escape if !self.ctrl => named("\x1b"),
+                    SynNamed::Backspace => named("\x7f"),
+                    SynNamed::Delete if plain => named("\x1b[3~"),
+                    SynNamed::Up => Some(csi('A')),
+                    SynNamed::Down => Some(csi('B')),
+                    SynNamed::Right => Some(csi('C')),
+                    SynNamed::Left => Some(csi('D')),
+                    SynNamed::Home => Some(csi('H')),
+                    SynNamed::End => Some(csi('F')),
+                    SynNamed::PageUp if plain => named("\x1b[5~"),
+                    SynNamed::PageDown if plain => named("\x1b[6~"),
+                    SynNamed::F1 => named("\x1bOP"),
+                    SynNamed::F2 => named("\x1bOQ"),
+                    SynNamed::F3 => named("\x1bOR"),
+                    SynNamed::F4 => named("\x1bOS"),
+                    SynNamed::F5 if plain => named("\x1b[15~"),
+                    SynNamed::F6 => named("\x1b[17~"),
+                    SynNamed::F7 if plain => named("\x1b[18~"),
+                    SynNamed::F8 => named("\x1b[19~"),
+                    SynNamed::F9 if plain => named("\x1b[20~"),
+                    SynNamed::F10 => named("\x1b[21~"),
+                    SynNamed::F11 if plain => named("\x1b[23~"),
+                    SynNamed::F12 => named("\x1b[24~"),
+                    _ => None,
+                }
+            }
+        }
     }
 }
 
@@ -597,6 +691,95 @@ impl EditorHarness {
     }
 }
 
+/// m2-01b: a headless driver for a plugin Workarea TUI (a `pyro.term`-backed
+/// tab that fills a tab area and redraws itself from `on_input`/`on_resize`).
+/// Feed synthetic keys via [`Self::press`]/[`Self::press_str`] (dispatched
+/// through the exact `emit_term_input` path the app's key handler uses, no
+/// window involved) and assert against the rendered grid with
+/// [`Self::screen`]/[`Self::screen_text`]/[`Self::contains`].
+pub struct WorkareaHarness<'a> {
+    pub vm: &'a LuaVm,
+    pub ws: Rc<RefCell<Workspace>>,
+    pub tid: usize,
+}
+
+impl<'a> WorkareaHarness<'a> {
+    /// Attach to the currently ACTIVE terminal tab — the one a plugin's
+    /// `pyro.term.create` just opened. Returns None when no such tab exists.
+    pub fn attach(vm: &'a LuaVm, ws: Rc<RefCell<Workspace>>) -> Option<Self> {
+        let tid = ws.borrow().active_terminal().map(|t| t.id)?;
+        Some(WorkareaHarness { vm, ws, tid })
+    }
+
+    /// Feed one synthetic key press through the Workarea TUI's on_input path.
+    /// Panics on presses with no wire encoding (harness bug, not plugin bug).
+    pub fn press(&self, ev: &SynKey) {
+        let bytes = ev
+            .workarea_bytes()
+            .unwrap_or_else(|| panic!("no workarea wire bytes for key press {ev:?}"));
+        self.vm.emit_term_input(self.tid, &bytes);
+    }
+
+    /// Feed a press spelled like `SynKey::parse` accepts ("space", "u", "q",
+    /// "up", "ctrl+t", "escape", ...).
+    pub fn press_str(&self, chord: &str) {
+        let ev = SynKey::parse(chord).unwrap_or_else(|| panic!("unparsable key {chord:?}"));
+        self.press(&ev);
+    }
+
+    /// Feed literal bytes (prompt text typing, paste-style bursts).
+    pub fn send(&self, bytes: &[u8]) {
+        self.vm.emit_term_input(self.tid, bytes);
+    }
+
+    /// Resize the Workarea TUI: grow/shrink the tab's grid, then drive the
+    /// plugin's `on_resize` callback - exactly what the app does when the
+    /// window is resized while a terminal tab is showing.
+    pub fn resize(&self, cols: usize, rows: usize) {
+        if let Some(term) = self.ws.borrow_mut().terminal_by_id_mut(self.tid) {
+            term.resize(cols, rows);
+        }
+        self.vm.emit_term_resize(self.tid, cols, rows);
+    }
+
+    /// Close the tab (fires the plugin's `on_close`).
+    pub fn close(&self) {
+        self.vm.emit_term_close(self.tid);
+    }
+
+    /// The rendered screen: one String per visible grid row (trailing spaces
+    /// trimmed) — the screen-buffer assertion helper.
+    pub fn screen(&self) -> Vec<String> {
+        let mut ws = self.ws.borrow_mut();
+        let term = ws
+            .terminal_by_id_mut(self.tid)
+            .unwrap_or_else(|| panic!("workarea tab {} gone", self.tid));
+        (0..term.rows)
+            .map(|i| {
+                term.visible_row(i)
+                    .map(|row| {
+                        row.iter()
+                            .map(|c| c.ch)
+                            .collect::<String>()
+                            .trim_end()
+                            .to_string()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Whole screen as one string (rows joined with '\n').
+    pub fn screen_text(&self) -> String {
+        self.screen().join("\n")
+    }
+
+    /// True when the rendered grid contains `needle` anywhere.
+    pub fn contains(&self, needle: &str) -> bool {
+        self.screen_text().contains(needle)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +1126,156 @@ mod tests {
                 "modifier flags for {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_workarea_bytes_match_plugin_wire_format() {
+        // ftp_sftp.moon compares on_input bytes against these exact spellings.
+        let enc = |s: &str| SynKey::parse(s).and_then(|k| k.workarea_bytes());
+        assert_eq!(enc("u"), Some(b"u".to_vec()));
+        assert_eq!(enc("shift+u"), Some(b"U".to_vec()), "shift sends the shifted glyph");
+        assert_eq!(
+            SynKey::parse("shift+u").unwrap().workarea_bytes(),
+            syn_winit_text(&SynKey::parse("shift+u").unwrap()).map(|t| t.into_bytes()),
+            "wire bytes and winit text must agree on case"
+        );
+        assert_eq!(enc("space"), Some(b" ".to_vec()));
+        assert_eq!(enc("enter"), Some(b"\r".to_vec()));
+        assert_eq!(enc("escape"), Some(b"\x1b".to_vec()));
+        assert_eq!(enc("up"), Some(b"\x1b[A".to_vec()));
+        assert_eq!(enc("down"), Some(b"\x1b[B".to_vec()));
+        assert_eq!(enc("shift+down"), Some(b"\x1b[1;2B".to_vec()));
+        assert_eq!(enc("ctrl+down"), Some(b"\x1b[1;5B".to_vec()));
+        assert_eq!(enc("ctrl+t"), Some(b"\x14".to_vec()));
+        assert_eq!(enc("ctrl+a"), Some(b"\x01".to_vec()));
+        assert_eq!(enc("home"), Some(b"\x1b[H".to_vec()));
+        assert_eq!(enc("end"), Some(b"\x1b[F".to_vec()));
+        assert_eq!(enc("delete"), Some(b"\x1b[3~".to_vec()));
+        assert_eq!(enc("f2"), Some(b"\x1bOQ".to_vec()));
+        assert_eq!(enc("f5"), Some(b"\x1b[15~".to_vec()));
+        // No portable encoding: the harness must panic loudly, never feed "".
+        assert_eq!(SynKey::parse("ctrl+escape").unwrap().workarea_bytes(), None);
+    }
+
+    #[test]
+    fn test_flow_workarea_harness_drives_ftp_sftp_tui() {
+        // m2-01b proof flow: WorkareaHarness opens the REAL ftp_sftp plugin
+        // Workarea TUI (no window), navigates the local pane, selects with
+        // Space, commits a bulk upload through the u -> [y/N] confirm prompt,
+        // then opens the transfer queue (q) and cancels an item (x).
+        use crate::config::PyroConfig;
+        use crate::tui::PopupTui;
+        use std::cell::Cell;
+
+        // Deterministic local fixture for the LOCAL pane.
+        let dir = std::env::temp_dir().join(format!("pyro_m201b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(dir.join("b.txt"), b"bbb").unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm =
+            LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let pdir = std::env::temp_dir().join(format!("pyro_m201b_plugin_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&pdir);
+        std::fs::write(pdir.join("ftp_sftp.moon"), include_str!("../plugins/ftp_sftp.moon")).unwrap();
+        let errs = vm.load_plugins_dir(&pdir);
+        let _ = std::fs::remove_dir_all(&pdir);
+        assert!(errs.is_empty(), "ftp_sftp.moon load errors: {errs:?}");
+
+        // Site Manager overlay -> Quick Connect -> opens the Workarea tab.
+        assert!(vm.run_command("ftp_sftp:open").unwrap());
+        assert!(tui.borrow().active);
+        vm.dispatch_tui_key(&tui, "Char", Some("o"), true, false, false); // Ctrl+O
+        for c in "sftp://tester@127.0.0.1:2222".chars() {
+            let mut b = [0u8; 4];
+            let s = c.encode_utf8(&mut b);
+            vm.dispatch_tui_key(&tui, "Char", Some(s), false, false, false);
+        }
+        vm.dispatch_tui_key(&tui, "Enter", None, false, false, false);
+        assert!(!tui.borrow().active, "overlay closes when the tab opens");
+
+        // Attach to the plugin's Workarea TUI; the dual-pane UI is on screen.
+        let h = WorkareaHarness::attach(&vm, ws.clone())
+            .expect("plugin must have opened a Workarea terminal tab");
+        assert!(h.contains("LOCAL:"), "screen:\n{}", h.screen_text());
+        assert!(h.contains("REMOTE: /"));
+
+        // Navigate LOCAL into the fixture dir via the goto prompt: open it,
+        // erase the pre-filled cwd one backspace at a time (the plugin deletes
+        // one char per input event; extra ones are no-ops), then type the path.
+        h.press_str("g");
+        for _ in 0..200 {
+            h.send(&[0x7f]);
+        }
+        h.send(dir.to_string_lossy().as_bytes());
+        h.press_str("enter");
+        assert!(
+            h.contains("a.txt") && h.contains("b.txt"),
+            "fixture files must list in the LOCAL pane:\n{}",
+            h.screen_text()
+        );
+
+        // Space on two rows: sftp-01 multi-select footer updates.
+        h.press_str("down"); // onto a.txt
+        h.press_str("space");
+        h.press_str("down"); // onto b.txt
+        h.press_str("space");
+        assert!(h.contains("2 selected"), "screen:\n{}", h.screen_text());
+
+        // u: counted bulk-upload plan -> one [y/N] prompt; y: commit to queue.
+        h.press_str("u");
+        assert!(
+            h.contains("Upload 2 items") && h.contains("[y/N]"),
+            "bulk confirm prompt expected:\n{}",
+            h.screen_text()
+        );
+        h.press_str("y");
+        assert!(
+            h.contains("Uploading a.txt") && h.contains("Queue 1q 1a 0d 0f"),
+            "queue dispatch status expected:\n{}",
+            h.screen_text()
+        );
+
+        // q: transfer queue view; x: cancel the queued item; Esc: back.
+        h.press_str("q");
+        assert!(h.contains("Transfer Queue"));
+        assert!(h.contains("b.txt") && h.contains("a.txt"), "queue rows:\n{}", h.screen_text());
+        h.press_str("x"); // cursor starts on the newest (#2, queued b.txt)
+        assert!(
+            h.contains("Cancelled #2 b.txt"),
+            "cancel status expected:\n{}",
+            h.screen_text()
+        );
+        h.press_str("escape");
+        assert!(h.contains("LOCAL:"), "Esc returns from the queue view");
+
+        // resize drives on_resize AND the tab grid.
+        h.resize(120, 40);
+        assert_eq!(h.screen().len(), 40);
+        h.resize(80, 24);
+        assert_eq!(h.screen().len(), 24);
+        assert!(h.contains("LOCAL:"), "panes repaint after the smaller resize");
+
+        // close() fires on_close and tears the input path down: keys after it
+        // must no-op (no callback, no panic).
+        h.close();
+        let after_close = h.screen_text();
+        h.press_str("q");
+        assert_eq!(
+            h.screen_text(),
+            after_close,
+            "keys after on_close must not reach the plugin"
+        );
+
+        // No live Workarea tab -> nothing to attach to.
+        assert!(WorkareaHarness::attach(&vm, Rc::new(RefCell::new(Workspace::new(None)))).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.2 (M2 finish)
+
+### Added
+- m2-01b: Workarea TUI key-input test harness (`SynKey::workarea_bytes`, `WorkareaHarness` screen-buffer asserts) with real `ftp_sftp.moon` proof flows (Space-select -> `u` [y/N] confirm -> queue view -> cancel, resize/on_resize). Completes milestone M2 (stabilization).
+
 ## [2026-12-11] — v0.6.1
 
 Patch release: Linux clipboard fix.
