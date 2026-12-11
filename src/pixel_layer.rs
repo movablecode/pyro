@@ -472,26 +472,57 @@ pub fn composite_pixmap(frame: &mut [u32], bw: u32, pm: &Pixmap, cx: i32, cy: i3
 /// `(frame, abs_x, abs_y, physical_size, text, rgba)`.
 pub type TextFn<'a> = dyn FnMut(&mut [u32], f32, f32, f32, &str, [u8; 4]) + 'a;
 
-/// Paint a layout's primitives into `frame`.
+/// Where [`paint_prims`] draws (h-02c3a): frame size, the clip rect, and the
+/// physical origin TUI-relative prims hang off.
+#[derive(Clone, Copy, Debug)]
+pub struct PaintContext {
+    pub width: u32,
+    pub height: u32,
+    pub clip: (i32, i32, i32, i32),
+    pub origin: (f32, f32),
+}
+
+// h-02c3a: the builder helpers are the test ergonomics; production callers
+// (main.rs px-layer paint) hand-build the struct with the TUI clip/origin.
+#[cfg(test)]
+impl PaintContext {
+    /// Full-frame clip, origin at (0, 0).
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            clip: (0, 0, width as i32, height as i32),
+            origin: (0.0, 0.0),
+        }
+    }
+    pub fn with_clip(mut self, clip: (i32, i32, i32, i32)) -> Self {
+        self.clip = clip;
+        self
+    }
+    pub fn with_origin(mut self, ox: f32, oy: f32) -> Self {
+        self.origin = (ox, oy);
+        self
+    }
+}
+
+/// Paint a layout's primitives into `frame` (h-02c3a params struct, see
+/// [`PaintContext`]).
 ///
-/// * `clip` = `(left, top, right, bottom)` in frame px (the TUI rect);
+/// * `ctx.clip` = `(left, top, right, bottom)` in frame px (the TUI rect);
 ///   intersected with the frame — nothing is ever drawn outside it.
-/// * `(ox, oy)` = physical position of the TUI origin (prims are relative).
+/// * `ctx.origin` = physical position of the TUI origin (prims are relative).
 /// * No shape prims -> no pixmap is touched (text-only lists cost nothing
 ///   here); the scratch buffer is reused across frames, never re-allocated.
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn paint_prims(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    clip: (i32, i32, i32, i32),
-    ox: f32,
-    oy: f32,
+    ctx: &PaintContext,
     prims: &[PxPrim],
     text: &mut TextFn<'_>,
 ) {
+    // h-02c3a: the paint body below is unchanged from the positional wall.
+    let (bw, bh) = (ctx.width, ctx.height);
+    let clip = ctx.clip;
+    let (ox, oy) = ctx.origin;
     let (l, t) = (clip.0.max(0), clip.1.max(0));
     let (r, b) = (clip.2.min(bw as i32), clip.3.min(bh as i32));
     if l >= r || t >= b || frame.len() < (bw as usize) * (bh as usize) {
@@ -731,7 +762,7 @@ mod tests {
             PxPrim::Fill { shape: PxShape::Rect { x: 2.0, y: 2.0, w: 4.0, h: 4.0 }, color: [255, 0, 0, 255] },
             PxPrim::Fill { shape: PxShape::Rect { x: 10.0, y: 2.0, w: 4.0, h: 4.0 }, color: [255, 255, 255, 128] },
         ];
-        paint_prims(&mut frame, bw, bh, (0, 0, bw as i32, bh as i32), 0.0, 0.0, &prims, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh), &prims, &mut no_text());
         assert_eq!(px(&frame, bw, 2, 2), [255, 0, 0]);
         assert_eq!(px(&frame, bw, 5, 5), [255, 0, 0]);
         assert_eq!(px(&frame, bw, 6, 2), [0x10, 0x20, 0x30], "no AA bleed past an aligned edge");
@@ -772,7 +803,7 @@ mod tests {
             width: 1.0,
             color: [255, 255, 255, 255],
         }];
-        paint_prims(&mut frame, bw, bh, (0, 0, 40, 40), 0.0, 0.0, &prims, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh), &prims, &mut no_text());
         let mut partial = 0;
         let mut full = 0;
         for p in &frame {
@@ -796,7 +827,7 @@ mod tests {
             shape: PxShape::Rect { x: -100.0, y: -100.0, w: 500.0, h: 500.0 },
             color: [0, 255, 0, 255],
         }];
-        paint_prims(&mut frame, bw, bh, (5, 6, 15, 16), 5.0, 6.0, &prims, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((5, 6, 15, 16)).with_origin(5.0, 6.0), &prims, &mut no_text());
         for y in 0..bh {
             for x in 0..bw {
                 let inside = (5..15).contains(&x) && (6..16).contains(&y);
@@ -805,11 +836,11 @@ mod tests {
         }
         // Clip past the frame edges is clamped, not a panic.
         let mut f2 = vec![0u32; (bw * bh) as usize];
-        paint_prims(&mut f2, bw, bh, (-50, -50, 500, 500), 0.0, 0.0, &prims, &mut no_text());
+        paint_prims(&mut f2, &PaintContext::new(bw, bh).with_clip((-50, -50, 500, 500)), &prims, &mut no_text());
         assert_eq!(px(&f2, bw, 29, 29)[1], 255);
         // Empty clip: untouched.
         let mut f3 = vec![0u32; (bw * bh) as usize];
-        paint_prims(&mut f3, bw, bh, (10, 10, 10, 20), 0.0, 0.0, &prims, &mut no_text());
+        paint_prims(&mut f3, &PaintContext::new(bw, bh).with_clip((10, 10, 10, 20)), &prims, &mut no_text());
         assert!(f3.iter().all(|p| *p == 0));
     }
 
@@ -829,7 +860,7 @@ mod tests {
             seen.push((f[(5 * bw + 4) as usize], x, y));
             seen.push((f[(5 * bw + 9) as usize], x, y));
         };
-        paint_prims(&mut frame, bw, bh, (0, 0, 10, 10), 3.0, 4.0, &prims, &mut cb);
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 10, 10)).with_origin(3.0, 4.0), &prims, &mut cb);
         assert_eq!(seen[0].0, 0x00FF0000, "red already composited when text runs");
         assert_eq!(seen[1].0, 0x00FF0000);
         assert_eq!(seen[0].1, 4.0, "text origin = TUI origin + relative x");
@@ -843,19 +874,19 @@ mod tests {
         let (bw, bh) = (10u32, 10u32);
         let mut frame = vec![7u32; (bw * bh) as usize];
         SCRATCH.with(|s| *s.borrow_mut() = Vec::new());
-        paint_prims(&mut frame, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &[], &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 10, 10)), &[], &mut no_text());
         let texts = vec![PxPrim::Text { x: 0.0, y: 0.0, size: 10.0, text: "a".into(), color: [0; 4] }];
         let mut n = 0;
-        paint_prims(&mut frame, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &texts, &mut |_, _, _, _, _, _| n += 1);
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 10, 10)), &texts, &mut |_, _, _, _, _, _| n += 1);
         assert_eq!(n, 1);
         assert_eq!(SCRATCH.with(|s| s.borrow().capacity()), 0, "no pixmap was ever allocated");
         assert!(frame.iter().all(|p| *p == 7));
         // A shape frame allocates once, then the buffer is retained+reused.
         let shape = vec![PxPrim::Fill { shape: PxShape::Rect { x: 0.0, y: 0.0, w: 2.0, h: 2.0 }, color: [1, 2, 3, 255] }];
-        paint_prims(&mut frame, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &shape, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 10, 10)), &shape, &mut no_text());
         let cap = SCRATCH.with(|s| s.borrow().capacity());
         assert!(cap >= 10 * 10 * 4);
-        paint_prims(&mut frame, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &shape, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 10, 10)), &shape, &mut no_text());
         assert_eq!(SCRATCH.with(|s| s.borrow().capacity()), cap, "scratch reused, not regrown");
     }
 
@@ -868,7 +899,7 @@ mod tests {
         let (bw, bh) = (20u32, 20u32);
         let mut frame = vec![0u32; (bw * bh) as usize];
         let prims = vec![PxPrim::Image { img: img.clone(), x: 4.0, y: 4.0, w: 8.0, h: 8.0, alpha: 1.0 }];
-        paint_prims(&mut frame, bw, bh, (0, 0, 20, 20), 0.0, 0.0, &prims, &mut no_text());
+        paint_prims(&mut frame, &PaintContext::new(bw, bh).with_clip((0, 0, 20, 20)), &prims, &mut no_text());
         assert_eq!(px(&frame, bw, 4, 4), [255, 0, 0], "scaled 2x2 -> 8x8 covers the target");
         assert_eq!(px(&frame, bw, 11, 11), [255, 0, 0]);
         assert_eq!(px(&frame, bw, 12, 12), [0, 0, 0], "nothing beyond w/h");
@@ -876,7 +907,7 @@ mod tests {
         // Half opacity.
         let mut f2 = vec![0u32; (bw * bh) as usize];
         let half = vec![PxPrim::Image { img, x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 0.5 }];
-        paint_prims(&mut f2, bw, bh, (0, 0, 20, 20), 0.0, 0.0, &half, &mut no_text());
+        paint_prims(&mut f2, &PaintContext::new(bw, bh).with_clip((0, 0, 20, 20)), &half, &mut no_text());
         let r = px(&f2, bw, 1, 1)[0] as i32;
         assert!((r - 128).abs() <= 3, "50% image over black ~128, got {r}");
         let _ = std::fs::remove_dir_all(d);

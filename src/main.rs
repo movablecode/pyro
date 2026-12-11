@@ -44,7 +44,7 @@ enum UserEvent {
     },
 }
 
-use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
+use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, PaintSurface, Rect, TextPlacement};
 use config::{
     default_keybindings_map, ensure_default_plugins, ensure_keybindings_file, ensure_settings_file,
     keybindings_file_path, legacy_keybindings_lua_path, legacy_settings_lua_path, load_window_geometry, merge_window_geometry, plugins_dir_path, save_project_file, save_session_file, save_settings_file,
@@ -56,7 +56,7 @@ use cosmic_text::{
     SwashCache,
 };
 use editor::workspace::{SidebarItem, TabKind, Workspace};
-use glyph_cache::{draw_cell_glyph, plan_row_glyphs, GlyphCache, GlyphStyle};
+use glyph_cache::{draw_cell_glyph, plan_row_glyphs, CellRequest, GlyphCache, GlyphStyle};
 use terminal::TerminalSession;
 use lua_vm::LuaVm;
 use menu::{
@@ -2512,36 +2512,40 @@ impl GpuState {
         if cfg.show_menu_bar {
             for (idx, m) in TOP_MENUS.iter().enumerate() {
                 draw_text_buffer(
-                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                    &self.menu_buffers[idx], (m.x + 8.0) * s, 4.0 * s, s,
-                    TextColor::rgb(210, 218, 228),
-                    ClipBounds { left: (m.x * s) as i32, top: 0, right: ((m.x + m.w) * s) as i32, bottom: (MENU_BAR_HEIGHT * s) as i32 },
+                    frame,
+                    &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (m.x * s) as i32, top: 0, right: ((m.x + m.w) * s) as i32, bottom: (MENU_BAR_HEIGHT * s) as i32 } },
+                    &TextPlacement { left: (m.x + 8.0) * s, top: 4.0 * s, scale: s, default_color: TextColor::rgb(210, 218, 228) },
+                    &mut self.font_system, &mut self.swash_cache,
+                    &self.menu_buffers[idx],
                 );
             }
         } else {
             draw_text_buffer(
-                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.collapsed_btn_buffer, (sb_w + COLLAPSED_BTN_X + 9.0) * s, 7.0 * s, s,
-                TextColor::rgb(220, 228, 238),
-                ClipBounds { left: ((sb_w + COLLAPSED_BTN_X) * s) as i32, top: 0, right: ((sb_w + COLLAPSED_BTN_X + COLLAPSED_BTN_W) * s) as i32, bottom: (TAB_BAR_HEIGHT * s) as i32 },
+                frame,
+                &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: ((sb_w + COLLAPSED_BTN_X) * s) as i32, top: 0, right: ((sb_w + COLLAPSED_BTN_X + COLLAPSED_BTN_W) * s) as i32, bottom: (TAB_BAR_HEIGHT * s) as i32 } },
+                &TextPlacement { left: (sb_w + COLLAPSED_BTN_X + 9.0) * s, top: 7.0 * s, scale: s, default_color: TextColor::rgb(220, 228, 238) },
+                &mut self.font_system, &mut self.swash_cache,
+                &self.collapsed_btn_buffer,
             );
         }
         for (idx, &x) in tab_positions.iter().enumerate() {
             let active = tabs[idx].1;
             draw_text_buffer(
-                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.tab_buffers[idx], (x + 12.0) * s, (tbar_top + 8.0) * s, s,
-                if active { TextColor::rgb(235, 240, 248) } else { TextColor::rgb(140, 150, 165) },
-                ClipBounds { left: (x * s) as i32, top: (tbar_top * s) as i32, right: ((x + tab_w - 6.0) * s) as i32, bottom: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32 },
+                frame,
+                &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (x * s) as i32, top: (tbar_top * s) as i32, right: ((x + tab_w - 6.0) * s) as i32, bottom: ((tbar_top + TAB_BAR_HEIGHT) * s) as i32 } },
+                &TextPlacement { left: (x + 12.0) * s, top: (tbar_top + 8.0) * s, scale: s, default_color: if active { TextColor::rgb(235, 240, 248) } else { TextColor::rgb(140, 150, 165) } },
+                &mut self.font_system, &mut self.swash_cache,
+                &self.tab_buffers[idx],
             );
         }
         let content_bottom_px = (content_bottom * s) as i32;
         if cfg.show_sidebar {
             draw_text_buffer(
-                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.sidebar_buffer, 8.0 * s, (sb_top + 8.0 - sidebar_scroll_y) * s, s,
-                TextColor::rgb(185, 196, 210),
-                ClipBounds { left: 0, top: (sb_top * s) as i32, right: ((SIDEBAR_WIDTH - 4.0) * s) as i32, bottom: content_bottom_px },
+                frame,
+                &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: 0, top: (sb_top * s) as i32, right: ((SIDEBAR_WIDTH - 4.0) * s) as i32, bottom: content_bottom_px } },
+                &TextPlacement { left: 8.0 * s, top: (sb_top + 8.0 - sidebar_scroll_y) * s, scale: s, default_color: TextColor::rgb(185, 196, 210) },
+                &mut self.font_system, &mut self.swash_cache,
+                &self.sidebar_buffer,
             );
         }
         if let Some(term) = active_terminal {
@@ -2608,43 +2612,48 @@ impl GpuState {
         } else {
             if cfg.show_line_numbers {
                 draw_text_buffer(
-                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                    &self.gutter_buffer, (ed_gutter_x + 10.0) * s, (editor_top_val - cur_scroll_y) * s, s,
-                    TextColor::rgb(105, 118, 138),
-                    ClipBounds { left: (ed_gutter_x * s) as i32, top: (clip_top_y * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: (ed_bottom * s) as i32 },
+                    frame,
+                    &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (ed_gutter_x * s) as i32, top: (clip_top_y * s) as i32, right: ((editor_left - 12.0) * s) as i32, bottom: (ed_bottom * s) as i32 } },
+                    &TextPlacement { left: (ed_gutter_x + 10.0) * s, top: (editor_top_val - cur_scroll_y) * s, scale: s, default_color: TextColor::rgb(105, 118, 138) },
+                    &mut self.font_system, &mut self.swash_cache,
+                    &self.gutter_buffer,
                 );
             }
             draw_text_buffer(
-                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.editor_buffer, editor_draw_x * s, (editor_top_val - cur_scroll_y) * s, s,
-                TextColor::rgb(225, 230, 238),
-                ClipBounds { left: (editor_clip_left * s) as i32, top: (clip_top_y * s) as i32, right: (editor_clip_right * s) as i32, bottom: (ed_bottom * s) as i32 },
+                frame,
+                &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (editor_clip_left * s) as i32, top: (clip_top_y * s) as i32, right: (editor_clip_right * s) as i32, bottom: (ed_bottom * s) as i32 } },
+                &TextPlacement { left: editor_draw_x * s, top: (editor_top_val - cur_scroll_y) * s, scale: s, default_color: TextColor::rgb(225, 230, 238) },
+                &mut self.font_system, &mut self.swash_cache,
+                &self.editor_buffer,
             );
             // ed-17b2c: the other panes' own gutter + text (same shaped
             // layout, own scroll), each clipped to its rect.
             for d in &pane_text_draws {
                 if let Some((gx, gy, cl, ct, cr, cb)) = d.gutter {
                     draw_text_buffer(
-                        frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                        &self.gutter_buffer, gx * s, gy * s, s,
-                        TextColor::rgb(105, 118, 138),
-                        ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
+                        frame,
+                        &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 } },
+                        &TextPlacement { left: gx * s, top: gy * s, scale: s, default_color: TextColor::rgb(105, 118, 138) },
+                        &mut self.font_system, &mut self.swash_cache,
+                        &self.gutter_buffer,
                     );
                 }
                 let (tx, ty, cl, ct, cr, cb) = d.text;
                 draw_text_buffer(
-                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                    &self.editor_buffer, tx * s, ty * s, s,
-                    TextColor::rgb(225, 230, 238),
-                    ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 },
+                    frame,
+                    &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (cl * s) as i32, top: (ct * s) as i32, right: (cr * s) as i32, bottom: (cb * s) as i32 } },
+                    &TextPlacement { left: tx * s, top: ty * s, scale: s, default_color: TextColor::rgb(225, 230, 238) },
+                    &mut self.font_system, &mut self.swash_cache,
+                    &self.editor_buffer,
                 );
             }
         }
         draw_text_buffer(
-            frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-            &self.status_buffer, 12.0 * s, (status_y + 3.0) * s, s,
-            TextColor::rgb(175, 188, 206),
-            ClipBounds { left: 0, top: (status_y * s) as i32, right: bw as i32, bottom: bh as i32 },
+            frame,
+            &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: 0, top: (status_y * s) as i32, right: bw as i32, bottom: bh as i32 } },
+            &TextPlacement { left: 12.0 * s, top: (status_y + 3.0) * s, scale: s, default_color: TextColor::rgb(175, 188, 206) },
+            &mut self.font_system, &mut self.swash_cache,
+            &self.status_buffer,
         );
 
         for r in &overlay_rects_scaled {
@@ -2655,17 +2664,21 @@ impl GpuState {
             for (idx, _) in TOP_MENUS.iter().enumerate() {
                 let ry = TAB_BAR_HEIGHT + (idx as f32 * DROPDOWN_ITEM_HEIGHT);
                 draw_text_buffer(
-                    frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                    &self.collapsed_root_buffers[idx], (rx + 10.0) * s, (ry + 3.0) * s, s,
-                    TextColor::rgb(225, 232, 240),
-                    ClipBounds { left: (rx * s) as i32, top: (TAB_BAR_HEIGHT * s) as i32, right: ((rx + COLLAPSED_ROOT_W) * s) as i32, bottom: ((TAB_BAR_HEIGHT + TOP_MENUS.len() as f32 * DROPDOWN_ITEM_HEIGHT) * s) as i32 },
+                    frame,
+                    &PaintSurface { width: bw, height: bh, clip: ClipBounds { left: (rx * s) as i32, top: (TAB_BAR_HEIGHT * s) as i32, right: ((rx + COLLAPSED_ROOT_W) * s) as i32, bottom: ((TAB_BAR_HEIGHT + TOP_MENUS.len() as f32 * DROPDOWN_ITEM_HEIGHT) * s) as i32 } },
+                    &TextPlacement { left: (rx + 10.0) * s, top: (ry + 3.0) * s, scale: s, default_color: TextColor::rgb(225, 232, 240) },
+                    &mut self.font_system, &mut self.swash_cache,
+                    &self.collapsed_root_buffers[idx],
                 );
             }
         }
         for (buf_idx, left, top, col, clip) in overlay_draws {
             draw_text_buffer(
-                frame, bw, bh, &mut self.font_system, &mut self.swash_cache,
-                &self.dropdown_buffers[buf_idx], left, top, s, col, clip,
+                frame,
+                &PaintSurface { width: bw, height: bh, clip },
+                &TextPlacement { left, top, scale: s, default_color: col },
+                &mut self.font_system, &mut self.swash_cache,
+                &self.dropdown_buffers[buf_idx],
             );
         }
 
@@ -2867,10 +2880,18 @@ fn paint_tui_text(
         let oy = (ty0 + row as f32 * cell_h + 1.0) * s;
         for g in plan_row_glyphs(cells.iter().map(|c| c.ch)) {
             draw_cell_glyph(
-                glyph_cache, font_system, swash_cache, shaper, frame, bw, bh, &tui_clip,
-                g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
-                (tx0 + g.col as f32 * cell_w) * s, oy,
-                cells[g.col].fg.rgb(),
+                glyph_cache, font_system, swash_cache, shaper, frame,
+                &PaintSurface { width: bw, height: bh, clip: tui_clip },
+                &CellRequest {
+                    ch: g.ch,
+                    style: GlyphStyle::Regular,
+                    size: TUI_FONT_SIZE,
+                    line_h: TUI_LINE_H,
+                    scale: s,
+                    ox: (tx0 + g.col as f32 * cell_w) * s,
+                    oy,
+                    rgb: cells[g.col].fg.rgb(),
+                },
             );
         }
     }
@@ -2941,7 +2962,9 @@ fn paint_px_commands(
         return;
     }
     crate::pixel_layer::paint_prims(
-        frame, bw, bh, clip, tx0 * s, ty0 * s, &prims,
+        frame,
+        &crate::pixel_layer::PaintContext { width: bw, height: bh, clip, origin: (tx0 * s, ty0 * s) },
+        &prims,
         &mut |frame, x, y, size, text, color| {
             // Physical font size + scale 1.0: the layout itself runs
             // in device px, so HiDPI text never reuses cell metrics.
@@ -2956,10 +2979,10 @@ fn paint_px_commands(
             );
             shaper.shape_until_scroll(font_system, false);
             draw_text_buffer(
-                frame, bw, bh, font_system, swash_cache,
-                shaper, x, y, 1.0,
-                TextColor::rgb(color[0], color[1], color[2]),
-                tui_clip,
+                frame,
+                &PaintSurface { width: bw, height: bh, clip: tui_clip },
+                &TextPlacement { left: x, top: y, scale: 1.0, default_color: TextColor::rgb(color[0], color[1], color[2]) },
+                font_system, swash_cache, shaper,
             );
         },
     );
@@ -3143,10 +3166,18 @@ fn render_terminal_to_frame(
         for g in plan_row_glyphs(cells.iter().map(|c| c.ch)) {
             let fg = eff_fg(&cells[g.col]);
             draw_cell_glyph(
-                glyph_cache, font_system, swash_cache, term_buffer, frame, bw, bh, &term_clip,
-                g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
-                (tx0 + g.col as f32 * cell_w) * s, oy,
-                [fg.r(), fg.g(), fg.b()],
+                glyph_cache, font_system, swash_cache, term_buffer, frame,
+                &PaintSurface { width: bw, height: bh, clip: term_clip },
+                &CellRequest {
+                    ch: g.ch,
+                    style: GlyphStyle::Regular,
+                    size: TUI_FONT_SIZE,
+                    line_h: TUI_LINE_H,
+                    scale: s,
+                    ox: (tx0 + g.col as f32 * cell_w) * s,
+                    oy,
+                    rgb: [fg.r(), fg.g(), fg.b()],
+                },
             );
         }
     }
@@ -3197,10 +3228,18 @@ fn render_terminal_to_frame(
                 ];
                 for g in plan_row_glyphs(ime_preedit.chars()) {
                     draw_cell_glyph(
-                        glyph_cache, font_system, swash_cache, term_buffer, frame, bw, bh, &term_clip,
-                        g.ch, GlyphStyle::Regular, TUI_FONT_SIZE, TUI_LINE_H, s,
-                        (cx + g.col as f32 * cell_w) * s, (cy + 1.0) * s,
-                        cur_rgb,
+                        glyph_cache, font_system, swash_cache, term_buffer, frame,
+                        &PaintSurface { width: bw, height: bh, clip: term_clip },
+                        &CellRequest {
+                            ch: g.ch,
+                            style: GlyphStyle::Regular,
+                            size: TUI_FONT_SIZE,
+                            line_h: TUI_LINE_H,
+                            scale: s,
+                            ox: (cx + g.col as f32 * cell_w) * s,
+                            oy: (cy + 1.0) * s,
+                            rgb: cur_rgb,
+                        },
                     );
                 }
             } else {
@@ -3270,16 +3309,11 @@ fn render_terminal_to_frame(
         term_buffer.shape_until_scroll(font_system, false);
         draw_text_buffer(
             frame,
-            bw,
-            bh,
+            &PaintSurface { width: bw, height: bh, clip: term_clip },
+            &TextPlacement { left: (tx0 + 10.0) * s, top: (bar_y + 5.0) * s, scale: s, default_color: TextColor::rgb(255, 210, 90) },
             font_system,
             swash_cache,
             term_buffer,
-            (tx0 + 10.0) * s,
-            (bar_y + 5.0) * s,
-            s,
-            TextColor::rgb(255, 210, 90),
-            term_clip,
         );
     }
 
@@ -13640,9 +13674,10 @@ mod g02_bench {
                 );
                 tui_buffer.shape_until_scroll(font_system, false);
                 draw_text_buffer(
-                    frame, bw, bh, font_system, swash_cache, tui_buffer,
-                    (tx0 + start_col as f32 * cell_w) * s, (ty0 + row as f32 * cell_h + 1.0) * s, s,
-                    TextColor::rgb(rgb[0], rgb[1], rgb[2]), tui_clip,
+                    frame,
+                    &PaintSurface { width: bw, height: bh, clip: tui_clip },
+                    &TextPlacement { left: (tx0 + start_col as f32 * cell_w) * s, top: (ty0 + row as f32 * cell_h + 1.0) * s, scale: s, default_color: TextColor::rgb(rgb[0], rgb[1], rgb[2]) },
+                    font_system, swash_cache, tui_buffer,
                 );
             }
         }

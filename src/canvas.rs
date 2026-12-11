@@ -17,6 +17,25 @@ pub struct ClipBounds {
     pub bottom: i32,
 }
 
+/// Destination surface of one paint/blit call (h-02c3a): the full pixel
+/// buffer size plus the clip rect the call must never draw outside.
+#[derive(Clone, Copy)]
+pub struct PaintSurface {
+    pub width: u32,
+    pub height: u32,
+    pub clip: ClipBounds,
+}
+
+/// Where a text buffer lands on a [`PaintSurface`]: text-block origin,
+/// DPI scale, and the color glyphs fall back to when they carry none.
+#[derive(Clone, Copy)]
+pub struct TextPlacement {
+    pub left: f32,
+    pub top: f32,
+    pub scale: f32,
+    pub default_color: Color,
+}
+
 #[inline]
 pub fn linear_to_srgb_u8(c: f32) -> u8 {
     let clamped = c.clamp(0.0, 1.0);
@@ -84,22 +103,20 @@ pub fn fill_rect(pixels: &mut [u32], buf_w: u32, buf_h: u32, r: &Rect) {
     }
 }
 
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn draw_text_buffer(
     pixels: &mut [u32],
-    buf_w: u32,
-    buf_h: u32,
+    surface: &PaintSurface,
+    place: &TextPlacement,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     text_buf: &Buffer,
-    left: f32,
-    top: f32,
-    scale: f32,
-    default_color: Color,
-    clip: ClipBounds,
 ) {
+    // h-02c3a: surface/placement params structs; the paint body below is
+    // byte-identical to the old positional wall.
+    let buf_w = surface.width;
+    let buf_h = surface.height;
+    let clip = surface.clip;
+    let TextPlacement { left, top, scale, default_color } = *place;
     let min_x = clip.left.max(0);
     let min_y = clip.top.max(0);
     let max_x = clip.right.min(buf_w as i32);

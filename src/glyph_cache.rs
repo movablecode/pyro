@@ -22,7 +22,7 @@
 //! rasterization. What is lost is OpenType ligature shaping across cells
 //! (`->`, `!=`, ... in Fira Code) - a terminal grid cannot ligate anyway.
 
-use crate::canvas::{blend_pixel, ClipBounds};
+use crate::canvas::{blend_pixel, PaintSurface};
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Stretch, Style, SubpixelBin, SwashCache,
     SwashContent, Weight,
@@ -347,19 +347,19 @@ pub fn plan_row_glyphs(chars: impl IntoIterator<Item = char>) -> Vec<CellGlyph> 
 }
 
 /// Alpha-blend `bmp` with its origin at integer pixel `(x, y)`, clipped.
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+/// Alpha-blend `bmp` with its origin at integer pixel `(x, y)`, clipped.
 pub fn blit_glyph(
     pixels: &mut [u32],
-    buf_w: u32,
-    buf_h: u32,
-    clip: &ClipBounds,
+    surface: &PaintSurface,
     bmp: &GlyphBitmap,
     x: i32,
     y: i32,
     rgb: [u8; 3],
 ) {
+    // h-02c3a: surface params struct; the blit body below is unchanged.
+    let buf_w = surface.width;
+    let buf_h = surface.height;
+    let clip = &surface.clip;
     let min_x = clip.left.max(0);
     let min_y = clip.top.max(0);
     let max_x = clip.right.min(buf_w as i32);
@@ -465,40 +465,52 @@ impl GlyphSource for CosmicGlyphSource<'_> {
     }
 }
 
+/// One [`draw_cell_glyph`] request (h-02c3a): which glyph to shape, at what
+/// metrics/scale, at what float pixel origin, in what color.
+#[derive(Clone, Copy, Debug)]
+pub struct CellRequest {
+    pub ch: char,
+    pub style: GlyphStyle,
+    pub size: f32,
+    pub line_h: f32,
+    pub scale: f32,
+    pub ox: f32,
+    pub oy: f32,
+    pub rgb: [u8; 3],
+}
+
 /// Draw one cell glyph whose cell origin is the float pixel `(ox, oy)` (the
 /// same value the old path handed to `draw_text_buffer`).
-#[allow(clippy::too_many_arguments)]
 pub fn draw_cell_glyph(
     cache: &mut GlyphCache,
     font_system: &mut FontSystem,
     swash: &mut SwashCache,
     shaper: &mut Buffer,
     pixels: &mut [u32],
-    buf_w: u32,
-    buf_h: u32,
-    clip: &ClipBounds,
-    ch: char,
-    style: GlyphStyle,
-    size: f32,
-    line_h: f32,
-    scale: f32,
-    ox: f32,
-    oy: f32,
-    rgb: [u8; 3],
+    surface: &PaintSurface,
+    request: &CellRequest,
 ) {
-    let (xi, bin) = SubpixelBin::new(ox);
-    let yi = oy.trunc() as i32; // y is hinted to whole pixels, like cosmic-text
-    let key = GlyphKey::new(ch, style, size, line_h, scale, bin_phase(bin));
+    let (xi, bin) = SubpixelBin::new(request.ox);
+    let yi = request.oy.trunc() as i32; // y is hinted to whole pixels, like cosmic-text
+    let key = GlyphKey::new(
+        request.ch,
+        request.style,
+        request.size,
+        request.line_h,
+        request.scale,
+        bin_phase(bin),
+    );
     let family = cache.family().to_string();
     let mut src = CosmicGlyphSource { font_system, swash, shaper, family: &family };
     if let Some(bmp) = cache.get(&mut src, key) {
-        blit_glyph(pixels, buf_w, buf_h, clip, bmp, xi, yi, rgb);
+        blit_glyph(pixels, surface, bmp, xi, yi, request.rgb);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::ClipBounds;
 
     /// Counts rasterizations; `fallback` chars come out tagged 0xFB so a test
     /// can tell the fallback face from the primary one.
@@ -687,7 +699,7 @@ mod tests {
     fn blit_places_and_tints() {
         let mut px = vec![0u32; 8 * 8];
         let clip = ClipBounds { left: 0, top: 0, right: 8, bottom: 8 };
-        blit_glyph(&mut px, 8, 8, &clip, &solid(2, 2), 3, 4, [10, 20, 30]);
+        blit_glyph(&mut px, &PaintSurface { width: 8, height: 8, clip }, &solid(2, 2), 3, 4, [10, 20, 30]);
         let col = (10u32 << 16) | (20 << 8) | 30;
         for y in 0..8 {
             for x in 0..8 {
@@ -701,15 +713,15 @@ mod tests {
     fn blit_clips_to_clip_rect_and_buffer() {
         let mut px = vec![0u32; 8 * 8];
         let clip = ClipBounds { left: 2, top: 2, right: 5, bottom: 5 };
-        blit_glyph(&mut px, 8, 8, &clip, &solid(8, 8), 0, 0, [255, 255, 255]);
+        blit_glyph(&mut px, &PaintSurface { width: 8, height: 8, clip }, &solid(8, 8), 0, 0, [255, 255, 255]);
         let lit: Vec<usize> = (0..64).filter(|&i| px[i] != 0).collect();
         assert_eq!(lit.len(), 9);
         assert!(lit.iter().all(|&i| (2..5).contains(&(i % 8)) && (2..5).contains(&(i / 8))));
         // partially off-buffer (negative origin / past the edge) must not panic
         let clip = ClipBounds { left: -50, top: -50, right: 50, bottom: 50 };
-        blit_glyph(&mut px, 8, 8, &clip, &solid(4, 4), -2, -2, [1, 1, 1]);
-        blit_glyph(&mut px, 8, 8, &clip, &solid(4, 4), 6, 6, [1, 1, 1]);
-        blit_glyph(&mut px, 8, 8, &clip, &solid(4, 4), 100, 100, [1, 1, 1]);
+        blit_glyph(&mut px, &PaintSurface { width: 8, height: 8, clip }, &solid(4, 4), -2, -2, [1, 1, 1]);
+        blit_glyph(&mut px, &PaintSurface { width: 8, height: 8, clip }, &solid(4, 4), 6, 6, [1, 1, 1]);
+        blit_glyph(&mut px, &PaintSurface { width: 8, height: 8, clip }, &solid(4, 4), 100, 100, [1, 1, 1]);
     }
 
     #[test]
@@ -719,7 +731,7 @@ mod tests {
             left: 0, top: 0, w: 1, h: 1, kind: GlyphKind::Color, data: vec![200, 100, 50, 255],
         };
         let clip = ClipBounds { left: 0, top: 0, right: 2, bottom: 2 };
-        blit_glyph(&mut px, 2, 2, &clip, &bmp, 1, 1, [9, 9, 9]);
+        blit_glyph(&mut px, &PaintSurface { width: 2, height: 2, clip }, &bmp, 1, 1, [9, 9, 9]);
         assert_eq!(px[3], (200u32 << 16) | (100 << 8) | 50);
     }
 

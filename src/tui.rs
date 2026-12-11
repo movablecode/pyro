@@ -1616,7 +1616,7 @@ mod tests {
             let mut frame = vec![0u32; (bw * bh) as usize];
             let prims = layout_px_cmds(&cmds, 100.0, 60.0, s);
             crate::pixel_layer::paint_prims(
-                &mut frame, bw, bh, (0, 0, bw as i32, bh as i32), 0.0, 0.0, &prims,
+                &mut frame, &crate::pixel_layer::PaintContext::new(bw, bh), &prims,
                 &mut |_, _, _, _, _, _| {},
             );
             let lit = frame.iter().filter(|p| (**p & 0xFF) > 127).count() as f32;
