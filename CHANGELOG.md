@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.11
+
+### Added
+- ssh-09b: **remote forwarding (`-R`) + per-site saved forwards with an on/off switch.** Sites can now carry `remote_forwards` (`ssh -R [bind:]port:host:port`, validated parse-once-reject-all like `-L`) alongside `local_forwards`, plus a `forwards_off` key set: **Ctrl+F** in the site manager opens the forward manager (↑/↓, Enter/Space flips one forward, saved immediately — an off forward stays in the file and simply isn't dialed). List rows and the details pane show the tally (`[fw 2 on, 1 off]`), the form grows semicolon-separated `Loc Fwds -L` / `Rem Fwds -R` fields, and quick connect gains **Ctrl+P** / **Ctrl+R** option scanning (`bc@db -L 8080:localhost:80 -R 9000:0.0.0.0:3000`). `pyro.ssh.connect` accepts `remote_forwards`; `pyro.ssh.local_forwards(id)` rows carry `kind = "L" | "R"`; `pyro.ssh.start_local_forward` / `stop_local_forward` take a spec of either flag (L wins on same-text).
+
 ## [2026-12-11] — v0.6.2 (M2 finish)
 
 ### Added

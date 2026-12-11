@@ -3,7 +3,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
-use crate::portforward::{ForwardTable, LocalForward};
+use crate::portforward::{ForwardTable, LocalForward, RemoteForward};
 
 #[derive(Clone, Debug)]
 pub struct SshConnectOpts {
@@ -17,6 +17,8 @@ pub struct SshConnectOpts {
     pub program: Option<String>,
     /// ssh-09a: local port forwards (-L) baked into the ssh command.
     pub forwards: Vec<LocalForward>,
+    /// ssh-09b: remote port forwards (-R) baked into the ssh command.
+    pub remote_forwards: Vec<RemoteForward>,
 }
 
 impl Default for SshConnectOpts {
@@ -31,6 +33,7 @@ impl Default for SshConnectOpts {
             extra_args: Vec::new(),
             program: None,
             forwards: Vec::new(),
+            remote_forwards: Vec::new(),
         }
     }
 }
@@ -127,13 +130,15 @@ impl SshManager {
             })
             .map_err(|e| format!("Failed to spawn SSH reader thread: {e}"))?;
 
+        let mut forward_table = ForwardTable::from_active(opts.forwards.clone());
+        forward_table.extend_remote(&opts.remote_forwards);
         self.sessions.insert(
             id,
             SshSessionHandle {
                 target,
                 backend: backend_arc,
                 closed,
-                forwards: ForwardTable::from_active(opts.forwards.clone()),
+                forwards: forward_table,
             },
         );
         Ok(id)
@@ -142,6 +147,11 @@ impl SshManager {
     /// ssh-09a: this session's forwards as (canonical spec, active) rows.
     pub fn list_forwards(&self, id: usize) -> Option<Vec<(String, bool)>> {
         self.sessions.get(&id).map(|h| h.forwards.rows())
+    }
+
+    /// ssh-09b: rows with the kind: ("L"|"R", canonical spec, active).
+    pub fn list_forwards_flagged(&self, id: usize) -> Option<Vec<(String, String, bool)>> {
+        self.sessions.get(&id).map(|h| h.forwards.rows_flagged())
     }
 
     /// ssh-09a: start (active=true) / stop (active=false) one forward of a
@@ -270,6 +280,10 @@ fn build_ssh_command(opts: &SshConnectOpts) -> (String, Vec<String>) {
     }
     // ssh-09a: -L flags before the destination, in list order.
     for f in &opts.forwards {
+        args.extend(f.ssh_args());
+    }
+    // ssh-09b: then -R flags, in list order (locals first, both pre-dest).
+    for f in &opts.remote_forwards {
         args.extend(f.ssh_args());
     }
     for extra in &opts.extra_args {
@@ -1283,6 +1297,30 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-N", "gateway"]), "extra still lands before dest: {args:?}");
     }
 
+    // ssh-09b: -R forwards land after the -L list, still before the dest.
+    #[test]
+    fn test_build_ssh_command_remote_forwards() {
+        let opts = SshConnectOpts {
+            host: "gateway".into(),
+            forwards: crate::portforward::parse_specs(&["8080:db:3306".into()]).unwrap(),
+            remote_forwards: crate::portforward::parse_remote_specs(&[
+                "2080:api.internal:8080".into(),
+                "[::1]:9001:metrics:9090".into(),
+            ])
+            .unwrap(),
+            ..Default::default()
+        };
+        let (_prog, args) = build_ssh_command(&opts);
+        assert_eq!(args.last().map(String::as_str), Some("gateway"));
+        let l = args.iter().position(|a| a == "-L").unwrap();
+        let r = args.iter().position(|a| a == "-R").unwrap();
+        assert!(l < r, "-L list before -R list: {args:?}");
+        let r2 = args[r + 2..].iter().position(|a| a == "-R").unwrap() + r + 2;
+        assert_eq!(&args[r..r + 2], ["-R", "2080:api.internal:8080"]);
+        assert_eq!(&args[r2..r2 + 2], ["-R", "[::1]:9001:metrics:9090"]);
+        assert!(args.windows(2).any(|w| w == ["[::1]:9001:metrics:9090", "gateway"]));
+    }
+
     #[test]
     fn test_session_forward_table_start_stop() {
         let mut mgr = SshManager::new();
@@ -1312,5 +1350,33 @@ mod tests {
         assert!(mgr.set_forward_active(99999, "8080:db:3306", false).is_err());
         mgr.close(id);
         assert_eq!(mgr.list_forwards(id), None);
+    }
+
+    // ssh-09b: one table tracks both kinds; remote rows start/stop too.
+    #[test]
+    fn test_session_forward_table_remote_rows() {
+        let mut mgr = SshManager::new();
+        let opts = SshConnectOpts {
+            program: Some("sh".into()),
+            extra_args: vec!["-c".into(), "sleep 5".into()],
+            forwards: crate::portforward::parse_specs(&["8080:db:3306".into()]).unwrap(),
+            remote_forwards: crate::portforward::parse_remote_specs(&["2080:api:8080".into()])
+                .unwrap(),
+            ..Default::default()
+        };
+        let id = mgr.connect(opts).expect("PTY spawn");
+        assert_eq!(
+            mgr.list_forwards_flagged(id),
+            Some(vec![
+                ("L".into(), "8080:db:3306".into(), true),
+                ("R".into(), "2080:api:8080".into(), true),
+            ])
+        );
+        mgr.set_forward_active(id, "2080:api:8080", false).unwrap();
+        assert!(!mgr.list_forwards(id).unwrap()[1].1);
+        mgr.set_forward_active(id, "2080:api:8080", true).unwrap();
+        assert!(mgr.list_forwards(id).unwrap().iter().all(|(_, a)| *a));
+        mgr.close(id);
+        assert_eq!(mgr.list_forwards_flagged(id), None);
     }
 }

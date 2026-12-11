@@ -1,4 +1,6 @@
 // ssh-09a: local port forwarding (-L) - pure forward-spec model.
+// ssh-09b: remote port forwarding (-R) shares the grammar; ForwardTable
+// rows carry their flag so one table per session tracks both kinds.
 //
 // Pyro drives porting through the system OpenSSH client, so a forward is
 // baked into the spawned `ssh -L [bind:]port:host:port` at connect time.
@@ -53,6 +55,16 @@ fn check_host(s: &str, what: &str) -> Result<String, String> {
     Ok(h.to_string())
 }
 
+/// Canonical `[bind:]port:host:port` argument text (shared by -L and -R).
+fn spec_text(bind: &Option<String>, listen_port: u16, target_host: &str, target_port: u16) -> String {
+    let listen = match bind {
+        Some(b) if b.contains(':') => format!("[{b}]:{listen_port}"),
+        Some(b) => format!("{b}:{listen_port}"),
+        None => listen_port.to_string(),
+    };
+    format!("{listen}:{target_host}:{target_port}")
+}
+
 impl LocalForward {
     /// Parse one OpenSSH `-L` spec. Accepted shapes:
     /// `8080:db.example.com:3306`, `localhost:8080:db:3306`,
@@ -104,12 +116,7 @@ impl LocalForward {
 
     /// Canonical `ssh -L` argument text.
     pub fn to_arg(&self) -> String {
-        let bind = match &self.bind {
-            Some(b) if b.contains(':') => format!("[{b}]:{}", self.listen_port),
-            Some(b) => format!("{b}:{}", self.listen_port),
-            None => self.listen_port.to_string(),
-        };
-        format!("{}:{}:{}", bind, self.target_host, self.target_port)
+        spec_text(&self.bind, self.listen_port, &self.target_host, self.target_port)
     }
 
     /// `["-L", arg]` pair for the ssh command line.
@@ -139,11 +146,74 @@ pub fn parse_specs(list: &[String]) -> Result<Vec<LocalForward>, String> {
     Ok(out)
 }
 
+/// One `-R [bind_address:]port:host:hostport` specification, parsed
+/// (ssh-09b). Identical grammar to `-L`: the LISTEN port lives on the SSH
+/// server and the target is reached FROM there, so the same string means a
+/// different thing — the two kinds are separate forwards and both may use
+/// the same text without clashing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteForward {
+    /// Bind address of the remote listener; `None` = ssh default on the server.
+    pub bind: Option<String>,
+    /// Port the SERVER listens on (1-65535).
+    pub listen_port: u16,
+    /// Where successful server-side connections are relayed to.
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+impl RemoteForward {
+    /// Parse one OpenSSH `-R` spec (same shapes as [`LocalForward::parse`]).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let l = LocalForward::parse(spec)?;
+        Ok(Self {
+            bind: l.bind,
+            listen_port: l.listen_port,
+            target_host: l.target_host,
+            target_port: l.target_port,
+        })
+    }
+
+    /// Canonical `ssh -R` argument text.
+    pub fn to_arg(&self) -> String {
+        spec_text(&self.bind, self.listen_port, &self.target_host, self.target_port)
+    }
+
+    /// `["-R", arg]` pair for the ssh command line.
+    pub fn ssh_args(&self) -> [String; 2] {
+        ["-R".to_string(), self.to_arg()]
+    }
+}
+
+impl fmt::Display for RemoteForward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_arg())
+    }
+}
+
+/// Parse a list of `-R` specs (plugin `remote_forwards = {...}`). Same
+/// all-or-nothing + dedup semantics as [`parse_specs`]; an `-L` and an `-R`
+/// carrying the same text are DIFFERENT forwards and never collide here.
+pub fn parse_remote_specs(list: &[String]) -> Result<Vec<RemoteForward>, String> {
+    let mut out: Vec<RemoteForward> = Vec::with_capacity(list.len());
+    for raw in list {
+        let f =
+            RemoteForward::parse(raw).map_err(|e| format!("invalid remote forward {raw:?}: {e}"))?;
+        if out.iter().any(|x| x.to_arg() == f.to_arg()) {
+            return Err(format!("duplicate remote forward {:?}", f.to_arg()));
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
 /// One row of a session's forward table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardEntry {
     pub spec: String,
     pub active: bool,
+    /// `'L'` (local, ssh-09a) or `'R'` (remote, ssh-09b).
+    pub flag: char,
 }
 
 /// Per-session registry: the forwards a session carries plus their
@@ -160,8 +230,16 @@ impl ForwardTable {
         Self {
             entries: list
                 .into_iter()
-                .map(|f| ForwardEntry { spec: f.to_arg(), active: true })
+                .map(|f| ForwardEntry { spec: f.to_arg(), active: true, flag: 'L' })
                 .collect(),
+        }
+    }
+
+    /// ssh-09b: append remote (-R) forwards, all active, after the locals
+    /// (rows and active_args keep insertion order: -L list, then -R list).
+    pub fn extend_remote(&mut self, list: &[RemoteForward]) {
+        for f in list {
+            self.entries.push(ForwardEntry { spec: f.to_arg(), active: true, flag: 'R' });
         }
     }
 
@@ -170,16 +248,28 @@ impl ForwardTable {
         self.entries.iter().map(|e| (e.spec.clone(), e.active)).collect()
     }
 
+    /// ssh-09b: rows with the kind: ("L"|"R", canonical spec, active).
+    pub fn rows_flagged(&self) -> Vec<(String, String, bool)> {
+        self.entries
+            .iter()
+            .map(|e| (e.flag.to_string(), e.spec.clone(), e.active))
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     fn find(&self, spec: &str) -> Result<usize, String> {
-        // Accept the raw or canonical spelling of a known spec.
+        // Accept the raw or canonical spelling of a known spec. The grammar
+        // is identical for -L/-R, so one parse yields the canonical text;
+        // a same-text L and R pair is ambiguous - deterministic rule: the
+        // LOCAL row wins (documented in docs/manual/ssh/terminal.md).
         let canon = LocalForward::parse(spec).map(|f| f.to_arg())?;
         self.entries
             .iter()
-            .position(|e| e.spec == canon)
+            .position(|e| e.spec == canon && e.flag == 'L')
+            .or_else(|| self.entries.iter().position(|e| e.spec == canon && e.flag == 'R'))
             .ok_or_else(|| format!("no such forward: {canon}"))
     }
 
@@ -208,11 +298,12 @@ impl ForwardTable {
         Ok(())
     }
 
-    /// Active forwards as `["-L", arg, "-L", arg, ...]`.
+    /// Active forwards as `["-L", arg, "-R", arg, ...]` (per-row flag,
+    /// insertion order).
     pub fn active_args(&self) -> Vec<String> {
         let mut out = Vec::new();
         for e in self.entries.iter().filter(|e| e.active) {
-            out.push("-L".to_string());
+            out.push(format!("-{}", e.flag));
             out.push(e.spec.clone());
         }
         out
@@ -309,5 +400,63 @@ mod tests {
         assert_eq!(t.rows().len(), 1);
         assert!(t.stop("2222:x:22").is_err());
         assert!(t.active("bogus spec").is_err());
+    }
+
+    // ssh-09b: -R specs share the grammar but are their own forwards.
+    #[test]
+    fn test_remote_forward_parse_and_serialize() {
+        let f = RemoteForward::parse("2080:api.internal:8080").unwrap();
+        assert_eq!(f.bind, None);
+        assert_eq!(f.to_arg(), "2080:api.internal:8080");
+        assert_eq!(
+            f.ssh_args(),
+            ["-R".to_string(), "2080:api.internal:8080".to_string()]
+        );
+
+        let f = RemoteForward::parse("localhost:2080:metrics:9090").unwrap();
+        assert_eq!(f.bind.as_deref(), Some("localhost"));
+        assert_eq!(f.to_arg(), "localhost:2080:metrics:9090");
+        let f = RemoteForward::parse("[::1]:2080:metrics:9090").unwrap();
+        assert_eq!(f.to_arg(), "[::1]:2080:metrics:9090");
+
+        for bad in ["", "2080", "2080:api", "0:api:80", "70000:api:80", "2080:api:xyz"] {
+            assert!(RemoteForward::parse(bad).is_err(), "must reject {bad:?}");
+        }
+
+        let err = parse_remote_specs(&["2080:api:8080".into(), " 2080:api:8080 ".into()]).unwrap_err();
+        assert!(err.contains("duplicate remote forward"), "{err}");
+        let err = parse_remote_specs(&["2080:api:8080".into(), "nope".into()]).unwrap_err();
+        assert!(err.contains("invalid remote forward"), "{err}");
+    }
+
+    #[test]
+    fn test_forward_table_mixed_local_remote() {
+        let locals = parse_specs(&["8080:db:3306".into()]).unwrap();
+        let remotes = parse_remote_specs(&["2080:api:8080".into()]).unwrap();
+        let mut t = ForwardTable::from_active(locals);
+        t.extend_remote(&remotes);
+        assert_eq!(
+            t.rows(),
+            vec![
+                ("8080:db:3306".to_string(), true),
+                ("2080:api:8080".to_string(), true),
+            ]
+        );
+        assert_eq!(t.rows_flagged()[1], ("R".to_string(), "2080:api:8080".to_string(), true));
+        assert_eq!(t.active_args(), vec!["-L", "8080:db:3306", "-R", "2080:api:8080"]);
+
+        // remote rows start/stop through the same canonical-spec lookup
+        t.stop(" 2080:api:8080 ").unwrap();
+        assert_eq!(t.active_args(), vec!["-L", "8080:db:3306"]);
+        t.start("2080:api:8080").unwrap();
+        assert_eq!(t.active_count(), 2);
+
+        // IDENTICAL text on -L and -R: two rows; the local one wins a plain
+        // lookup (deterministic documented tie-break), the -R stays live.
+        let mut m = ForwardTable::from_active(parse_specs(&["9000:x:9".into()]).unwrap());
+        m.extend_remote(&parse_remote_specs(&["9000:x:9".into()]).unwrap());
+        assert_eq!(m.rows_flagged().len(), 2);
+        m.stop("9000:x:9").unwrap();
+        assert_eq!(m.active_args(), vec!["-R", "9000:x:9"]);
     }
 }

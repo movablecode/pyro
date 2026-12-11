@@ -306,6 +306,7 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("Ctrl+E", "Edit the selected host", "ctrl_ch == \"e\""),
             ("Ctrl+K", "Clone the selected host (\"(Copy)\")", "ctrl_ch == \"k\""),
             ("Ctrl+D", "Delete the selected host", "ctrl_ch == \"d\""),
+            ("Ctrl+F", "(ssh-09b) Toggle this site's saved -L/-R forwards on/off", "ctrl_ch == \"f\""),
             ("Any text", "Filter the host list as you type", "state.filter ..= ev.text"),
             ("Backspace", "Delete one filter character", "state.filter = state.filter\\sub(1, #state.filter - 1)"),
         ]),
@@ -318,6 +319,8 @@ pub fn keybinding_table() -> Vec<KeyContext> {
         ssh_sites,
         rows(vec![
             ("Enter", "Connect the typed target user@host[:port]", "parse_quick_target state.quick_input"),
+            ("Ctrl+P", "(ssh-09b) Scan the input for -L forward specs (on/off)", "state.parse_local = not state.parse_local"),
+            ("Ctrl+R", "(ssh-09b) Scan the input for -R forward specs (on/off)", "state.parse_remote = not state.parse_remote"),
             ("Esc", "Back to the host list", "state.mode = \"list\""),
             ("Backspace", "Delete one character", "state.quick_input\\sub(1, #state.quick_input - 1) if #state.quick_input > 0"),
             ("Any text", "Type the target", "state.quick_input ..= ev.text"),
@@ -336,6 +339,18 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("Esc", "Discard the form", "state.edit_idx = nil"),
             ("Backspace", "Delete one character in the field", "state.form[cur_k] = v\\sub(1, #v - 1) if #v > 0"),
             ("Any text", "Type into the current field", "state.form[cur_k] = (state.form[cur_k] or \"\") .. ev.text"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.forwards",
+        "SSH Saved Forwards (ssh-09b)",
+        "Popup TUI",
+        ssh_sites,
+        rows(vec![
+            ("Up / Down", "Move the forward cursor", "state.fwd_sel -= 1 if state.fwd_sel > 1"),
+            ("Enter / Space", "Toggle the selected forward (saved to disk at once)", "Forwards.toggle h, r.key"),
+            ("Esc", "Back to the host list", "state.mode = \"list\""),
         ]),
     ));
 
@@ -778,6 +793,7 @@ mod tests {
             "popup.ssh_terminal.list",
             "popup.ssh_terminal.quick",
             "popup.ssh_terminal.form",
+            "popup.ssh_terminal.forwards",
             "overlay.search_bar",
             "overlay.palette",
             "overlay.palette.goto_anything",
