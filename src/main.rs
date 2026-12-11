@@ -1957,6 +1957,12 @@ impl GpuState {
             let input_line = match pal.mode {
                 PaletteMode::Files => format!("File: {}|", pal.query),
                 PaletteMode::Symbols => format!("@ {}|", pal.query),
+                // st-01: same header-rides-the-input trick as FindInFiles
+                // so the hit/file counts stay visible while typing.
+                PaletteMode::SymbolSearch => match &pal.header {
+                    Some(h) => format!("# {}|   {h}", pal.query),
+                    None => format!("# {}|", pal.query),
+                },
                 PaletteMode::Commands => format!("> {}|", pal.query),
                 PaletteMode::ColorSchemes => format!("Color Scheme: {}|", pal.query),
                 PaletteMode::UiThemes => format!("UI Theme: {}|", pal.query),
@@ -4287,6 +4293,8 @@ enum PaletteMode {
     Commands,
     Files,
     Symbols,
+    /// st-01: `#term` project-wide symbol search (Ctrl+P in Files mode).
+    SymbolSearch,
     ColorSchemes,
     UiThemes,
     RenameTab(usize),
@@ -4321,17 +4329,148 @@ struct CommandPalette {
     header: Option<String>,
 }
 
-fn parse_goto_file_query(raw: &str) -> (&str, Option<usize>) {
+/// st-01: One parsed Ctrl+P (Goto Anything) query, Sublime semantics:
+/// a file path with optional `:line` and `@symbol` suffixes, the current
+/// file's symbol list via a leading `@`, or a project-wide symbol search
+/// via a leading `#`. Pure parsing; every jump site consumes this enum.
+#[derive(Debug, PartialEq, Eq)]
+enum GotoQuery<'a> {
+    /// Path fragment for the fuzzy file list, plus an optional 1-based
+    /// `:line` and an optional `@symbol` to land on inside that file.
+    File {
+        path: &'a str,
+        line: Option<usize>,
+        symbol: Option<&'a str>,
+    },
+    /// `@term` — symbol list of the CURRENT file (ST: `@`).
+    CurrentSymbol(&'a str),
+    /// `#term` — symbol search across the whole project (ST: `#`).
+    ProjectSymbol(&'a str),
+}
+
+fn parse_goto_query(raw: &str) -> GotoQuery<'_> {
     let q = raw.trim();
-    if let Some((left, right)) = q.rsplit_once(':') {
-        let right = right.trim();
-        if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(line_1) = right.parse::<usize>() {
-                return (left.trim(), Some(line_1));
+    if let Some(term) = q.strip_prefix('@') {
+        return GotoQuery::CurrentSymbol(term.trim());
+    }
+    if let Some(term) = q.strip_prefix('#') {
+        return GotoQuery::ProjectSymbol(term.trim());
+    }
+    // `file@symbol`: the symbol suffix splits first so `main.rs:12@init`
+    // still yields line 12 for the path. A trailing `@` with no symbol
+    // after it is treated as part of the path (nothing to jump to).
+    let (rest, symbol) = match q.rsplit_once('@') {
+        Some((left, sym)) if !left.is_empty() && !sym.trim().is_empty() => {
+            (left, Some(sym.trim()))
+        }
+        _ => (q, None),
+    };
+    let (path, line) = match rest.rsplit_once(':') {
+        Some((left, digits)) => {
+            let digits = digits.trim();
+            if !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && digits.parse::<usize>().is_ok()
+            {
+                (left.trim(), digits.parse::<usize>().ok())
+            } else {
+                (rest.trim(), None)
             }
         }
+        None => (rest.trim(), None),
+    };
+    GotoQuery::File { path, line, symbol }
+}
+
+/// Legacy (file, line) view of the parser used while filtering the file
+/// list: `main.rs@init` filters files by `main.rs`, `:120` has no path.
+fn parse_goto_file_query(raw: &str) -> (&str, Option<usize>) {
+    match parse_goto_query(raw) {
+        GotoQuery::File { path, line, .. } => (path, line),
+        GotoQuery::CurrentSymbol(_) | GotoQuery::ProjectSymbol(_) => ("", None),
     }
-    (q, None)
+}
+
+/// st-01: Pick the row for `file@symbol`: highest fuzzy score against the
+/// buffer's symbol labels, earliest line on ties.
+fn best_symbol_line(symbols: &[(usize, String)], q: &str) -> Option<usize> {
+    symbols
+        .iter()
+        .filter_map(|(line_i, s)| fuzzy_score(q, s).map(|sc| (std::cmp::Reverse(sc), *line_i)))
+        .min()
+        .map(|(_, line_i)| line_i)
+}
+
+/// st-01: Pure half of `#term` project symbol search: outline one file's
+/// text and score every symbol against the query. Files without an
+/// outline grammar contribute nothing (ST skips unknown syntaxes too).
+/// IO and ranking live in [`project_symbols_for_query`].
+fn symbol_hits_in_text(rel: &str, full: &str, text: &str, q: &str) -> Vec<(i32, PaletteItem)> {
+    let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+    let Some(lang) = editor::outline::lang_for_filename(Some(name)) else {
+        return Vec::new();
+    };
+    editor::outline::extract_outline(text, lang)
+        .into_iter()
+        .filter_map(|(line_i, sym)| {
+            let score = fuzzy_score(q, &sym)?;
+            Some((
+                score,
+                PaletteItem {
+                    id: format!("{full}|{}", line_i + 1),
+                    label: format!("{}:{}: {}", rel, line_i + 1, sym),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// st-01: `#term` — project-wide Goto Symbol (Sublime semantics). Rides
+/// the same file list Ctrl+P fuzzy-opens (`all_items` shape: id = full
+/// path, label = rel path) and the same `path|line` id the Find-in-Files
+/// Enter branch already jumps on. Size/binary guards match find_files.
+fn project_symbols_for_query(
+    all_items: &[PaletteItem],
+    raw_q: &str,
+    max_syms: usize,
+) -> (Vec<PaletteItem>, Option<String>) {
+    let q = raw_q.trim();
+    if q.len() < 2 {
+        return (Vec::new(), Some("Type at least 2 characters".into()));
+    }
+    let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
+    for item in all_items {
+        let path = std::path::Path::new(&item.id);
+        let Ok(meta) = std::fs::metadata(path) else { continue };
+        if meta.len() > editor::find_files::DEFAULT_MAX_FILE_SIZE {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if editor::find_files::looks_binary(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        scored.extend(symbol_hits_in_text(&item.label, &item.id, &text, q));
+    }
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let total = scored.len();
+    scored.truncate(max_syms);
+    let files = scored
+        .iter()
+        .map(|(_, item)| item.id.split('|').next().unwrap_or_default().to_string())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let header = if total == 0 {
+        format!("No symbols match {q:?}")
+    } else if total > max_syms {
+        format!("{total} symbols in {files} files (showing {max_syms} — refine)")
+    } else {
+        format!("{total} symbols in {files} files")
+    };
+    (
+        scored.into_iter().map(|(_, item)| item).collect(),
+        Some(header),
+    )
 }
 
 impl CommandPalette {
@@ -4368,6 +4507,16 @@ impl CommandPalette {
         }
         if self.mode == PaletteMode::FindInFiles || self.mode == PaletteMode::ReplaceInFiles {
             let (items, header) = search_files_for_query(&self.all_items, raw_q, 120);
+            self.filtered = items;
+            self.header = header;
+            if self.selected >= self.filtered.len() {
+                self.selected = 0;
+            }
+            return;
+        }
+        // st-01: `#term` — live project symbol search over the file list.
+        if self.mode == PaletteMode::SymbolSearch {
+            let (items, header) = project_symbols_for_query(&self.all_items, raw_q, 120);
             self.filtered = items;
             self.header = header;
             if self.selected >= self.filtered.len() {
@@ -6394,6 +6543,24 @@ impl PyroApp {
             })
             .collect();
         self.palette = Some(CommandPalette::new(items, PaletteMode::Symbols));
+        self.request_redraw();
+    }
+
+    /// st-01: `#term` — open the project-wide symbol palette over the same
+    /// non-excluded file list Ctrl+P fuzzy-opens (a fresh scan; the caller
+    /// that switched from Files mode then re-filters with the typed term).
+    fn open_project_symbols(&mut self) {
+        let items: Vec<PaletteItem> = {
+            let ws = self.workspace.borrow();
+            ws.collect_project_files(5000)
+                .into_iter()
+                .map(|(rel, full)| PaletteItem {
+                    id: full.to_string_lossy().into_owned(),
+                    label: rel,
+                })
+                .collect()
+        };
+        self.palette = Some(CommandPalette::new(items, PaletteMode::SymbolSearch));
         self.request_redraw();
     }
 
@@ -10312,44 +10479,86 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 return;
                             }
                             if mode == PaletteMode::Files {
-                                let (file_q, line_opt) = parse_goto_file_query(&raw_query);
-                                if file_q.is_empty() {
-                                    if let Some(line_1) = line_opt {
-                                        self.record_nav_origin();
-                                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                                            buf.clear_extra_cursors();
-                                            buf.selection_anchor = None;
-                                            buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                match parse_goto_query(&raw_query) {
+                                    // sigil queries that reach Enter (e.g. a
+                                    // pasted `@sym`) switch palettes first.
+                                    GotoQuery::CurrentSymbol(sym) => {
+                                        self.open_goto_symbol();
+                                        if let Some(p) = &mut self.palette {
+                                            p.query = sym.to_string();
+                                            p.refilter();
                                         }
-                                        self.preferred_visual_x = None;
-                                        self.ensure_cursor_visible = true;
                                         self.request_redraw();
+                                        return;
                                     }
-                                    return;
-                                }
-                                if let Some(cmd_id) = chosen {
-                                    self.record_nav_origin();
-                                    let p = PathBuf::from(&cmd_id);
-                                    if let Some(parent) = p.parent() {
-                                        self.last_dir = parent.to_path_buf();
-                                    }
-                                    if self.workspace.borrow_mut().open_file(p).is_ok() {
-                                        self.lua_vm.emit_event("on_open", Some(&cmd_id));
-                                        self.flush_lua_effects();
-                                        if let Some(line_1) = line_opt {
-                                            if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                                                buf.clear_extra_cursors();
-                                                buf.selection_anchor = None;
-                                                buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
-                                            }
-                                            self.preferred_visual_x = None;
+                                    GotoQuery::ProjectSymbol(sym) => {
+                                        self.open_project_symbols();
+                                        if let Some(p) = &mut self.palette {
+                                            p.query = sym.to_string();
+                                            p.refilter();
                                         }
-                                        self.ensure_cursor_visible = true;
-                                        self.save_session();
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                    GotoQuery::File { path: file_q, line: line_opt, symbol } => {
+                                        if file_q.is_empty() {
+                                            if let Some(line_1) = line_opt {
+                                                self.record_nav_origin();
+                                                if let Some(buf) =
+                                                    self.workspace.borrow_mut().active_buffer_mut()
+                                                {
+                                                    buf.clear_extra_cursors();
+                                                    buf.selection_anchor = None;
+                                                    buf.set_cursor_clamped(line_1.saturating_sub(1), 0);
+                                                }
+                                                self.preferred_visual_x = None;
+                                                self.ensure_cursor_visible = true;
+                                                self.request_redraw();
+                                            }
+                                            return;
+                                        }
+                                        if let Some(cmd_id) = chosen {
+                                            self.record_nav_origin();
+                                            let p = PathBuf::from(&cmd_id);
+                                            if let Some(parent) = p.parent() {
+                                                self.last_dir = parent.to_path_buf();
+                                            }
+                                            if self.workspace.borrow_mut().open_file(p).is_ok() {
+                                                self.lua_vm.emit_event("on_open", Some(&cmd_id));
+                                                self.flush_lua_effects();
+                                                // st-01: `file@symbol` lands on the
+                                                // best symbol match in the freshly
+                                                // opened buffer; no match falls back
+                                                // to `:line`, then to line 0.
+                                                let sym_line = symbol.and_then(|sym_q| {
+                                                    let syms = self
+                                                        .workspace
+                                                        .borrow()
+                                                        .active_buffer()
+                                                        .map(|b| b.extract_symbols_auto())
+                                                        .unwrap_or_default();
+                                                    best_symbol_line(&syms, sym_q)
+                                                });
+                                                if let Some(line_0) =
+                                                    sym_line.or_else(|| line_opt.map(|l| l.saturating_sub(1)))
+                                                {
+                                                    if let Some(buf) =
+                                                        self.workspace.borrow_mut().active_buffer_mut()
+                                                    {
+                                                        buf.clear_extra_cursors();
+                                                        buf.selection_anchor = None;
+                                                        buf.set_cursor_clamped(line_0, 0);
+                                                    }
+                                                    self.preferred_visual_x = None;
+                                                }
+                                                self.ensure_cursor_visible = true;
+                                                self.save_session();
+                                            }
+                                        }
+                                        self.request_redraw();
+                                        return;
                                     }
                                 }
-                                self.request_redraw();
-                                return;
                             }
                             if let Some(cmd_id) = chosen {
                                 match mode {
@@ -10360,7 +10569,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     // ed-16b2: the name prompt has no rows;
                                     // Enter is handled above.
                                     PaletteMode::TreeName => {}
-                                    PaletteMode::FindInFiles => {
+                                    PaletteMode::FindInFiles | PaletteMode::SymbolSearch => {
                                         if let Some((path_s, line_s)) = cmd_id.rsplit_once('|') {
                                             if let Ok(line_1) = line_s.parse::<usize>() {
                                                 self.record_nav_origin();
@@ -10369,7 +10578,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                                                         buf.clear_extra_cursors();
                                                         let target_line = line_1.saturating_sub(1);
-                                                        let q = raw_query.trim();
+                                                        // st-01: a SymbolSearch row
+                                                        // highlights the `#term` typed,
+                                                        // so strip the sigil prefix.
+                                                        let q = raw_query.trim().trim_start_matches('#');
                                                         let mut matched = false;
                                                         if !q.is_empty() {
                                                             if let Some(line_txt) = buf.get_line_text(target_line) {
@@ -10500,15 +10712,29 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     && !self.modifiers.alt_key()
                                     && !text.chars().any(|c| c.is_control())
                                 {
-                                    pal.query.push_str(text);
-                                    if pal.mode == PaletteMode::Files && pal.query.starts_with('@') {
-                                        let rest = pal.query[1..].to_string();
-                                        self.open_goto_symbol();
+                                    // st-01: ST's Goto Anything sigils switch
+                                    // palettes when typed FIRST (old @ rule,
+                                    // now also #); a later @ stays part of the
+                                    // `file@symbol` query handled on Enter.
+                                    let sigil = if pal.mode == PaletteMode::Files
+                                        && pal.query.is_empty()
+                                    {
+                                        text.chars().next().filter(|c| matches!(c, '@' | '#'))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(s) = sigil {
+                                        if s == '@' {
+                                            self.open_goto_symbol();
+                                        } else {
+                                            self.open_project_symbols();
+                                        }
                                         if let Some(p) = &mut self.palette {
-                                            p.query = rest;
+                                            p.query = text[1..].to_string();
                                             p.refilter();
                                         }
                                     } else {
+                                        pal.query.push_str(text);
                                         pal.refilter();
                                     }
                                     self.request_redraw();
@@ -12177,6 +12403,102 @@ mod tests {
         assert_eq!(parse_goto_file_query(":120"), ("", Some(120)));
         assert_eq!(parse_goto_file_query("buffer.rs"), ("buffer.rs", None));
         assert_eq!(parse_goto_file_query("C:\\work\\foo.rs:15"), ("C:\\work\\foo.rs", Some(15)));
+    }
+
+    // ---- st-01: Ctrl+P Goto Anything query forms ----
+
+    #[test]
+    fn st01_goto_query_forms() {
+        // `file@symbol` and `#term` next to the legacy `file:line`.
+        assert_eq!(
+            parse_goto_query("main.rs@init"),
+            GotoQuery::File { path: "main.rs", line: None, symbol: Some("init") }
+        );
+        assert_eq!(parse_goto_query("#foo"), GotoQuery::ProjectSymbol("foo"));
+        assert_eq!(parse_goto_query("  # foo bar  "), GotoQuery::ProjectSymbol("foo bar"));
+        assert_eq!(parse_goto_query("@sym"), GotoQuery::CurrentSymbol("sym"));
+        assert_eq!(parse_goto_query("#"), GotoQuery::ProjectSymbol(""));
+        // line binds to the path half; digits after @ stay symbol text.
+        assert_eq!(
+            parse_goto_query("main.rs:12@init"),
+            GotoQuery::File { path: "main.rs", line: Some(12), symbol: Some("init") }
+        );
+        assert_eq!(
+            parse_goto_query("foo.rs@sym:2"),
+            GotoQuery::File { path: "foo.rs", line: None, symbol: Some("sym:2") }
+        );
+        // trailing @ with no symbol after it is path text, not a symbol.
+        assert_eq!(
+            parse_goto_query("deploy@"),
+            GotoQuery::File { path: "deploy@", line: None, symbol: None }
+        );
+        // the LAST @ opens the symbol half (paths may contain @).
+        assert_eq!(
+            parse_goto_query("a@b@c"),
+            GotoQuery::File { path: "a@b", line: None, symbol: Some("c") }
+        );
+        // non-digit / overflowing line tails stay literal path text.
+        assert_eq!(
+            parse_goto_query("note:1e3"),
+            GotoQuery::File { path: "note:1e3", line: None, symbol: None }
+        );
+        assert_eq!(
+            parse_goto_query("x:99999999999999999999999"),
+            GotoQuery::File { path: "x:99999999999999999999999", line: None, symbol: None }
+        );
+        // spaces around the colon still parse (legacy contract).
+        assert_eq!(
+            parse_goto_query("main.rs: 42"),
+            GotoQuery::File { path: "main.rs", line: Some(42), symbol: None }
+        );
+    }
+
+    #[test]
+    fn st01_file_query_wrapper_strips_symbol_for_filtering() {
+        // The fuzzy file list filters on the path half only; sigil-leading
+        // queries never reach it as a path.
+        assert_eq!(parse_goto_file_query("main.rs@init"), ("main.rs", None));
+        assert_eq!(parse_goto_file_query("main.rs:9@init"), ("main.rs", Some(9)));
+        assert_eq!(parse_goto_file_query("#term"), ("", None));
+        assert_eq!(parse_goto_file_query("@term"), ("", None));
+    }
+
+    #[test]
+    fn st01_best_symbol_line_scores_then_order() {
+        let syms = vec![
+            (4, "fn reset_all()".to_string()),
+            (10, "fn init()".to_string()),
+            (20, "fn init_logging()".to_string()),
+        ];
+        assert_eq!(best_symbol_line(&syms, "init"), Some(10));
+        assert_eq!(best_symbol_line(&syms, "init_logging"), Some(20));
+        assert_eq!(best_symbol_line(&syms, "zzz"), None);
+        assert_eq!(best_symbol_line(&[], "init"), None);
+        // exact tie -> earliest line wins.
+        let tied = vec![(31, "fn init()".to_string()), (10, "fn init()".to_string())];
+        assert_eq!(best_symbol_line(&tied, "init"), Some(10));
+    }
+
+    #[test]
+    fn st01_symbol_hits_in_text_outlines_and_scores() {
+        let text = "fn alpha() {}\n\nstruct Beta;\n";
+        let hits = symbol_hits_in_text("src/a.rs", "/abs/a.rs", text, "beta");
+        assert_eq!(hits.len(), 1);
+        // id rides the FindInFiles `path|line` shape; label shows rel:line.
+        assert_eq!(hits[0].1.id, "/abs/a.rs|3");
+        assert_eq!(hits[0].1.label, "src/a.rs:3: struct Beta;");
+        // empty query matches every symbol...
+        assert_eq!(symbol_hits_in_text("src/a.rs", "/abs/a.rs", text, "").len(), 2);
+        // ...and files without an outline grammar contribute nothing.
+        assert!(symbol_hits_in_text("notes.txt", "/abs/notes.txt", text, "beta").is_empty());
+    }
+
+    #[test]
+    fn st01_project_symbols_short_query_only_prompts() {
+        // The IO leg never scans for < 2 chars (same floor as Find in Files).
+        let (items, header) = project_symbols_for_query(&[], "a", 10);
+        assert!(items.is_empty());
+        assert_eq!(header.as_deref(), Some("Type at least 2 characters"));
     }
 
     #[test]
