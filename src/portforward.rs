@@ -244,6 +244,9 @@ impl ForwardTable {
     }
 
     /// Rows in insertion order: (canonical spec, active).
+    // h-02b: ForwardTable inspection API — exercised in cfg(test); the live
+    // ssh flow reads the table through SshManager::list_forwards_flagged.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(String, bool)> {
         self.entries.iter().map(|e| (e.spec.clone(), e.active)).collect()
     }
@@ -256,6 +259,7 @@ impl ForwardTable {
             .collect()
     }
 
+    #[cfg(test)] // h-02b: cfg(test) assertion helper (see rows()).
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -273,6 +277,7 @@ impl ForwardTable {
             .ok_or_else(|| format!("no such forward: {canon}"))
     }
 
+    #[cfg(test)] // h-02b: cfg(test) probe (see rows()).
     pub fn active(&self, spec: &str) -> Result<bool, String> {
         let i = self.find(spec)?;
         Ok(self.entries[i].active)
@@ -292,6 +297,7 @@ impl ForwardTable {
         Ok(())
     }
 
+    #[cfg(test)] // h-02b: cfg(test) mutation probe (see rows()).
     pub fn remove(&mut self, spec: &str) -> Result<(), String> {
         let i = self.find(spec)?;
         self.entries.remove(i);
@@ -300,6 +306,7 @@ impl ForwardTable {
 
     /// Active forwards as `["-L", arg, "-R", arg, ...]` (per-row flag,
     /// insertion order).
+    #[cfg(test)] // h-02b: sshd-arg builder proved in cfg(test); live forwarding builds args in ssh.rs.
     pub fn active_args(&self) -> Vec<String> {
         let mut out = Vec::new();
         for e in self.entries.iter().filter(|e| e.active) {
@@ -309,6 +316,7 @@ impl ForwardTable {
         out
     }
 
+    #[cfg(test)] // h-02b: cfg(test) assertion helper (see rows()).
     pub fn active_count(&self) -> usize {
         self.entries.iter().filter(|e| e.active).count()
     }

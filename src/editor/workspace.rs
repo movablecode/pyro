@@ -149,10 +149,13 @@ impl RecentFiles {
         self.paths.retain(|p| !treeops::is_under(dir, p));
     }
 
+    // h-02b: size accessors for RecentFiles used by cfg(test) assertions only.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.paths.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }
@@ -321,6 +324,9 @@ impl Workspace {
     /// beside it, and no selection at all means the first project folder.
     /// A stale row (its folder vanished from disk) also falls back to the
     /// root rather than writing into nothing. `None` = no project folder.
+    // h-02b: tree-target resolution proved in cfg(test); the live new-file
+    // flow computes the same target inline in main.rs — gate until it calls this.
+    #[cfg(test)]
     pub fn tree_target_dir(&self, selected: Option<&Path>) -> Option<PathBuf> {
         let root = self.project.folders.first().cloned();
         let Some(sel) = selected else { return root };

@@ -13,10 +13,14 @@ use std::path::{Component, Path, PathBuf};
 /// Legacy `pyro-plugins/index` URL. Verified HTTP 404 on 2026-12-04: this repository no longer
 /// serves the index, so it is **never** a compiled-in default channel. It is retained only so
 /// that explicitly user-configured channels pointing at it can still pin the historic key.
+// h-02b: reserved trust anchor for explicit user-configured legacy channels
+// (referenced by cfg(test) proofs). Keep until that wiring lands; do not delete.
+#[allow(dead_code)] // reason: reserved official-index anchor, wired on demand
 pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/pyro-plugins/index/main/index.json";
 /// Compiled-in Ed25519 public key (hex) for verifying `pyro-plugins/index` `index.json.minisig`.
 /// Only for explicit user-configured legacy channels; not a default trust root anymore.
+#[allow(dead_code)] // reason: paired with OFFICIAL_INDEX_URL above (same wiring item)
 pub const OFFICIAL_INDEX_PUBKEY_HEX: &str =
     "a4d9f1b2c8e7035a9164d2f8b7c0e5a13f6b8c2d9e4a7150c3f6b9a2d5e8c1f4";
 pub const MOVABLECODE_INDEX_URL: &str =

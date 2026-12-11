@@ -62,6 +62,8 @@ pub enum LineEnding {
 }
 
 impl LineEnding {
+    // h-02b: label/detect used by cfg(test) proofs only (encoding round-trips).
+    #[cfg(test)]
     pub fn label(self) -> &'static str {
         match self {
             LineEnding::Lf => "LF",
@@ -70,6 +72,7 @@ impl LineEnding {
     }
 
     /// Decide by the first newline in the text; files without newlines default to LF.
+    #[cfg(test)]
     pub fn detect(text: &str) -> LineEnding {
         match text.find('\n') {
             Some(0) => LineEnding::Lf,

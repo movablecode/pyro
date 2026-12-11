@@ -145,6 +145,8 @@ impl SshManager {
     }
 
     /// ssh-09a: this session's forwards as (canonical spec, active) rows.
+    // h-02b: plain-row variant proved in cfg(test); the live TUI uses list_forwards_flagged.
+    #[cfg(test)]
     pub fn list_forwards(&self, id: usize) -> Option<Vec<(String, bool)>> {
         self.sessions.get(&id).map(|h| h.forwards.rows())
     }

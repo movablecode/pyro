@@ -6,6 +6,8 @@ mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
 mod glyph_cache;
+// h-02b: key-input test harness — only referenced from cfg(test) code.
+#[cfg(test)]
 mod harness;
 #[cfg_attr(not(test), allow(dead_code))] // ssh-04b wires the dialer to this
 mod hostkey;
@@ -2487,7 +2489,7 @@ impl GpuState {
                 FrameGuard::Headless(pixels.as_mut_slice())
             }
         };
-        let mut frame: &mut [u32] = match &mut guard {
+        let frame: &mut [u32] = match &mut guard {
             FrameGuard::Window(b) => &mut *b,
             #[cfg(feature = "shot")]
             FrameGuard::Headless(p) => p,

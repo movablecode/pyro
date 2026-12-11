@@ -107,6 +107,8 @@ impl Dictionary {
 
     /// Harvest every word token of `text`. When `in_current` and `caret_line`
     /// are given, each occurrence records its line distance to the caret.
+    // h-02b: dictionary harvesting is driven from cfg(test) only for now.
+    #[cfg(test)]
     pub fn add_text(&mut self, text: &str, in_current: bool, caret_line: Option<usize>) {
         for (i, line) in text.lines().enumerate() {
             self.add_line(line, in_current, distance_for(in_current, caret_line, i));
@@ -143,10 +145,13 @@ impl Dictionary {
         self.scanned >= self.cap
     }
 
+    // h-02b: size accessors used by cfg(test) assertions only.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -202,6 +207,8 @@ impl Dictionary {
     }
 }
 
+// h-02b: helper for add_text (cfg(test)) only.
+#[cfg(test)]
 fn distance_for(in_current: bool, caret_line: Option<usize>, line_idx: usize) -> Option<usize> {
     match (in_current, caret_line) {
         (true, Some(cl)) => Some(line_idx.abs_diff(cl)),

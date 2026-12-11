@@ -34,6 +34,8 @@ impl Node {
         }
     }
 
+    // h-02b: membership probe used by cfg(test) proofs only.
+    #[cfg(test)]
     pub fn contains(&self, id: u32) -> bool {
         match self {
             Node::Leaf(x) => *x == id,
@@ -123,6 +125,8 @@ impl Layout {
         Layout { root: Some(Node::Leaf(0)), focus: Some(0), next_id: 1 }
     }
 
+    // h-02b: empty-layout constructor used by cfg(test) proofs only.
+    #[cfg(test)]
     pub fn empty() -> Layout {
         Layout { root: None, focus: None, next_id: 0 }
     }

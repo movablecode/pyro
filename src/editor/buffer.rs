@@ -680,6 +680,8 @@ impl Buffer {
     }
 
     /// Returns render-byte ranges `(start, end)` of `query` within `[start_line..=end_line]`.
+    // h-02b: exercised in cfg(test) only (ssh-01 scrollback-search core proof).
+    #[cfg(test)]
     pub fn find_ranges_in_lines(
         &self,
         query: &str,
@@ -3983,6 +3985,8 @@ impl Buffer {
     /// ed-08 conversion command: change the *save-time* encoding target.
     /// The text itself is untouched (already decoded); the difference appears
     /// on the next save. Returns false when nothing changed.
+    // h-02b: ed-08 conversion command not wired to UI yet; used in cfg(test) only.
+    #[cfg(test)]
     pub fn set_encoding(&mut self, target: Encoding) -> bool {
         if self.encoding == target {
             return false;

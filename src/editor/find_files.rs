@@ -134,6 +134,10 @@ pub fn snippet_for(line: &str) -> String {
 
 /// Search a whole folder: walk with the ignore rules and depth cap, then
 /// scan every collected file. A bad regex is reported without walking.
+// h-02b: self-collecting find entry. The live Ctrl+Shift+F palette collects
+// via the workspace index and calls search_files(); this standalone variant
+// (root walk + exclude globs) stays compiled for explicit use and tests.
+#[allow(dead_code)] // reason: standalone find-in-files entry, palette uses search_files
 pub fn find_in_files(root: &Path, opts: &FindOptions) -> FindResults {
     if let Err(err) = LineMatcher::new(&opts.query, opts.match_opts) {
         let mut out = FindResults::default();
@@ -171,6 +175,8 @@ pub fn search_files(files: &[(String, PathBuf)], opts: &FindOptions) -> FindResu
 
 /// Files under `root` matching the ignore rules (dirs not entered, files
 /// not listed), depth-capped, sorted case-insensitively by relative path.
+// h-02b: standalone collector behind find_in_files (same reason as above).
+#[allow(dead_code)] // reason: used by find_in_files only (see note there)
 pub fn collect_files(root: &Path, opts: &FindOptions) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if root.is_dir() {
@@ -180,6 +186,8 @@ pub fn collect_files(root: &Path, opts: &FindOptions) -> Vec<(String, PathBuf)> 
     out
 }
 
+// h-02b: walk backs collect_files (same reason); reads FindOptions exclude/depth fields.
+#[allow(dead_code)] // reason: used by collect_files only (see note there)
 fn walk(base: &Path, dir: &Path, depth: usize, opts: &FindOptions, out: &mut Vec<(String, PathBuf)>) {
     if depth > opts.max_depth {
         return;
@@ -450,6 +458,9 @@ pub fn plan_replacements_in_files(
 
 /// Plan a replace over a whole folder: same walk, ignore rules and size
 /// cap as [`find_in_files`]. A bad regex is reported without walking.
+// h-02b: self-collecting replace planner; the live palette uses
+// plan_replacements_in_files() over index-collected files (same reason).
+#[allow(dead_code)] // reason: standalone replace planner, palette uses plan_replacements_in_files
 pub fn plan_replacements(root: &Path, opts: &FindOptions, replacement: &str) -> ReplacePlan {
     if let Err(err) = LineMatcher::new(&opts.query, opts.match_opts) {
         let mut out = ReplacePlan::default();

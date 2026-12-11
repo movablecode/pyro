@@ -44,6 +44,8 @@ pub enum TermEncoding {
 
 impl TermEncoding {
     /// Canonical lowercase name; also what a plugin reads back.
+    // h-02b: canonical-name probe asserted in cfg(test) only.
+    #[cfg(test)]
     pub fn label(self) -> &'static str {
         match self {
             TermEncoding::Utf8 => "utf-8",

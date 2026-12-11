@@ -86,6 +86,8 @@ pub fn summarize(line: &str) -> String {
 }
 
 /// True when `line` opens a symbol of `lang` at its start.
+// h-02b: outline-line classifier used by cfg(test) proofs only.
+#[cfg(test)]
 pub fn is_symbol_line(lang: OutlineLang, line: &str) -> bool {
     patterns(lang).iter().any(|re| re.is_match(line))
 }

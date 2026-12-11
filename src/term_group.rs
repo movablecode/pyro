@@ -84,6 +84,9 @@ impl Group {
         Group { layout: Layout::new(), cols, rows }
     }
 
+    // h-02b: pane-id list used by cfg(test) proofs; live render/input iterate
+    // the layout via rects()/route_key instead.
+    #[cfg(test)]
     pub fn panes(&self) -> Vec<u32> {
         self.layout.panes()
     }
@@ -171,6 +174,8 @@ impl Group {
 /// divider cell, panes stamp their rows at their rect origin. `row_of(id,
 /// local_row)` returns the pane's row (short rows pad, long rows truncate,
 /// `None` paints a blank default cell inside the pane).
+// h-02b: grid compositor proved in cfg(test); term-02b2 paints panes directly at their rects.
+#[cfg(test)]
 pub fn compose_grid(
     rects: &[(u32, u32, u32, u32, u32)],
     width: usize,

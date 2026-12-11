@@ -72,6 +72,8 @@ impl AppClipboard {
     }
 
     /// Test seam / explicit backend.
+    // h-02b: test-only seam; gated out of the bin build.
+    #[cfg(test)]
     pub fn with_backend(backend: Box<dyn ClipboardBackend>) -> Self {
         Self { backend: RefCell::new(Some(backend)), last_error: RefCell::new(None) }
     }
