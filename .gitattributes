@@ -1,0 +1,18 @@
+# win-fix-01: Windows CI checked text sources out with CRLF (no eol config
+# + the Git-for-Windows default core.autocrlf=true), which broke the plugin
+# source-pinning tests that match exact multi-line "\n" sequences in
+# plugins/*.moon. Force LF checkouts for every text file; binaries stay
+# byte-exact. Runtime plugin loading is unaffected (embedded sources are
+# already LF).
+* text=auto eol=lf
+
+# Keep binary payloads byte-exact in both directions.
+*.bin binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

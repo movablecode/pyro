@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.12
+
+### Fixed
+- win-fix-01: **Windows checkouts are LF.** Windows CI checked the repo out with CRLF (no `.gitattributes` + the Git-for-Windows default `core.autocrlf=true`), so the ssh_terminal plugin's source-pinning tests (`dial only on a gate pass`, `scrub notice survives the open_ui reset`) died on a stray `\r` inside the exact multi-line wiring patterns they scan for — Linux/macOS stayed green. `.gitattributes` now forces LF checkouts for text files (binaries byte-exact), and a new drift-guard test keeps every `plugins/*.moon` CR-free on all platforms and pins the exact LF wiring snippets. No runtime behaviour change.
+
 ## [2026-12-11] — v0.6.11
 
 ### Added

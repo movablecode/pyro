@@ -8424,6 +8424,50 @@ mod tests {
     }
 
     #[test]
+    fn test_plugin_sources_are_lf_and_wiring_patterns_intact() {
+        // win-fix-01: Windows CI checked plugins/ out with CRLF (no
+        // .gitattributes + the runner-default core.autocrlf=true), and the
+        // source-pinning wiring asserts in the ssh_terminal Lua tests match
+        // EXACT "...\n..." sequences read through pyro.fs.read_text - the
+        // stray \r made them die only on Windows. .gitattributes now forces
+        // LF checkouts; this test keeps every plugin source CR-free on
+        // every platform and pins the exact LF-sensitive wiring snippets
+        // the asserts look for, so a regression names itself.
+        let plugins_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+        let mut entries: Vec<_> = std::fs::read_dir(&plugins_dir)
+            .expect("plugins/ dir must exist")
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut checked = 0usize;
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("moon") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                !text.contains('\r'),
+                "{} contains a CR - plugin sources must checkout LF on Windows too (.gitattributes eol=lf, win-fix-01)",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked >= 4, "expected several .moon plugin sources, found {checked}");
+
+        // the exact multi-line wiring patterns the Windows-failing asserts scan for
+        let ssh = include_str!("../plugins/ssh_terminal.moon");
+        for pat in [
+            "if ok\n        start_ssh!",
+            "reconnect_key(bytes)\n        check_and_connect!",
+            "state.status_msg = \"\"\n  load_hosts!",
+        ] {
+            assert!(ssh.contains(pat), "ssh_terminal.moon lost wiring pattern {pat:?}");
+        }
+    }
+
+    #[test]
     fn test_ssh_terminal_sessions_multiple_tabs_rename_and_close_confirm() {
         // ssh-06: any number of SSH tabs live side by side in the plugin's
         // Sessions registry (keyed by terminal id), F2 renames a tab through
