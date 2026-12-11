@@ -76,6 +76,12 @@ struct WorkareaTuiCallbacks {
     on_input: Option<RegistryKey>,
     on_resize: Option<RegistryKey>,
     on_close: Option<RegistryKey>,
+    /// ssh-06: consulted INSTEAD of closing the tab when the app requests a
+    /// close (Ctrl+W, tab close button, `File: Close Tab`). A plugin handler
+    /// returning true takes over the decision: it must either call
+    /// `pyro.term.close` itself (possibly after asking the user) or leave the
+    /// tab open. No handler (or a false return) = plain immediate close.
+    on_close_request: Option<RegistryKey>,
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
@@ -466,6 +472,7 @@ fn open_workarea_tui(
         on_input: None,
         on_resize: None,
         on_close: None,
+        on_close_request: None,
         context: None,
     };
     if let Some(t) = opts {
@@ -500,6 +507,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_close") {
             cb.on_close = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_close_request") {
+            cb.on_close_request = Some(lua.create_registry_value(f)?);
         }
         if let Ok(s) = t.get::<String>("context") {
             if !s.trim().is_empty() {
@@ -762,6 +772,29 @@ impl LuaVm {
                     eprintln!("[pyro.term] on_close error: {e}");
                 }
             }
+        }
+    }
+
+    /// ssh-06: ask a Workarea TUI's plugin whether the app may close the tab
+    /// right now. True = the plugin took over (it opens its own confirm
+    /// popup, or closed the tab synchronously); the app must NOT close the
+    /// tab. False (no handler or a false/errored return) = normal close.
+    pub fn emit_term_close_request(&self, term_id: usize) -> bool {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_close_request.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        match cb_opt {
+            Some(f) => match f.call::<bool>(term_id) {
+                Ok(handled) => handled,
+                Err(e) => {
+                    eprintln!("[pyro.term] on_close_request error: {e}");
+                    false
+                }
+            },
+            None => false,
         }
     }
 
@@ -4895,6 +4928,54 @@ mod tests {
     }
 
     #[test]
+    fn test_term_close_request_gate() {
+        // ssh-06: `on_close_request` lets a Workarea TUI plugin take over
+        // the app's close decision (an SSH tab asks before killing a live
+        // session). True = the plugin owns the decision; no handler or a
+        // false return = the app closes the tab as before. A refused close
+        // must NOT consume the gate: it fires again on the next attempt.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                gated = pyro.term.create({ title = "ssh:live", cols = 80, rows = 24,
+                    on_close_request = function(tid) asked = asked + 1 return true end })
+                plain = pyro.term.create({ title = "buf", cols = 80, rows = 24 })
+                refused = pyro.term.create({ title = "ssh:dead", cols = 80, rows = 24,
+                    on_close_request = function(tid) return false end })
+                asked = 0
+                "#,
+            )
+            .exec()
+            .expect("term.create gate test must succeed");
+        vm.lua.load("asked = 0").exec().unwrap();
+        let gated: usize = vm.lua.globals().get("gated").unwrap();
+        let plain: usize = vm.lua.globals().get("plain").unwrap();
+        let refused: usize = vm.lua.globals().get("refused").unwrap();
+
+        assert!(vm.emit_term_close_request(gated), "handler true takes over");
+        assert!(!vm.emit_term_close_request(plain), "no handler -> normal close");
+        assert!(!vm.emit_term_close_request(refused), "handler false -> normal close");
+        assert!(!vm.emit_term_close_request(999_999), "unknown id -> normal close");
+
+        // A taken-over close leaves the tab AND its gate in place: closing is
+        // the plugin's call (pyro.term.close), and Ctrl+W again asks again.
+        assert!(vm.emit_term_close_request(gated), "gate survives a refused close");
+        let asked: i64 = vm.lua.load("return asked").eval().unwrap();
+        assert_eq!(asked, 2, "the plugin is asked exactly once per close attempt");
+        assert_eq!(ws.borrow().terminals.len(), 3, "no close path may drop tabs itself");
+
+        // The normal close path (on_close) still dispatches afterwards.
+        vm.emit_term_close(gated);
+        assert_eq!(ws.borrow().terminals.len(), 3, "emit_term_close only notifies");
+    }
+
+    #[test]
     fn test_tui_open_kind_workarea_is_the_term_create_alias() {
         // m2-07: pyro.tui.open { kind = "workarea" } creates a Workarea TUI
         // tab exactly like pyro.term.create: numeric id back, tab listed,
@@ -7895,7 +7976,7 @@ mod tests {
                 assert(src:find("reconnect_key(bytes)\n        check_and_connect!", 1, true), "reconnect re-gates")
                 -- a closed tab swallows late probe/prompt callbacks
                 assert(src:find("closed = true", 1, true), "on_close marks the tab gone")
-                assert(src:find("return if closed", 1, true), "late callbacks are no-ops")
+                assert(src:find("return if sess.closed", 1, true), "late callbacks are no-ops")
                 return "ok"
                 "#,
             )
@@ -8013,6 +8094,102 @@ mod tests {
                 "#,
             )
             .call(tmp_dir.join("ssh_term_auth.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_sessions_multiple_tabs_rename_and_close_confirm() {
+        // ssh-06: any number of SSH tabs live side by side in the plugin's
+        // Sessions registry (keyed by terminal id), F2 renames a tab through
+        // a Popup TUI, and closing a tab ASKS first only while its session
+        // is live (connected or still being established). The pure Sessions
+        // layer is unit-tested; the popup/app wiring is pinned by source.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_sess_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_sess.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_sess_test"))
+                local S = assert(fn().Sessions, "plugin must export Sessions")
+
+                -- multiple sessions: one entry per tab, found by terminal id
+                local list = {}
+                local a = S.add(list, 11, "ssh:web")
+                local b = S.add(list, 12, "ssh:db")
+                assert(#list == 2, "two tabs side by side")
+                assert(S.find(list, 11) == a and S.find(list, 12) == b, "keyed by tid")
+                assert(S.find(list, 13) == nil, "unknown tab is nil")
+                assert(a.title == "ssh:web" and a.closed == false, "fresh entry")
+
+                -- live gate: only connected-or-connecting earns a confirm
+                assert(S.live(a) == false, "never-connected tab closes silently")
+                b.conn_id = 77
+                assert(S.live(b) == true, "connected tab is live")
+                local c = S.add(list, 13, "ssh:gate")
+                c.checking = true
+                assert(S.live(c) == true, "host-key gate in flight is live too")
+                b.closed = true
+                assert(S.live(b) == false, "a dead tab never asks again")
+                assert(S.live(nil) == false, "nil no-op")
+
+                -- rename: trim + apply; blank keeps the old title; unknown tab nil
+                assert(S.rename(list, 11, "  web-01  ") == "web-01", "trimmed")
+                assert(a.title == "web-01", "entry carries the new title")
+                assert(S.rename(list, 11, "   ") == nil, "blank keeps the current name")
+                assert(a.title == "web-01", "blank changed nothing")
+                assert(S.rename(list, 999, "x") == nil, "unknown tab renames nothing")
+
+                -- confirm wording names the session and what closing does
+                local msg = table.concat(S.confirm_text("web-01"), "\n")
+                assert(msg:find("'web-01'", 1, true), "names the tab")
+                assert(msg:find("KILLS", 1, true), "names the consequence")
+
+                -- remove by tid leaves the other sessions untouched
+                S.remove(list, 11)
+                assert(S.find(list, 11) == nil and S.find(list, 12) == b, "only the closed one")
+                assert(S.remove(list, 11) == nil, "remove is idempotent")
+
+                -- wiring: the app consults the plugin BEFORE closing the tab
+                assert(src:find("on_close_request: (tid) ->", 1, true), "close gate registered")
+                assert(src:find("if s and Sessions.live s", 1, true), "ask only while live")
+                assert(src:find("ClosePrompt.open s", 1, true), "live close opens the confirm")
+                assert(src:find("pyro.term.close tid", 1, true), "Yes closes the tab itself")
+                assert(src:find([[context: "popup.ssh_terminal.tabclose"]], 1, true), "confirm is a Popup TUI")
+                -- F2 renames THIS tab through a Popup TUI and retitles it
+                assert(src:find([[bytes == "\x1bOQ"]], 1, true), "F2 intercepted in on_input")
+                assert(src:find("RenamePrompt.open sess", 1, true), "F2 opens the rename prompt")
+                assert(src:find("Sessions.rename Sessions.list, tid, typed", 1, true), "rename goes through the registry")
+                assert(src:find("pyro.term.set_title tid, applied", 1, true), "typed name becomes the tab title")
+                assert(src:find([[context: "popup.ssh_terminal.rename"]], 1, true), "rename is a Popup TUI")
+                -- every connection registers exactly one registry entry, and a
+                -- close that was NOT asked (app quit, close-others) still cleans
+                assert(src:find("Sessions.add Sessions.list", 1, true), "one entry per connected tab")
+                assert(src:find("pyro.ssh.close conn_id", 1, true), "session closed with its tab")
+                assert(src:find("Sessions.remove Sessions.list, tid", 1, true), "closed tabs leave the registry")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_sess.moon").to_string_lossy().to_string())
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);

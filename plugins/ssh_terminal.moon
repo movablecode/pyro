@@ -231,6 +231,58 @@ HostKeyGate =
   override_ok: (t) ->
     ((t or "")\gsub("^%s*(.-)%s*$", "%1"))\lower! == "yes"
 
+-- (Declared nil first so the methods below close over this LOCAL Sessions
+-- table — moonscript would otherwise compile those references as global
+-- lookups, same trap as Auth above.)
+Sessions = nil
+-- ssh-06: pure multi-session layer backing the SSH tabs. One entry per open
+-- SSH Workarea TUI, keyed by terminal id, so any number of sessions can be
+-- open side by side AND the two ssh-06 popups (rename / close-confirm) can
+-- find their tab's live state. Unit-tested from Rust via mlua; no pyro.*
+-- calls in here on purpose.
+Sessions =
+  -- add: register one SSH tab. tid is filled with the Workarea TUI id as
+  -- soon as pyro.tui.open returns it; the entry itself exists BEFORE that
+  -- so callbacks created alongside it can close over one stable table.
+  add: (list, tid, base_title) ->
+    entry = { tid: tid, title: base_title, conn_id: nil, closed: false, disconnected: false, checking: false }
+    table.insert list, entry
+    entry
+
+  find: (list, tid) ->
+    for e in *list
+      if e.tid == tid then return e
+    nil
+
+  remove: (list, tid) ->
+    for i, e in ipairs list
+      if e.tid == tid
+        table.remove list, i
+        return e
+    nil
+
+  -- live: does closing this tab right now destroy a session worth asking
+  -- about? Connected OR still being established (host-key gate in flight)
+  -- counts; a dead/dropped/never-started session does not - only a live
+  -- session earns a close confirm.
+  live: (entry) ->
+    entry != nil and not entry.closed and (entry.conn_id != nil or entry.checking)
+
+  -- rename: trim the typed name. Blank (or unknown tab) returns nil and the
+  -- caller keeps the current title; otherwise the new title is applied to
+  -- the entry and returned for pyro.term.set_title.
+  rename: (list, tid, typed) ->
+    entry = Sessions.find list, tid
+    return nil unless entry
+    s = tostring(typed or "")\gsub("^%s*(.-)%s*$", "%1")
+    return nil if s == ""
+    entry.title = s
+    s
+
+  -- confirm_text: the close-confirm popup body for a live session.
+  confirm_text: (title) ->
+    { "SSH session '#{tostring title}' is still connected.", "", "Closing the tab KILLS the remote session.", "Anything still running on the server keeps running; pyro just stops watching it." }
+
 -- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
 -- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
 -- two tabs connecting at once never fight over the one Popup TUI slot.
@@ -359,6 +411,86 @@ HostKeyPrompt =
     draw!
 
 
+-- ssh-06: the live SSH tab registry. Every SSH Workarea TUI adds one entry
+-- at connect and drops it on close; the rename/close prompts look sessions
+-- up by terminal id, so any number of SSH tabs coexist.
+Sessions.list = {}
+
+-- ssh-06 rename tab: F2 in an SSH terminal opens this Popup TUI; Enter
+-- applies the typed name via pyro.term.set_title, blank/Esc keeps it.
+RenamePrompt =
+  open: (sess) ->
+    title = " Rename SSH Tab "
+    typed = ""
+    draw = ->
+      pyro.tui.clear C.LGRAY, C.BLUE
+      pyro.tui.box 0, 0, 78, 12, title, C.YELLOW, C.BLUE, true
+      pyro.tui.print 2, 3, pad_right("Current name: #{tostring sess.title}", 76), C.LGRAY, C.BLUE
+      pyro.tui.print 2, 5, "New name (blank keeps the current one):", C.WHITE, C.BLUE
+      pyro.tui.print 2, 7, pad_right("> #{typed}_", 74), C.YELLOW, C.CYAN
+      pyro.tui.print 2, 9, "  [Enter] Apply    [Esc] Cancel  ", C.LCYAN, C.BLUE
+    on_key = (ev) ->
+      if ev.key == "Escape"
+        pyro.tui.close!
+      elseif ev.key == "Enter"
+        pyro.tui.close!
+        tid = sess.tid
+        applied = Sessions.rename Sessions.list, tid, typed
+        if applied
+          pyro.term.set_title tid, applied
+      elseif ev.key == "Backspace"
+        typed = typed\sub(1, #typed - 1) if #typed > 0
+        draw!
+      elseif ev.text and #ev.text == 1 and not ev.ctrl and not ev.alt and ev.text >= " "
+        typed ..= ev.text
+        draw!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.rename"
+      cols: 78
+      rows: 12
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
+-- ssh-06 close confirm: asked before an SSH tab with a LIVE session closes
+-- (the app defers via on_close_request). Yes kills the session and closes
+-- the tab itself - pyro.term.close does NOT re-fire on_close, so the cleanup
+-- that on_close would have done happens here first.
+ClosePrompt =
+  open: (sess) ->
+    title = " Close SSH Tab? "
+    draw = ->
+      pyro.tui.clear C.LGRAY, C.BLUE
+      pyro.tui.box 0, 0, 78, 12, title, C.YELLOW, C.BLUE, true
+      lines = Sessions.confirm_text sess.title
+      for i = 1, math.min(#lines, 6)
+        pyro.tui.print 2, 2 + i, (" " .. tostring(lines[i]))\sub(1, 76), C.LGRAY, C.BLUE
+      pyro.tui.print 2, 9, "  [Y / Enter] Close anyway    [N] / [Esc] Keep open  ", C.YELLOW, C.BLUE
+    on_key = (ev) ->
+      if ev.key == "Enter" or ev.text == "y" or ev.text == "Y"
+        pyro.tui.close!
+        tid = sess.tid
+        sess.closed = true
+        conn_id = sess.conn_id
+        if conn_id
+          pyro.ssh.close conn_id
+          sess.conn_id = nil
+        Sessions.remove Sessions.list, tid
+        pyro.term.close tid
+      elseif ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.tabclose"
+      cols: 78
+      rows: 12
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
 connect_host = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
   label = if entry.name and entry.name ~= ""
@@ -368,19 +500,17 @@ connect_host = (entry) ->
   else
     entry.host
 
-  conn_id = nil
-  disconnected = false
-  term_id = nil
-  -- ssh-04b: the tab can close while a host-key probe or popup is still in
-  -- flight; late callbacks must not write into a destroyed terminal.
-  closed = false
-  checking = false
+  base_title = "ssh: #{label}"
+  -- ssh-06: all per-tab state lives in one Sessions entry (not closure
+  -- locals) so the rename / close-confirm popups reach it by terminal id
+  -- and N SSH tabs coexist. tid lands once pyro.tui.open returns.
+  sess = Sessions.add Sessions.list, 0, base_title
 
   write_term = (s) ->
-    pyro.term.write term_id, s unless closed
+    pyro.term.write sess.tid, s unless sess.closed
 
   start_ssh = ->
-    disconnected = false
+    sess.disconnected = false
     -- ssh-05: auth is key file (-i) + ssh-agent (inherited SSH_AUTH_SOCK),
     -- with the per-site agent toggle wired through extra_args. NO password
     -- auto-typing: if the server falls back to password auth, ssh(1) prints
@@ -397,54 +527,76 @@ connect_host = (entry) ->
       on_connect: (id) ->
         write_term "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
       on_data: (id, bytes) ->
-        pyro.term.write term_id, bytes
+        pyro.term.write sess.tid, bytes
       on_close: (id, reason) ->
-        conn_id = nil
-        disconnected = true
+        sess.conn_id = nil
+        sess.disconnected = true
         write_term Disconnect.notice(reason)
 
     if not cid
-      disconnected = true
+      sess.disconnected = true
       write_term "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
     else
-      conn_id = cid
+      sess.conn_id = cid
 
   -- ssh-04b: probe + known_hosts decision runs BEFORE every dial (first
   -- connect and [r]-reconnect alike). Only a gate pass reaches start_ssh.
   check_and_connect = ->
-    return if closed or checking
-    checking = true
-    disconnected = false
+    return if not sess or sess.closed or sess.checking
+    sess.checking = true
+    sess.disconnected = false
     write_term "\x1b[90m[pyro] Checking host key for #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
     HostKeyPrompt.run entry, (ok, reason) ->
-      checking = false
-      return if closed
+      sess.checking = false
+      return if sess.closed
       if ok
         start_ssh!
       else
-        disconnected = true
+        sess.disconnected = true
         write_term "\r\n\x1b[31m[pyro] SSH not started: #{reason}\x1b[0m\r\n\x1b[33m[pyro] Press [r] or [Enter] to retry (host key check + connect).\x1b[0m\r\n"
 
-  term_id = pyro.tui.open
+  sess.tid = pyro.tui.open
     -- m2-07: explicit TUI kind — Workarea TUI (fills this tab, on_resize).
     kind: "workarea"
-    title: "ssh: #{label}"
+    title: base_title
     -- m2-05: F1 in this tab shows the audit table's SSH Terminal rows.
     context: "workarea.ssh_terminal"
     cols: 100
     rows: 30
     on_input: (tid, bytes) ->
-      if conn_id
+      sess = Sessions.find Sessions.list, tid
+      return unless sess
+      conn_id = sess.conn_id
+      disconnected = sess.disconnected
+      -- ssh-06: F2 renames THIS tab; every other keystroke keeps its old
+      -- meaning (send to the remote, or [r] reconnect after a drop).
+      if bytes == "\x1bOQ"
+        RenamePrompt.open sess
+      elseif conn_id
         pyro.ssh.send conn_id, bytes
       elseif disconnected and Disconnect.reconnect_key(bytes)
         check_and_connect!
     on_resize: (tid, cols, rows) ->
+      s = Sessions.find Sessions.list, tid
+      conn_id = s and s.conn_id
       pyro.ssh.resize(conn_id, cols, rows) if conn_id
+    -- ssh-06: Ctrl+W / tab × routes here FIRST while a session is live; the
+    -- popup then either closes the tab itself or leaves it open. A dropped
+    -- or dead session closes silently.
+    on_close_request: (tid) ->
+      s = Sessions.find Sessions.list, tid
+      if s and Sessions.live s
+        ClosePrompt.open s
+        return true
+      Sessions.remove Sessions.list, tid
+      false
     on_close: (tid) ->
-      closed = true
+      sess.closed = true
+      conn_id = sess.conn_id
       if conn_id
         pyro.ssh.close conn_id
-        conn_id = nil
+        sess.conn_id = nil
+      Sessions.remove Sessions.list, tid
 
   check_and_connect!
 
@@ -733,4 +885,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions }

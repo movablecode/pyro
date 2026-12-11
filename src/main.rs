@@ -5009,9 +5009,24 @@ impl PyroApp {
                 PendingCloseAction::CloseTab(idx),
             ));
         } else {
-            self.close_tab_and_notify(idx);
+            // ssh-06: a Workarea TUI plugin may take over the close decision
+            // (on_close_request): an SSH tab with a live session asks first
+            // and closes the tab itself on Yes. The plugin either calls
+            // pyro.term.close or leaves the tab open, so nothing else runs.
+            let taken_over = {
+                let tid = self
+                    .workspace
+                    .borrow()
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.terminal_id());
+                tid.is_some_and(|tid| self.lua_vm.emit_term_close_request(tid))
+            };
+            if !taken_over {
+                self.close_tab_and_notify(idx);
+                self.save_session();
+            }
             self.preferred_visual_x = None;
-            self.save_session();
         }
         self.request_redraw();
     }

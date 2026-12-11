@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 23 contexts.
+Audit result: **0** same-context conflict(s) across 25 contexts.
 
 No context binds the same key twice.
 
@@ -27,12 +27,14 @@ No context binds the same key twice.
 - [FTP/SFTP Text Prompt](#workarea.ftp_sftp.prompt) - Workarea TUI, 4 keys
 - [FTP/SFTP Overwrite Prompt](#workarea.ftp_sftp.overwrite) - Workarea TUI, 5 keys
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
-- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 2 keys
+- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 4 keys
 - [TUI Chart Demo (fake quotes)](#workarea.tui_chart_demo) - Workarea TUI, 2 keys
 - [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
 - [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
 - [SSH Site Manager (host form)](#popup.ssh_terminal.form) - Popup TUI, 6 keys
 - [SSH Host Key Check (ssh-04b)](#popup.ssh_terminal.hostkey) - Popup TUI, 4 keys
+- [SSH Rename Tab (ssh-06)](#popup.ssh_terminal.rename) - Popup TUI, 4 keys
+- [SSH Close Confirm (ssh-06)](#popup.ssh_terminal.tabclose) - Popup TUI, 2 keys
 - [Terminal File Selector](#popup.term_file_selector) - Popup TUI, 10 keys
 - [Find / Replace / Go to Line Bar](#overlay.search_bar) - Prompt Overlay, 15 keys
 - [Command Palette & Go-To Lists](#overlay.palette) - Prompt Overlay, 9 keys
@@ -309,6 +311,8 @@ No context binds the same key twice.
 | --- | --- |
 | Any key | Send the keystroke to the remote shell untouched |
 | R / Enter | (only after a drop or a refused check) re-run the host key check + reconnect |
+| F2 | Rename this SSH tab (type the new name in the Popup TUI) |
+| Ctrl+W | Close the tab; while a session is live a confirm Popup TUI asks first |
 
 ## TUI Chart Demo (fake quotes)
 
@@ -382,6 +386,30 @@ No context binds the same key twice.
 | N / Esc | Cancel: the tab refuses to dial |
 | Text + Enter | (mismatch) only the full word yes + Enter connects ONCE, never saved |
 | Backspace | Correct the typed override word |
+
+## SSH Rename Tab (ssh-06)
+
+- Context id: `popup.ssh_terminal.rename`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`RenamePrompt.open`; F2 in an SSH terminal tab)
+
+| Key | Action |
+| --- | --- |
+| Enter | Apply the typed name; blank keeps the old one |
+| Esc | Cancel: the tab keeps its name |
+| Backspace | Delete one character |
+| Any text | Type the new tab name |
+
+## SSH Close Confirm (ssh-06)
+
+- Context id: `popup.ssh_terminal.tabclose`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`ClosePrompt.open`; opens on Ctrl+W / tab close while a session is live)
+
+| Key | Action |
+| --- | --- |
+| y / Enter | Close the tab anyway: kills the SSH session |
+| N / Esc | Keep the tab open |
 
 ## Terminal File Selector
 
