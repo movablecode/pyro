@@ -1098,11 +1098,18 @@ impl Buffer {
         // must never merge into the group of just-typed characters.
         self.last_edit_kind = LastEditKind::None;
         if !self.extra_cursors.is_empty() {
-            let lines: Vec<&str> = s
+            let mut lines: Vec<&str> = s
                 .split('\n')
                 .map(|l| l.strip_suffix('\r').unwrap_or(l))
                 .collect();
             let cursor_count = 1 + self.extra_cursors.len();
+            // st-03: full-line copies put a trailing '\n' on the clipboard
+            // (Ctrl+C with no selection does); that trailing newline is a line
+            // terminator, not a spare line - dropping it keeps "N lines, N
+            // cursors" honest and one line still lands per cursor (Sublime).
+            if matches!(lines.last(), Some(&"")) && lines.len() == cursor_count + 1 {
+                lines.pop();
+            }
             if lines.len() == cursor_count {
                 // one undo step per paste (ed-03): never group a paste with typing
                 self.insert_multi_cursor_with(LastEditKind::None, |i| lines[i].to_string());
@@ -6819,6 +6826,47 @@ mod tests {
         assert_eq!(buf.rope.to_string(), "x Z y Z z Z");
         assert!(buf.undo());
         assert_eq!(buf.rope.to_string(), "x apple y apple z apple");
+    }
+
+    #[test]
+    fn test_st03_line_mode_clipboard_distributes_one_line_per_cursor() {
+        // st-03: pasting N lines into N cursors gives one line per cursor.
+        // Whole-line copies arrive WITH a trailing newline (Ctrl+C on bare
+        // carets) - that terminator must not break the N-for-N distribution
+        // and paste the whole block at every cursor instead.
+        let mut buf = Buffer::new(1);
+        buf.set_text("a\nb\nc");
+        buf.select_all();
+        buf.split_selection_into_lines(); // 3 cursors at line ends
+        buf.paste_str("1\n2\n3\n");
+        assert_eq!(buf.rope.to_string(), "a1\nb2\nc3");
+        // a CRLF clipboard behaves identically (the \r is stripped per line)
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+        buf.select_all();
+        buf.split_selection_into_lines(); // undo restores text, not the carets
+        buf.paste_str("1\r\n2\r\n3\r\n");
+        assert_eq!(buf.rope.to_string(), "a1\nb2\nc3");
+        // mismatched line count: every cursor gets the WHOLE clipboard (ST)
+        buf.undo();
+        buf.select_all();
+        buf.split_selection_into_lines();
+        buf.paste_str("x\ny");
+        assert_eq!(buf.rope.to_string(), "ax\ny\nbx\ny\ncx\ny");
+        buf.undo();
+        assert_eq!(buf.rope.to_string(), "a\nb\nc");
+    }
+
+    #[test]
+    fn test_st03_column_box_paste_replaces_each_row_with_its_line() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("aaaa\nbbbb\ncccc");
+        buf.select_column_box(0, 1, 2, 3); // 2-char box selection per row
+        assert_eq!(buf.cursor_count(), 3);
+        buf.paste_str("1\n2\n3\n"); // line-mode clipboard, exact row count
+        assert_eq!(buf.rope.to_string(), "a1a\nb2b\nc3c");
+        assert!(buf.undo()); // one undo step for the whole box paste (ed-03)
+        assert_eq!(buf.rope.to_string(), "aaaa\nbbbb\ncccc");
     }
 
     #[test]
