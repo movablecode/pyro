@@ -1559,6 +1559,13 @@ impl Buffer {
                 let removed = self.rope.slice((idx - 1)..(idx + 1)).to_string();
                 self.rope.remove((idx - 1)..(idx + 1));
                 self.set_cursor_from_char_idx(idx - 1);
+                // ed-12 (property-test find): a degenerate selection_anchor
+                // (anchor == caret, e.g. left over from shift+right at EOT)
+                // pointed at a deleted character here and survived as an
+                // anchor past the new rope end, making selected_range()
+                // report a range that ropes over the buffer. Collapse it
+                // onto the caret like any normal cursor movement does.
+                self.selection_anchor = self.selection_anchor.map(|_| idx - 1);
                 self.push_undo_entry(idx - 1, removed, String::new(), before_cursor, before_anchor, gid);
                 return;
             }
@@ -1575,6 +1582,9 @@ impl Buffer {
         let removed = self.rope.slice(start..idx).to_string();
         self.rope.remove(start..idx);
         self.set_cursor_from_char_idx(start);
+        // ed-12 (property-test find): degenerate anchor == caret at the
+        // deleted char would otherwise dangle past the new rope end.
+        self.selection_anchor = self.selection_anchor.map(|_| start);
         self.dirty = true;
         self.push_undo_entry(start, removed, String::new(), before_cursor, before_anchor, gid);
     }
@@ -7364,5 +7374,371 @@ mod tests {
         buf.set_text("unsaved content carried across a restart and longer\n");
         assert_eq!(buf.reload_choice(), ReloadChoice::Ignore);
         std::fs::remove_file(&p).ok();
+    }
+
+    // ------------------------------------------------------------------
+    // h-03: seeded random op-sequence property tests over Buffer editing.
+    // A small independent shadow model (plain Vec<char> + flat caret and
+    // anchor indices) mirrors the single-caret edit semantics documented
+    // on the Buffer methods themselves: insert at caret (replacing any
+    // selection), delete-forward / backspace with \r\n paired as one
+    // unit, and left/right caret moves that collapse or extend a
+    // selection at logical line ends (terminator-excluded columns).
+    // After every op the rope text, flat caret, and anchor must agree
+    // with the model, caret/selection invariants must hold, and a full
+    // undo walk must land back on the initial (empty) buffer with a
+    // full redo walk restoring the final text exactly — twice, so undo
+    // and redo stacks are proven symmetric across typed groupings.
+    // ------------------------------------------------------------------
+
+    /// ed-12 regression (found by the h-03 property test): shift+right at
+    /// end of text parks a degenerate anchor (== caret) on the last rope
+    /// index; backspace deleted that char but kept the stale anchor, so
+    /// selected_range() reported past the rope end and the next insert
+    /// sliced out of range. The anchor must collapse onto the caret.
+    #[test]
+    fn test_degenerate_anchor_at_eot_cannot_dangle_past_backspace() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("abc");
+        buf.set_cursor_clamped(0, 3);
+        buf.move_right(true); // anchor == caret == 3 (no selection)
+        assert_eq!(buf.selected_range(), None);
+        buf.backspace();
+        assert_eq!(buf.rope.to_string(), "ab");
+        assert_eq!(buf.selected_range(), None, "stale anchor reported as selection");
+        buf.insert_str("x"); // used to slice the rope past its end
+        assert_eq!(buf.rope.to_string(), "abx");
+
+        // same dance through the empty-pair backspace path
+        let mut buf = Buffer::new(2);
+        buf.set_text("()");
+        buf.set_cursor_clamped(0, 1);
+        buf.move_right(true); // caret 2, anchor 1
+        buf.move_left(true); // caret back to 1: degenerate anchor == caret
+        assert_eq!(buf.selected_range(), None);
+        buf.backspace(); // deletes the whole "()" pair
+        assert_eq!(buf.rope.to_string(), "");
+        assert_eq!(buf.selected_range(), None, "stale pair-path anchor");
+        buf.insert_str("x");
+        assert_eq!(buf.rope.to_string(), "x");
+    }
+
+    /// xorshift64* — tiny deterministic PRNG; no dev-dependency needed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> usize {
+            (self.next_u64() % n) as usize
+        }
+    }
+
+    /// ASCII + CJK + emoji + line-ending atoms. Deliberately excludes
+    /// `()[]{}` and quotes, which backspace deletes as empty pairs.
+    const PROP_ALPHABET: [char; 41] = [
+        'a', 'b', 'c', 'X', 'Y', 'z', '9', '0', ' ', ' ', ',', '.', ':', '-', '_', '#', '*', '/',
+        '?', ';', '한', '글', '文', '字', '日', '本', '語', '中', '国', '首', '尔', '\u{3000}',
+        '🦀', '🐛', '🌍', '✅', '🧪', '│', '─', '→', 'Ω',
+    ];
+
+    fn prop_random_insert(rng: &mut Rng) -> String {
+        let roll = rng.below(100);
+        if roll < 55 {
+            PROP_ALPHABET[rng.below(PROP_ALPHABET.len() as u64)].to_string()
+        } else if roll < 75 {
+            let n = 2 + rng.below(4);
+            (0..n)
+                .map(|_| PROP_ALPHABET[rng.below(PROP_ALPHABET.len() as u64)])
+                .collect()
+        } else if roll < 84 {
+            "\n".to_string()
+        } else if roll < 93 {
+            "\r\n".to_string()
+        } else {
+            "\t".to_string()
+        }
+    }
+
+    #[derive(Debug)]
+    struct ShadowBuffer {
+        text: Vec<char>,
+        caret: usize,
+        anchor: Option<usize>,
+    }
+
+    impl ShadowBuffer {
+        fn new() -> Self {
+            Self { text: Vec::new(), caret: 0, anchor: None }
+        }
+        fn text_string(&self) -> String {
+            self.text.iter().collect()
+        }
+        fn sel(&self) -> Option<(usize, usize)> {
+            self.anchor
+                .filter(|a| *a != self.caret)
+                .map(|a| (a.min(self.caret), a.max(self.caret)))
+        }
+        fn delete_selection(&mut self) {
+            if let Some((s, e)) = self.sel() {
+                self.text.drain(s..e);
+                self.caret = s;
+            }
+            self.anchor = None;
+        }
+        /// Start index of every line, same rule as the rope: line k+1
+        /// starts right after the kth `\n` (a trailing terminator opens
+        /// a final empty line).
+        fn line_starts(&self) -> Vec<usize> {
+            let mut v = vec![0usize];
+            for (i, c) in self.text.iter().enumerate() {
+                if *c == '\n' {
+                    v.push(i + 1);
+                }
+            }
+            v
+        }
+        /// Line length excluding the `\n` or `\r\n` terminator, like
+        /// Buffer::line_len_chars.
+        fn line_len(&self, starts: &[usize], li: usize) -> usize {
+            let start = starts[li];
+            let has_term = li + 1 < starts.len();
+            let mut end = if has_term { starts[li + 1] - 1 } else { self.text.len() };
+            if has_term && end > start && self.text[end - 1] == '\r' {
+                end -= 1;
+            }
+            end - start
+        }
+        fn caret_line(&self) -> usize {
+            self.text[..self.caret].iter().filter(|c| **c == '\n').count()
+        }
+        fn insert(&mut self, s: &str) {
+            self.delete_selection();
+            for (k, c) in s.chars().enumerate() {
+                self.text.insert(self.caret + k, c);
+            }
+            self.caret += s.chars().count();
+        }
+        fn delete_forward(&mut self) {
+            if self.sel().is_some() {
+                self.delete_selection();
+                return;
+            }
+            let n = self.text.len();
+            if self.caret >= n {
+                return;
+            }
+            let two =
+                self.text[self.caret] == '\r' && self.caret + 1 < n && self.text[self.caret + 1] == '\n';
+            self.text.drain(self.caret..self.caret + if two { 2 } else { 1 });
+        }
+        fn backspace(&mut self) {
+            if self.sel().is_some() {
+                self.delete_selection();
+                return;
+            }
+            if self.caret == 0 {
+                return;
+            }
+            let two = self.caret >= 2
+                && self.text[self.caret - 1] == '\n'
+                && self.text[self.caret - 2] == '\r';
+            let d = if two { 2 } else { 1 };
+            self.text.drain(self.caret - d..self.caret);
+            self.caret -= d;
+            // mirrors Buffer::backspace (ed-12): a degenerate anchor
+            // parked on the deleted char collapses onto the caret
+            self.anchor = self.anchor.map(|_| self.caret);
+        }
+        fn move_left(&mut self, extend: bool) {
+            if !extend {
+                if let Some((s, _)) = self.sel() {
+                    self.caret = s;
+                    self.anchor = None;
+                    return;
+                }
+                // Buffer::prepare_move(false) always drops the anchor
+                self.anchor = None;
+            } else if self.anchor.is_none() {
+                self.anchor = Some(self.caret);
+            }
+            let starts = self.line_starts();
+            let line = self.caret_line();
+            if self.caret > starts[line] {
+                self.caret -= 1;
+            } else if line > 0 {
+                self.caret = starts[line - 1] + self.line_len(&starts, line - 1);
+            }
+        }
+        fn move_right(&mut self, extend: bool) {
+            if !extend {
+                if let Some((_, e)) = self.sel() {
+                    self.caret = e;
+                    self.anchor = None;
+                    return;
+                }
+                // Buffer::prepare_move(false) always drops the anchor
+                self.anchor = None;
+            } else if self.anchor.is_none() {
+                self.anchor = Some(self.caret);
+            }
+            let starts = self.line_starts();
+            let nlines = starts.len();
+            let line = self.caret_line();
+            let len = self.line_len(&starts, line);
+            if self.caret - starts[line] < len {
+                self.caret += 1;
+            } else if line + 1 < nlines {
+                if self.caret < self.text.len() && self.text[self.caret] == '\r' {
+                    self.caret += 2;
+                } else if self.caret < self.text.len() && self.text[self.caret] == '\n' {
+                    self.caret += 1;
+                }
+            }
+        }
+        /// Re-anchor the model to the buffer after an undo/redo step,
+        /// which the shadow model cannot predict (grouped entries).
+        fn resync_from(&mut self, buf: &Buffer) {
+            self.text = buf.rope.to_string().chars().collect();
+            self.caret = buf.cursor_char_idx();
+            self.anchor = buf.selection_anchor;
+        }
+    }
+
+    fn prop_check_invariants(buf: &Buffer, seed: u64, where_: &str) {
+        assert!(buf.cursor_line < buf.line_count(), "seed {seed} {where_}: cursor_line out of range");
+        assert!(
+            buf.cursor_col <= buf.line_len_chars(buf.cursor_line),
+            "seed {seed} {where_}: cursor_col {} past line length on line {}",
+            buf.cursor_col,
+            buf.cursor_line
+        );
+        assert!(
+            buf.cursor_char_idx() <= buf.rope.len_chars(),
+            "seed {seed} {where_}: caret index past rope end"
+        );
+        if let Some((s, e)) = buf.selected_range() {
+            assert!(s < e, "seed {seed} {where_}: empty selection reported as active");
+            assert!(e <= buf.rope.len_chars(), "seed {seed} {where_}: selection past rope end");
+        }
+    }
+
+    fn prop_drain(buf: &mut Buffer, seed: u64, forward: bool) -> usize {
+        let mut n = 0usize;
+        loop {
+            let moved = if forward { buf.redo() } else { buf.undo() };
+            if !moved {
+                return n;
+            }
+            n += 1;
+            assert!(n < 20_000, "seed {seed}: undo/redo drain did not terminate");
+            prop_check_invariants(buf, seed, if forward { "redo-drain" } else { "undo-drain" });
+        }
+    }
+
+    #[test]
+    fn test_property_random_edit_undo_redo_sequences_maintain_invariants() {
+        for seed in 0..256u64 {
+            let mut rng = Rng(seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut buf = Buffer::new(1);
+            let mut model = ShadowBuffer::new();
+            let mut log: Vec<String> = Vec::new();
+            for step in 0..140u32 {
+                let roll = rng.below(100);
+                let resync = if roll < 34 {
+                    let s = prop_random_insert(&mut rng);
+                    log.push(format!("ins {s:?}"));
+                    model.insert(&s);
+                    buf.insert_str(&s);
+                    false
+                } else if roll < 46 {
+                    log.push("del".into());
+                    model.delete_forward();
+                    buf.delete_forward();
+                    false
+                } else if roll < 58 {
+                    log.push("bs".into());
+                    model.backspace();
+                    buf.backspace();
+                    false
+                } else if roll < 66 {
+                    log.push("l".into());
+                    model.move_left(false);
+                    buf.move_left(false);
+                    false
+                } else if roll < 72 {
+                    log.push("L".into());
+                    model.move_left(true);
+                    buf.move_left(true);
+                    false
+                } else if roll < 80 {
+                    log.push("r".into());
+                    model.move_right(false);
+                    buf.move_right(false);
+                    false
+                } else if roll < 86 {
+                    log.push("R".into());
+                    model.move_right(true);
+                    buf.move_right(true);
+                    false
+                } else if roll < 93 {
+                    log.push("u".into());
+                    if buf.undo() {
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    log.push("D".into()); // redo (undo/redo are no-ops without effect on the text model until applied)
+                    if buf.redo() {
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if resync {
+                    model.resync_from(&buf);
+                }
+                if let Some(last) = log.last_mut() {
+                    if (last == "u" || last == "D") && !resync {
+                        last.push('0'); // stack was empty: no-op
+                    } else if resync {
+                        last.push('*');
+                    }
+                } else {
+                    let where_ = format!("step {step}");
+                    assert_eq!(buf.rope.to_string(), model.text_string(), "seed {seed} {where_}: text");
+                    assert_eq!(buf.cursor_char_idx(), model.caret, "seed {seed} {where_}: caret");
+                    assert_eq!(buf.selection_anchor, model.anchor, "seed {seed} {where_}: anchor");
+                }
+                prop_check_invariants(&buf, seed, "step");
+            }
+
+            // Full undo must return to the pristine initial buffer (all
+            // content came from undoable edits), full redo must restore
+            // the exact end-of-walk text — and the whole cycle must be
+            // repeatable, proving both stacks symmetric under grouping.
+            // The checkpoint is taken after draining any pending redo,
+            // because the full-redo endpoint is "every stack entry
+            // applied" — a redo stack left mid-walk must be part of that
+            // reference state, not replayed on top of it.
+            prop_drain(&mut buf, seed, true);
+            let final_text = buf.rope.to_string();
+            prop_drain(&mut buf, seed, false);
+            assert_eq!(buf.rope.to_string(), "", "seed {seed}: full undo did not reach initial state\nops: {}", log.join(" "));
+            assert_eq!(buf.cursor_char_idx(), 0, "seed {seed}: caret not home after full undo");
+            prop_drain(&mut buf, seed, true);
+            assert_eq!(buf.rope.to_string(), final_text, "seed {seed}: full redo lost text\nops: {}", log.join(" "));
+            prop_drain(&mut buf, seed, false);
+            assert_eq!(buf.rope.to_string(), "", "seed {seed}: second full undo did not reach initial state\nops: {}", log.join(" "));
+            prop_drain(&mut buf, seed, true);
+            assert_eq!(buf.rope.to_string(), final_text, "seed {seed}: second full redo lost text\nops: {}", log.join(" "));
+        }
     }
 }
