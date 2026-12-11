@@ -271,7 +271,10 @@ pub fn keybinding_table() -> Vec<KeyContext> {
         "`plugins/ssh_terminal.moon` (`on_input`)",
         rows(vec![
             ("Any key", "Send the keystroke to the remote shell untouched", "pyro.ssh.send conn_id, bytes"),
-            ("R / Enter", "(only after a drop) reconnect the session", "Disconnect.reconnect_key(bytes)"),
+            ("R / Enter", "(only after a drop or a refused check) re-run the host key check + reconnect", "check_and_connect!"),
+            ("F2", "Rename this SSH tab (type the new name in the Popup TUI)", "bytes == \"\\x1bOQ\""),
+            ("F3", "Toggle the session log; the timestamped log file path is shown in the tab", "bytes == \"\\x1bOR\""),
+            ("Ctrl+W", "Close the tab; while a session is live a confirm Popup TUI asks first", "on_close_request: (tid) ->"),
         ]),
     ));
 
@@ -333,6 +336,43 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("Esc", "Discard the form", "state.edit_idx = nil"),
             ("Backspace", "Delete one character in the field", "state.form[cur_k] = v\\sub(1, #v - 1) if #v > 0"),
             ("Any text", "Type into the current field", "state.form[cur_k] = (state.form[cur_k] or \"\") .. ev.text"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.hostkey",
+        "SSH Host Key Check (ssh-04b)",
+        "Popup TUI",
+        "`plugins/ssh_terminal.moon` (`HostKeyPrompt.show_trust` / `show_warning`; opens before any SSH dial when the peer key is new or mismatched)",
+        rows(vec![
+            ("y", "(new key) trust it, save to known_hosts, connect", "ev.text == \"y\" or ev.text == \"Y\""),
+            ("N / Esc", "Cancel: the tab refuses to dial", "finish false, \"host key not accepted\""),
+            ("Text + Enter", "(mismatch) only the full word yes + Enter connects ONCE, never saved", "HostKeyGate.override_ok(typed)"),
+            ("Backspace", "Correct the typed override word", "typed = typed\\sub(1, #typed - 1) if #typed > 0"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.rename",
+        "SSH Rename Tab (ssh-06)",
+        "Popup TUI",
+        "`plugins/ssh_terminal.moon` (`RenamePrompt.open`; F2 in an SSH terminal tab)",
+        rows(vec![
+            ("Enter", "Apply the typed name; blank keeps the old one", "Sessions.rename Sessions.list, tid, typed"),
+            ("Esc", "Cancel: the tab keeps its name", "pyro.tui.close!"),
+            ("Backspace", "Delete one character", "typed = typed\\sub(1, #typed - 1) if #typed > 0"),
+            ("Any text", "Type the new tab name", "typed ..= ev.text"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "popup.ssh_terminal.tabclose",
+        "SSH Close Confirm (ssh-06)",
+        "Popup TUI",
+        "`plugins/ssh_terminal.moon` (`ClosePrompt.open`; opens on Ctrl+W / tab close while a session is live)",
+        rows(vec![
+            ("y / Enter", "Close the tab anyway: kills the SSH session", "pyro.term.close tid"),
+            ("N / Esc", "Keep the tab open", "pyro.tui.close!"),
         ]),
     ));
 

@@ -25,8 +25,9 @@ Open the manager with `Ctrl+Alt+T` or the command `ssh_terminal:open`
 
 Typing filters case-insensitively over `name`, `user`, and `host:port`.
 The right-hand panel shows the selected destination: name, host, port, user
-(`(default)` when empty), password as up to 12 `*` or `(prompt)` when none is
-saved, and the key file path or `(agent/default)`.
+(`(default)` when empty), the auth summary (`key <path> + ssh-agent +
+password (interactive)`, minus the parts a destination does not use), and the
+key file path or `(default)`.
 
 Destinations live in `ssh_hosts.moon` inside `pyro.fs.config_dir()` and are
 written back on every save/delete. The bottom status line shows that file path,
@@ -36,12 +37,15 @@ or the result of the last action (`Saved 'work-box' to ssh_hosts.moon`,
 ```lua
 -- pyro SSH Destinations
 {
-  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "", use_agent: true }
 }
 ```
 
-`password` and `identity_file` are read by the connector at dial time; the
-manager only ever displays the password masked.
+There is **no `password` field** (ssh-05): pyro never stores passwords. A
+legacy file that still contains one is migrated on load — the secret is
+scrubbed, the file is rewritten without it, and the status line reports how
+many passwords were scrubbed. `identity_file` is passed to `ssh` as `-i`;
+`use_agent: false` adds `-o IdentitiesOnly=yes` so only the key file is tried.
 
 ## Quick connect
 
@@ -69,11 +73,12 @@ Quick-connect entries are not saved to `ssh_hosts.moon`; use `Ctrl+N` for that.
 | Enter | Save the destination |
 | Esc | Discard without saving |
 
-Fields: Profile Name, Host / IP, Port (default `22`), Username, Password
-(displayed as `*`), Key File Path. Host is required — `Enter` without it shows
-`Host is required.`. An empty name defaults to the host.
+Fields: Profile Name, Host / IP, Port (default `22`), Username, Key File Path,
+Ssh-Agent (`yes` by default; any `n`/`no`/`off` answer sets `use_agent:
+false`). There is deliberately no password field. Host is required — `Enter`
+without it shows `Host is required.`. An empty name defaults to the host.
 
-## Connecting & password auto-answer
+## Connecting & authentication
 
 `Enter` on a destination opens the tab and dials the system `ssh` with
 `-tt`, `ConnectTimeout=10`, and `ServerAliveInterval=30` /
@@ -85,10 +90,12 @@ they are set). A gray banner appears first:
 [pyro] Connecting to example.com:22...
 ```
 
-When the destination has a saved password, the client watches the last 256
-bytes of output and, as soon as a `password:` prompt appears, sends the stored
-password followed by Enter — once per attempt. You never type it and it is
-never echoed. If the process cannot even start, the tab shows a red
+Authentication is handled by `ssh` itself: the key file (`-i`), then any
+identity offered by the inherited `ssh-agent` (unless the destination sets
+Ssh-Agent off). If the server falls back to password auth, `ssh` prints its
+own prompt into the tab and you type the password live — the PTY never echoes
+it and pyro never stores or re-sends it. If the process cannot even start,
+the tab shows a red
 `[pyro] Failed to start SSH: <error>` line instead.
 
 Resizing the tab window forwards to the SSH session (pty resize), so full-screen
@@ -184,8 +191,93 @@ a killed session surfaces as a yellow banner inside the tab:
 ```
 
 When the close event carries no reason it reads `closed (eof)`. While
-disconnected, `r`, `R`, or `Enter` dials the same destination again (password
-auto-answer state resets per attempt); every other key is a no-op, so you
+disconnected, `r`, `R`, or `Enter` dials the same destination again (the whole
+host-key check + connect sequence re-runs); every other key is a no-op, so you
 cannot mistype into a dead tab. Each press starts a fresh attempt — if the
 server is still down you get the red `Failed to start SSH: ...` line and can
 press `Enter` again later. Closing the tab closes the underlying SSH process.
+
+## Multiple sessions, renaming, and closing
+
+Every destination opens in its **own tab**, and the same host (even the same
+user@host twice) can be open as many times as you like. The tab carries a
+per-session counter, so two sessions to `build-01` read like `ssh build-01
+#1` and `ssh build-01 #2`.
+
+| Key | Behaviour |
+| --- | --- |
+| `F2` (inside an SSH tab) | Rename the tab: type the new name, `Enter` to apply (`pyro.term.set_title`), `Esc` to keep the old one. |
+| `Ctrl+W` | Close the tab. If a live SSH session is still running, a confirm popup appears first. |
+
+``` SSH Close Confirm
+[pyro] Close "ssh build-01"? The session is still live.
+
+The ssh process is killed when the tab closes.
+   [y / Enter] Close   [N / Esc] Keep open
+```
+
+Answering `y`/`Enter` closes the tab and kills the underlying `ssh` process;
+`N`/`Esc` (or any other key) leaves the session running. The confirm only
+appears while a session is **live**: a disconnected/reconnect-banner tab
+closes without being asked, and a buffer tab's dirty-file confirm behaves
+exactly as before. Renaming does not touch the destination file — it is a
+tab label only.
+
+## Session log (F3)
+
+Press `F3` inside an SSH tab to **log the session to a file**. Every byte the
+remote sends is appended verbatim to a timestamped file under your config
+directory, e.g. `~/.config/pyro/ssh-logs/ssh-20261211-185704-web-01.log`
+(one file per tab; the label comes from the tab name, so renamed tabs log to
+their own names).
+
+```
+[pyro] Session log ON -> /home/you/.config/pyro/ssh-logs/ssh-20261211-185704-web-01.log (F3 pauses)
+```
+
+The path is echoed into the tab on **every** toggle — turning the log on,
+pausing it, resuming it. `F3` again pauses logging (the file is kept and the
+pause notice still names it); `F3` once more resumes appending to the same
+file. A header (`# session / target / started`) heads each file, and pause /
+resume markers are written inside it, so gaps are visible when you read it
+back. If the session drops while logging is on, the disconnect banner is
+appended too. The log records raw terminal output, colours and escape
+sequences included — it is a faithful record, not a cleaned transcript.
+
+## Character set per session (UTF-8 / EUC-KR)
+
+Every tab decodes incoming bytes as **UTF-8** by default. Legacy Korean hosts
+that still answer in EUC-KR can be switched per tab, without touching any
+other session:
+
+```lua
+pyro.term.set_encoding(id, "euc-kr")   -- this tab only
+pyro.term.set_encoding(id, "utf-8")    -- back to the default
+```
+
+The name is case-insensitive and accepts `euc_kr` / `euckr` / `korean_euc`
+aliases; an unsupported name raises, so a plugin can show it in the status
+bar. The switch applies to bytes from that moment on — a half-received
+character is dropped, never shown as mojibake. ANSI/escape control bytes stay
+byte-level in either charset, and two-byte KS X 1001 pairs that straddle a
+read boundary are reassembled. An invalid byte shows as U+FFFD (never two).
+The log file (F3) always keeps the **raw bytes**, so a logged EUC-KR session
+re-opens correctly in any EUC-KR-aware viewer.
+
+## Wide characters in the grid
+
+CJK and Hangul ideographs, fullwidth forms, and the emoji/pictographic
+blocks (flags, misc symbols, emoticons, transport, supplemental symbols)
+occupy **two cells**: the glyph in the left cell, a continuation cell after
+it. The terminal keeps the grid aligned with what is actually drawn:
+
+- a wide character that would straddle the right margin wraps to the next
+  row **whole** — it is never split in half or clipped;
+- overwriting the second cell of a wide character blanks its left half
+  first, so a stale half-glyph can never linger next to the new text
+  (xterm's rule);
+- combining marks and ZWJ sequences take one cell each, so the grid stays
+  byte-for-byte addressable.
+
+Scrollback search spans a wide character by its pair, so `Find:` matches CJK
+and shows the match across both cells.

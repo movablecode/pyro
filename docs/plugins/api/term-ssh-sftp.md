@@ -7,6 +7,7 @@
 - `pyro.term.create(opts)` — Creates a new terminal session/tab — the legacy entry point for a **Workarea TUI** (tab-filling, `on_input` / `on_resize` / `on_close`); an alias of `pyro.tui.open { kind = "workarea", ... }`, see [TUI Kinds](/plugins/tui-kinds).
 - `pyro.term.write(id, data)` — Writes data/bytes to the terminal.
 - `pyro.term.set_title(id, title)` — Updates the terminal tab title.
+- `pyro.term.set_encoding(id, name)` — Sets the charset used to decode this tab's incoming bytes: `"utf-8"` (default) or `"euc-kr"` (KS X 1001; aliases `euc_kr`/`euckr`/`korean_euc`, case-insensitive). Applies to later writes; a half-received sequence is dropped; unknown names raise. Escape bytes are unaffected. See [SSH Terminal](/manual/ssh/terminal#character-set-per-session-utf-8-euc-kr).
 - `pyro.term.list()` — Lists active terminal sessions (`{ id, title, cols, rows }`).
 - `pyro.term.clear(id)` — Clears the terminal screen and resets the cursor to home (`ESC[2J ESC[H`); also drops the tab's pixel layer.
 - `pyro.term.px(id)` — Returns the anti-aliased pixel-layer API (`fill_rect`, `polyline`, `round_rect`, `image`, ... — same functions as `pyro.tui.px`) bound to this Workarea TUI tab. See [Pixel Layer](/plugins/api/tui#pixel-layer) and the worked example [tui-chart-demo](/plugins/tui-chart-demo).

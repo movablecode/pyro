@@ -15,6 +15,7 @@ A DOS / Turbo Pascal-inspired file and folder picker rendered inside `pyro.tui` 
 An interactive PuTTY-style SSH client and connection manager built on `pyro.ssh.*`, `pyro.term.*`, and `pyro.tui.*` (`Ctrl+Alt+T` or **Tools → SSH Terminals**):
 - Save, edit, and clone (`Ctrl+K`) SSH destinations (`ssh_hosts.moon`, including masked passwords and key paths) in `pyro.fs.config_dir()`.
 - Automatic `password:` prompt responder, PuTTY-style right-click paste, drag / double-click word / triple-click line auto-copy, `Shift+PageUp`/`PageDown`/`Home`/`End` scrollback, double-click tab rename, and `r`/`Enter` session reconnect.
+- Unlimited concurrent sessions as tabs (`ssh host #1`, `#2`, …), `F2` rename from inside the tab, and a close-confirm popup while a session is still live.
 
 Full guide: [Connect, Search, Paste & Reconnect](/manual/ssh/terminal).
 

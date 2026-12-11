@@ -24,7 +24,7 @@ C =
 
 DEFAULT_HOSTS_MOON = [[-- pyro SSH Destinations
 {
-  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "", use_agent: true }
 }
 ]]
 
@@ -45,25 +45,97 @@ state =
     host: ""
     port: "22"
     user: ""
-    password: ""
     identity_file: ""
+    use_agent: "yes"
   cols: 88
   rows: 26
 
 hosts_file_path = ->
   pyro.fs.join pyro.fs.config_dir!, "ssh_hosts.moon"
 
-quote_moon_str = (s) ->
-  escaped = (s or "")\gsub("\\", "\\\\")\gsub("\"", "\\\"")
-  "\"#{escaped}\""
+-- ssh-05: pure auth/config layer (unit-tested from Rust via mlua; no pyro.*
+-- calls here on purpose). Persistent auth is KEY FILE (-i) and SSH-AGENT —
+-- both handled by ssh(1) itself. Passwords are NEVER persisted: loading a
+-- legacy file scrubs any password field, serialization never writes one, and
+-- PasswordAuthentication happens by typing into the terminal when ssh asks.
+-- (Declared nil first so the methods below close over this LOCAL Auth —
+-- moonscript would otherwise compile those references as global lookups.)
+Auth = nil
+Auth =
+  quote: (s) ->
+    escaped = (s or "")\gsub("\\", "\\\\")\gsub("\"", "\\\"")
+    "\"#{escaped}\""
+
+  -- parse_flag: only an explicit no-ish answer turns ssh-agent OFF;
+  -- empty/missing/garbage keeps it ON (mirrors plain ssh(1) behaviour).
+  parse_flag: (v) ->
+    s = ((if v == nil then "" else tostring(v)))\gsub("^%s*(.-)%s*$", "%1")\lower!
+    if s == "no" or s == "n" or s == "false" or s == "0" or s == "off" then false else true
+
+  -- normalize: coerce one loaded/parsed entry to the canonical shape and DROP
+  -- its password. Second return: true when a non-empty password was present
+  -- (a legacy entry whose secret must be scrubbed from disk).
+  normalize: (item) ->
+    had_pw = item.password != nil and tostring(item.password) != ""
+    {
+      name: tostring(item.name or item.host or "")
+      host: tostring(item.host or "")
+      port: tonumber(item.port) or 22
+      user: tostring(item.user or "")
+      identity_file: tostring(item.identity_file or "")
+      use_agent: Auth.parse_flag(item.use_agent)
+    }, had_pw
+
+  -- migrate: normalize a whole loaded list, dropping entries without a host.
+  -- Returns (entries, scrubbed_password_count).
+  migrate: (items) ->
+    out = {}
+    scrubbed = 0
+    for item in *items
+      if type(item) == "table" and item.host and tostring(item.host) != ""
+        entry, had_pw = Auth.normalize(item)
+        scrubbed += 1 if had_pw
+        table.insert out, entry
+    out, scrubbed
+
+  -- notice: what the list pane shows after rewriting a legacy file (nil =
+  -- nothing was scrubbed, keep the normal footer).
+  notice: (count) ->
+    return nil if not count or count <= 0
+    word = if count == 1 then "password" else "passwords"
+    "Scrubbed #{count} saved #{word} from ssh_hosts.moon - keys/ssh-agent persist; type a password when prompted."
+
+  -- serialize: the exact file body. The password field simply does not
+  -- exist any more, so a secret can never come back through a save.
+  serialize: (hosts) ->
+    lines = { "-- pyro SSH Destinations", "{" }
+    for h in *hosts
+      port_num = tonumber(h.port) or 22
+      agent = if h.use_agent == false then "false" else "true"
+      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent} }"
+    table.insert lines, "}"
+    table.concat(lines, "\n") .. "\n"
+
+  -- extra_args: ssh(1) args for the per-site agent toggle. use_agent ==
+  -- false (strictly) -> IdentitiesOnly so ssh tries ONLY the -i key file.
+  extra_args: (entry) ->
+    if entry and entry.use_agent == false
+      { "-o", "IdentitiesOnly=yes" }
+    else
+      {}
+
+  -- summary: what this destination will try, for the details pane.
+  summary: (entry) ->
+    parts = {}
+    if entry and entry.identity_file and entry.identity_file != ""
+      table.insert parts, "key #{entry.identity_file}"
+    if entry == nil or entry.use_agent != false
+      table.insert parts, "ssh-agent"
+    table.insert parts, "password (interactive)"
+    table.concat parts, " + "
 
 save_hosts = ->
-  lines = { "-- pyro SSH Destinations", "{" }
-  for h in *state.hosts
-    port_num = tonumber(h.port) or 22
-    table.insert lines, "  { name: #{quote_moon_str h.name}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, password: #{quote_moon_str h.password}, identity_file: #{quote_moon_str h.identity_file} }"
-  table.insert lines, "}"
-  pyro.fs.write_text hosts_file_path!, table.concat(lines, "\n") .. "\n"
+  pyro.fs.write_text hosts_file_path!, Auth.serialize state.hosts
 
 load_hosts = ->
   path = hosts_file_path!
@@ -78,17 +150,12 @@ load_hosts = ->
     return
   ok, res = pcall fn
   if ok and type(res) == "table"
-    state.hosts = {}
-    for item in *res
-      if type(item) == "table" and item.host and item.host ~= ""
-        table.insert state.hosts, {
-          name: tostring(item.name or item.host)
-          host: tostring(item.host)
-          port: tonumber(item.port) or 22
-          user: tostring(item.user or "")
-          password: tostring(item.password or "")
-          identity_file: tostring(item.identity_file or "")
-        }
+    -- ssh-05: every load migrates through Auth (passwords scrubbed, agent
+    -- flag normalized); a scrub rewrites the file so the secret is gone.
+    state.hosts, scrubbed = Auth.migrate res
+    if scrubbed > 0
+      save_hosts!
+      state.status_msg = Auth.notice scrubbed
   else
     state.status_msg = "Runtime error in ssh_hosts.moon: #{tostring res}" unless ok
     state.hosts = {}
@@ -129,6 +196,346 @@ Disconnect =
   reconnect_key: (bytes) ->
     bytes == "r" or bytes == "R" or bytes == "\r"
 
+-- ssh-04b: pure trust-gate layer for the pre-dial host key check. The Rust
+-- side probes the peer key (pyro.ssh.probe_host_key -> ssh-keyscan) and turns
+-- it into a known_hosts decision (pyro.hostkey.verify, src/hostkey.rs); this
+-- table is the decision TABLE the popup UI acts on, unit-tested from Rust via
+-- mlua. No pyro.* calls here on purpose.
+HostKeyGate =
+  -- What the gate does for a probe result: connect straight away, ask once,
+  -- refuse, or refuse because the probe itself failed (never dial blind).
+  action: (probe_ok, decision) ->
+    if not probe_ok then return "probe_failed"
+    switch decision
+      when "trusted" then "connect"
+      when "unknown" then "ask"
+      else "refuse"
+
+  -- Why a connect was refused / aborted (shown in the terminal banner).
+  fail_reason: (probe_ok, decision, err) ->
+    if not probe_ok
+      return "host key probe failed: #{tostring(err ~= "" and err or "unknown error")}"
+    switch decision
+      when "changed" then "host key CHANGED - possible man-in-the-middle"
+      when "revoked" then "host key is REVOKED in known_hosts"
+      when "no_plain_key" then "only cert-authority entries cover this host"
+      else "host key not trusted (#{tostring decision})"
+
+  -- First-connect answer: y/yes trust, anything else (Enter included) is No.
+  answer_is_yes: (t) ->
+    s = ((t or "")\gsub("^%s*(.-)%s*$", "%1"))\lower!
+    s == "y" or s == "yes"
+
+  -- Key-changed override: ONLY the full word yes (never a bare y), typed in
+  -- full + Enter. Mirrors src/hostkey.rs override_answer.
+  override_ok: (t) ->
+    ((t or "")\gsub("^%s*(.-)%s*$", "%1"))\lower! == "yes"
+
+-- (Declared nil first so the methods below close over this LOCAL Sessions
+-- table — moonscript would otherwise compile those references as global
+-- lookups, same trap as Auth above.)
+Sessions = nil
+-- ssh-06: pure multi-session layer backing the SSH tabs. One entry per open
+-- SSH Workarea TUI, keyed by terminal id, so any number of sessions can be
+-- open side by side AND the two ssh-06 popups (rename / close-confirm) can
+-- find their tab's live state. Unit-tested from Rust via mlua; no pyro.*
+-- calls in here on purpose.
+Sessions =
+  -- add: register one SSH tab. tid is filled with the Workarea TUI id as
+  -- soon as pyro.tui.open returns it; the entry itself exists BEFORE that
+  -- so callbacks created alongside it can close over one stable table.
+  add: (list, tid, base_title) ->
+    entry = { tid: tid, title: base_title, conn_id: nil, closed: false, disconnected: false, checking: false }
+    table.insert list, entry
+    entry
+
+  find: (list, tid) ->
+    for e in *list
+      if e.tid == tid then return e
+    nil
+
+  remove: (list, tid) ->
+    for i, e in ipairs list
+      if e.tid == tid
+        table.remove list, i
+        return e
+    nil
+
+  -- live: does closing this tab right now destroy a session worth asking
+  -- about? Connected OR still being established (host-key gate in flight)
+  -- counts; a dead/dropped/never-started session does not - only a live
+  -- session earns a close confirm.
+  live: (entry) ->
+    entry != nil and not entry.closed and (entry.conn_id != nil or entry.checking)
+
+  -- rename: trim the typed name. Blank (or unknown tab) returns nil and the
+  -- caller keeps the current title; otherwise the new title is applied to
+  -- the entry and returned for pyro.term.set_title.
+  rename: (list, tid, typed) ->
+    entry = Sessions.find list, tid
+    return nil unless entry
+    s = tostring(typed or "")\gsub("^%s*(.-)%s*$", "%1")
+    return nil if s == ""
+    entry.title = s
+    s
+
+  -- confirm_text: the close-confirm popup body for a live session.
+  confirm_text: (title) ->
+    { "SSH session '#{tostring title}' is still connected.", "", "Closing the tab KILLS the remote session.", "Anything still running on the server keeps running; pyro just stops watching it." }
+
+-- ssh-07: pure session-log layer for the SSH tabs. One timestamped log file
+-- per SSH tab (created on the first F3-ON, reused for the tab's lifetime),
+-- raw terminal bytes appended while enabled, and a notice that always names
+-- the file. Unit-tested from Rust via mlua; no pyro.* calls here on purpose.
+SessionLog = nil
+SessionLog =
+  -- file_name: `stamp` is the caller-supplied timestamp (tests pass a fixed
+  -- one for determinism), `label` anything (tab title, user@host...). The
+  -- result is safe on any filesystem: lowercase, only [a-z0-9._-], capped,
+  -- never empty, and never a path (slashes become dashes, so "../evil"
+  -- can't escape the log dir).
+  file_name: (stamp, label) ->
+    clean = tostring(label or "")\lower!\gsub("[^%w%._%-]", "-")
+    clean = clean\gsub("%-+", "-")\gsub("^%-", "")\gsub("%-$", "")
+    clean = "session" if clean == ""
+    clean = clean\sub(1, 40)\gsub("%-$", "") if #clean > 40
+    "ssh-#{stamp}-#{clean}.log"
+
+  -- path_for: pure path join (keeps the module free of pyro.fs); tolerates
+  -- a trailing slash on dir and an empty dir (name alone).
+  path_for: (dir, name) ->
+    d = tostring(dir or "")
+    d = d\gsub("/+$", "") if #d > 1
+    if d == "" then name else "#{d}/#{name}"
+
+  -- header_text: the comment block at the top of a fresh log file — who,
+  -- where, when. Raw terminal output follows verbatim below it.
+  header_text: (label, target, stamp) ->
+    "# pyro SSH session log\n# session: #{tostring(label or "")}\n# target: #{tostring(target or "")}\n# started: #{tostring(stamp or "")}\n"
+
+  -- marker_text: a line appended INSIDE the file at every logging boundary
+  -- ("started" / "resumed" / "paused"), so a reader can tell which chunks
+  -- the log skipped.
+  marker_text: (word, stamp) ->
+    "-- logging #{tostring(word)} #{tostring(stamp)} --\r\n"
+
+  -- notice_text: the line echoed into the tab on every toggle. The log
+  -- path is shown, never hidden — "where is my session log" must never
+  -- require reading the source.
+  notice_text: (on, path) ->
+    if on
+      "[pyro] Session log ON -> #{tostring(path)} (F3 pauses)"
+    else
+      "[pyro] Session log paused - #{tostring(path)} kept (F3 resumes)"
+
+-- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
+-- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
+-- two tabs connecting at once never fight over the one Popup TUI slot.
+HostKeyPrompt =
+  active: false
+  waiting: {}
+
+  run: (entry, done) ->
+    table.insert HostKeyPrompt.waiting, { entry: entry, done: done }
+    HostKeyPrompt.pump!
+
+  pump: ->
+    if HostKeyPrompt.active or #HostKeyPrompt.waiting == 0 then return
+    HostKeyPrompt.active = true
+    HostKeyPrompt.step table.remove(HostKeyPrompt.waiting, 1)
+
+  -- One 78x16 frame for both prompts: box, up to 11 body lines, footer hint.
+  paint: (title, lines, fg, bg, footer) ->
+    pyro.tui.clear fg, bg
+    pyro.tui.box 0, 0, 78, 16, title, C.YELLOW, bg, true
+    for i = 1, math.min(#lines, 11)
+      pyro.tui.print 2, 2 + i, (" " .. tostring(lines[i]))\sub(1, 76), fg, bg
+    if footer
+      pyro.tui.print 2, 14, tostring(footer)\sub(1, 76), C.YELLOW, bg
+
+  -- Probe first (never dial blind), then verify, then act on the decision:
+  -- trusted -> dial; unknown -> one-question Popup TUI; changed/revoked ->
+  -- red Popup TUI that only "yes" + Enter overrides once.
+  step: (job) ->
+    host = job.entry.host
+    port = tonumber(job.entry.port) or 22
+    finish = (ok, reason) ->
+      HostKeyPrompt.active = false
+      job.done(ok, reason)
+      HostKeyPrompt.pump!
+    pyro.ssh.probe_host_key
+      host: host
+      port: port
+      on_result: (id, ok, info) ->
+        unless ok
+          finish false, HostKeyGate.fail_reason(false, nil, info and info.error or "")
+          return
+        decision, vinfo = pyro.hostkey.verify
+          host: host
+          port: port
+          key_type: info.key_type
+          key_b64: info.key_b64
+        act = HostKeyGate.action(true, decision)
+        if act == "connect"
+          finish true
+        elseif act == "ask"
+          HostKeyPrompt.show_trust host, port, info, vinfo, finish
+        elseif act == "refuse"
+          HostKeyPrompt.show_warning host, port, decision, vinfo, finish
+        else -- "probe_failed" (can only come from !ok, guarded above)
+          finish false, HostKeyGate.fail_reason(false, nil, "")
+
+  show_trust: (host, port, probe, vinfo, finish) ->
+    -- ssh-04a first-connect prompt: [y/N], Enter is No.
+    title = " SSH Host Key "
+    lines = { "First connection to #{host}:#{port} - this key is new.", "" }
+    for l in (vinfo.text or "")\gmatch("[^\r\n]+")
+      table.insert lines, l
+    footer = "  [y] Trust and connect    [N] / [Esc] Cancel "
+    on_key = (ev) ->
+      if ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+        finish false, "host key not accepted"
+      elseif ev.text == "y" or ev.text == "Y"
+        ok_acc, err = pyro.hostkey.accept
+          host: host
+          port: port
+          key_type: probe.key_type
+          key_b64: probe.key_b64
+        pyro.tui.close!
+        if ok_acc
+          finish true -- remembered in known_hosts for next time
+        else
+          finish false, "could not save known_hosts: #{tostring err}"
+    pyro.tui.open
+      kind: "popup"
+      -- m2-05: F1 in this popup shows the host-key prompt's keys.
+      context: "popup.ssh_terminal.hostkey"
+      cols: 78
+      rows: 16
+      title: title
+      window: false
+      on_key: on_key
+    HostKeyPrompt.paint title, lines, C.LGRAY, C.BLUE, footer
+
+  show_warning: (host, port, decision, vinfo, finish) ->
+    -- ssh-04a changed-key prompt: refuses by default; only the full word
+    -- "yes" + Enter overrides, and the override is NOT remembered.
+    title = " !! HOST KEY MISMATCH !! "
+    lines = {}
+    for l in (vinfo.text or "")\gmatch("[^\r\n]+")
+      table.insert lines, l
+    typed = ""
+    draw = ->
+      HostKeyPrompt.paint title, lines, C.WHITE, C.RED,
+        " Type yes + Enter to connect ONCE | [Esc] refuse | typed: #{typed}_ "
+    on_key = (ev) ->
+      if ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+        finish false, "#{HostKeyGate.fail_reason(true, decision)} (refused)"
+      elseif ev.key == "Backspace"
+        typed = typed\sub(1, #typed - 1) if #typed > 0
+        draw!
+      elseif ev.key == "Enter"
+        pyro.tui.close!
+        if HostKeyGate.override_ok(typed)
+          finish true -- once, and NOT written to known_hosts
+        else
+          finish false, "#{HostKeyGate.fail_reason(true, decision)} (refused)"
+      elseif ev.text and #ev.text == 1 and not ev.ctrl and not ev.alt and ev.text >= " "
+        typed ..= ev.text
+        draw!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.hostkey"
+      cols: 78
+      rows: 16
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
+
+-- ssh-06: the live SSH tab registry. Every SSH Workarea TUI adds one entry
+-- at connect and drops it on close; the rename/close prompts look sessions
+-- up by terminal id, so any number of SSH tabs coexist.
+Sessions.list = {}
+
+-- ssh-06 rename tab: F2 in an SSH terminal opens this Popup TUI; Enter
+-- applies the typed name via pyro.term.set_title, blank/Esc keeps it.
+RenamePrompt =
+  open: (sess) ->
+    title = " Rename SSH Tab "
+    typed = ""
+    draw = ->
+      pyro.tui.clear C.LGRAY, C.BLUE
+      pyro.tui.box 0, 0, 78, 12, title, C.YELLOW, C.BLUE, true
+      pyro.tui.print 2, 3, pad_right("Current name: #{tostring sess.title}", 76), C.LGRAY, C.BLUE
+      pyro.tui.print 2, 5, "New name (blank keeps the current one):", C.WHITE, C.BLUE
+      pyro.tui.print 2, 7, pad_right("> #{typed}_", 74), C.YELLOW, C.CYAN
+      pyro.tui.print 2, 9, "  [Enter] Apply    [Esc] Cancel  ", C.LCYAN, C.BLUE
+    on_key = (ev) ->
+      if ev.key == "Escape"
+        pyro.tui.close!
+      elseif ev.key == "Enter"
+        pyro.tui.close!
+        tid = sess.tid
+        applied = Sessions.rename Sessions.list, tid, typed
+        if applied
+          pyro.term.set_title tid, applied
+      elseif ev.key == "Backspace"
+        typed = typed\sub(1, #typed - 1) if #typed > 0
+        draw!
+      elseif ev.text and #ev.text == 1 and not ev.ctrl and not ev.alt and ev.text >= " "
+        typed ..= ev.text
+        draw!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.rename"
+      cols: 78
+      rows: 12
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
+-- ssh-06 close confirm: asked before an SSH tab with a LIVE session closes
+-- (the app defers via on_close_request). Yes kills the session and closes
+-- the tab itself - pyro.term.close does NOT re-fire on_close, so the cleanup
+-- that on_close would have done happens here first.
+ClosePrompt =
+  open: (sess) ->
+    title = " Close SSH Tab? "
+    draw = ->
+      pyro.tui.clear C.LGRAY, C.BLUE
+      pyro.tui.box 0, 0, 78, 12, title, C.YELLOW, C.BLUE, true
+      lines = Sessions.confirm_text sess.title
+      for i = 1, math.min(#lines, 6)
+        pyro.tui.print 2, 2 + i, (" " .. tostring(lines[i]))\sub(1, 76), C.LGRAY, C.BLUE
+      pyro.tui.print 2, 9, "  [Y / Enter] Close anyway    [N] / [Esc] Keep open  ", C.YELLOW, C.BLUE
+    on_key = (ev) ->
+      if ev.key == "Enter" or ev.text == "y" or ev.text == "Y"
+        pyro.tui.close!
+        tid = sess.tid
+        sess.closed = true
+        conn_id = sess.conn_id
+        if conn_id
+          pyro.ssh.close conn_id
+          sess.conn_id = nil
+        Sessions.remove Sessions.list, tid
+        pyro.term.close tid
+      elseif ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.tabclose"
+      cols: 78
+      rows: 12
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
 connect_host = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
   label = if entry.name and entry.name ~= ""
@@ -138,67 +545,133 @@ connect_host = (entry) ->
   else
     entry.host
 
-  conn_id = nil
-  disconnected = false
-  sent_pw = false
-  prompt_tail = ""
-  saved_pw = entry.password or ""
-  term_id = nil
+  base_title = "ssh: #{label}"
+  -- ssh-06: all per-tab state lives in one Sessions entry (not closure
+  -- locals) so the rename / close-confirm popups reach it by terminal id
+  -- and N SSH tabs coexist. tid lands once pyro.tui.open returns.
+  sess = Sessions.add Sessions.list, 0, base_title
+
+  write_term = (s) ->
+    pyro.term.write sess.tid, s unless sess.closed
 
   start_ssh = ->
-    sent_pw = false
-    prompt_tail = ""
-    disconnected = false
+    sess.disconnected = false
+    -- ssh-05: auth is key file (-i) + ssh-agent (inherited SSH_AUTH_SOCK),
+    -- with the per-site agent toggle wired through extra_args. NO password
+    -- auto-typing: if the server falls back to password auth, ssh(1) prints
+    -- its own prompt into the terminal and the user types it live (the PTY
+    -- echoes nothing; pyro never sees or stores the secret).
     cid, err = pyro.ssh.connect
       host: entry.host
       port: tonumber(entry.port) or 22
       user: if entry.user and entry.user ~= "" then entry.user else nil
       identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
+      extra_args: Auth.extra_args entry
       cols: 100
       rows: 30
       on_connect: (id) ->
-        pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+        write_term "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
       on_data: (id, bytes) ->
-        pyro.term.write term_id, bytes
-        if saved_pw ~= "" and not sent_pw and conn_id
-          prompt_tail ..= bytes
-          if #prompt_tail > 256
-            prompt_tail = prompt_tail\sub(#prompt_tail - 255)
-          if prompt_tail\lower!\match("password:%s*$")
-            sent_pw = true
-            pyro.ssh.send conn_id, saved_pw .. "\r"
+        -- ssh-07: the log mirrors raw terminal output while enabled.
+        pyro.fs.append_text(sess.log_path, bytes) if sess.log_on
+        pyro.term.write sess.tid, bytes
       on_close: (id, reason) ->
-        conn_id = nil
-        disconnected = true
-        pyro.term.write term_id, Disconnect.notice(reason)
+        sess.conn_id = nil
+        sess.disconnected = true
+        notice = Disconnect.notice(reason)
+        pyro.fs.append_text(sess.log_path, notice) if sess.log_on
+        write_term notice
 
     if not cid
-      disconnected = true
-      pyro.term.write term_id, "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
+      sess.disconnected = true
+      write_term "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
     else
-      conn_id = cid
+      sess.conn_id = cid
 
-  term_id = pyro.tui.open
+  -- ssh-07: F3 toggles this tab's session log. One timestamped file per
+  -- tab under <config>/ssh-logs/, created on the first ON and reused for
+  -- the tab's lifetime (pause/resume append markers); the path is always
+  -- echoed into the tab so it is never a secret.
+  toggle_log = (s) ->
+    return unless s and not s.closed
+    first = s.log_path == nil
+    if first
+      stamp = os.date "%Y%m%d-%H%M%S"
+      s.log_path = SessionLog.path_for(
+        pyro.fs.join(pyro.fs.config_dir!, "ssh-logs"),
+        SessionLog.file_name(stamp, s.title)
+      )
+      s.log_on = true
+      pyro.fs.append_text s.log_path,
+        SessionLog.header_text(s.title, "#{entry.host}:#{entry.port or 22}", stamp)
+    else
+      s.log_on = not s.log_on
+    word = if first then "started" elseif s.log_on then "resumed" else "paused"
+    pyro.fs.append_text s.log_path, SessionLog.marker_text(word, os.date("%H:%M:%S"))
+    write_term "\x1b[90m#{SessionLog.notice_text(s.log_on, s.log_path)}\x1b[0m\r\n"
+
+  -- ssh-04b: probe + known_hosts decision runs BEFORE every dial (first
+  -- connect and [r]-reconnect alike). Only a gate pass reaches start_ssh.
+  check_and_connect = ->
+    return if not sess or sess.closed or sess.checking
+    sess.checking = true
+    sess.disconnected = false
+    write_term "\x1b[90m[pyro] Checking host key for #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+    HostKeyPrompt.run entry, (ok, reason) ->
+      sess.checking = false
+      return if sess.closed
+      if ok
+        start_ssh!
+      else
+        sess.disconnected = true
+        write_term "\r\n\x1b[31m[pyro] SSH not started: #{reason}\x1b[0m\r\n\x1b[33m[pyro] Press [r] or [Enter] to retry (host key check + connect).\x1b[0m\r\n"
+
+  sess.tid = pyro.tui.open
     -- m2-07: explicit TUI kind — Workarea TUI (fills this tab, on_resize).
     kind: "workarea"
-    title: "ssh: #{label}"
+    title: base_title
     -- m2-05: F1 in this tab shows the audit table's SSH Terminal rows.
     context: "workarea.ssh_terminal"
     cols: 100
     rows: 30
     on_input: (tid, bytes) ->
-      if conn_id
+      sess = Sessions.find Sessions.list, tid
+      return unless sess
+      conn_id = sess.conn_id
+      disconnected = sess.disconnected
+      -- ssh-06: F2 renames THIS tab; every other keystroke keeps its old
+      -- meaning (send to the remote, or [r] reconnect after a drop).
+      if bytes == "\x1bOQ"
+        RenamePrompt.open sess
+      elseif bytes == "\x1bOR"
+        toggle_log sess
+      elseif conn_id
         pyro.ssh.send conn_id, bytes
       elseif disconnected and Disconnect.reconnect_key(bytes)
-        start_ssh!
+        check_and_connect!
     on_resize: (tid, cols, rows) ->
+      s = Sessions.find Sessions.list, tid
+      conn_id = s and s.conn_id
       pyro.ssh.resize(conn_id, cols, rows) if conn_id
+    -- ssh-06: Ctrl+W / tab × routes here FIRST while a session is live; the
+    -- popup then either closes the tab itself or leaves it open. A dropped
+    -- or dead session closes silently.
+    on_close_request: (tid) ->
+      s = Sessions.find Sessions.list, tid
+      if s and Sessions.live s
+        ClosePrompt.open s
+        return true
+      Sessions.remove Sessions.list, tid
+      false
     on_close: (tid) ->
+      sess.closed = true
+      conn_id = sess.conn_id
       if conn_id
         pyro.ssh.close conn_id
-        conn_id = nil
+        sess.conn_id = nil
+      Sessions.remove Sessions.list, tid
 
-  start_ssh!
+  check_and_connect!
 
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"
@@ -266,9 +739,8 @@ render = ->
       pyro.tui.print info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
       pyro.tui.print info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
       pyro.tui.print info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
-      pw_disp = if h.password and h.password ~= "" then string.rep("*", math.min(#h.password, 12)) else "(prompt)"
-      pyro.tui.print info_x + 1, 8, "Pass: #{pad_right(pw_disp, info_w - 8)}", C.LGRAY, C.BLUE
-      key_disp = if h.identity_file ~= "" then h.identity_file else "(agent/default)"
+      pyro.tui.print info_x + 1, 8, "Auth: #{pad_right(Auth.summary(h), info_w - 8)}", C.LGRAY, C.BLUE
+      key_disp = if h.identity_file ~= "" then h.identity_file else "(default)"
       pyro.tui.print info_x + 1, 9, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
     else
       pyro.tui.print info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
@@ -293,8 +765,10 @@ render = ->
       { key: "host", label: "Host / IP     ", secret: false }
       { key: "port", label: "Port (22)     ", secret: false }
       { key: "user", label: "Username      ", secret: false }
-      { key: "password", label: "Password      ", secret: true }
       { key: "identity_file", label: "Key File Path ", secret: false }
+      -- ssh-05: no password field. Key file + ssh-agent persist; if the
+      -- server only does passwords, ssh asks live in the terminal tab.
+      { key: "use_agent", label: "Ssh-Agent    ", secret: false }
     }
     pyro.tui.print 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
     for i, f in ipairs fields
@@ -338,7 +812,7 @@ on_key = (ev) ->
     return
 
   if state.mode == "new"
-    field_keys = { "name", "host", "port", "user", "password", "identity_file" }
+    field_keys = { "name", "host", "port", "user", "identity_file", "use_agent" }
     cur_k = field_keys[state.form_idx]
     if key == "Escape"
       state.edit_idx = nil
@@ -354,8 +828,8 @@ on_key = (ev) ->
           host: state.form.host\match "^%s*(.-)%s*$"
           port: tonumber(state.form.port) or 22
           user: state.form.user\match "^%s*(.-)%s*$"
-          password: state.form.password or ""
           identity_file: state.form.identity_file\match "^%s*(.-)%s*$"
+          use_agent: Auth.parse_flag state.form.use_agent
         if state.edit_idx and state.hosts[state.edit_idx]
           state.hosts[state.edit_idx] = entry
         else
@@ -406,7 +880,7 @@ on_key = (ev) ->
     state.mode = "new"
     state.edit_idx = nil
     state.form_idx = 1
-    state.form = { name: "", host: "", port: "22", user: "", password: "", identity_file: "" }
+    state.form = { name: "", host: "", port: "22", user: "", identity_file: "", use_agent: "yes" }
   elseif ctrl_ch == "e"
     cur = state.filtered[state.selected]
     if cur
@@ -419,8 +893,8 @@ on_key = (ev) ->
         host: h.host or ""
         port: tostring(h.port or 22)
         user: h.user or ""
-        password: h.password or ""
         identity_file: h.identity_file or ""
+        use_agent: if h.use_agent == false then "no" else "yes"
       }
   elseif ctrl_ch == "k"
     cur = state.filtered[state.selected]
@@ -434,8 +908,8 @@ on_key = (ev) ->
         host: h.host or ""
         port: tostring(h.port or 22)
         user: h.user or ""
-        password: h.password or ""
         identity_file: h.identity_file or ""
+        use_agent: if h.use_agent == false then "no" else "yes"
       }
   elseif ctrl_ch == "d"
     cur = state.filtered[state.selected]
@@ -454,9 +928,11 @@ on_key = (ev) ->
   render!
 
 open_ui = (mode) ->
-  load_hosts!
+  -- ssh-05: clear the status line BEFORE loading so a migrate/scrub notice
+  -- from load_hosts survives into the first render.
   state.filter = ""
   state.status_msg = ""
+  load_hosts!
   state.mode = mode or "list"
   state.quick_input = ""
   apply_filter!
@@ -482,4 +958,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog }

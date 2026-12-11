@@ -76,6 +76,12 @@ struct WorkareaTuiCallbacks {
     on_input: Option<RegistryKey>,
     on_resize: Option<RegistryKey>,
     on_close: Option<RegistryKey>,
+    /// ssh-06: consulted INSTEAD of closing the tab when the app requests a
+    /// close (Ctrl+W, tab close button, `File: Close Tab`). A plugin handler
+    /// returning true takes over the decision: it must either call
+    /// `pyro.term.close` itself (possibly after asking the user) or leave the
+    /// tab open. No handler (or a false return) = plain immediate close.
+    on_close_request: Option<RegistryKey>,
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
@@ -466,6 +472,7 @@ fn open_workarea_tui(
         on_input: None,
         on_resize: None,
         on_close: None,
+        on_close_request: None,
         context: None,
     };
     if let Some(t) = opts {
@@ -500,6 +507,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_close") {
             cb.on_close = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_close_request") {
+            cb.on_close_request = Some(lua.create_registry_value(f)?);
         }
         if let Ok(s) = t.get::<String>("context") {
             if !s.trim().is_empty() {
@@ -544,6 +554,8 @@ pub struct LuaVm {
     workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
+    /// ssh-04b: one-shot on_result callbacks for pre-dial host key probes.
+    ssh_probe_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
     xfer_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
     lazy_plugins: Rc<RefCell<Vec<LazyPluginEntry>>>,
@@ -671,6 +683,7 @@ impl LuaVm {
         let workarea_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let ssh_probe_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
         let xfer_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let lazy_plugins = Rc::new(RefCell::new(Vec::new()));
@@ -693,6 +706,7 @@ impl LuaVm {
             workarea_callbacks,
             ssh_mgr,
             ssh_callbacks,
+            ssh_probe_callbacks,
             xfer_mgr,
             xfer_callbacks,
             lazy_plugins,
@@ -761,6 +775,29 @@ impl LuaVm {
         }
     }
 
+    /// ssh-06: ask a Workarea TUI's plugin whether the app may close the tab
+    /// right now. True = the plugin took over (it opens its own confirm
+    /// popup, or closed the tab synchronously); the app must NOT close the
+    /// tab. False (no handler or a false/errored return) = normal close.
+    pub fn emit_term_close_request(&self, term_id: usize) -> bool {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_close_request.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        match cb_opt {
+            Some(f) => match f.call::<bool>(term_id) {
+                Ok(handled) => handled,
+                Err(e) => {
+                    eprintln!("[pyro.term] on_close_request error: {e}");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
     pub fn is_pnt_active(&self) -> bool {
         self.pnt.borrow().is_active()
     }
@@ -814,6 +851,35 @@ impl LuaVm {
                             eprintln!("[pyro.ssh] on_close error: {e}");
                         }
                         dispatched += 1;
+                    }
+                    self.lua.expire_registry_values();
+                }
+                SshEvent::ProbeResult { id, key, error } => {
+                    // ssh-04b: one-shot probe callback on_result(id, ok, info).
+                    let cb = self
+                        .ssh_probe_callbacks
+                        .borrow_mut()
+                        .remove(&id)
+                        .and_then(|k| self.lua.registry_value::<Function>(&k).ok());
+                    if let Some(f) = cb {
+                        if let Ok(info) = self.lua.create_table() {
+                            let ok = key.is_some();
+                            if let Some((key_type, key_b64)) = &key {
+                                info.set("key_type", key_type.as_str()).ok();
+                                info.set("key_b64", key_b64.as_str()).ok();
+                                if let Some(fp) =
+                                    crate::hostkey::fingerprint(key_type, key_b64)
+                                {
+                                    info.set("fingerprint", fp).ok();
+                                }
+                            } else if let Some(e) = &error {
+                                info.set("error", e.as_str()).ok();
+                            }
+                            if let Err(e) = f.call::<()>((id, ok, info)) {
+                                eprintln!("[pyro.ssh] probe on_result error: {e}");
+                            }
+                            dispatched += 1;
+                        }
                     }
                     self.lua.expire_registry_values();
                 }
@@ -1189,6 +1255,7 @@ impl LuaVm {
                 theme = {{}},
                 term = {{}},
                 ssh = {{}},
+                hostkey = {{}},
                 sftp = {{}},
                 tui = {{}},
                 timer = {{}},
@@ -2297,6 +2364,24 @@ impl LuaVm {
                 Ok(())
             })?,
         )?;
+        // ssh-08a: pyro.term.set_encoding(id, "utf-8"|"euc-kr") - per-session
+        // charset for incoming bytes. Unknown names raise (plugins surface
+        // them in the status bar); unknown ids are a silent no-op like write.
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "set_encoding",
+            self.lua.create_function(move |_, (term_id, name): (usize, String)| {
+                let enc = crate::terminal::TermEncoding::parse(&name).ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "pyro.term.set_encoding: unsupported encoding {name:?} (use \"utf-8\" or \"euc-kr\")"
+                    ))
+                })?;
+                if let Some(term) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
+                    term.set_encoding(enc);
+                }
+                Ok(())
+            })?,
+        )?;
         let ws_c = workspace.clone();
         let tcb_c = self.workarea_callbacks.clone();
         term_tbl.set(
@@ -2912,6 +2997,26 @@ impl LuaVm {
                 }
             })?,
         )?;
+        // ssh-07: session logs append on every terminal flush; a rewrite-the-
+        // whole-file path would be O(n^2) over a session. Parents created on
+        // demand, same as write_text. Returns (ok, err).
+        fs_tbl.set(
+            "append_text",
+            self.lua.create_function(|_, (path, content): (String, String)| {
+                use std::io::Write;
+                let p = PathBuf::from(&path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                    Ok(mut f) => match f.write_all(content.as_bytes()) {
+                        Ok(()) => Ok((true, Option::<String>::None)),
+                        Err(e) => Ok((false, Some(e.to_string()))),
+                    },
+                    Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
         fs_tbl.set(
             "rename",
             self.lua.create_function(|_, (from, to): (String, String)| match std::fs::rename(&from, &to) {
@@ -3048,6 +3153,131 @@ impl LuaVm {
                 }
                 Ok(tbl)
             })?,
+        )?;
+        // ssh-04b: probe the peer host key BEFORE dialing (ssh-keyscan on a
+        // worker thread). Returns (probe_id, nil) or (nil, err); on_result
+        // fires exactly once as (id, ok, info) with info = {key_type,
+        // key_b64, fingerprint} or {error}.
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        let ssh_probe_c = self.ssh_probe_callbacks.clone();
+        ssh_tbl.set(
+            "probe_host_key",
+            self.lua.create_function(move |lua, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let on_result = opts
+                    .get::<Function>("on_result")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+                match ssh_mgr_c.borrow_mut().probe_host_key(host.trim(), port) {
+                    Ok(id) => {
+                        if let Some(k) = on_result {
+                            ssh_probe_c.borrow_mut().insert(id, k);
+                        }
+                        Ok((Some(id), Option::<String>::None))
+                    }
+                    Err(e) => Ok((None, Some(e))),
+                }
+            })?,
+        )?;
+
+        // --- pyro.hostkey.* (ssh-04b: known_hosts trust decisions for dials) ---
+        // Same file & decisions as the pure layer (src/hostkey.rs, ssh-04a);
+        // `path` overrides the store file (tests; default <config>/known_hosts).
+        let hostkey_tbl: Table = pyro_tbl.get("hostkey")?;
+        fn hostkey_store_path(path: &Option<String>) -> PathBuf {
+            match path {
+                Some(p) => PathBuf::from(p),
+                None => crate::hostkey::KnownHosts::default_path(
+                    &settings_file_path()
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                ),
+            }
+        }
+        hostkey_tbl.set(
+            "verify",
+            self.lua.create_function(move |lua, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let key_type: String = opts.get("key_type").unwrap_or_default();
+                let key_b64: String = opts.get("key_b64").unwrap_or_default();
+                let path: Option<String> = opts.get("path").ok();
+                let kh_path = hostkey_store_path(&path);
+                let kh = crate::hostkey::KnownHosts::load(&kh_path)
+                    .unwrap_or_else(|_| crate::hostkey::KnownHosts::new(&kh_path));
+                let d = kh.verify(host.trim(), port, &key_type, &key_b64);
+                let host_t = host.trim().to_string();
+                let name = match &d {
+                    crate::hostkey::Decision::Unknown => "unknown",
+                    crate::hostkey::Decision::Trusted => "trusted",
+                    crate::hostkey::Decision::Changed { .. } => "changed",
+                    crate::hostkey::Decision::Revoked { .. } => "revoked",
+                    crate::hostkey::Decision::NoPlainKey { .. } => "no_plain_key",
+                };
+                let got_fp = match &d {
+                    crate::hostkey::Decision::Changed { got_fp, .. } => got_fp.clone(),
+                    crate::hostkey::Decision::Revoked { fp, .. } => fp.clone(),
+                    crate::hostkey::Decision::NoPlainKey { got_fp, .. } => got_fp.clone(),
+                    _ => crate::hostkey::fingerprint(&key_type, &key_b64)
+                        .unwrap_or_default(),
+                };
+                let text = match &d {
+                    crate::hostkey::Decision::Unknown => crate::hostkey::first_connect_text(
+                        &host_t,
+                        port,
+                        &key_type,
+                        &got_fp,
+                    ),
+                    crate::hostkey::Decision::Trusted => String::new(),
+                    crate::hostkey::Decision::NoPlainKey { .. } => format!(
+                        "Only cert-authority entries cover {}; no plain host key to match.",
+                        crate::hostkey::canonical_pattern(&host_t, port)
+                    ),
+                    _ => crate::hostkey::changed_key_text(&d),
+                };
+                let info = lua.create_table()?;
+                info.set("fingerprint", got_fp)?;
+                info.set("text", text)?;
+                if let crate::hostkey::Decision::Changed {
+                    stored_type,
+                    stored_fp,
+                    got_type,
+                    ..
+                } = &d
+                {
+                    info.set("stored_type", stored_type.as_str())?;
+                    info.set("stored_fingerprint", stored_fp.as_str())?;
+                    info.set("received_type", got_type.as_str())?;
+                }
+                Ok((name, info))
+            })?,
+        )?;
+        hostkey_tbl.set(
+            "accept",
+            self.lua.create_function(move |_, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let key_type: String = opts.get("key_type").unwrap_or_default();
+                let key_b64: String = opts.get("key_b64").unwrap_or_default();
+                let path: Option<String> = opts.get("path").ok();
+                let kh_path = hostkey_store_path(&path);
+                let mut kh = crate::hostkey::KnownHosts::load(&kh_path)
+                    .unwrap_or_else(|_| crate::hostkey::KnownHosts::new(&kh_path));
+                kh.accept(host.trim(), port, &key_type, &key_b64);
+                match kh.save() {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(format!("known_hosts save failed: {e}")))),
+                }
+            })?,
+        )?;
+        hostkey_tbl.set(
+            "fingerprint",
+            self.lua
+                .create_function(|_, (key_type, key_b64): (String, String)| {
+                    Ok(crate::hostkey::fingerprint(&key_type, &key_b64))
+                })?,
         )?;
 
         // --- pyro.sftp.* (FTP / SFTP File Transfer Engine) ---
@@ -4733,6 +4963,54 @@ mod tests {
             )
             .exec()
             .expect("pyro.term callbacks and close must succeed");
+    }
+
+    #[test]
+    fn test_term_close_request_gate() {
+        // ssh-06: `on_close_request` lets a Workarea TUI plugin take over
+        // the app's close decision (an SSH tab asks before killing a live
+        // session). True = the plugin owns the decision; no handler or a
+        // false return = the app closes the tab as before. A refused close
+        // must NOT consume the gate: it fires again on the next attempt.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                gated = pyro.term.create({ title = "ssh:live", cols = 80, rows = 24,
+                    on_close_request = function(tid) asked = asked + 1 return true end })
+                plain = pyro.term.create({ title = "buf", cols = 80, rows = 24 })
+                refused = pyro.term.create({ title = "ssh:dead", cols = 80, rows = 24,
+                    on_close_request = function(tid) return false end })
+                asked = 0
+                "#,
+            )
+            .exec()
+            .expect("term.create gate test must succeed");
+        vm.lua.load("asked = 0").exec().unwrap();
+        let gated: usize = vm.lua.globals().get("gated").unwrap();
+        let plain: usize = vm.lua.globals().get("plain").unwrap();
+        let refused: usize = vm.lua.globals().get("refused").unwrap();
+
+        assert!(vm.emit_term_close_request(gated), "handler true takes over");
+        assert!(!vm.emit_term_close_request(plain), "no handler -> normal close");
+        assert!(!vm.emit_term_close_request(refused), "handler false -> normal close");
+        assert!(!vm.emit_term_close_request(999_999), "unknown id -> normal close");
+
+        // A taken-over close leaves the tab AND its gate in place: closing is
+        // the plugin's call (pyro.term.close), and Ctrl+W again asks again.
+        assert!(vm.emit_term_close_request(gated), "gate survives a refused close");
+        let asked: i64 = vm.lua.load("return asked").eval().unwrap();
+        assert_eq!(asked, 2, "the plugin is asked exactly once per close attempt");
+        assert_eq!(ws.borrow().terminals.len(), 3, "no close path may drop tabs itself");
+
+        // The normal close path (on_close) still dispatches afterwards.
+        vm.emit_term_close(gated);
+        assert_eq!(ws.borrow().terminals.len(), 3, "emit_term_close only notifies");
     }
 
     #[test]
@@ -7651,6 +7929,471 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh_terminal_hostkey_gate_and_connect_wiring() {
+        // ssh-04b: the plugin-side trust gate. HostKeyGate is the pure
+        // decision table (no pyro.* calls) that the Popup TUI prompts act
+        // on; the wiring contract below pins that a dial only happens after
+        // probe + verify said yes, on first connect AND on reconnect.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_hkgate_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_gate.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_gate_test"))
+                local G = assert(fn().HostKeyGate, "plugin must export HostKeyGate")
+
+                -- decision table: probe failure outranks everything (never dial blind)
+                assert(G.action(false, nil) == "probe_failed", "probe down")
+                assert(G.action(false, "trusted") == "probe_failed", "failed probe outranks")
+                assert(G.action(true, "trusted") == "connect", "known key dials")
+                assert(G.action(true, "unknown") == "ask", "new key asks once")
+                for _, d in ipairs({ "changed", "revoked", "no_plain_key" }) do
+                    assert(G.action(true, d) == "refuse", d .. " refuses")
+                end
+
+                -- refusal wording names the actual problem
+                assert(G.fail_reason(false, nil, "keyscan timeout"):find("keyscan timeout", 1, true))
+                assert(G.fail_reason(false, nil, nil):find("unknown error", 1, true))
+                assert(G.fail_reason(true, "changed"):find("CHANGED", 1, true))
+                assert(G.fail_reason(true, "changed"):find("man-in-the-middle", 1, true))
+                assert(G.fail_reason(true, "revoked"):find("REVOKED", 1, true))
+                assert(G.fail_reason(true, "no_plain_key"):find("cert-authority", 1, true))
+                assert(G.fail_reason(true, "unknown"):find("not trusted", 1, true))
+
+                -- first-connect answer: y/yes only, Enter is No (mirrors hostkey.rs)
+                assert(G.answer_is_yes("y") and G.answer_is_yes("Y"), "y trusts")
+                assert(G.answer_is_yes(" yes ") and G.answer_is_yes("Yes"), "yes trusts")
+                assert(not G.answer_is_yes(""), "Enter is No")
+                assert(not G.answer_is_yes("ye"), "half a word is not a word")
+                assert(not G.answer_is_yes("n") and not G.answer_is_yes(nil), "n/nil refuse")
+
+                -- mismatch override: full word yes ONLY, never a bare y
+                assert(G.override_ok("yes") and G.override_ok(" YES "), "full yes overrides once")
+                assert(not G.override_ok("y"), "a stray key must not walk into a MITM")
+                assert(not G.override_ok("") and not G.override_ok(nil), "empty never overrides")
+                assert(not G.override_ok("yes!"), "the word, the whole word")
+
+                -- wiring: dial only after the gate; probe BEFORE verify;
+                -- trust persisted via accept; both prompts are Popup TUIs
+                local p_at = src:find("pyro.ssh.probe_host_key", 1, true)
+                local v_at = src:find("pyro.hostkey.verify", 1, true)
+                assert(p_at and v_at and p_at < v_at, "probe happens before verify")
+                assert(src:find("pyro.hostkey.accept", 1, true), "accepted keys are saved")
+                assert(src:find([[context: "popup.ssh_terminal.hostkey"]], 1, true), "Popup TUI prompts")
+                assert(src:find("HostKeyPrompt.run entry", 1, true), "connect goes through the gate")
+                -- exactly one dial site, inside the gate's success branch
+                local calls = 0
+                local rest = src
+                while true do
+                    local f = rest:find("start_ssh!", 1, true)
+                    if not f then break end
+                    calls = calls + 1
+                    rest = rest:sub(f + 1)
+                end
+                assert(calls == 1, "start_ssh is called only from the gate, got " .. calls)
+                assert(src:find("if ok\n        start_ssh!", 1, true), "dial only on a gate pass")
+                -- reconnect retries the WHOLE check, not a blind redial
+                assert(src:find("reconnect_key(bytes)\n        check_and_connect!", 1, true), "reconnect re-gates")
+                -- a closed tab swallows late probe/prompt callbacks
+                assert(src:find("closed = true", 1, true), "on_close marks the tab gone")
+                assert(src:find("return if sess.closed", 1, true), "late callbacks are no-ops")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_gate.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_auth_never_persists_passwords() {
+        // ssh-05: key file + ssh-agent are the persistable auth methods; the
+        // plugin's pure Auth layer scrubs legacy passwords from loaded
+        // configs, serializes WITHOUT a password field, and turns the
+        // per-site agent toggle into ssh(1) args. Interactive password auth
+        // still works (typed straight into the PTY, never stored).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_auth_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_auth.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_auth_test"))
+                local A = assert(fn().Auth, "plugin must export Auth")
+
+                -- parse_flag: only explicit no-ish answers turn ssh-agent OFF
+                assert(A.parse_flag(nil) == true, "missing flag -> agent ON")
+                assert(A.parse_flag("") == true, "empty -> agent ON")
+                assert(A.parse_flag("y") == true and A.parse_flag("YES") == true, "yes -> ON")
+                assert(A.parse_flag("no") == false and A.parse_flag("N") == false, "no -> OFF")
+                assert(A.parse_flag(" false ") == false, "padded false -> OFF")
+                assert(A.parse_flag("0") == false and A.parse_flag("OFF") == false, "0/off -> OFF")
+                assert(A.parse_flag(false) == false, "boolean false stays OFF")
+
+                -- normalize: canonical shape, password DROPPED, scrub flagged
+                local e, had = A.normalize({ host = "10.0.0.8", port = "2222", user = "bc", password = "hunter2" })
+                assert(e.password == nil, "password dropped from the entry")
+                assert(had == true, "legacy password noticed")
+                assert(e.port == 2222 and e.use_agent == true, "port coerced; agent defaults ON")
+                assert(e.name == "10.0.0.8", "name falls back to host")
+                local e2, had2 = A.normalize({ host = "h", password = "", use_agent = "no" })
+                assert(had2 == false, "an empty password field is not a secret")
+                assert(e2.use_agent == false, "explicit no sticks")
+
+                -- migrate: junk dropped, only REAL passwords counted
+                local list, n = A.migrate({ { host = "a", password = "x" }, { host = "", password = "y" }, "junk", { host = "b", use_agent = false }, { host = "c", password = "" } })
+                assert(n == 1, "count = entries that really carried a password, got " .. n)
+                assert(#list == 3, "hostless + non-table entries skipped")
+                assert(list[1].password == nil and list[1].use_agent == true, "secret gone, agent on")
+                assert(list[2].use_agent == false, "agent OFF survives migration")
+
+                -- notice: shown only when something was actually scrubbed
+                assert(A.notice(nil) == nil and A.notice(0) == nil, "nothing scrubbed, no notice")
+                assert(A.notice(1):find("1 saved password ", 1, true), "singular")
+                assert(A.notice(2):find("2 saved passwords", 1, true), "plural")
+                assert(A.notice(2):find("ssh_hosts.moon", 1, true), "names the file")
+
+                -- serialize: round-trips through the same moon parser and
+                -- a password field NEVER exists again
+                local raw = A.serialize({ { name = 'Ni"na', host = "h", port = "2222", user = "u", identity_file = "~/k", use_agent = false }, { host = "x" } })
+                assert(not raw:find("password", 1, true), "serialization never writes a password field")
+                assert(raw:find("use_agent: false", 1, true), "agent OFF persists")
+                assert(raw:find("use_agent: true", 1, true), "agent defaults ON on disk")
+                local rf = assert(ms.loadstring(raw, "@roundtrip"))
+                local okk, back = pcall(rf)
+                assert(okk and type(back) == "table" and #back == 2, "file reparses")
+                assert(back[1].name == 'Ni"na', "quote round-trip")
+                assert(back[1].port == 2222 and back[1].identity_file == "~/k", "port + key path survive")
+                assert(back[1].use_agent == false, "bool survives the file")
+                assert(back[2].use_agent == true, "missing flag serializes as true")
+
+                -- extra_args: the agent toggle is plain ssh(1) args
+                local ea = A.extra_args({ use_agent = false })
+                assert(ea[1] == "-o" and ea[2] == "IdentitiesOnly=yes" and #ea == 2, "identities only")
+                assert(#A.extra_args({ use_agent = true }) == 0, "agent ON touches nothing")
+                assert(#A.extra_args({}) == 0, "missing flag keeps agent ON")
+
+                -- summary: honest about what a connect will try
+                local s1 = A.summary({ identity_file = "~/id_ed", use_agent = true })
+                assert(s1:find("key ~/id_ed", 1, true), "names the key file")
+                assert(s1:find("ssh-agent", 1, true) and s1:find("password (interactive)", 1, true), "agent + live password")
+                local s2 = A.summary({ use_agent = false })
+                assert(not s2:find("ssh%-agent"), "agent OFF is not advertised")
+                assert(not s2:find("key ", 1, true), "no key file, no key claim")
+                assert(s2:find("password (interactive)", 1, true), "live password stays true")
+
+                -- wiring: load migrates (and rewrites), save serializes,
+                -- the flag reaches ssh(1), no auto-type sender survives
+                assert(src:find("Auth.migrate res", 1, true), "load scrubs through Auth")
+                assert(src:find("state.status_msg = Auth.notice scrubbed", 1, true), "scrub is reported")
+                assert(src:find("Auth.serialize state.hosts", 1, true), "save uses the pure serializer")
+                assert(src:find("extra_args: Auth.extra_args entry", 1, true), "agent toggle reaches ssh(1)")
+                assert(src:find('state.status_msg = ""\n  load_hosts!', 1, true), "scrub notice survives the open_ui reset")
+                assert(not src:find("saved_pw", 1, true), "no stored-password sender")
+                assert(not src:find("password:%s*$", 1, true), "no password-prompt matcher")
+                assert(not src:find('password: "', 1, true), "no password form/default field")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_auth.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_sessions_multiple_tabs_rename_and_close_confirm() {
+        // ssh-06: any number of SSH tabs live side by side in the plugin's
+        // Sessions registry (keyed by terminal id), F2 renames a tab through
+        // a Popup TUI, and closing a tab ASKS first only while its session
+        // is live (connected or still being established). The pure Sessions
+        // layer is unit-tested; the popup/app wiring is pinned by source.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_sess_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_sess.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_sess_test"))
+                local S = assert(fn().Sessions, "plugin must export Sessions")
+
+                -- multiple sessions: one entry per tab, found by terminal id
+                local list = {}
+                local a = S.add(list, 11, "ssh:web")
+                local b = S.add(list, 12, "ssh:db")
+                assert(#list == 2, "two tabs side by side")
+                assert(S.find(list, 11) == a and S.find(list, 12) == b, "keyed by tid")
+                assert(S.find(list, 13) == nil, "unknown tab is nil")
+                assert(a.title == "ssh:web" and a.closed == false, "fresh entry")
+
+                -- live gate: only connected-or-connecting earns a confirm
+                assert(S.live(a) == false, "never-connected tab closes silently")
+                b.conn_id = 77
+                assert(S.live(b) == true, "connected tab is live")
+                local c = S.add(list, 13, "ssh:gate")
+                c.checking = true
+                assert(S.live(c) == true, "host-key gate in flight is live too")
+                b.closed = true
+                assert(S.live(b) == false, "a dead tab never asks again")
+                assert(S.live(nil) == false, "nil no-op")
+
+                -- rename: trim + apply; blank keeps the old title; unknown tab nil
+                assert(S.rename(list, 11, "  web-01  ") == "web-01", "trimmed")
+                assert(a.title == "web-01", "entry carries the new title")
+                assert(S.rename(list, 11, "   ") == nil, "blank keeps the current name")
+                assert(a.title == "web-01", "blank changed nothing")
+                assert(S.rename(list, 999, "x") == nil, "unknown tab renames nothing")
+
+                -- confirm wording names the session and what closing does
+                local msg = table.concat(S.confirm_text("web-01"), "\n")
+                assert(msg:find("'web-01'", 1, true), "names the tab")
+                assert(msg:find("KILLS", 1, true), "names the consequence")
+
+                -- remove by tid leaves the other sessions untouched
+                S.remove(list, 11)
+                assert(S.find(list, 11) == nil and S.find(list, 12) == b, "only the closed one")
+                assert(S.remove(list, 11) == nil, "remove is idempotent")
+
+                -- wiring: the app consults the plugin BEFORE closing the tab
+                assert(src:find("on_close_request: (tid) ->", 1, true), "close gate registered")
+                assert(src:find("if s and Sessions.live s", 1, true), "ask only while live")
+                assert(src:find("ClosePrompt.open s", 1, true), "live close opens the confirm")
+                assert(src:find("pyro.term.close tid", 1, true), "Yes closes the tab itself")
+                assert(src:find([[context: "popup.ssh_terminal.tabclose"]], 1, true), "confirm is a Popup TUI")
+                -- F2 renames THIS tab through a Popup TUI and retitles it
+                assert(src:find([[bytes == "\x1bOQ"]], 1, true), "F2 intercepted in on_input")
+                assert(src:find("RenamePrompt.open sess", 1, true), "F2 opens the rename prompt")
+                assert(src:find("Sessions.rename Sessions.list, tid, typed", 1, true), "rename goes through the registry")
+                assert(src:find("pyro.term.set_title tid, applied", 1, true), "typed name becomes the tab title")
+                assert(src:find([[context: "popup.ssh_terminal.rename"]], 1, true), "rename is a Popup TUI")
+                -- every connection registers exactly one registry entry, and a
+                -- close that was NOT asked (app quit, close-others) still cleans
+                assert(src:find("Sessions.add Sessions.list", 1, true), "one entry per connected tab")
+                assert(src:find("pyro.ssh.close conn_id", 1, true), "session closed with its tab")
+                assert(src:find("Sessions.remove Sessions.list, tid", 1, true), "closed tabs leave the registry")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_sess.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_session_log_pure_layer_toggle_and_append_binding() {
+        // ssh-07: F3 toggles a per-tab session log written to a timestamped
+        // file under <config>/ssh-logs/. The pure SessionLog layer (safe
+        // file naming, path joining, header/marker lines, path-in-notice)
+        // is unit-tested; the toggle/append wiring is pinned by source; and
+        // the new pyro.fs.append_text binding is exercised for real — it
+        // appends (never truncates) and creates parent dirs on demand.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_log.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let log_file = tmp_dir.join("nested").join("ssh-logs").join("session.log");
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local path, log_file = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_log_test"))
+                local L = assert(fn().SessionLog, "plugin must export SessionLog")
+
+                -- file_name: fixed stamp in, filesystem-safe timestamped name out
+                assert(L.file_name("20261211-185704", "ssh:web-01") == "ssh-20261211-185704-ssh-web-01.log",
+                    "stamp + sanitized label")
+                assert(L.file_name("20261211-185704", "User@HOST:2222") == "ssh-20261211-185704-user-host-2222.log",
+                    "lowercased, unsafe runs collapse to one dash")
+                assert(L.file_name("s", nil) == "ssh-s-session.log", "nil label gets a name")
+                assert(L.file_name("s", "  !!!  ") == "ssh-s-session.log", "garbage label gets a name")
+                local trav = L.file_name("s", "../../etc/passwd")
+                assert(not trav:find("/", 1, true), "never a path: slashes are gone")
+                assert(trav:sub(1, 6) == "ssh-s-" and trav:sub(-4) == ".log", "stamp + ext shape")
+                local long = L.file_name("s", string.rep("a", 100))
+                assert(#long < 60, "label capped: #{long}")
+
+                -- path_for: pure join, trailing slash tolerated, empty dir = bare name
+                assert(L.path_for("/home/u/.config/pyro", "f.log") == "/home/u/.config/pyro/f.log")
+                assert(L.path_for("/home/u/.config/pyro/", "f.log") == "/home/u/.config/pyro/f.log",
+                    "trailing slash not doubled")
+                assert(L.path_for("", "f.log") == "f.log", "no dir -> bare name")
+
+                -- header/marker/notice: what lands in the file, what shows in the tab
+                local head = L.header_text("ssh:web", "web.example:22", "20261211-185704")
+                assert(head:find("# session: ssh:web", 1, true), "names the session")
+                assert(head:find("# target: web.example:22", 1, true), "names the target")
+                assert(head:find("# started: 20261211-185704", 1, true), "names the start")
+                assert(L.marker_text("paused", "18:57:00") == "-- logging paused 18:57:00 --\r\n",
+                    "boundary markers are exact")
+                local on = L.notice_text(true, "/x/ssh-1.log")
+                assert(on:find("/x/ssh-1.log", 1, true) and on:find("ON", 1, true), "ON notice shows the path")
+                local off = L.notice_text(false, "/x/ssh-1.log")
+                assert(off:find("/x/ssh-1.log", 1, true), "pause notice STILL shows the path")
+
+                -- wiring: F3 toggles through toggle_log; on_data mirrors raw
+                -- bytes to the log ONLY while enabled; notices reach the tab.
+                assert(src:find([=[bytes == "\x1bOR"]=], 1, true), "F3 intercepted in on_input")
+                assert(src:find("toggle_log sess", 1, true), "F3 routes to the toggle")
+                assert(src:find("toggle_log = (s) ->", 1, true), "pure toggle helper exists")
+                assert(src:find("pyro.fs.append_text(sess.log_path, bytes) if sess.log_on", 1, true),
+                    "raw output mirrored only while enabled")
+                assert(src:find("SessionLog.file_name(stamp, s.title)", 1, true), "timestamped per-tab file")
+                assert(src:find([["ssh-logs")]], 1, true), "lives under <config>/ssh-logs/")
+                assert(src:find("SessionLog.notice_text(s.log_on, s.log_path)", 1, true),
+                    "path shown in the tab on every toggle")
+                assert(src:find("pyro.fs.append_text(sess.log_path, notice) if sess.log_on", 1, true),
+                    "disconnect notice lands in the log too")
+
+                -- pyro.fs.append_text for real: creates parents, appends, never
+                -- truncates, returns (true, nil) on success.
+                local ok1, err1 = pyro.fs.append_text(log_file, "alpha\n")
+                assert(ok1 and err1 == nil, "append creates parent dirs + file")
+                assert(pyro.fs.append_text(log_file, "bravo\n"))
+                assert(pyro.fs.read_text(log_file) == "alpha\nbravo\n", "append-only")
+                return "ok"
+                "##,
+            )
+            .call((tmp_dir.join("ssh_term_log.moon").to_string_lossy().to_string(), log_file.to_string_lossy().to_string()))
+            .unwrap();
+        assert_eq!(res, "ok");
+        let written = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(written, "alpha\nbravo\n");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_pyro_hostkey_lua_bindings_round_trip() {
+        // ssh-04b: the Lua face of src/hostkey.rs that the plugin gate sits
+        // on: verify -> accept -> trusted -> changed, plus @revoked lines,
+        // all through the real pyro.hostkey.* table (temp path override).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let kh = std::env::temp_dir().join(format!(
+            "pyro_hklua_test_{}/known_hosts",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(kh.parent().unwrap());
+        let _ = std::fs::remove_file(&kh);
+
+        vm.lua
+            .load(
+                r#"
+                local kh = ...
+                local k1 = "QUJDRA=="  -- 'ABCD'
+                local k2 = "QUVDRA=="  -- 'ACDE'
+                local q = { host = "example", port = 2222, key_type = "ssh-ed25519" }
+
+                -- empty store: Unknown, with the first-connect question and fp
+                q.key_b64, q.path = k1, kh
+                local d, i = pyro.hostkey.verify(q)
+                assert(d == "unknown", d)
+                assert(i.fingerprint:sub(1, 7) == "SHA256:", i.fingerprint)
+                assert(i.text:find("Trust this key and connect%? %[y/N%]", 1), i.text)
+                assert(i.text:find("%[example%]:2222", 1), "canonical host:port in text")
+                assert(pyro.hostkey.fingerprint("ssh-ed25519", k1) == i.fingerprint, "same fp math")
+
+                -- accept persists; the next verify is Trusted with no prompt
+                local ok, err = pyro.hostkey.accept(q)
+                assert(ok, tostring(err))
+                d = pyro.hostkey.verify(q)
+                assert(d == "trusted", d)
+
+                -- a different key for the same host: hard warning text,
+                -- with both fingerprints for the mismatch popup
+                q.key_b64 = k2
+                d, i = pyro.hostkey.verify(q)
+                assert(d == "changed", d)
+                assert(i.text:find("MISMATCH", 1), i.text)
+                assert(i.stored_fingerprint ~= i.fingerprint, "stored vs received differ")
+                assert(i.text:find("Type YES to override this once", 1), i.text)
+
+                -- @revoked lines decide against the presented key
+                local line = "@revoked [example]:2222 ssh-ed25519 " .. k1 .. "\n"
+                assert(pyro.fs.write_text(kh, line))
+                q.key_b64 = k1
+                d = pyro.hostkey.verify(q)
+                assert(d == "revoked", d)
+                "#,
+            )
+            .call::<()>(kh.to_string_lossy().to_string())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(kh.parent().unwrap());
+    }
+
+    #[test]
     fn test_load_plugins_dir_priority_local_over_installed_over_builtin() {
         let tmp_dir = std::env::temp_dir().join(format!("pyro_test_3tier_priority_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -9484,3 +10227,56 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(res, "ok");
     }
 }
+
+    #[cfg(test)]
+    mod ssh08a_tests {
+        use super::*;
+
+        #[test]
+        fn test_pyro_term_set_encoding_lua_binding() {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let reload_flag = Rc::new(Cell::new(false));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
+            let vm =
+                LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+
+            vm.lua
+                .load(
+                    r#"
+                    local id = pyro.term.create({ title = "ssh:kr", cols = 40, rows = 4 })
+                    _tid = id
+                    pyro.term.set_encoding(id, "EUC_KR")
+                    pyro.term.write(id, "\xc7\xd1\xb1\xb9\xbe\xee abc")
+                    "#,
+                )
+                .exec()
+                .expect("set_encoding + write must succeed");
+            {
+                let ws_ref = ws.borrow();
+                let t = ws_ref.active_terminal().expect("terminal");
+                assert_eq!(t.encoding, crate::terminal::TermEncoding::EucKr);
+                let row: String = t
+                    .visible_row(0)
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.ch)
+                    .filter(|c| *c != '\0')
+                    .collect();
+                assert_eq!(row.trim_end(), "한국어 abc");
+            }
+
+            // unknown charset raises so the plugin can show it in the status
+            let err = vm
+                .lua
+                .load("pyro.term.set_encoding(_tid, 'sjis')")
+                .exec()
+                .expect_err("unsupported encoding must raise");
+            assert!(err.to_string().contains("unsupported encoding"));
+            // unknown id is a silent no-op, like pyro.term.write
+            vm.lua
+                .load("pyro.term.set_encoding(999999, 'utf-8')")
+                .exec()
+                .expect("unknown id must not raise");
+        }
+    }
