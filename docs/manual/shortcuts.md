@@ -99,3 +99,6 @@ Full default keybindings for `pyro` (customizable in `pyro_keybindings.moon`).
 | `Shift+PageUp` / `PageDown` / `Home` / `End` | Scroll terminal scrollback history (in terminal tabs) |
 | `Ctrl+Left` / `Right` / `Backspace` / `Delete` | Word navigation & deletion in terminal tabs |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection / Paste into terminal tab |
+| `Ctrl+Shift+D` / `Ctrl+Shift+O` / `Ctrl+Shift+W` | In a local terminal tab: split pane right / down / close pane |
+| `Alt+Left` / `Alt+Right` | In a local terminal tab: focus previous / next split pane |
+| `Ctrl+E` (SFTP remote pane) / `F4` (SSH tab) | Cross-open: SSH terminal ⇄ SFTP at the current directory |

@@ -196,6 +196,7 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("P", "Sort by permissions", SORT_PROOF),
             ("Q", "Open the transfer queue view", "-- Transfer Queue view"),
             ("L", "Open the transfer log panel", "-- Transfer Log view"),
+            ("Ctrl+E", "Cross-open: open an SSH terminal tab at the remote pane's current folder (ssh-10)", "bytes == \"\\x05\""),
         ]),
     ));
 
@@ -274,7 +275,23 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("R / Enter", "(only after a drop or a refused check) re-run the host key check + reconnect", "check_and_connect!"),
             ("F2", "Rename this SSH tab (type the new name in the Popup TUI)", "bytes == \"\\x1bOQ\""),
             ("F3", "Toggle the session log; the timestamped log file path is shown in the tab", "bytes == \"\\x1bOR\""),
+            ("F4", "Cross-open: probe this tab's current directory and open an SFTP Dual-Pane tab there (ssh-10)", "bytes == \"\\x1bOS\""),
             ("Ctrl+W", "Close the tab; while a session is live a confirm Popup TUI asks first", "on_close_request: (tid) ->"),
+        ]),
+    ));
+
+    table.push(KeyContext::new(
+        "workarea.term_profiles",
+        "Local Terminal (shell + split panes)",
+        "Workarea TUI",
+        "`src/term_group.rs` (`route_key`; open a tab with `pyro.term_profiles.open()`, term-01/term-02)",
+        rows(vec![
+            ("Ctrl+Shift+D", "Split the focused pane left/right; the new pane gets its own shell", "Some('d') => Cmd::SplitH"),
+            ("Ctrl+Shift+O", "Split the focused pane top/bottom; the new pane gets its own shell", "Some('o') => Cmd::SplitV"),
+            ("Ctrl+Shift+W", "Close the focused pane; closing the last pane closes the tab", "Some('w') => Cmd::ClosePane"),
+            ("Alt+Right", "Focus the next pane (visual order, wraps)", "key_name == \"Right\" && alt && !ctrl"),
+            ("Alt+Left", "Focus the previous pane (visual order, wraps)", "key_name == \"Left\" && alt && !ctrl"),
+            ("Any other key", "Goes to the focused pane's shell untouched - Ctrl+D included (EOF belongs to the shell)", "Cmd::Pane"),
         ]),
     ));
 
