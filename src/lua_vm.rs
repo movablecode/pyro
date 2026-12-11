@@ -2979,6 +2979,26 @@ impl LuaVm {
                 }
             })?,
         )?;
+        // ssh-07: session logs append on every terminal flush; a rewrite-the-
+        // whole-file path would be O(n^2) over a session. Parents created on
+        // demand, same as write_text. Returns (ok, err).
+        fs_tbl.set(
+            "append_text",
+            self.lua.create_function(|_, (path, content): (String, String)| {
+                use std::io::Write;
+                let p = PathBuf::from(&path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                    Ok(mut f) => match f.write_all(content.as_bytes()) {
+                        Ok(()) => Ok((true, Option::<String>::None)),
+                        Err(e) => Ok((false, Some(e.to_string()))),
+                    },
+                    Err(e) => Ok((false, Some(e.to_string()))),
+                }
+            })?,
+        )?;
         fs_tbl.set(
             "rename",
             self.lua.create_function(|_, (from, to): (String, String)| match std::fs::rename(&from, &to) {
@@ -8192,6 +8212,103 @@ mod tests {
             .call(tmp_dir.join("ssh_term_sess.moon").to_string_lossy().to_string())
             .unwrap();
         assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_session_log_pure_layer_toggle_and_append_binding() {
+        // ssh-07: F3 toggles a per-tab session log written to a timestamped
+        // file under <config>/ssh-logs/. The pure SessionLog layer (safe
+        // file naming, path joining, header/marker lines, path-in-notice)
+        // is unit-tested; the toggle/append wiring is pinned by source; and
+        // the new pyro.fs.append_text binding is exercised for real — it
+        // appends (never truncates) and creates parent dirs on demand.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_log.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let log_file = tmp_dir.join("nested").join("ssh-logs").join("session.log");
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local path, log_file = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_log_test"))
+                local L = assert(fn().SessionLog, "plugin must export SessionLog")
+
+                -- file_name: fixed stamp in, filesystem-safe timestamped name out
+                assert(L.file_name("20261211-185704", "ssh:web-01") == "ssh-20261211-185704-ssh-web-01.log",
+                    "stamp + sanitized label")
+                assert(L.file_name("20261211-185704", "User@HOST:2222") == "ssh-20261211-185704-user-host-2222.log",
+                    "lowercased, unsafe runs collapse to one dash")
+                assert(L.file_name("s", nil) == "ssh-s-session.log", "nil label gets a name")
+                assert(L.file_name("s", "  !!!  ") == "ssh-s-session.log", "garbage label gets a name")
+                local trav = L.file_name("s", "../../etc/passwd")
+                assert(not trav:find("/", 1, true), "never a path: slashes are gone")
+                assert(trav:sub(1, 6) == "ssh-s-" and trav:sub(-4) == ".log", "stamp + ext shape")
+                local long = L.file_name("s", string.rep("a", 100))
+                assert(#long < 60, "label capped: #{long}")
+
+                -- path_for: pure join, trailing slash tolerated, empty dir = bare name
+                assert(L.path_for("/home/u/.config/pyro", "f.log") == "/home/u/.config/pyro/f.log")
+                assert(L.path_for("/home/u/.config/pyro/", "f.log") == "/home/u/.config/pyro/f.log",
+                    "trailing slash not doubled")
+                assert(L.path_for("", "f.log") == "f.log", "no dir -> bare name")
+
+                -- header/marker/notice: what lands in the file, what shows in the tab
+                local head = L.header_text("ssh:web", "web.example:22", "20261211-185704")
+                assert(head:find("# session: ssh:web", 1, true), "names the session")
+                assert(head:find("# target: web.example:22", 1, true), "names the target")
+                assert(head:find("# started: 20261211-185704", 1, true), "names the start")
+                assert(L.marker_text("paused", "18:57:00") == "-- logging paused 18:57:00 --\r\n",
+                    "boundary markers are exact")
+                local on = L.notice_text(true, "/x/ssh-1.log")
+                assert(on:find("/x/ssh-1.log", 1, true) and on:find("ON", 1, true), "ON notice shows the path")
+                local off = L.notice_text(false, "/x/ssh-1.log")
+                assert(off:find("/x/ssh-1.log", 1, true), "pause notice STILL shows the path")
+
+                -- wiring: F3 toggles through toggle_log; on_data mirrors raw
+                -- bytes to the log ONLY while enabled; notices reach the tab.
+                assert(src:find([=[bytes == "\x1bOR"]=], 1, true), "F3 intercepted in on_input")
+                assert(src:find("toggle_log sess", 1, true), "F3 routes to the toggle")
+                assert(src:find("toggle_log = (s) ->", 1, true), "pure toggle helper exists")
+                assert(src:find("pyro.fs.append_text(sess.log_path, bytes) if sess.log_on", 1, true),
+                    "raw output mirrored only while enabled")
+                assert(src:find("SessionLog.file_name(stamp, s.title)", 1, true), "timestamped per-tab file")
+                assert(src:find([["ssh-logs")]], 1, true), "lives under <config>/ssh-logs/")
+                assert(src:find("SessionLog.notice_text(s.log_on, s.log_path)", 1, true),
+                    "path shown in the tab on every toggle")
+                assert(src:find("pyro.fs.append_text(sess.log_path, notice) if sess.log_on", 1, true),
+                    "disconnect notice lands in the log too")
+
+                -- pyro.fs.append_text for real: creates parents, appends, never
+                -- truncates, returns (true, nil) on success.
+                local ok1, err1 = pyro.fs.append_text(log_file, "alpha\n")
+                assert(ok1 and err1 == nil, "append creates parent dirs + file")
+                assert(pyro.fs.append_text(log_file, "bravo\n"))
+                assert(pyro.fs.read_text(log_file) == "alpha\nbravo\n", "append-only")
+                return "ok"
+                "##,
+            )
+            .call((tmp_dir.join("ssh_term_log.moon").to_string_lossy().to_string(), log_file.to_string_lossy().to_string()))
+            .unwrap();
+        assert_eq!(res, "ok");
+        let written = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(written, "alpha\nbravo\n");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

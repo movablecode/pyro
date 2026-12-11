@@ -222,3 +222,24 @@ appears while a session is **live**: a disconnected/reconnect-banner tab
 closes without being asked, and a buffer tab's dirty-file confirm behaves
 exactly as before. Renaming does not touch the destination file — it is a
 tab label only.
+
+## Session log (F3)
+
+Press `F3` inside an SSH tab to **log the session to a file**. Every byte the
+remote sends is appended verbatim to a timestamped file under your config
+directory, e.g. `~/.config/pyro/ssh-logs/ssh-20261211-185704-web-01.log`
+(one file per tab; the label comes from the tab name, so renamed tabs log to
+their own names).
+
+```
+[pyro] Session log ON -> /home/you/.config/pyro/ssh-logs/ssh-20261211-185704-web-01.log (F3 pauses)
+```
+
+The path is echoed into the tab on **every** toggle — turning the log on,
+pausing it, resuming it. `F3` again pauses logging (the file is kept and the
+pause notice still names it); `F3` once more resumes appending to the same
+file. A header (`# session / target / started`) heads each file, and pause /
+resume markers are written inside it, so gaps are visible when you read it
+back. If the session drops while logging is on, the disconnect banner is
+appended too. The log records raw terminal output, colours and escape
+sequences included — it is a faithful record, not a cleaned transcript.

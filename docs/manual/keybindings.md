@@ -27,7 +27,7 @@ No context binds the same key twice.
 - [FTP/SFTP Text Prompt](#workarea.ftp_sftp.prompt) - Workarea TUI, 4 keys
 - [FTP/SFTP Overwrite Prompt](#workarea.ftp_sftp.overwrite) - Workarea TUI, 5 keys
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
-- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 4 keys
+- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 5 keys
 - [TUI Chart Demo (fake quotes)](#workarea.tui_chart_demo) - Workarea TUI, 2 keys
 - [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
 - [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
@@ -312,6 +312,7 @@ No context binds the same key twice.
 | Any key | Send the keystroke to the remote shell untouched |
 | R / Enter | (only after a drop or a refused check) re-run the host key check + reconnect |
 | F2 | Rename this SSH tab (type the new name in the Popup TUI) |
+| F3 | Toggle the session log; the timestamped log file path is shown in the tab |
 | Ctrl+W | Close the tab; while a session is live a confirm Popup TUI asks first |
 
 ## TUI Chart Demo (fake quotes)

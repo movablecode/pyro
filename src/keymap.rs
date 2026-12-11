@@ -273,6 +273,7 @@ pub fn keybinding_table() -> Vec<KeyContext> {
             ("Any key", "Send the keystroke to the remote shell untouched", "pyro.ssh.send conn_id, bytes"),
             ("R / Enter", "(only after a drop or a refused check) re-run the host key check + reconnect", "check_and_connect!"),
             ("F2", "Rename this SSH tab (type the new name in the Popup TUI)", "bytes == \"\\x1bOQ\""),
+            ("F3", "Toggle the session log; the timestamped log file path is shown in the tab", "bytes == \"\\x1bOR\""),
             ("Ctrl+W", "Close the tab; while a session is live a confirm Popup TUI asks first", "on_close_request: (tid) ->"),
         ]),
     ));

@@ -283,6 +283,51 @@ Sessions =
   confirm_text: (title) ->
     { "SSH session '#{tostring title}' is still connected.", "", "Closing the tab KILLS the remote session.", "Anything still running on the server keeps running; pyro just stops watching it." }
 
+-- ssh-07: pure session-log layer for the SSH tabs. One timestamped log file
+-- per SSH tab (created on the first F3-ON, reused for the tab's lifetime),
+-- raw terminal bytes appended while enabled, and a notice that always names
+-- the file. Unit-tested from Rust via mlua; no pyro.* calls here on purpose.
+SessionLog = nil
+SessionLog =
+  -- file_name: `stamp` is the caller-supplied timestamp (tests pass a fixed
+  -- one for determinism), `label` anything (tab title, user@host...). The
+  -- result is safe on any filesystem: lowercase, only [a-z0-9._-], capped,
+  -- never empty, and never a path (slashes become dashes, so "../evil"
+  -- can't escape the log dir).
+  file_name: (stamp, label) ->
+    clean = tostring(label or "")\lower!\gsub("[^%w%._%-]", "-")
+    clean = clean\gsub("%-+", "-")\gsub("^%-", "")\gsub("%-$", "")
+    clean = "session" if clean == ""
+    clean = clean\sub(1, 40)\gsub("%-$", "") if #clean > 40
+    "ssh-#{stamp}-#{clean}.log"
+
+  -- path_for: pure path join (keeps the module free of pyro.fs); tolerates
+  -- a trailing slash on dir and an empty dir (name alone).
+  path_for: (dir, name) ->
+    d = tostring(dir or "")
+    d = d\gsub("/+$", "") if #d > 1
+    if d == "" then name else "#{d}/#{name}"
+
+  -- header_text: the comment block at the top of a fresh log file — who,
+  -- where, when. Raw terminal output follows verbatim below it.
+  header_text: (label, target, stamp) ->
+    "# pyro SSH session log\n# session: #{tostring(label or "")}\n# target: #{tostring(target or "")}\n# started: #{tostring(stamp or "")}\n"
+
+  -- marker_text: a line appended INSIDE the file at every logging boundary
+  -- ("started" / "resumed" / "paused"), so a reader can tell which chunks
+  -- the log skipped.
+  marker_text: (word, stamp) ->
+    "-- logging #{tostring(word)} #{tostring(stamp)} --\r\n"
+
+  -- notice_text: the line echoed into the tab on every toggle. The log
+  -- path is shown, never hidden — "where is my session log" must never
+  -- require reading the source.
+  notice_text: (on, path) ->
+    if on
+      "[pyro] Session log ON -> #{tostring(path)} (F3 pauses)"
+    else
+      "[pyro] Session log paused - #{tostring(path)} kept (F3 resumes)"
+
 -- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
 -- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
 -- two tabs connecting at once never fight over the one Popup TUI slot.
@@ -527,17 +572,43 @@ connect_host = (entry) ->
       on_connect: (id) ->
         write_term "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
       on_data: (id, bytes) ->
+        -- ssh-07: the log mirrors raw terminal output while enabled.
+        pyro.fs.append_text(sess.log_path, bytes) if sess.log_on
         pyro.term.write sess.tid, bytes
       on_close: (id, reason) ->
         sess.conn_id = nil
         sess.disconnected = true
-        write_term Disconnect.notice(reason)
+        notice = Disconnect.notice(reason)
+        pyro.fs.append_text(sess.log_path, notice) if sess.log_on
+        write_term notice
 
     if not cid
       sess.disconnected = true
       write_term "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
     else
       sess.conn_id = cid
+
+  -- ssh-07: F3 toggles this tab's session log. One timestamped file per
+  -- tab under <config>/ssh-logs/, created on the first ON and reused for
+  -- the tab's lifetime (pause/resume append markers); the path is always
+  -- echoed into the tab so it is never a secret.
+  toggle_log = (s) ->
+    return unless s and not s.closed
+    first = s.log_path == nil
+    if first
+      stamp = os.date "%Y%m%d-%H%M%S"
+      s.log_path = SessionLog.path_for(
+        pyro.fs.join(pyro.fs.config_dir!, "ssh-logs"),
+        SessionLog.file_name(stamp, s.title)
+      )
+      s.log_on = true
+      pyro.fs.append_text s.log_path,
+        SessionLog.header_text(s.title, "#{entry.host}:#{entry.port or 22}", stamp)
+    else
+      s.log_on = not s.log_on
+    word = if first then "started" elseif s.log_on then "resumed" else "paused"
+    pyro.fs.append_text s.log_path, SessionLog.marker_text(word, os.date("%H:%M:%S"))
+    write_term "\x1b[90m#{SessionLog.notice_text(s.log_on, s.log_path)}\x1b[0m\r\n"
 
   -- ssh-04b: probe + known_hosts decision runs BEFORE every dial (first
   -- connect and [r]-reconnect alike). Only a gate pass reaches start_ssh.
@@ -572,6 +643,8 @@ connect_host = (entry) ->
       -- meaning (send to the remote, or [r] reconnect after a drop).
       if bytes == "\x1bOQ"
         RenamePrompt.open sess
+      elseif bytes == "\x1bOR"
+        toggle_log sess
       elseif conn_id
         pyro.ssh.send conn_id, bytes
       elseif disconnected and Disconnect.reconnect_key(bytes)
@@ -885,4 +958,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog }
