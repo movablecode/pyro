@@ -1031,23 +1031,43 @@ pub fn extract_archive_to_dir(archive_path: &Path, dest_dir: &Path) -> Result<()
     Ok(())
 }
 
-// h-02c2: install request (archive + provenance + expected digest/name). An
-    // InstallRequest struct is a fair refactor, but out of a lint sweep's scope.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+/// h-02c3b: `install_from_archive`'s request bundled — archive path +
+/// provenance (source/repo/tag) + expected digest/name + running pyro
+/// version (was a 9-argument positional wall).
+#[derive(Debug, Clone, Copy)]
+pub struct InstallRequest<'a> {
+    pub archive_path: &'a Path,
+    pub source: &'a str,
+    pub repo: &'a str,
+    pub tag: &'a str,
+    pub expected_sha256: Option<&'a str>,
+    pub expected_name: Option<&'a str>,
+    pub current_pyro: &'a str,
+}
+
+impl<'a> InstallRequest<'a> {
+    /// A locally picked plugin archive: nothing to verify provenance against.
+    pub fn local_archive(archive_path: &'a Path, current_pyro: &'a str) -> Self {
+        Self {
+            archive_path,
+            source: "local_archive",
+            repo: "",
+            tag: "",
+            expected_sha256: None,
+            expected_name: None,
+            current_pyro,
+        }
+    }
+}
+
 pub fn install_from_archive(
     compiler_lua: &Lua,
     plugins_dir: &Path,
-    archive_path: &Path,
-    source: &str,
-    repo: &str,
-    tag: &str,
-    expected_sha256: Option<&str>,
-    expected_name: Option<&str>,
-    current_pyro: &str,
+    request: &InstallRequest,
 ) -> Result<PluginManifest, String> {
-    let bytes = std::fs::read(archive_path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(request.archive_path).map_err(|e| e.to_string())?;
     let actual_sha = sha256_hex(&bytes);
-    if let Some(exp) = expected_sha256 {
+    if let Some(exp) = request.expected_sha256 {
         verify_sha256(&bytes, exp)?;
     }
 
@@ -1056,7 +1076,7 @@ pub fn install_from_archive(
     let staging = installed_root.join(format!(".staging_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
 
-    if let Err(e) = extract_archive_to_dir(archive_path, &staging) {
+    if let Err(e) = extract_archive_to_dir(request.archive_path, &staging) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -1073,7 +1093,7 @@ pub fn install_from_archive(
             return Err(e);
         }
     };
-    if let Some(exp_name) = expected_name {
+    if let Some(exp_name) = request.expected_name {
         if manifest.name != exp_name {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(format!(
@@ -1085,7 +1105,7 @@ pub fn install_from_archive(
     if let Err(e) = check_pyro_compat(
         manifest.min_pyro.as_deref(),
         manifest.max_pyro.as_deref(),
-        current_pyro,
+        request.current_pyro,
     ) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
@@ -1103,10 +1123,10 @@ pub fn install_from_archive(
     lock.push(LockEntry {
         name: manifest.name.clone(),
         version: manifest.version.clone(),
-        repo: repo.to_string(),
-        tag: tag.to_string(),
+        repo: request.repo.to_string(),
+        tag: request.tag.to_string(),
         sha256: actual_sha,
-        source: source.to_string(),
+        source: request.source.to_string(),
     });
     lock.sort_by(|a, b| a.name.cmp(&b.name));
     save_plugins_lock(plugins_dir, &lock)?;
@@ -1142,13 +1162,15 @@ pub fn install_from_index_package(
     let res = install_from_archive(
         compiler_lua,
         plugins_dir,
-        &tmp_archive,
-        &pkg.channel,
-        &pkg.repo,
-        &pkg.tag,
-        Some(&pkg.sha256),
-        Some(&pkg.name),
-        current_pyro,
+        &InstallRequest {
+            archive_path: &tmp_archive,
+            source: &pkg.channel,
+            repo: &pkg.repo,
+            tag: &pkg.tag,
+            expected_sha256: Some(&pkg.sha256),
+            expected_name: Some(&pkg.name),
+            current_pyro,
+        },
     );
     let _ = std::fs::remove_file(&tmp_archive);
     res
@@ -1656,13 +1678,7 @@ mod tests {
         let zm = install_from_archive(
             &compiler,
             &tmp,
-            &zip_path,
-            "local_archive",
-            "",
-            "",
-            None,
-            None,
-            "0.5.81",
+            &InstallRequest::local_archive(&zip_path, "0.5.81"),
         )
         .unwrap();
         assert_eq!(zm.name, "zip_plug");

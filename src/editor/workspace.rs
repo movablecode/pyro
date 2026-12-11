@@ -673,21 +673,16 @@ impl Workspace {
     /// split needs the tab's plugin `on_pane_open` to launch a PTY shell into
     /// the new pane). The caller passes `tab_tid` = the TAB's id, not the
     /// focused pane's session id (see `active_terminal_tab_id`).
-    // h-02c2: (tab, modifiers, key, text, capability) mirrors term_group::route_key's
-        // chord args; a shared KeyEvent struct is a cross-module refactor (h-02c3).
-    #[allow(clippy::too_many_arguments)] // reason: see the note above
+    /// h-02c3b: the chord travels as one shared `term_group::KeyChord` value
+    /// (the five fields `route_key` reads), retiring the old 7-arg wall.
     pub fn terminal_group_key(
         &mut self,
         tab_tid: usize,
-        ctrl: bool,
-        shift: bool,
-        alt: bool,
-        key_name: &str,
-        text: Option<&str>,
+        chord: crate::term_group::KeyChord,
         split_supported: bool,
     ) -> Option<TermGroupOutcome> {
         use crate::term_group::{route_key, Cmd, Effect};
-        let cmd = route_key(ctrl, shift, alt, key_name, text);
+        let cmd = route_key(chord.ctrl, chord.shift, chord.alt, chord.key_name, chord.text);
         if !self.term_groups.contains_key(&tab_tid) {
             if !matches!(cmd, Cmd::SplitH | Cmd::SplitV) || !split_supported {
                 return None;
@@ -707,7 +702,7 @@ impl Workspace {
         }
         let effect = {
             let st = self.term_groups.get_mut(&tab_tid)?;
-            let (cmd, e) = st.group.key(ctrl, shift, alt, key_name, text);
+            let (cmd, e) = st.group.key(chord.ctrl, chord.shift, chord.alt, chord.key_name, chord.text);
             // `Pane` = not a group chord: the focused pane's shell wants it.
             if matches!(cmd, Cmd::Pane) {
                 return None;
@@ -2139,20 +2134,31 @@ mod tests {
 
     // ---- term-02b2: split-pane group wiring -------------------------------
 
+    /// h-02c3b: the shared chord value the workspace now takes as one argument.
+    fn chord<'a>(
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        key_name: &'a str,
+        text: Option<&'a str>,
+    ) -> crate::term_group::KeyChord<'a> {
+        crate::term_group::KeyChord::new(ctrl, shift, alt, key_name, text)
+    }
+
     fn chord_split(ws: &mut Workspace, tid: usize, ch: &str) -> TermGroupOutcome {
-        ws.terminal_group_key(tid, true, true, false, "Char", Some(ch), true)
+        ws.terminal_group_key(tid, chord(true, true, false, "Char", Some(ch)), true)
             .expect("split chord must be consumed once the plugin supports panes")
     }
 
     fn chord_focus(ws: &mut Workspace, tid: usize, dir: &str) {
         let out = ws
-            .terminal_group_key(tid, false, false, true, dir, None, true)
+            .terminal_group_key(tid, chord(false, false, true, dir, None), true)
             .expect("Alt+arrow is a group chord once a group exists");
         assert_eq!(out, TermGroupOutcome::Nothing, "focus move changes no sessions");
     }
 
     fn chord_close(ws: &mut Workspace, tid: usize) -> TermGroupOutcome {
-        ws.terminal_group_key(tid, true, true, false, "Char", Some("w"), true)
+        ws.terminal_group_key(tid, chord(true, true, false, "Char", Some("w")), true)
             .expect("Ctrl+Shift+W closes the focused pane once a group exists")
     }
 
@@ -2164,8 +2170,8 @@ mod tests {
         // Plain tab (no group): the split chord falls through when the tab's
         // plugin cannot launch a pane shell, and pass-through keys are never
         // group commands even when panes are supported.
-        assert!(ws.terminal_group_key(tid, true, true, false, "Char", Some("d"), false).is_none());
-        assert!(ws.terminal_group_key(tid, false, false, false, "Char", Some("x"), true).is_none());
+        assert!(ws.terminal_group_key(tid, chord(true, true, false, "Char", Some("d")), false).is_none());
+        assert!(ws.terminal_group_key(tid, chord(false, false, false, "Char", Some("x")), true).is_none());
         assert!(ws.term_groups.is_empty());
 
         // Ctrl+Shift+D: a fresh session joins, focused, and both panes get

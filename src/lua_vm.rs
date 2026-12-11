@@ -2742,7 +2742,7 @@ impl LuaVm {
                 move |_, (x, y, w, h, ch, fg, bg): (usize, usize, usize, usize, String, LuaValue, LuaValue)| {
                     let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
                     let c = ch.chars().next().unwrap_or(' ');
-                    tui_c.borrow_mut().fill(x, y, w, h, c, fg, bg);
+                    tui_c.borrow_mut().fill(&crate::tui::FillRequest::new(x, y, w, h, c, fg, bg));
                     Ok(())
                 },
             )?,
@@ -2772,16 +2772,9 @@ impl LuaVm {
                     Option<bool>,
                 )| {
                     let (fg, bg) = (tui_color_arg(fg)?, tui_color_arg(bg)?);
-                    tui_c.borrow_mut().draw_box(
-                        x,
-                        y,
-                        w,
-                        h,
-                        title.as_deref(),
-                        fg,
-                        bg,
-                        dbl.unwrap_or(false),
-                    );
+                    let req = crate::tui::BoxRequest::new(x, y, w, h, title.as_deref(), fg, bg);
+                    let req = if dbl.unwrap_or(false) { req.double_line() } else { req };
+                    tui_c.borrow_mut().draw_box(&req);
                     Ok(())
                 },
             )?,

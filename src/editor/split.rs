@@ -238,43 +238,40 @@ impl SplitLayout {
         // Local coordinates are SIGNED: a point outside a child's half
         // must never grab that child's dividers (saturating subtraction
         // would wrap it back inside).
-        // h-02c2: recursive divider walk carries cursor + accumulator state; a struct
-            // would rename the walk, not shorten it.
-        #[allow(clippy::too_many_arguments)] // reason: see the note above
-        fn walk(
-            node: &Node,
-            x: i64,
-            y: i64,
-            w: u32,
-            h: u32,
+        // h-02c3b: the walk's cursor + accumulator live in one state struct, so
+        // the recursion carries only (node, container rect) instead of the old
+        // 8-argument signature.
+        struct Walk {
             slack: u32,
-            idx: &mut usize,
-            best: &mut Option<(u32, usize)>,
-        ) {
-            if let Node::Split { direction, first_pct, first, second } = node {
-                let mine = *idx;
-                *idx += 1;
-                if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+            idx: usize,
+            best: Option<(u32, usize)>,
+        }
+        impl Walk {
+            fn visit(&mut self, node: &Node, x: i64, y: i64, w: u32, h: u32) {
+                if let Node::Split { direction, first_pct, first, second } = node {
+                    let mine = self.idx;
+                    self.idx += 1;
+                    // Child coordinates are child-container local (like pane_at):
+                    // an LR split offsets its children on x, a TB split on y.
                     let (fw, fh) = split_size(w, h, *direction, *first_pct);
-                    let dist = match *direction {
-                        Direction::LeftRight => (x - fw as i64).unsigned_abs() as u32,
-                        Direction::TopBottom => (y - fh as i64).unsigned_abs() as u32,
-                    };
-                    if dist <= slack && best.is_none_or(|(bd, _)| dist < bd) {
-                        *best = Some((dist, mine));
+                    if x >= 0 && y >= 0 && x < w as i64 && y < h as i64 {
+                        let dist = match *direction {
+                            Direction::LeftRight => (x - fw as i64).unsigned_abs() as u32,
+                            Direction::TopBottom => (y - fh as i64).unsigned_abs() as u32,
+                        };
+                        if dist <= self.slack && self.best.is_none_or(|(bd, _)| dist < bd) {
+                            self.best = Some((dist, mine));
+                        }
                     }
-                }
-                // Child coordinates are child-container local (like pane_at):
-                // an LR split offsets its children on x, a TB split on y.
-                let (fw, fh) = split_size(w, h, *direction, *first_pct);
-                match *direction {
-                    Direction::LeftRight => {
-                        walk(first, x, y, fw, h, slack, idx, best);
-                        walk(second, x - fw as i64, y, w - fw, h, slack, idx, best);
-                    }
-                    Direction::TopBottom => {
-                        walk(first, x, y, w, fh, slack, idx, best);
-                        walk(second, x, y - fh as i64, w, h - fh, slack, idx, best);
+                    match *direction {
+                        Direction::LeftRight => {
+                            self.visit(first, x, y, fw, h);
+                            self.visit(second, x - fw as i64, y, w - fw, h);
+                        }
+                        Direction::TopBottom => {
+                            self.visit(first, x, y, w, fh);
+                            self.visit(second, x, y - fh as i64, w, h - fh);
+                        }
                     }
                 }
             }
@@ -282,10 +279,9 @@ impl SplitLayout {
         if x >= w || y >= h {
             return None;
         }
-        let mut idx = 0;
-        let mut best: Option<(u32, usize)> = None;
-        walk(&self.root, x as i64, y as i64, w, h, slack, &mut idx, &mut best);
-        best.map(|(_, i)| i)
+        let mut walk = Walk { slack, idx: 0, best: None };
+        walk.visit(&self.root, x as i64, y as i64, w, h);
+        walk.best.map(|(_, i)| i)
     }
 
     /// ed-17b2b: drag-resize. Sets the split at hit `index` (from
@@ -748,25 +744,27 @@ pub fn plan_panes(
 
 /// Clamp a pane's pixel scroll to its own viewport (independent of every
 /// other pane showing the same buffer).
-// h-02c2: pure clamp over 6 scroll/viewport metrics; named-struct input is queued
-    // as h-02c3 (7 call sites today read clearer with field names).
-#[allow(clippy::too_many_arguments)] // reason: see the note above
-pub fn clamp_pane_scroll(
-    scroll_y: f32,
-    scroll_x: f32,
-    content_h: f32,
-    max_line_w: f32,
-    viewport_h: f32,
-    viewport_w: f32,
-    line_h: f32,
-    word_wrap: bool,
-) -> (f32, f32) {
-    let max_y = (content_h - viewport_h + line_h).max(0.0);
-    let y = scroll_y.clamp(0.0, max_y);
-    let x = if word_wrap {
+/// h-02c3b: named input fields — the old 8 positional floats did not read
+/// at the call sites (panes pass their OWN scroll/viewport, never a mix).
+#[derive(Debug, Clone, Copy)]
+pub struct PaneScroll {
+    pub scroll_y: f32,
+    pub scroll_x: f32,
+    pub content_h: f32,
+    pub max_line_w: f32,
+    pub viewport_h: f32,
+    pub viewport_w: f32,
+    pub line_h: f32,
+    pub word_wrap: bool,
+}
+
+pub fn clamp_pane_scroll(p: &PaneScroll) -> (f32, f32) {
+    let max_y = (p.content_h - p.viewport_h + p.line_h).max(0.0);
+    let y = p.scroll_y.clamp(0.0, max_y);
+    let x = if p.word_wrap {
         0.0
     } else {
-        scroll_x.clamp(0.0, (max_line_w - viewport_w + 24.0).max(0.0))
+        p.scroll_x.clamp(0.0, (p.max_line_w - p.viewport_w + 24.0).max(0.0))
     };
     (y, x)
 }
@@ -1178,17 +1176,64 @@ mod tests {
     #[test]
     fn pane_scroll_clamps_independently() {
         // Same content (1000px tall, 600px wide), two different viewports.
-        let tall = clamp_pane_scroll(5000.0, 0.0, 1000.0, 600.0, 400.0, 300.0, 20.0, true);
-        let short = clamp_pane_scroll(5000.0, 0.0, 1000.0, 600.0, 100.0, 300.0, 20.0, true);
+        let tall = clamp_pane_scroll(&PaneScroll {
+            scroll_y: 5000.0,
+            scroll_x: 0.0,
+            content_h: 1000.0,
+            max_line_w: 600.0,
+            viewport_h: 400.0,
+            viewport_w: 300.0,
+            line_h: 20.0,
+            word_wrap: true,
+        });
+        let short = clamp_pane_scroll(&PaneScroll { viewport_h: 100.0, ..tall_input() });
         assert_eq!(tall.0, 620.0); // content - viewport + one line
         assert_eq!(short.0, 920.0);
         assert_ne!(tall.0, short.0);
         // Negative scroll floors at zero; wrap pins x at 0.
-        assert_eq!(clamp_pane_scroll(-5.0, 99.0, 1000.0, 600.0, 400.0, 300.0, 20.0, true), (0.0, 0.0));
+        assert_eq!(
+            clamp_pane_scroll(&PaneScroll { scroll_y: -5.0, scroll_x: 99.0, ..tall_input() }),
+            (0.0, 0.0)
+        );
         // No wrap: x clamps to its own viewport width.
-        assert_eq!(clamp_pane_scroll(0.0, 900.0, 1000.0, 600.0, 400.0, 300.0, 20.0, false).1, 324.0);
+        assert_eq!(
+            clamp_pane_scroll(&PaneScroll {
+                scroll_y: 0.0,
+                scroll_x: 900.0,
+                word_wrap: false,
+                ..tall_input()
+            })
+            .1,
+            324.0
+        );
         // Short content never scrolls.
-        assert_eq!(clamp_pane_scroll(50.0, 50.0, 30.0, 10.0, 400.0, 300.0, 20.0, false), (0.0, 0.0));
+        assert_eq!(
+            clamp_pane_scroll(&PaneScroll {
+                scroll_y: 50.0,
+                scroll_x: 50.0,
+                content_h: 30.0,
+                max_line_w: 10.0,
+                viewport_h: 400.0,
+                viewport_w: 300.0,
+                line_h: 20.0,
+                word_wrap: false,
+            }),
+            (0.0, 0.0)
+        );
+    }
+
+    /// Shared 1000x600 content / 300px-wide viewport / word-wrapped input.
+    fn tall_input() -> PaneScroll {
+        PaneScroll {
+            scroll_y: 5000.0,
+            scroll_x: 0.0,
+            content_h: 1000.0,
+            max_line_w: 600.0,
+            viewport_h: 400.0,
+            viewport_w: 300.0,
+            line_h: 20.0,
+            word_wrap: true,
+        }
     }
 
     #[test]

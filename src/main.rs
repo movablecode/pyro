@@ -1400,16 +1400,16 @@ impl GpuState {
                 let pane_top = py0 + 8.0;
                 let pane_view_h = (py0 + ph - pane_top - 8.0).max(line_height);
                 let pane_view_w = (pw - local_editor_left - 12.0).max(100.0);
-                let (sy, sx) = editor::split::clamp_pane_scroll(
-                    st.scroll_y,
-                    st.scroll_x,
+                let (sy, sx) = editor::split::clamp_pane_scroll(&editor::split::PaneScroll {
+                    scroll_y: st.scroll_y,
+                    scroll_x: st.scroll_x,
                     content_h,
-                    self.cached_max_line_w,
-                    pane_view_h,
-                    pane_view_w,
-                    line_height,
-                    cfg.word_wrap,
-                );
+                    max_line_w: self.cached_max_line_w,
+                    viewport_h: pane_view_h,
+                    viewport_w: pane_view_w,
+                    line_h: line_height,
+                    word_wrap: cfg.word_wrap,
+                });
                 if cfg.show_line_numbers {
                     let gw = local_editor_left - 12.0;
                     rects.push(Rect { x: px0, y: py0, w: gw, h: ph, color: [0.011, 0.013, 0.016, 1.0] });
@@ -6785,16 +6785,16 @@ impl PyroApp {
         let view_h = (pl.clip.3 as f32 - 16.0).max(line_h);
         let view_w = (pl.clip.2 as f32 - local_left - 12.0).max(100.0);
         if let Some(v) = sv.view_mut(target) {
-            let (y, x) = editor::split::clamp_pane_scroll(
-                (v.scroll_y + dy).max(0.0),
-                if word_wrap { 0.0 } else { (v.scroll_x + dx).max(0.0) },
+            let (y, x) = editor::split::clamp_pane_scroll(&editor::split::PaneScroll {
+                scroll_y: (v.scroll_y + dy).max(0.0),
+                scroll_x: if word_wrap { 0.0 } else { (v.scroll_x + dx).max(0.0) },
                 content_h,
-                max_w,
-                view_h,
-                view_w,
+                max_line_w: max_w,
+                viewport_h: view_h,
+                viewport_w: view_w,
                 line_h,
                 word_wrap,
-            );
+            });
             v.scroll_y = y;
             v.scroll_x = x;
         }
@@ -7789,13 +7789,10 @@ impl PyroApp {
                     match crate::package_mgr::install_from_archive(
                         &self.lua_vm.lua,
                         &plugins_dir_path(),
-                        &path,
-                        "local_archive",
-                        "",
-                        "",
-                        None,
-                        None,
-                        env!("CARGO_PKG_VERSION"),
+                        &crate::package_mgr::InstallRequest::local_archive(
+                            &path,
+                            env!("CARGO_PKG_VERSION"),
+                        ),
                     ) {
                         Ok(m) => {
                             let warn = if m.permissions.ffi || m.permissions.process {
@@ -10655,11 +10652,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let split_supported = self.lua_vm.term_supports_panes(tab_tid);
                             let outcome = self.workspace.borrow_mut().terminal_group_key(
                                 tab_tid,
-                                ctrl,
-                                shift,
-                                alt,
-                                gkey,
-                                event.text.as_deref(),
+                                crate::term_group::KeyChord::new(ctrl, shift, alt, gkey, event.text.as_deref()),
                                 split_supported,
                             );
                             if let Some(outcome) = outcome {

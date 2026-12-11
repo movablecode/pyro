@@ -689,6 +689,74 @@ pub struct TuiLine {
     pub double_line: bool,
 }
 
+/// h-02c3b: Rust-side argument bundle for [`PopupTui::fill`] (was a 7-arg
+/// positional wall). The Lua surface `pyro.tui.fill(x, y, w, h, ch, fg, bg)`
+/// IS the plugin-facing drawing contract and is unchanged — the binding in
+/// `lua_vm.rs` builds this struct; only the internal Rust call carries it.
+#[derive(Debug, Clone, Copy)]
+pub struct FillRequest {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub ch: char,
+    pub fg: TuiColor,
+    pub bg: TuiColor,
+}
+
+impl FillRequest {
+    /// Keeps the old positional call ergonomics; colors convert through
+    /// `Into<TuiColor>` exactly like the old fn's parameters did.
+    pub fn new(
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        ch: char,
+        fg: impl Into<TuiColor>,
+        bg: impl Into<TuiColor>,
+    ) -> Self {
+        Self { x, y, w, h, ch, fg: fg.into(), bg: bg.into() }
+    }
+}
+
+/// h-02c3b: Rust-side argument bundle for [`PopupTui::draw_box`]; same
+/// rationale as [`FillRequest`] (the Lua `pyro.tui.box(x, y, w, h, title,
+/// fg, bg, dbl)` surface is unchanged).
+#[derive(Debug, Clone, Copy)]
+pub struct BoxRequest<'a> {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub title: Option<&'a str>,
+    pub fg: TuiColor,
+    pub bg: TuiColor,
+    pub double_line: bool,
+}
+
+impl<'a> BoxRequest<'a> {
+    /// Plain single-line border; set [`double_line`](Self::double_line) for
+    /// the double-line variant (keeps this constructor under 8 args).
+    pub fn new(
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        title: Option<&'a str>,
+        fg: impl Into<TuiColor>,
+        bg: impl Into<TuiColor>,
+    ) -> Self {
+        Self { x, y, w, h, title, fg: fg.into(), bg: bg.into(), double_line: false }
+    }
+
+    #[must_use]
+    pub fn double_line(mut self) -> Self {
+        self.double_line = true;
+        self
+    }
+}
+
 /// Virtual character-cell screen buffer of a **Popup TUI** (fixed cols x rows,
 /// own OS window or embedded overlay) for DOS/Bloomberg-style plugins.
 /// The tab-filling **Workarea TUI** kind lives on the terminal-tab engine
@@ -800,23 +868,14 @@ impl PopupTui {
         self.px_cmds.clear();
     }
 
-    // h-02c2: the positional argument list IS the plugin-facing TUI drawing API
-        // (every Popup/Workarea TUI plugin calls it positionally); bundling args breaks plugins.
-    #[allow(clippy::too_many_arguments)] // reason: see the note above
-    pub fn fill(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        ch: char,
-        fg: impl Into<TuiColor>,
-        bg: impl Into<TuiColor>,
-    ) {
-        let (fg, bg) = (fg.into(), bg.into());
-        for row in y..(y + h).min(self.rows) {
-            for col in x..(x + w).min(self.cols) {
-                self.cells[row * self.cols + col] = TuiCell { ch, fg, bg };
+    // h-02c3b: the positional LIST at the Lua boundary (`pyro.tui.fill`,
+    // `pyro.tui.box`) is the plugin-facing drawing contract and is unchanged;
+    // only the Rust-side args are bundled into the request structs below.
+    pub fn fill(&mut self, r: &FillRequest) {
+        for row in r.y..(r.y + r.h).min(self.rows) {
+            for col in r.x..(r.x + r.w).min(self.cols) {
+                self.cells[row * self.cols + col] =
+                    TuiCell { ch: r.ch, fg: r.fg, bg: r.bg };
             }
         }
     }
@@ -851,39 +910,34 @@ impl PopupTui {
         }
     }
 
-    // h-02c2: the positional argument list IS the plugin-facing TUI drawing API
-        // (every Popup/Workarea TUI plugin calls it positionally); bundling args breaks plugins.
-    #[allow(clippy::too_many_arguments)] // reason: see the note above
-    pub fn draw_box(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        title: Option<&str>,
-        fg: impl Into<TuiColor>,
-        bg: impl Into<TuiColor>,
-        double_line: bool,
-    ) {
-        let (fg, bg) = (fg.into(), bg.into());
-        if w < 2 || h < 2 {
+    pub fn draw_box(&mut self, r: &BoxRequest) {
+        let (fg, bg) = (r.fg, r.bg);
+        if r.w < 2 || r.h < 2 {
             return;
         }
-        self.fill(x, y, w, h, ' ', fg, bg);
-        self.boxes.push(TuiBox {
-            x,
-            y,
-            w,
-            h,
+        self.fill(&FillRequest {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            ch: ' ',
             fg,
             bg,
-            double_line,
         });
-        if let Some(t) = title {
-            if !t.is_empty() && w > 4 {
-                let max_chars = w - 4;
+        self.boxes.push(TuiBox {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            fg,
+            bg,
+            double_line: r.double_line,
+        });
+        if let Some(t) = r.title {
+            if !t.is_empty() && r.w > 4 {
+                let max_chars = r.w - 4;
                 let clipped: String = t.chars().take(max_chars).collect();
-                self.print(x + 2, y, &clipped, fg, bg);
+                self.print(r.x + 2, r.y, &clipped, fg, bg);
             }
         }
     }
@@ -1075,14 +1129,22 @@ mod tests {
         tui.print(1, 2, "rgb", red, TuiColor::Rgb([0, 0, 0]));
         assert_eq!(tui.cells[2 * tui.cols + 1].fg, TuiColor::Rgb([255, 0, 0]));
         assert_eq!(tui.cells[2 * tui.cols + 1].bg, TuiColor::Rgb([0, 0, 0]));
-        tui.fill(0, 3, 2, 1, '#', 7u8, TuiColor::parse_hex("#102030").unwrap());
+        tui.fill(&FillRequest::new(
+            0,
+            3,
+            2,
+            1,
+            '#',
+            7u8,
+            TuiColor::parse_hex("#102030").unwrap(),
+        ));
         assert_eq!(tui.cells[3 * tui.cols].fg, TuiColor::Palette(7));
         assert_eq!(
             tui.cells[3 * tui.cols].bg,
             TuiColor::Rgb([0x10, 0x20, 0x30])
         );
         // Box / line primitives carry their own kind of color too.
-        tui.draw_box(2, 4, 10, 4, Some("t"), red, 1u8, false);
+        tui.draw_box(&BoxRequest::new(2, 4, 10, 4, Some("t"), red, 1u8));
         assert_eq!(tui.boxes[0].fg, TuiColor::Rgb([255, 0, 0]));
         tui.draw_line(0, 9, 5, true, 9u8, false);
         assert_eq!(tui.lines[0].fg, TuiColor::Palette(9));

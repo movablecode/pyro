@@ -30,6 +30,31 @@ pub enum Cmd {
     Pane,
 }
 
+/// h-02c3b: One normalized key event as a single value — the same five
+/// fields `tui_key_event_fields` produces that [`route_key`] reads, and
+/// what `Workspace::terminal_group_key` now carries instead of the old
+/// positional chord wall (that allow was the cross-module half of h-02c3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChord<'a> {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key_name: &'a str,
+    pub text: Option<&'a str>,
+}
+
+impl<'a> KeyChord<'a> {
+    pub fn new(
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        key_name: &'a str,
+        text: Option<&'a str>,
+    ) -> Self {
+        Self { ctrl, shift, alt, key_name, text }
+    }
+}
+
 /// term-02b chord map for local-terminal tabs:
 /// - Ctrl+Shift+D  split focused pane right · Ctrl+Shift+O  split down
 /// - Ctrl+Shift+W  close focused pane      · Alt+Left/Right focus prev/next
