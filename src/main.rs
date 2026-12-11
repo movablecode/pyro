@@ -5798,6 +5798,89 @@ impl PyroApp {
         }
     }
 
+    /// h-01 (clipboard audit): the single write path for the two terminal-tab
+    /// copy sites (drag-selection release, Ctrl+Shift+C). Always the app
+    /// clipboard (bug-01); an empty selection copies nothing.
+    fn copy_terminal_selection(&mut self) -> bool {
+        let sel = self
+            .workspace
+            .borrow()
+            .active_terminal()
+            .map(|t| t.selected_text())
+            .unwrap_or_default();
+        if sel.is_empty() {
+            return false;
+        }
+        self.clipboard.set_text(&sel).is_ok()
+    }
+
+    /// h-01: the single read path for the terminal paste sites (PuTTY-style
+    /// right-click, Ctrl+Shift+V); feeds the ssh-02 confirm/send pipeline.
+    /// A failed read is left as the bug-01 status notice.
+    fn paste_clipboard_into_active_terminal(&mut self) {
+        let tid = self.workspace.borrow().active_terminal().map(|t| t.id);
+        if let Some(tid) = tid {
+            if let Ok(text) = self.clipboard.get_text() {
+                self.request_terminal_paste(tid, text);
+            } else {
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// h-01: Ctrl+V in the command palette (was dead: the text-input
+    /// catch-all swallowed it). Sanitized like the find bar — control chars
+    /// stripped; an empty clip leaves the query unchanged; a failed read
+    /// leaves the bug-01 status notice.
+    fn paste_into_palette(&mut self) {
+        let clean = match self.clipboard.get_text() {
+            Ok(t) => t.chars().filter(|c| !c.is_control()).collect::<String>(),
+            Err(_) => {
+                self.request_redraw();
+                return;
+            }
+        };
+        if let Some(pal) = self.palette.as_mut() {
+            if !clean.is_empty() {
+                pal.query.push_str(&clean);
+                pal.refilter();
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// h-01: Ctrl+V in the find bar, extracted out of the key handler
+    /// unchanged (reads only the bug-01 app clipboard). Returns the pending
+    /// find re-run the caller queues (`Some` for the query field; `None`
+    /// when the replace field or goto-line took the text, or on failure).
+    fn paste_into_search_bar(&mut self) -> Option<(String, bool, bool)> {
+        let clean = match self.clipboard.get_text() {
+            Ok(t) => t.chars().filter(|ch| !ch.is_control()).collect::<String>(),
+            Err(_) => {
+                self.request_redraw();
+                return None;
+            }
+        };
+        let sb = self.search_bar.as_mut()?;
+        match sb.mode {
+            SearchMode::Find | SearchMode::Replace => {
+                if sb.mode == SearchMode::Replace && sb.focus_replace {
+                    sb.replace_query.push_str(&clean);
+                    None
+                } else {
+                    sb.query.push_str(&clean);
+                    Some((sb.query.clone(), true, true))
+                }
+            }
+            SearchMode::GotoLine => {
+                for ch in clean.chars().filter(|ch| ch.is_ascii_digit()) {
+                    sb.query.push(ch);
+                }
+                None
+            }
+        }
+    }
+
     /// ed-12: Close the changed-on-disk prompt. Reload discards the user's
     /// edits and reverts the buffer; keeping theirs pins the refusal to the
     /// exact disk state so the same state never prompts twice.
@@ -8819,15 +8902,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                 }
                 self.mouse_dragging = false;
-                let sel_text = self
-                    .workspace
-                    .borrow()
-                    .active_terminal()
-                    .map(|t| t.selected_text())
-                    .unwrap_or_default();
-                if !sel_text.is_empty() {
-                    let _ = self.clipboard.set_text(&sel_text);
-                }
+                // h-01: drag-selection copy goes through the shared terminal
+                // copy helper (always the app clipboard, bug-01).
+                self.copy_terminal_selection();
                 self.column_drag_anchor = None;
                 self.modal_dragging = false;
                 self.scrollbar_dragging = false;
@@ -8899,13 +8976,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 // (ssh-02: single line only; a multi-line clip goes through
                 // the confirm modal first, and newlines are always sent as
                 // CR, bracket-wrapped when the app asked for mode 2004).
-                let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
-                if let Some(tid) = active_tid {
-                    if let Ok(text) = self.clipboard.get_text() {
-                        self.request_terminal_paste(tid, text);
-                    } else {
-                        self.request_redraw();
-                    }
+                // h-01: clipboard read lives in the shared helper now.
+                if self.workspace.borrow().active_terminal().is_some() {
+                    self.paste_clipboard_into_active_terminal();
                     return;
                 }
                 // Right-click inside editor -> open Editor Floating Menu (FTM)
@@ -9805,29 +9878,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 if ctrl && !alt {
                                     if let Key::Character(c) = &event.logical_key {
                                         match c.to_ascii_lowercase().as_str() {
-                                            "v" => {
-                                                if let Ok(text) = self.clipboard.get_text() {
-                                                        let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                                                        match sb.mode {
-                                                            SearchMode::Find | SearchMode::Replace => {
-                                                                if sb.mode == SearchMode::Replace && sb.focus_replace {
-                                                                    sb.replace_query.push_str(&clean);
-                                                                } else {
-                                                                    sb.query.push_str(&clean);
-                                                                    run_find = Some((sb.query.clone(), true, true));
-                                                                }
-                                                            }
-                                                            SearchMode::GotoLine => {
-                                                                for ch in clean.chars().filter(|ch| ch.is_ascii_digit()) {
-                                                                    sb.query.push(ch);
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
-                                                        // bug-01: show the clipboard failure notice.
-                                                        self.request_redraw();
-                                                    }
-                                            }
+                                            // h-01 (clipboard audit): extracted verbatim into
+                                            // paste_into_search_bar — reads only the bug-01 app
+                                            // clipboard; a failed read leaves the status notice.
+                                            "v" => run_find = self.paste_into_search_bar(),
                                             "f" => {
                                                 sb.mode = SearchMode::Find;
                                                 sb.focus_replace = false;
@@ -9957,6 +10011,18 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.search_bar = None;
                     }
                     self.request_redraw();
+                    return;
+                }
+                // h-01 (clipboard audit): Ctrl+V used to be swallowed here — the
+                // text-input catch-all filters control chars, so the palette had
+                // no paste at all. Now it reads the bug-01 app clipboard like
+                // every other paste site (sanitized the way the find bar does).
+                if self.palette.is_some()
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && matches!(&event.logical_key, Key::Character(c) if c.to_ascii_lowercase() == "v")
+                {
+                    self.paste_into_palette();
                     return;
                 }
                 if let Some(pal) = &mut self.palette {
@@ -10671,23 +10737,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if ctrl && shift {
                         if let Key::Character(c) = &event.logical_key {
                             if c.eq_ignore_ascii_case("c") {
-                                let sel_text = self
-                                    .workspace
-                                    .borrow()
-                                    .active_terminal()
-                                    .map(|t| t.selected_text())
-                                    .unwrap_or_default();
-                                if !sel_text.is_empty() {
-                                    let _ = self.clipboard.set_text(&sel_text);
-                                }
+                                // h-01: shared helper (app clipboard).
+                                self.copy_terminal_selection();
                                 return;
                             }
                             if c.eq_ignore_ascii_case("v") {
-                                if let Ok(text) = self.clipboard.get_text() {
-                                    self.request_terminal_paste(tid, text);
-                                } else {
-                                    self.request_redraw();
-                                }
+                                self.paste_clipboard_into_active_terminal();
                                 return;
                             }
                         }
@@ -13079,6 +13134,111 @@ mod tests {
         m.copy_to_clipboard(&app.clipboard);
         assert_eq!(st.borrow().text.as_deref(), Some("modal body"));
         assert!(m.copied_feedback);
+    }
+
+    // --- h-01: clipboard audit — every remaining copy/paste site routes
+    // through the bug-01 AppClipboard (fake backend below), incl. the two
+    // sites the audit fixed: palette Ctrl+V (was swallowed) and the shared
+    // terminal copy/paste helpers. ---
+
+    #[test]
+    fn test_h01_palette_paste_uses_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        app.palette = Some(CommandPalette::new(
+            vec![
+                PaletteItem { id: "toggle_theme".into(), label: "Theme: Toggle".into() },
+                PaletteItem { id: "other".into(), label: "Other".into() },
+            ],
+            PaletteMode::Commands,
+        ));
+        // Control chars are stripped exactly like the find bar's paste.
+        st.borrow_mut().text = Some("theme\n".into());
+        app.paste_into_palette();
+        assert_eq!(app.palette.as_ref().unwrap().query, "theme");
+        assert_eq!(st.borrow().reads, 1);
+        assert!(app.clipboard.notice().is_none());
+        // A second paste appends to the query.
+        st.borrow_mut().text = Some("dark".into());
+        app.paste_into_palette();
+        assert_eq!(app.palette.as_ref().unwrap().query, "themedark");
+        // Unreadable clip: query unchanged, bug-01 status notice left behind.
+        st.borrow_mut().fail_read = true;
+        app.paste_into_palette();
+        assert_eq!(app.palette.as_ref().unwrap().query, "themedark");
+        assert!(app.clipboard.notice().is_some());
+    }
+
+    #[test]
+    fn test_h01_search_bar_paste_uses_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        let bar = |mode: SearchMode, focus_replace: bool| SearchBar {
+            mode,
+            query: "ab".into(),
+            replace_query: String::new(),
+            focus_replace,
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            status_note: String::new(),
+            match_pos: (0, 0),
+        };
+        // Find mode: appends to the query and queues a re-run.
+        app.search_bar = Some(bar(SearchMode::Find, false));
+        st.borrow_mut().text = Some("cd\r".into());
+        let run = app.paste_into_search_bar();
+        assert_eq!(app.search_bar.as_ref().unwrap().query, "abcd");
+        assert_eq!(run, Some(("abcd".to_string(), true, true)));
+        // Replace field focus: text goes to replace_query, no find re-run.
+        app.search_bar = Some(bar(SearchMode::Replace, true));
+        let run = app.paste_into_search_bar();
+        assert!(run.is_none());
+        assert_eq!(app.search_bar.as_ref().unwrap().replace_query, "cd");
+        // GotoLine keeps digits only.
+        app.search_bar = Some(bar(SearchMode::GotoLine, false));
+        st.borrow_mut().text = Some("line 42\n".into());
+        let run = app.paste_into_search_bar();
+        assert!(run.is_none());
+        assert_eq!(app.search_bar.as_ref().unwrap().query, "ab42");
+        // Failed read: nothing appended, notice left for the status bar.
+        st.borrow_mut().fail_read = true;
+        assert!(app.paste_into_search_bar().is_none());
+        assert!(app.clipboard.notice().is_some());
+    }
+
+    #[test]
+    fn test_h01_terminal_copy_and_paste_use_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        let tid = app.workspace.borrow_mut().open_terminal_tab("h01", 80, 24);
+        app.workspace.borrow_mut().terminal_by_id_mut(tid).unwrap().write_bytes(b"copy me\n");
+        // Empty selection copies nothing.
+        assert!(!app.copy_terminal_selection());
+        assert_eq!(st.borrow().writes, 0);
+        app.workspace.borrow_mut().terminal_by_id_mut(tid).unwrap().select_line_at(0);
+        assert!(app.copy_terminal_selection());
+        assert_eq!(st.borrow().text.as_deref(), Some("copy me"));
+        // Single-line paste goes straight to the terminal (no confirm modal).
+        st.borrow_mut().text = Some("echo one".into());
+        app.paste_clipboard_into_active_terminal();
+        assert!(app.modal.is_none());
+        assert_eq!(st.borrow().reads, 1);
+        // Multi-line clip goes through the ssh-02 confirm prompt, unsent.
+        st.borrow_mut().text = Some("one\ntwo".into());
+        app.paste_clipboard_into_active_terminal();
+        assert_eq!(
+            app.modal.as_ref().and_then(|m| m.paste_prompt.clone()),
+            Some((tid, "one\ntwo".to_string()))
+        );
+        // Cancel drops it without a second read path outside the clipboard.
+        app.resolve_paste_modal(false);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn test_h01_copy_file_path_uses_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        assert!(app.execute_command("copy_file_path", None));
+        assert_eq!(st.borrow().writes, 1);
+        assert!(!st.borrow().text.as_deref().unwrap_or_default().is_empty());
     }
 
     #[test]
