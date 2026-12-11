@@ -611,19 +611,31 @@ impl Buffer {
             self.select_word_at_cursor();
             return self.selected_range().is_some();
         };
-        let mut list = self.all_cursors_sorted();
-        let last_end = list
+        let last_end = self
+            .all_cursors_sorted()
             .iter()
             .map(|&(c, a, _)| a.map_or(c, |anc| anc.max(c)))
             .max()
             .unwrap_or(0);
+        self.add_occurrence_after(&query, last_end)
+    }
+
+    /// First occurrence of `query` at/after `from_byte`, wrapping to the document
+    /// head when there is none left (st-02: the wrap Ctrl+D already promises).
+    fn find_occurrence_wrapped(hay: &str, query: &str, from_byte: usize) -> Option<usize> {
+        hay[from_byte..]
+            .find(query)
+            .map(|off| from_byte + off)
+            .or_else(|| hay[..from_byte].find(query))
+    }
+
+    /// Adds the next occurrence of `query` at/after char `from_char` as a new
+    /// selection (primary status untouched).
+    fn add_occurrence_after(&mut self, query: &str, from_char: usize) -> bool {
+        let mut list = self.all_cursors_sorted();
         let hay = self.rope.to_string();
-        let start_byte = self.rope.char_to_byte(last_end.min(self.rope.len_chars()));
-        let found = hay[start_byte..]
-            .find(&query)
-            .map(|off| start_byte + off)
-            .or_else(|| hay[..start_byte].find(&query));
-        if let Some(abs_b) = found {
+        let start_byte = self.rope.char_to_byte(from_char.min(self.rope.len_chars()));
+        if let Some(abs_b) = Self::find_occurrence_wrapped(&hay, query, start_byte) {
             let cs = self.rope.byte_to_char(abs_b);
             let ce = cs + query.chars().count();
             list.push((ce, Some(cs), false));
@@ -635,12 +647,35 @@ impl Buffer {
         }
     }
 
+    /// Sublime Text `find_under_expand_skip` (Ctrl+K Ctrl+D, st-02): keeps every
+    /// existing selection and adds the occurrence *after* the next one - the
+    /// closest match past the last selection is skipped. A bare caret with no
+    /// usable selection behaves like the first Ctrl+D press (select the word).
+    /// Soft-undo (Ctrl+U) snapshots before the jump, like Ctrl+D does.
     pub fn skip_next_occurrence(&mut self) -> bool {
-        if self.extra_cursors.is_empty() {
-            return self.select_next_occurrence();
-        }
-        self.extra_cursors.pop();
-        self.select_next_occurrence()
+        self.push_soft_undo();
+        let primary_sel = self
+            .selected_range()
+            .map(|(s, e)| self.rope.slice(s..e).to_string());
+        let Some(query) = primary_sel.filter(|s| !s.is_empty() && !s.contains('\n')) else {
+            self.select_word_at_cursor();
+            return self.selected_range().is_some();
+        };
+        let last_end = self
+            .all_cursors_sorted()
+            .iter()
+            .map(|&(c, a, _)| a.map_or(c, |anc| anc.max(c)))
+            .max()
+            .unwrap_or(0);
+        let hay = self.rope.to_string();
+        let start_byte = self.rope.char_to_byte(last_end.min(self.rope.len_chars()));
+        // The match Ctrl+D would have added is the one we skip over; take the
+        // one after it. query is non-empty so the scan always advances.
+        let Some(skipped) = Self::find_occurrence_wrapped(&hay, &query, start_byte) else {
+            return false;
+        };
+        let after_skipped = self.rope.byte_to_char((skipped + query.len()).min(hay.len()));
+        self.add_occurrence_after(&query, after_skipped)
     }
 
     pub fn select_all_occurrences(&mut self) -> usize {
@@ -6703,6 +6738,87 @@ mod tests {
         empty.set_text("");
         assert!(!empty.select_next_occurrence());
         assert_eq!(empty.cursor_count(), 1);
+    }
+
+    /// st-02 helper: inclusive (start, end) char range of every selection, doc order.
+    fn sel_ranges(buf: &Buffer) -> Vec<(usize, usize)> {
+        buf.all_cursors_sorted()
+            .into_iter()
+            .map(|(c, a, _)| a.map_or((c, c), |anc| (anc.min(c), anc.max(c))))
+            .collect()
+    }
+
+    #[test]
+    fn test_st02_ctrl_k_ctrl_d_skips_unwanted_occurrence() {
+        // st-02 / Sublime find_under_expand_skip: the closest match is skipped,
+        // the one after it joins, and NO existing selection is ever dropped
+        // (the pre-fix pop-and-readd loop just re-picked the caret it removed).
+        let mut buf = Buffer::new(1);
+        buf.set_text("aa 1 aa 2 aa 3 aa 4");
+        buf.move_to_line_byte(0, 0, false); // bare caret inside the first "aa"
+        assert!(buf.skip_next_occurrence()); // like the first Ctrl+D: select the word
+        assert_eq!(caret_spans(&buf), vec![("aa".to_string(), true)]);
+        assert!(buf.skip_next_occurrence()); // skips the "aa" before 2, picks the one before 3
+        assert_eq!(buf.cursor_count(), 2);
+        assert_eq!(sel_ranges(&buf), vec![(0, 2), (10, 12)]);
+        // Ctrl+D keeps normal semantics from here: adds the last "aa"
+        assert!(buf.select_next_occurrence());
+        assert_eq!(sel_ranges(&buf), vec![(0, 2), (10, 12), (15, 17)]);
+        // skipping again advances past the wrap to the one match never selected
+        assert!(buf.skip_next_occurrence()); // skips the first "aa", picks the second
+        assert_eq!(sel_ranges(&buf), vec![(0, 2), (5, 7), (10, 12), (15, 17)]);
+        // every match selected: further skips never add a caret (dedup like Ctrl+D)
+        assert!(buf.skip_next_occurrence());
+        assert_eq!(buf.cursor_count(), 4);
+        // bare caret with no word under it: same fallback as Ctrl+D (the
+        // whitespace class gets selected; the point is: no panic, one caret)
+        let mut blank = Buffer::new(1);
+        blank.set_text("   ");
+        blank.move_to_line_byte(0, 1, false);
+        assert!(blank.skip_next_occurrence());
+        assert_eq!(blank.selected_text().as_deref(), Some("   "));
+        assert_eq!(blank.cursor_count(), 1);
+    }
+
+    #[test]
+    fn test_st02_soft_undo_walks_back_skip_and_adds() {
+        // Ctrl+U steps back ONE keypress at a time - including the skip chord,
+        // which must snapshot BEFORE moving carets, and never edits text.
+        let mut buf = Buffer::new(1);
+        buf.set_text("aa 1 aa 2 aa 3 aa 4");
+        buf.move_to_line_byte(0, 0, false);
+        assert!(buf.skip_next_occurrence()); // select the first "aa"
+        assert!(buf.skip_next_occurrence()); // +third "aa" (second skipped)
+        assert_eq!(buf.cursor_count(), 2);
+        assert!(buf.select_next_occurrence()); // +fourth "aa"
+        assert_eq!(buf.cursor_count(), 3);
+        assert!(buf.soft_undo()); // back over the Ctrl+D add
+        assert_eq!(buf.cursor_count(), 2);
+        assert!(buf.soft_undo()); // back over the skip: the pre-skip selection survives
+        assert_eq!(buf.cursor_count(), 1);
+        assert_eq!(buf.selected_text().as_deref(), Some("aa"));
+        assert!(buf.soft_undo()); // back over the first word selection
+        assert_eq!(buf.selected_text(), None);
+        assert_eq!(buf.rope.to_string(), "aa 1 aa 2 aa 3 aa 4"); // soft undo never edits
+        assert!(buf.soft_redo()); // Ctrl+Shift+U walks forward again
+        assert_eq!(buf.selected_text().as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn test_st02_alt_f3_makes_every_occurrence_an_independent_selection() {
+        let mut buf = Buffer::new(1);
+        buf.set_text("x apple y apple z apple");
+        buf.set_cursor_clamped(0, 2); // bare caret, no selection yet
+        assert_eq!(buf.select_all_occurrences(), 3);
+        let spans = caret_spans(&buf);
+        assert_eq!(spans.len(), 3);
+        assert!(spans.iter().all(|(t, _)| t == "apple"));
+        assert_eq!(spans.iter().filter(|(_, p)| *p).count(), 1); // exactly one primary
+        // independent means every cursor edits at once and one undo reverts the group
+        buf.insert_typing_str("Z");
+        assert_eq!(buf.rope.to_string(), "x Z y Z z Z");
+        assert!(buf.undo());
+        assert_eq!(buf.rope.to_string(), "x apple y apple z apple");
     }
 
     #[test]
