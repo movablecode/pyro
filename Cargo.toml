@@ -34,6 +34,9 @@ tar = { version = "0.4.46", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7"
+
 [build-dependencies]
 winres = "0.1"
 cc = "1"

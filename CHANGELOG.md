@@ -2,6 +2,18 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.2 (M2 finish)
+
+### Added
+- m2-01b: Workarea TUI key-input test harness (`SynKey::workarea_bytes`, `WorkareaHarness` screen-buffer asserts) with real `ftp_sftp.moon` proof flows (Space-select -> `u` [y/N] confirm -> queue view -> cancel, resize/on_resize). Completes milestone M2 (stabilization).
+
+## [2026-12-11] — v0.6.1
+
+Patch release: Linux clipboard fix.
+
+### Fixed
+- Linux Ctrl+V / Edit > Paste did nothing (X11 clipboard dropped per operation; Wayland read stale XWayland selection). Pyro now keeps one clipboard for the whole app lifetime: on X11 (and Windows/macOS) a single long-lived `arboard` instance, so text copied in Pyro is no longer lost when the per-operation instance was dropped; on a native Wayland session the clipboard is bound to the window's `wl_display` through `smithay-clipboard` (works on GNOME/Mutter too), falling back to `arboard` if that fails. Every copy/cut/paste site (editor, find bar, terminal, dialogs) uses it, Paste now redraws, and a failed clipboard read shows a status-bar notice instead of silently doing nothing.
+
 ## [2026-12-05] — v0.6.0 (M5 TUI graphics)
 
 Milestone M5: the TUI renderer grows up for immediate-mode quote boards and charts (`auto/g-01`, `g-02`, `g-03a/b`, `g-04`, `g-05a/b1/b2/c`). Existing plugins run unchanged; everything below is opt-in. Migration notes: [What's new in 0.6](docs/plugins/whats-new-0.6.md).

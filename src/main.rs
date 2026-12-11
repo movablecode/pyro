@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod canvas;
+mod clipboard;
 mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
@@ -3548,16 +3549,14 @@ impl ModalDialog {
         }
     }
 
-    fn copy_to_clipboard(&mut self) {
+    fn copy_to_clipboard(&mut self, clipboard: &clipboard::AppClipboard) {
         let text = if let Some((s, e)) = self.selection_range() {
             &self.body[s..e]
         } else {
             self.body.as_str()
         };
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if cb.set_text(text.to_string()).is_ok() {
-                self.copied_feedback = true;
-            }
+        if clipboard.set_text(text).is_ok() {
+            self.copied_feedback = true;
         }
     }
 }
@@ -4374,6 +4373,8 @@ fn hot_exit_due(current: u64, saved: u64, elapsed_ms: Option<u128>) -> bool {
 
 struct PyroApp {
     window: Option<Arc<Window>>,
+    /// bug-01: the one app-lifetime system clipboard (see `clipboard.rs`).
+    clipboard: clipboard::AppClipboard,
     gpu: Option<GpuState>,
     workspace: Rc<RefCell<Workspace>>,
     /// ed-10 hot exit: `Workspace::session_stamp` of the last session file
@@ -4626,6 +4627,7 @@ impl PyroApp {
             event_proxy: None,
             available_update: None,
             pnt_status_notice: None,
+            clipboard: clipboard::AppClipboard::new(),
             last_external_check: None,
             update_check_started: false,
             package_index_refreshing: false,
@@ -6932,9 +6934,7 @@ impl PyroApp {
                         .unwrap_or_else(|| b.title())
                 });
                 if let Some(t) = text {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(t);
-                    }
+                    let _ = self.clipboard.set_text(&t);
                 }
             }
             "save_all" => self.execute_action(MenuAction::SaveAll, event_loop),
@@ -7070,16 +7070,18 @@ impl PyroApp {
             "copy" => self.execute_action(MenuAction::Copy, event_loop),
             "paste" => self.execute_action(MenuAction::Paste, event_loop),
             "paste_and_indent" => {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(text) = cb.get_text() {
+                match self.clipboard.get_text() {
+                    Ok(text) => {
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                             buf.paste_and_indent(&text);
                         }
                         self.workspace.borrow_mut().promote_active_preview();
                         self.ensure_cursor_visible = true;
-                        self.request_redraw();
                     }
+                    // bug-01: a failed read must surface its status notice.
+                    Err(_) => {}
                 }
+                self.request_redraw();
             }
             "select_all" => self.execute_action(MenuAction::SelectAll, event_loop),
             "select_line" => {
@@ -7947,9 +7949,7 @@ impl PyroApp {
             }
             MenuAction::Copy => {
                 if let Some(text) = self.workspace.borrow().active_buffer().and_then(|b| b.selected_text()) {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
-                    }
+                    let _ = self.clipboard.set_text(&text);
                 }
             }
             MenuAction::Undo => {
@@ -7971,23 +7971,23 @@ impl PyroApp {
                     .active_buffer_mut()
                     .and_then(|b| b.cut_selected_text());
                 if let Some(text) = cut_text {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
-                    }
+                    let _ = self.clipboard.set_text(&text);
                     self.workspace.borrow_mut().promote_active_preview();
                     self.ensure_cursor_visible = true;
                 }
             }
             MenuAction::Paste => {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(text) = cb.get_text() {
-                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.paste_str(&text);
-                        }
-                        self.workspace.borrow_mut().promote_active_preview();
-                        self.ensure_cursor_visible = true;
+                // bug-01: a failed read leaves a status notice (clipboard
+                // notice in the status bar) instead of doing nothing, and the
+                // result is always redrawn.
+                if let Ok(text) = self.clipboard.get_text() {
+                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        buf.paste_str(&text);
                     }
+                    self.workspace.borrow_mut().promote_active_preview();
+                    self.ensure_cursor_visible = true;
                 }
+                self.request_redraw();
             }
             MenuAction::OpenSettings => {
                 if let Ok(path) = ensure_settings_file() {
@@ -8356,6 +8356,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             let mut gpu = GpuState::new(window.clone());
             gpu.apply_config(&self.config.borrow());
             window.request_redraw();
+            // bug-01: bind the app clipboard to this window's display (native
+            // Wayland -> smithay-clipboard; X11/Win/macOS keep one arboard).
+            {
+                use winit::raw_window_handle::HasDisplayHandle;
+                let raw = event_loop.display_handle().ok().map(|h| h.as_raw());
+                self.clipboard.bind_display(raw);
+            }
             self.window = Some(window);
             self.gpu = Some(gpu);
             self.apply_active_themes();
@@ -8727,9 +8734,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     .map(|t| t.selected_text())
                     .unwrap_or_default();
                 if !sel_text.is_empty() {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(sel_text);
-                    }
+                    let _ = self.clipboard.set_text(&sel_text);
                 }
                 self.column_drag_anchor = None;
                 self.modal_dragging = false;
@@ -8804,10 +8809,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 // CR, bracket-wrapped when the app asked for mode 2004).
                 let active_tid = self.workspace.borrow().active_terminal().map(|t| t.id);
                 if let Some(tid) = active_tid {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(text) = cb.get_text() {
-                            self.request_terminal_paste(tid, text);
-                        }
+                    if let Ok(text) = self.clipboard.get_text() {
+                        self.request_terminal_paste(tid, text);
+                    } else {
+                        self.request_redraw();
                     }
                     return;
                 }
@@ -8979,9 +8984,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 })
                             };
                             if let Some(text) = path_str {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(text);
-                                }
+                                let _ = self.clipboard.set_text(&text);
                             }
                         }
                         Some(8) => {
@@ -9166,7 +9169,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             self.request_redraw();
                         } else if lx >= copy_x && lx <= copy_x + 32.0 && ly >= btn_y && ly <= btn_y + 28.0 {
                             if let Some(m) = &mut self.modal {
-                                m.copy_to_clipboard();
+                                m.copy_to_clipboard(&self.clipboard);
                             }
                             self.request_redraw();
                         } else if lx >= bx + 10.0 && lx <= bx + box_w - 10.0 && ly >= by + 36.0 && ly <= by + box_h - 44.0 {
@@ -9375,18 +9378,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let txt = term.selected_text();
                             drop(ws);
                             if !txt.is_empty() {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(txt);
-                                }
+                                let _ = self.clipboard.set_text(&txt);
                             }
                             self.mouse_dragging = false;
                         } else if click_count == 3 && term.select_line_at(r) {
                             let txt = term.selected_text();
                             drop(ws);
                             if !txt.is_empty() {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(txt);
-                                }
+                                let _ = self.clipboard.set_text(&txt);
                             }
                             self.mouse_dragging = false;
                         } else {
@@ -9715,8 +9714,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     if let Key::Character(c) = &event.logical_key {
                                         match c.to_ascii_lowercase().as_str() {
                                             "v" => {
-                                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                    if let Ok(text) = cb.get_text() {
+                                                if let Ok(text) = self.clipboard.get_text() {
                                                         let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
                                                         match sb.mode {
                                                             SearchMode::Find | SearchMode::Replace => {
@@ -9733,8 +9731,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                                                 }
                                                             }
                                                         }
+                                                    } else {
+                                                        // bug-01: show the clipboard failure notice.
+                                                        self.request_redraw();
                                                     }
-                                                }
                                             }
                                             "f" => {
                                                 sb.mode = SearchMode::Find;
@@ -10196,7 +10196,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             match c.to_ascii_lowercase().as_str() {
                                 "c" => {
                                     if let Some(m) = &mut self.modal {
-                                        m.copy_to_clipboard();
+                                        m.copy_to_clipboard(&self.clipboard);
                                     }
                                     self.request_redraw();
                                 }
@@ -10524,17 +10524,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     .map(|t| t.selected_text())
                                     .unwrap_or_default();
                                 if !sel_text.is_empty() {
-                                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                                        let _ = cb.set_text(sel_text);
-                                    }
+                                    let _ = self.clipboard.set_text(&sel_text);
                                 }
                                 return;
                             }
                             if c.eq_ignore_ascii_case("v") {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    if let Ok(text) = cb.get_text() {
-                                        self.request_terminal_paste(tid, text);
-                                    }
+                                if let Ok(text) = self.clipboard.get_text() {
+                                    self.request_terminal_paste(tid, text);
+                                } else {
+                                    self.request_redraw();
                                 }
                                 return;
                             }
@@ -11103,6 +11101,7 @@ impl PyroApp {
         } else {
             Vec::new()
         };
+        let clip_notice = self.clipboard.notice();
         if let Some(gpu) = &mut self.gpu {
             let cfg = self.config.borrow();
             gpu.render(
@@ -11143,7 +11142,7 @@ impl PyroApp {
                 self.completion.as_ref(),
                 self.pending_chord.as_deref(),
                 self.available_update.as_deref(),
-                self.pnt_status_notice.as_deref(),
+                clip_notice.as_deref().or(self.pnt_status_notice.as_deref()),
                 self.context_menu.as_ref(),
                 self.tab_fm.as_ref(),
                 self.hover_tab_fm,
@@ -12826,6 +12825,85 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // --- bug-01: Linux clipboard — every op goes through the app-owned clipboard ---
+
+    fn app_with_fake_clipboard() -> (PyroApp, std::rc::Rc<RefCell<clipboard::fake::FakeState>>) {
+        let mut app = PyroApp::new(None, None, None);
+        // bug-01 tests assert exact buffer contents: neutralize any session
+        // restored from the exe-dir session file (other tests save sessions
+        // next to the test binary; same cwd for every test in the harness).
+        if let Some(buf) = app.workspace.borrow_mut().active_buffer_mut() {
+            buf.set_text("");
+        }
+        let (cb, st) = clipboard::fake::fake_clipboard();
+        app.clipboard = cb;
+        (app, st)
+    }
+
+    fn active_text(app: &PyroApp) -> String {
+        app.workspace.borrow().active_buffer().map(|b| b.display_text("").0).unwrap_or_default()
+    }
+
+    #[test]
+    fn test_bug01_paste_menu_and_key_route_through_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        st.borrow_mut().text = Some("pasted".to_string());
+        // Menu Paste and the `paste` command (Ctrl+V keymap target) share the action.
+        app.execute_action(MenuAction::Paste, None);
+        assert!(app.execute_command("paste", None));
+        assert_eq!(active_text(&app), "pastedpasted");
+        assert_eq!(st.borrow().reads, 2);
+        assert!(app.clipboard.notice().is_none());
+        // paste_and_indent also reads from the same instance
+        assert!(app.execute_command("paste_and_indent", None));
+        assert_eq!(st.borrow().reads, 3);
+    }
+
+    #[test]
+    fn test_bug01_copy_and_cut_write_through_app_clipboard() {
+        let (mut app, st) = app_with_fake_clipboard();
+        app.workspace.borrow_mut().active_buffer_mut().unwrap().paste_str("hello");
+        app.execute_action(MenuAction::SelectAll, None);
+        app.execute_action(MenuAction::Copy, None);
+        assert_eq!(st.borrow().text.as_deref(), Some("hello"));
+        assert_eq!(st.borrow().writes, 1);
+        st.borrow_mut().text = None;
+        app.execute_action(MenuAction::Cut, None);
+        assert_eq!(st.borrow().text.as_deref(), Some("hello"));
+        assert_eq!(active_text(&app), "");
+        // and the text round-trips back with Paste
+        app.execute_action(MenuAction::Paste, None);
+        assert_eq!(active_text(&app), "hello");
+    }
+
+    #[test]
+    fn test_bug01_failed_paste_read_sets_status_notice() {
+        let (mut app, st) = app_with_fake_clipboard();
+        st.borrow_mut().fail_read = true;
+        app.execute_action(MenuAction::Paste, None);
+        assert_eq!(active_text(&app), "");
+        let n = app.clipboard.notice().expect("failed read must leave a status notice");
+        assert!(n.contains("Paste failed"), "{n}");
+        // a later successful paste clears it
+        {
+            let mut s = st.borrow_mut();
+            s.fail_read = false;
+            s.text = Some("ok".into());
+        }
+        app.execute_action(MenuAction::Paste, None);
+        assert_eq!(active_text(&app), "ok");
+        assert!(app.clipboard.notice().is_none());
+    }
+
+    #[test]
+    fn test_bug01_modal_copy_uses_app_clipboard() {
+        let (app, st) = app_with_fake_clipboard();
+        let mut m = ModalDialog::new("t", "modal body");
+        m.copy_to_clipboard(&app.clipboard);
+        assert_eq!(st.borrow().text.as_deref(), Some("modal body"));
+        assert!(m.copied_feedback);
     }
 
     #[test]
