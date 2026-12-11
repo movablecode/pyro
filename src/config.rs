@@ -210,6 +210,18 @@ pub const DEFAULT_KEYBINDINGS_MOON: &str = r#"-- pyro key bindings (save with Ct
   ["ctrl+shift+l"]: "split_selection_into_lines"
   ["ctrl+shift+j"]: "expand_selection_to_indentation"
   ["ctrl+shift+space"]: "expand_selection"
+  ["ctrl+shift+["]: "fold_block"
+  ["ctrl+shift+]"]: "unfold_block"
+  ["ctrl+k ctrl+1"]: "fold_all_level_1"
+  ["ctrl+k ctrl+2"]: "fold_all_level_2"
+  ["ctrl+k ctrl+3"]: "fold_all_level_3"
+  ["ctrl+k ctrl+4"]: "fold_all_level_4"
+  ["ctrl+k ctrl+5"]: "fold_all_level_5"
+  ["ctrl+k ctrl+6"]: "fold_all_level_6"
+  ["ctrl+k ctrl+7"]: "fold_all_level_7"
+  ["ctrl+k ctrl+8"]: "fold_all_level_8"
+  ["ctrl+k ctrl+9"]: "fold_all_level_9"
+  ["ctrl+k ctrl+j"]: "unfold_all"
   ["ctrl+t"]: "transpose"
   ["ctrl+]"]: "indent_lines"
   ["ctrl+["]: "unindent_lines"
@@ -314,6 +326,18 @@ pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+shift+l", "split_selection_into_lines"),
         ("ctrl+shift+j", "expand_selection_to_indentation"),
         ("ctrl+shift+space", "expand_selection"),
+        ("ctrl+shift+[", "fold_block"),
+        ("ctrl+shift+]", "unfold_block"),
+        ("ctrl+k ctrl+1", "fold_all_level_1"),
+        ("ctrl+k ctrl+2", "fold_all_level_2"),
+        ("ctrl+k ctrl+3", "fold_all_level_3"),
+        ("ctrl+k ctrl+4", "fold_all_level_4"),
+        ("ctrl+k ctrl+5", "fold_all_level_5"),
+        ("ctrl+k ctrl+6", "fold_all_level_6"),
+        ("ctrl+k ctrl+7", "fold_all_level_7"),
+        ("ctrl+k ctrl+8", "fold_all_level_8"),
+        ("ctrl+k ctrl+9", "fold_all_level_9"),
+        ("ctrl+k ctrl+j", "unfold_all"),
         ("ctrl+t", "transpose"),
         ("ctrl+]", "indent_lines"),
         ("ctrl+[", "unindent_lines"),

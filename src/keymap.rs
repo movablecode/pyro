@@ -478,9 +478,9 @@ pub fn keybinding_table() -> Vec<KeyContext> {
         "Prompt Overlay",
         "`src/main.rs` (`KeyboardInput` while the palette mode is `Files`; `Ctrl+P` / command `goto_anything`)",
         rows(vec![
-            ("Enter", "Open the selected file (honors a typed :line)", "parse_goto_file_query(&raw_query)"),
-            ("@", "Type @ to switch to the current file's symbol list", "pal.query.starts_with('@')"),
-            ("file.ext:42", "Name a file plus line; Enter opens at that line", "parse_goto_file_query(&raw_query)"),
+            ("Enter", "Open the selected file (honors a typed :line)", "parse_goto_query(&raw_query)"),
+            ("@", "Type @ to switch to the current file's symbol list", "self.open_goto_symbol();"),
+            ("file.ext:42", "Name a file plus line; Enter opens at that line", "parse_goto_file_query(raw_q)"),
         ]),
     ));
 

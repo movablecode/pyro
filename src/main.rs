@@ -6434,6 +6434,9 @@ impl PyroApp {
             PaletteItem { id: "close_pane".into(), label: "View: Close Pane (Ctrl+Alt+W)".into() },
             PaletteItem { id: "expand_selection_to_indentation".into(), label: "Selection: Expand to Indentation (Ctrl+Shift+J)".into() },
             PaletteItem { id: "expand_selection".into(), label: "Selection: Expand Selection (Ctrl+Shift+Space)".into() },
+            PaletteItem { id: "fold_block".into(), label: "Selection: Fold Current Block (Ctrl+Shift+[)".into() },
+            PaletteItem { id: "unfold_block".into(), label: "Selection: Unfold Current Block (Ctrl+Shift+])".into() },
+            PaletteItem { id: "unfold_all".into(), label: "Selection: Unfold All (Ctrl+K Ctrl+J)".into() },
             PaletteItem { id: "transpose".into(), label: "Edit: Transpose Characters / Selections (Ctrl+T)".into() },
             PaletteItem { id: "reopen_closed_tab".into(), label: "Tab: Reopen Closed Tab (Ctrl+Shift+T)".into() },
             PaletteItem { id: "save_all".into(), label: "File: Save All".into() },
@@ -7165,6 +7168,15 @@ impl PyroApp {
         }
     }
 
+    /// st-07a: Ctrl+K Ctrl+<n> - fold every block at nesting `level` (1-based)
+    /// in the active buffer.
+    fn fold_active_at_level(&mut self, level: usize) {
+        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+            buf.fold_all_at_level(level);
+        }
+        self.request_redraw();
+    }
+
     fn execute_command(&mut self, cmd: &str, event_loop: Option<&ActiveEventLoop>) -> bool {
         // ed-09: large-file previews are view-only: refuse mutating editor
         // commands (save/save_as are not listed; Buffer::save itself refuses
@@ -7436,6 +7448,34 @@ impl PyroApp {
                 self.ensure_cursor_visible = true;
                 self.request_redraw();
             }
+            "fold_block" => {
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.fold_block();
+                }
+                self.request_redraw();
+            }
+            "unfold_block" => {
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.unfold_block();
+                }
+                self.request_redraw();
+            }
+            "unfold_all" => {
+                if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                    buf.unfold_all();
+                }
+                self.request_redraw();
+            }
+            // Ctrl+K Ctrl+1..9 -> fold every block at that nesting level.
+            "fold_all_level_1" => self.fold_active_at_level(1),
+            "fold_all_level_2" => self.fold_active_at_level(2),
+            "fold_all_level_3" => self.fold_active_at_level(3),
+            "fold_all_level_4" => self.fold_active_at_level(4),
+            "fold_all_level_5" => self.fold_active_at_level(5),
+            "fold_all_level_6" => self.fold_active_at_level(6),
+            "fold_all_level_7" => self.fold_active_at_level(7),
+            "fold_all_level_8" => self.fold_active_at_level(8),
+            "fold_all_level_9" => self.fold_active_at_level(9),
             "transpose" => {
                 self.workspace.borrow_mut().promote_active_preview();
                 if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {

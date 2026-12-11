@@ -17,7 +17,7 @@ No context binds the same key twice.
 
 ## Contexts
 
-- [Editor and global commands](#editor) - Editor, 96 keys
+- [Editor and global commands](#editor) - Editor, 108 keys
 - [FTP/SFTP Site Manager (list)](#popup.ftp_sftp.sites) - Popup TUI, 12 keys
 - [FTP/SFTP Site Manager (quick connect)](#popup.ftp_sftp.quick) - Popup TUI, 4 keys
 - [FTP/SFTP Site Manager (site form)](#popup.ftp_sftp.form) - Popup TUI, 6 keys
@@ -95,10 +95,20 @@ No context binds the same key twice.
 | Ctrl+H | replace |
 | Ctrl+Home | doc_start |
 | Ctrl+J | join_lines |
+| Ctrl+K then Ctrl+1 | fold_all_level_1 |
+| Ctrl+K then Ctrl+2 | fold_all_level_2 |
+| Ctrl+K then Ctrl+3 | fold_all_level_3 |
+| Ctrl+K then Ctrl+4 | fold_all_level_4 |
+| Ctrl+K then Ctrl+5 | fold_all_level_5 |
+| Ctrl+K then Ctrl+6 | fold_all_level_6 |
+| Ctrl+K then Ctrl+7 | fold_all_level_7 |
+| Ctrl+K then Ctrl+8 | fold_all_level_8 |
+| Ctrl+K then Ctrl+9 | fold_all_level_9 |
 | Ctrl+K then Ctrl+B | toggle_sidebar |
 | Ctrl+K then Ctrl+Backspace | delete_to_line_start |
 | Ctrl+K then Ctrl+C | center_cursor |
 | Ctrl+K then Ctrl+D | skip_and_select_next |
+| Ctrl+K then Ctrl+J | unfold_all |
 | Ctrl+K then Ctrl+K | delete_to_line_end |
 | Ctrl+K then Ctrl+L | to_lowercase |
 | Ctrl+K then Ctrl+T | to_title_case |
@@ -134,6 +144,8 @@ No context binds the same key twice.
 | Ctrl+Shift+Up | move_line_up |
 | Ctrl+Shift+V | paste_and_indent |
 | Ctrl+Shift+Z | redo |
+| Ctrl+Shift+[ | fold_block |
+| Ctrl+Shift+] | unfold_block |
 | Ctrl+T | transpose |
 | Ctrl+Tab | next_tab |
 | Ctrl+U | soft_undo |

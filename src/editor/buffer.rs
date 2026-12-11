@@ -238,6 +238,9 @@ pub struct Buffer {
     /// line's selection is still clamped to its own length. Cleared by any
     /// plain caret op (`prepare_move`) and by `clear_extra_cursors` (Esc).
     column_sel: Option<((usize, usize), (usize, usize))>,
+    /// st-07a: open/close state of indentation blocks (pure model in
+    /// `crate::editor::fold`). Painting integration is st-07b.
+    pub folds: crate::editor::fold::FoldModel,
     /// ed-08: encoding the buffer was read as and must be written back as
     /// (save never silently transcodes). The rope holds decoded text without
     /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
@@ -279,6 +282,7 @@ impl Buffer {
             selection_anchor: None,
             extra_cursors: Vec::new(),
             column_sel: None,
+            folds: Default::default(),
             encoding: Encoding::Utf8,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
@@ -351,6 +355,7 @@ impl Buffer {
             selection_anchor: None,
             extra_cursors: Vec::new(),
             column_sel: None,
+            folds: Default::default(),
             encoding: enc,
             bookmarks: std::collections::BTreeSet::new(),
             scroll_y: 0.0,
@@ -4286,6 +4291,57 @@ impl Buffer {
         true
     }
 
+    /// st-07a: every line as owned strings for the pure fold model (folds
+    /// are a rare interaction; the rope copy is deliberately simple).
+    fn fold_lines(&self) -> Vec<String> {
+        (0..self.rope.len_lines())
+            .map(|l| self.rope.line(l).to_string())
+            .collect()
+    }
+
+    /// Ctrl+Shift+[: fold the block at the caret (own block, else the
+    /// innermost enclosing one). True when state changed.
+    pub fn fold_block(&mut self) -> bool {
+        let owned = self.fold_lines();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        crate::editor::fold::block_at(&lines, self.cursor_line)
+            .is_some_and(|(s, _)| self.folds.fold(s))
+    }
+
+    /// Ctrl+Shift+]: unfold the block the caret sits in (or opens).
+    pub fn unfold_block(&mut self) -> bool {
+        let owned = self.fold_lines();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        crate::editor::fold::block_at(&lines, self.cursor_line)
+            .is_some_and(|(s, _)| self.folds.unfold(s))
+    }
+
+    /// Ctrl+K Ctrl+<n>: fold every block at nesting level `level` (1-based);
+    /// returns how many folds were ADDED.
+    pub fn fold_all_at_level(&mut self, level: usize) -> usize {
+        let owned = self.fold_lines();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut added = 0;
+        for s in crate::editor::fold::blocks_at_level(&lines, level) {
+            added += self.folds.fold(s) as usize;
+        }
+        added
+    }
+
+    /// Unfold everything; returns how many folds were cleared.
+    pub fn unfold_all(&mut self) -> usize {
+        self.folds.unfold_all()
+    }
+
+    /// Reconcile fold starts after an edit or reload (dead starts drop; the
+    /// rest stay folded). Public for st-07b's wiring.
+    #[allow(dead_code)] // st-07a: model stage; st-07b edit hook calls it on text change
+    pub fn prune_folds(&mut self) {
+        let owned = self.fold_lines();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        self.folds.prune(&lines);
+    }
+
     /// Adds an extra cursor on the line above (`delta < 0`) or below (`delta > 0`) the extreme cursor.
     pub fn add_cursor_vertical(&mut self, delta: isize) -> bool {
         let lc = self.rope.len_lines();
@@ -6908,6 +6964,42 @@ mod tests {
         buf.set_text("b\nA\na\nB");
         assert!(buf.sort_lines_case_sensitive());
         assert_eq!(buf.rope.to_string(), "A\nB\na\nb");
+    }
+
+    #[test]
+    fn test_st07a_indent_fold_model_wiring() {
+        // st-07a acceptance walk over the pure model (src/editor/fold.rs):
+        // fold/unfold the current block, fold-all at level, unfold-all, and
+        // pruning after the body disappears.
+        let mut buf = Buffer::new(1);
+        buf.set_text("fn a() {\n    if x {\n        b();\n    }\n    tail();\n}\n\nfn c() {\n\td();\n}\nflat();");
+        // caret inside the if -> fold the INNERMOST block only
+        buf.set_cursor_clamped(2, 4);
+        assert!(buf.fold_block());
+        assert_eq!(buf.folds.fold_count(), 1);
+        assert!(buf.folds.is_folded(1));
+        assert!(!buf.fold_block()); // already folded: no state change
+        assert!(buf.unfold_block());
+        assert_eq!(buf.folds.fold_count(), 0);
+        // fold-all at nesting level (1-based): the two fns, then the if
+        assert_eq!(buf.fold_all_at_level(1), 2);
+        assert_eq!(buf.fold_all_at_level(2), 1);
+        assert_eq!(buf.folds.fold_count(), 3);
+        assert_eq!(buf.fold_all_at_level(1), 0); // idempotent
+        assert_eq!(buf.unfold_all(), 3);
+        assert_eq!(buf.unfold_all(), 0);
+        // top-level bare line: nothing to fold or unfold
+        buf.set_cursor_clamped(10, 0);
+        assert!(!buf.fold_block());
+        assert!(!buf.unfold_block());
+        // caret ON a foldable start folds THAT block
+        buf.set_cursor_clamped(7, 0);
+        assert!(buf.fold_block());
+        assert!(buf.folds.is_folded(7));
+        // edits that remove the body prune the dead start away
+        buf.set_text("flat();\n");
+        buf.prune_folds();
+        assert_eq!(buf.folds.fold_count(), 0);
     }
 
     #[test]
