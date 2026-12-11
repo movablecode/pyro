@@ -23,6 +23,7 @@ mod shot;
 mod ssh;
 mod syntax;
 mod term_profiles;
+mod term_split;
 mod terminal;
 mod theme;
 mod tui;
