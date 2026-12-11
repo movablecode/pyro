@@ -20,6 +20,7 @@ Open the manager with `Ctrl+Alt+T` or the command `ssh_terminal:open`
 | Ctrl+E | Edit the selected destination |
 | Ctrl+K | Clone the selected destination (name gets `" (Copy)"`) |
 | Ctrl+D | Delete the selected destination (immediate, no prompt) |
+| Ctrl+F | Toggle this site's saved forwards on/off (see [Port forwarding](#port-forwarding--l-and--r)) |
 | Any text / Backspace | Filter the list as you type |
 | Esc | Close the manager |
 
@@ -263,6 +264,52 @@ byte-level in either charset, and two-byte KS X 1001 pairs that straddle a
 read boundary are reassembled. An invalid byte shows as U+FFFD (never two).
 The log file (F3) always keeps the **raw bytes**, so a logged EUC-KR session
 re-opens correctly in any EUC-KR-aware viewer.
+
+## Port forwarding (-L and -R)
+
+A saved site (or the connect options) can carry plain lists of local (`-L`)
+and remote (`-R`) forwards:
+
+```lua
+local_forwards = {
+  "8080:db.internal:3306",   -- local :8080  ->  db.internal:3306
+  "[::1]:18080:metrics:9090", -- IPv6 bind needs brackets
+}
+remote_forwards = {
+  "2080:api.internal:80",    -- server :2080 ->  api.internal:80 (ssh -R)
+  "9000:0.0.0.0:3000",       -- bind all interfaces on the server
+}
+```
+
+The grammars are OpenSSH's `-L [bind:]port:host:port` and
+`-R [bind:]port:host:port`. Every spec of both lists is validated before
+dialing — one broken spec refuses the whole connect with a status message, so
+a session never comes up half-ported.
+
+### Saved forwards with an on/off switch
+
+The form's `Loc Fwds -L` / `Rem Fwds -R` fields take semicolon-separated
+specs, and the site file can carry both lists plus a `forwards_off` set of
+`"L 8080:db.internal:3306"`-style keys. **Ctrl+F** on a site opens the
+forward manager: ↑/↓ moves, **Enter/Space** flips one forward, and the flip
+saves immediately — a switched-off forward stays in the file and the next
+connect simply stops carrying it (nothing is deleted). The list rows and the
+details pane show the tally (`[fw 2 on, 1 off]`).
+
+For quick connect, **Ctrl+P** / **Ctrl+R** turn on scanning the typed input
+for `-L` / `-R` options, so
+`bc@db:2222 -L 8080:localhost:80 -R 9000:0.0.0.0:3000`
+dials with exactly those forwards (off by default — plain targets behave
+exactly as before).
+
+Forwards are listed per live session with `pyro.ssh.local_forwards(id)`
+(each row carries `kind = "L" | "R"`) and can be started and stopped with
+`pyro.ssh.start_local_forward` / `pyro.ssh.stop_local_forward` — either takes
+a saved spec of either flag (same text under `-L` and `-R` resolves to the
+`-L` entry). The listener belongs to the running `ssh`
+process, so **stop takes effect at the session's next connect** — it marks
+the forward inactive instead of killing the live process. Reconnecting the
+tab applies the current on/off set.
 
 ## Wide characters in the grid
 

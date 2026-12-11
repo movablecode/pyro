@@ -30,7 +30,7 @@ DEFAULT_HOSTS_MOON = [[-- pyro SSH Destinations
 
 state =
   open: false
-  mode: "list" -- "list" | "quick" | "new"
+  mode: "list" -- "list" | "quick" | "new" | "forwards"
   edit_idx: nil
   hosts: {}
   filtered: {}
@@ -38,8 +38,13 @@ state =
   scroll: 1
   filter: ""
   quick_input: ""
+  -- ssh-09b: quick-connect forward-option scan switches (Ctrl+P / Ctrl+R
+  -- in the quick input). OFF = the input parses exactly like ssh-08.
+  parse_local: false
+  parse_remote: false
   status_msg: ""
   form_idx: 1
+  fwd_sel: 1
   form:
     name: ""
     host: ""
@@ -72,6 +77,27 @@ Auth =
     s = ((if v == nil then "" else tostring(v)))\gsub("^%s*(.-)%s*$", "%1")\lower!
     if s == "no" or s == "n" or s == "false" or s == "0" or s == "off" then false else true
 
+  -- normalize_forwards: ssh-09a - keep a plain list of non-empty string
+  -- -L specs from a loaded/manual entry; anything else is dropped noise.
+  -- Validity is enforced at connect time (Rust refuses the whole dial and
+  -- the message surfaces in the status line), so loading never fails here.
+  normalize_forwards: (list) ->
+    return nil unless type(list) == "table"
+    out = {}
+    for s in *list
+      if s != nil and tostring(s) != ""
+        table.insert out, tostring(s)
+    if #out > 0 then out else nil
+
+  -- split_specs: semicolon-separated forward specs (the form input) ->
+  -- plain string list; empty/blank parts drop, nothing left -> nil.
+  split_specs: (text) ->
+    out = {}
+    for part in tostring(text or "")\gmatch("[^;]+")
+      s = part\gsub("^%s*(.-)%s*$", "%1")
+      table.insert out, s if s != ""
+    if #out > 0 then out else nil
+
   -- normalize: coerce one loaded/parsed entry to the canonical shape and DROP
   -- its password. Second return: true when a non-empty password was present
   -- (a legacy entry whose secret must be scrubbed from disk).
@@ -84,6 +110,10 @@ Auth =
       user: tostring(item.user or "")
       identity_file: tostring(item.identity_file or "")
       use_agent: Auth.parse_flag(item.use_agent)
+      local_forwards: Auth.normalize_forwards(item.local_forwards)
+      -- ssh-09b: per-site -R list + the saved on/off set (Forwards module).
+      remote_forwards: Auth.normalize_forwards(item.remote_forwards)
+      forwards_off: Auth.normalize_forwards(item.forwards_off)
     }, had_pw
 
   -- migrate: normalize a whole loaded list, dropping entries without a host.
@@ -112,7 +142,15 @@ Auth =
     for h in *hosts
       port_num = tonumber(h.port) or 22
       agent = if h.use_agent == false then "false" else "true"
-      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent} }"
+      -- ssh-09a/09b: the three optional forward lists survive the file as
+      -- quoted string lists; entries without them serialize EXACTLY as before.
+      fw = ""
+      for fp in *{ { "local_forwards", h.local_forwards }, { "remote_forwards", h.remote_forwards }, { "forwards_off", h.forwards_off } }
+        lst = fp[2]
+        if lst and #lst > 0
+          quoted = [Auth.quote(s) for s in *lst]
+          fw ..= ", #{fp[1]}: { " .. table.concat(quoted, ", ") .. " }"
+      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent}#{fw} }"
     table.insert lines, "}"
     table.concat(lines, "\n") .. "\n"
 
@@ -327,6 +365,73 @@ SessionLog =
       "[pyro] Session log ON -> #{tostring(path)} (F3 pauses)"
     else
       "[pyro] Session log paused - #{tostring(path)} kept (F3 resumes)"
+
+-- ssh-09b: pure per-site forwards layer. A destination saves its -L and -R
+-- specs (local_forwards / remote_forwards) plus a forwards_off set of
+-- "<flag> <spec>" keys; a connect only carries the ON ones - switched-off
+-- forwards stay saved and can be flipped back on (Ctrl+F in the list).
+-- Keys match the saved spelling EXACTLY (the destinations file is the
+-- source of truth; Rust canonicalizes at dial time). Unit-tested from Rust
+-- via mlua; no pyro.* calls here on purpose.
+Forwards = nil
+Forwards =
+  -- key: identity of one saved forward ("L 8080:db:3306" / "R 2080:api:80").
+  key: (flag, spec) ->
+    "#{flag} #{spec}"
+
+  -- is_off: is this key in the saved off set?
+  is_off: (entry, key) ->
+    for k in *(entry.forwards_off or {})
+      if k == key then return true
+    false
+
+  -- rows: merged view in list order (-L list, then -R list):
+  -- { flag, spec, key, on }.
+  rows: (entry) ->
+    out = {}
+    for s in *(entry.local_forwards or {})
+      table.insert out, { flag: "L", spec: s, key: Forwards.key("L", s) }
+    for s in *(entry.remote_forwards or {})
+      table.insert out, { flag: "R", spec: s, key: Forwards.key("R", s) }
+    for r in *out
+      r.on = not Forwards.is_off(entry, r.key)
+    out
+
+  -- toggle: flip one saved forward. Returns the NEW state (true = on);
+  -- nil for a key this destination does not carry (nothing is touched).
+  toggle: (entry, key) ->
+    known = false
+    for r in *Forwards.rows entry
+      if r.key == key then known = true
+    return nil unless known
+    entry.forwards_off or= {}
+    for i, k in ipairs entry.forwards_off
+      if k == key
+        table.remove entry.forwards_off, i
+        return true
+    table.insert entry.forwards_off, key
+    false
+
+  -- enabled_lists: what pyro.ssh.connect gets for this site, as
+  -- (locals, remotes); empty lists are nil (ssh-09a's connect contract).
+  enabled_lists: (entry) ->
+    loc, rem = {}, {}
+    for r in *Forwards.rows entry
+      if r.on
+        if r.flag == "L" then table.insert loc, r.spec else table.insert rem, r.spec
+    loc = if #loc > 0 then loc else nil
+    rem = if #rem > 0 then rem else nil
+    loc, rem
+
+  -- summary: the details-pane line ("2 on, 1 off"); nil = no forwards.
+  summary: (entry) ->
+    on, off = 0, 0
+    for r in *Forwards.rows entry
+      if r.on then on += 1 else off += 1
+    return nil if on + off == 0
+    return "#{on} on" if off == 0
+    return "#{off} off" if on == 0
+    "#{on} on, #{off} off"
 
 -- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
 -- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
@@ -561,12 +666,21 @@ connect_host = (entry) ->
     -- auto-typing: if the server falls back to password auth, ssh(1) prints
     -- its own prompt into the terminal and the user types it live (the PTY
     -- echoes nothing; pyro never sees or stores the secret).
+    -- ssh-09b: the per-site on/off set (forwards_off) filters what the dial
+    -- actually carries; switched-off forwards stay saved in the file.
+    loc_fw, rem_fw = Forwards.enabled_lists entry
     cid, err = pyro.ssh.connect
       host: entry.host
       port: tonumber(entry.port) or 22
       user: if entry.user and entry.user ~= "" then entry.user else nil
       identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
       extra_args: Auth.extra_args entry
+      -- ssh-09a: optional per-site local_forwards = { "8080:db:3306", ... }
+      -- (plain list of -L specs); ssh-09b adds remote_forwards (-R). Rust
+      -- validates both lists BEFORE dialing; one bad spec refuses the
+      -- connect with a status message.
+      local_forwards: loc_fw
+      remote_forwards: rem_fw
       cols: 100
       rows: 30
       on_connect: (id) ->
@@ -673,9 +787,39 @@ connect_host = (entry) ->
 
   check_and_connect!
 
+-- ssh-09b Quick grammar: [user@]host[:port] plus any number of -L/-R forward
+-- options ("-L 8080:db:3306" or the glued "-R9000:0.0.0.0:3000" form). An
+-- option's flag is only honoured while its Ctrl+P / Ctrl+R scan switch is ON;
+-- with both off the raw string parses EXACTLY like it always did. The specs
+-- ride the entry (local_forwards / remote_forwards) and are validated by
+-- Rust at connect time - parse-once-reject-all.
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"
   return nil if not s or s == ""
+  locals, remotes = {}, {}
+  if state.parse_local or state.parse_remote
+    words = [w for w in s\gmatch("%S+")]
+    target_words = {}
+    i = 1
+    while i <= #words
+      w = words[i]
+      flag, inline = nil, ""
+      if #w >= 2 and w\sub(1, 2) == "-L" and state.parse_local
+        flag, inline = "L", w\sub(3)
+      elseif #w >= 2 and w\sub(1, 2) == "-R" and state.parse_remote
+        flag, inline = "R", w\sub(3)
+      if flag
+        spec = if inline != "" then inline else words[i + 1]
+        return nil unless spec and spec != ""   -- option without spec: refuse
+        i += 1 unless inline != ""
+        table.insert(if flag == "L" then locals else remotes, spec)
+      else
+        table.insert target_words, w
+      i += 1
+    -- the TARGET is one word; if options were mixed with several bare words
+    -- the target is ambiguous - refuse instead of guessing.
+    return nil if #target_words != 1
+    s = target_words[1]
   user = ""
   rest = s
   at_pos = s\find "@", 1, true
@@ -689,7 +833,10 @@ parse_quick_target = (raw) ->
     host = rest\sub 1, colon_pos - 1
     port = tonumber(rest\sub(colon_pos + 1)) or 22
   return nil if host == ""
-  { name: s, host: host, port: port, user: user, identity_file: "" }
+  entry = { name: s, host: host, port: port, user: user, identity_file: "" }
+  entry.local_forwards = if #locals > 0 then locals else nil
+  entry.remote_forwards = if #remotes > 0 then remotes else nil
+  entry
 
 render = ->
   return unless state.open
@@ -701,6 +848,7 @@ render = ->
   title = switch state.mode
     when "quick" then " SSH Quick Connect "
     when "new" then " Add SSH Destination "
+    when "forwards" then " SSH Saved Forwards "
     else " SSH Destinations (Ctrl+Alt+T) "
 
   pyro.tui.clear C.LGRAY, C.BLUE
@@ -730,6 +878,9 @@ render = ->
         marker = if is_sel then "> " else "  "
         target = if h.user ~= "" then "#{h.user}@#{h.host}" else h.host
         line = "#{marker}#{pad_right(h.name, 20)} #{target}"
+        -- ssh-09b: sites that carry saved forwards show the on/off tally.
+        if fw_sum = Forwards.summary h
+          line ..= "  [fw #{fw_sum}]"
         pyro.tui.print 2, y, pad_right(line, list_w - 3), fg, bg
 
     cur = state.filtered[state.selected]
@@ -742,6 +893,9 @@ render = ->
       pyro.tui.print info_x + 1, 8, "Auth: #{pad_right(Auth.summary(h), info_w - 8)}", C.LGRAY, C.BLUE
       key_disp = if h.identity_file ~= "" then h.identity_file else "(default)"
       pyro.tui.print info_x + 1, 9, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
+      -- ssh-09b: saved forwards line (nil = this site carries none).
+      if fw_sum = Forwards.summary h
+        pyro.tui.print info_x + 1, 10, "Fwrs: #{pad_right(fw_sum, info_w - 8)}", C.LGRAY, C.BLUE
     else
       pyro.tui.print info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
 
@@ -752,12 +906,43 @@ render = ->
     pyro.tui.print info_x + 1, 15, "[Ctrl+E] Edit Host", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 16, "[Ctrl+K] Clone Host", C.LGRAY, C.BLUE
     pyro.tui.print info_x + 1, 17, "[Ctrl+D] Delete Host", C.LGRAY, C.BLUE
-    pyro.tui.print info_x + 1, 18, "[Esc]    Close", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 18, "[Ctrl+F] Forwards on/off", C.LGRAY, C.BLUE
+    pyro.tui.print info_x + 1, 19, "[Esc]    Close", C.LGRAY, C.BLUE
 
   elseif state.mode == "quick"
     pyro.tui.print 4, 4, "Enter target (user@host or user@host:port):", C.WHITE, C.BLUE
     pyro.tui.print 4, 6, "> #{pad_right(state.quick_input .. '_', cols - 10)}", C.YELLOW, C.CYAN
     pyro.tui.print 4, 9, "[Enter] Connect   [Esc] Back to List", C.LCYAN, C.BLUE
+    -- ssh-09b: the -L/-R option scan switches + a live tally of what the
+    -- current input would forward. OFF = plain ssh-08 parsing.
+    pfw = parse_quick_target state.quick_input
+    n_l = if pfw and pfw.local_forwards then #pfw.local_forwards else 0
+    n_r = if pfw and pfw.remote_forwards then #pfw.remote_forwards else 0
+    l_on = if state.parse_local then "ON " else "off"
+    r_on = if state.parse_remote then "ON " else "off"
+    pyro.tui.print 4, 11, "Opts: [Ctrl+P] -L #{l_on}  [Ctrl+R] -R #{r_on}   parsed: -L #{n_l} -R #{n_r}", C.LGRAY, C.BLUE
+    pyro.tui.print 4, 12, "e.g. bc@db:2222 -L 8080:localhost:80 -R 9000:0.0.0.0:3000", C.DGRAY, C.BLUE
+
+  elseif state.mode == "forwards"
+    -- ssh-09b: per-site forward manager. Enter/Space flips one saved -L/-R
+    -- entry; the flip saves immediately (the next connect obeys it).
+    cur = state.filtered[state.selected]
+    h = cur and cur.host
+    rows_f = if h then Forwards.rows h else {}
+    state.fwd_sel = math.min(state.fwd_sel, math.max(1, #rows_f))
+    pyro.tui.print 4, 3, "Saved forwards for #{h and h.name or '(none)'}:", C.WHITE, C.BLUE
+    pyro.tui.print 4, 4, "[Enter/Space] toggle on/off   [Esc] back", C.YELLOW, C.BLUE
+    for i, r in ipairs rows_f
+      y = 6 + (i - 1)
+      is_sel = i == state.fwd_sel
+      fg = if not r.on then C.DGRAY elseif is_sel then C.WHITE else C.LGREEN
+      bg = if is_sel then C.CYAN else C.BLUE
+      marker = if is_sel then "> " else "  "
+      state_w = if r.on then "[on ]" else "[off]"
+      line = "#{marker}#{state_w} -#{r.flag} #{r.spec}"
+      pyro.tui.print 4, y, pad_right(line, cols - 10), fg, bg
+    if #rows_f == 0
+      pyro.tui.print 4, 6, "(this destination carries no saved forwards)", C.DGRAY, C.BLUE
 
   elseif state.mode == "new"
     fields = {
@@ -769,6 +954,10 @@ render = ->
       -- ssh-05: no password field. Key file + ssh-agent persist; if the
       -- server only does passwords, ssh asks live in the terminal tab.
       { key: "use_agent", label: "Ssh-Agent    ", secret: false }
+      -- ssh-09b: per-site saved forwards, semicolon-separated -L / -R specs
+      -- ("8080:db:3306; 9000:0.0.0.0:3000"). On/off flips live in Ctrl+F.
+      { key: "local_forwards", label: "Loc Fwds -L ", secret: false }
+      { key: "remote_forwards", label: "Rem Fwds -R ", secret: false }
     }
     pyro.tui.print 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
     for i, f in ipairs fields
@@ -796,6 +985,11 @@ on_key = (ev) ->
   if state.mode == "quick"
     if key == "Escape"
       state.mode = "list"
+    elseif ev.ctrl and ev.text and ev.text\lower! == "p"
+      -- ssh-09b: -L option scan toggle (see parse_quick_target).
+      state.parse_local = not state.parse_local
+    elseif ev.ctrl and ev.text and ev.text\lower! == "r"
+      state.parse_remote = not state.parse_remote
     elseif key == "Enter"
       entry = parse_quick_target state.quick_input
       if entry
@@ -811,8 +1005,32 @@ on_key = (ev) ->
     render!
     return
 
+  if state.mode == "forwards"
+    -- ssh-09b: the per-site manager. A flip takes effect immediately (and is
+    -- written to disk right away) - the next connect of this site obeys it.
+    cur = state.filtered[state.selected]
+    h = cur and cur.host
+    if key == "Escape"
+      state.mode = "list"
+    elseif key == "Up"
+      state.fwd_sel -= 1 if state.fwd_sel > 1
+    elseif key == "Down"
+      rows_f = if h then Forwards.rows h else {}
+      state.fwd_sel += 1 if state.fwd_sel < #rows_f
+    elseif key == "Enter" or (ev.text == " ")
+      if h
+        rows_f = Forwards.rows h
+        if r = rows_f[state.fwd_sel]
+          was_on = r.on
+          Forwards.toggle h, r.key
+          save_hosts!
+          word = if was_on then "off" else "on"
+          state.status_msg = "Forward -#{r.flag} #{r.spec} turned #{word} (saved)."
+    render!
+    return
+
   if state.mode == "new"
-    field_keys = { "name", "host", "port", "user", "identity_file", "use_agent" }
+    field_keys = { "name", "host", "port", "user", "identity_file", "use_agent", "local_forwards", "remote_forwards" }
     cur_k = field_keys[state.form_idx]
     if key == "Escape"
       state.edit_idx = nil
@@ -830,6 +1048,10 @@ on_key = (ev) ->
           user: state.form.user\match "^%s*(.-)%s*$"
           identity_file: state.form.identity_file\match "^%s*(.-)%s*$"
           use_agent: Auth.parse_flag state.form.use_agent
+          -- ssh-09b: semicolon-separated saved forward lists (nil when empty,
+          -- so old-shape entries stay byte-identical on disk).
+          local_forwards: Auth.split_specs state.form.local_forwards
+          remote_forwards: Auth.split_specs state.form.remote_forwards
         if state.edit_idx and state.hosts[state.edit_idx]
           state.hosts[state.edit_idx] = entry
         else
@@ -876,11 +1098,13 @@ on_key = (ev) ->
   elseif ctrl_ch == "q"
     state.mode = "quick"
     state.quick_input = ""
+    state.parse_local = false
+    state.parse_remote = false
   elseif ctrl_ch == "n"
     state.mode = "new"
     state.edit_idx = nil
     state.form_idx = 1
-    state.form = { name: "", host: "", port: "22", user: "", identity_file: "", use_agent: "yes" }
+    state.form = { name: "", host: "", port: "22", user: "", identity_file: "", use_agent: "yes", local_forwards: "", remote_forwards: "" }
   elseif ctrl_ch == "e"
     cur = state.filtered[state.selected]
     if cur
@@ -895,6 +1119,8 @@ on_key = (ev) ->
         user: h.user or ""
         identity_file: h.identity_file or ""
         use_agent: if h.use_agent == false then "no" else "yes"
+        local_forwards: if h.local_forwards then table.concat(h.local_forwards, "; ") else ""
+        remote_forwards: if h.remote_forwards then table.concat(h.remote_forwards, "; ") else ""
       }
   elseif ctrl_ch == "k"
     cur = state.filtered[state.selected]
@@ -910,6 +1136,8 @@ on_key = (ev) ->
         user: h.user or ""
         identity_file: h.identity_file or ""
         use_agent: if h.use_agent == false then "no" else "yes"
+        local_forwards: if h.local_forwards then table.concat(h.local_forwards, "; ") else ""
+        remote_forwards: if h.remote_forwards then table.concat(h.remote_forwards, "; ") else ""
       }
   elseif ctrl_ch == "d"
     cur = state.filtered[state.selected]
@@ -918,6 +1146,15 @@ on_key = (ev) ->
       save_hosts!
       apply_filter!
       state.status_msg = "Removed '#{removed.name}'" if removed
+  elseif ctrl_ch == "f"
+    -- ssh-09b: open the per-site forward manager for the selected site.
+    cur = state.filtered[state.selected]
+    if cur
+      if #Forwards.rows(cur.host) == 0
+        state.status_msg = "'#{cur.host.name}' has no saved forwards (edit it, Ctrl+E, Loc/Rem Fwds fields)."
+      else
+        state.mode = "forwards"
+        state.fwd_sel = 1
   elseif key == "Backspace"
     if #state.filter > 0
       state.filter = state.filter\sub(1, #state.filter - 1)
@@ -935,6 +1172,8 @@ open_ui = (mode) ->
   load_hosts!
   state.mode = mode or "list"
   state.quick_input = ""
+  state.parse_local = false
+  state.parse_remote = false
   apply_filter!
   state.open = true
   pyro.tui.open
@@ -958,4 +1197,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog, :Forwards }

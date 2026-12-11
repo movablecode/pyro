@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-11] — v0.6.12
+
+### Fixed
+- win-fix-01: **Windows checkouts are LF.** Windows CI checked the repo out with CRLF (no `.gitattributes` + the Git-for-Windows default `core.autocrlf=true`), so the ssh_terminal plugin's source-pinning tests (`dial only on a gate pass`, `scrub notice survives the open_ui reset`) died on a stray `\r` inside the exact multi-line wiring patterns they scan for — Linux/macOS stayed green. `.gitattributes` now forces LF checkouts for text files (binaries byte-exact), and a new drift-guard test keeps every `plugins/*.moon` CR-free on all platforms and pins the exact LF wiring snippets. No runtime behaviour change.
+
+## [2026-12-11] — v0.6.11
+
+### Added
+- ssh-09b: **remote forwarding (`-R`) + per-site saved forwards with an on/off switch.** Sites can now carry `remote_forwards` (`ssh -R [bind:]port:host:port`, validated parse-once-reject-all like `-L`) alongside `local_forwards`, plus a `forwards_off` key set: **Ctrl+F** in the site manager opens the forward manager (↑/↓, Enter/Space flips one forward, saved immediately — an off forward stays in the file and simply isn't dialed). List rows and the details pane show the tally (`[fw 2 on, 1 off]`), the form grows semicolon-separated `Loc Fwds -L` / `Rem Fwds -R` fields, and quick connect gains **Ctrl+P** / **Ctrl+R** option scanning (`bc@db -L 8080:localhost:80 -R 9000:0.0.0.0:3000`). `pyro.ssh.connect` accepts `remote_forwards`; `pyro.ssh.local_forwards(id)` rows carry `kind = "L" | "R"`; `pyro.ssh.start_local_forward` / `stop_local_forward` take a spec of either flag (L wins on same-text).
+
 ## [2026-12-11] — v0.6.9 (M4 SSH/terminal, interim)
 
 Interim release of milestone M4 progress (user request). Remaining M4 items (port forwarding, SFTP<->SSH cross-open, terminal profiles, split panes, docs) follow.

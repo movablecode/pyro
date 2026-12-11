@@ -3079,6 +3079,37 @@ impl LuaVm {
                         }
                     }
                 }
+                // ssh-09a: local_forwards = { "8080:db:3306", ... } — the
+                // whole list is validated before dialing; one bad spec
+                // refuses the connect instead of half-porting.
+                let mut forwards = Vec::new();
+                if let Ok(t) = opts.get::<Table>("local_forwards") {
+                    let mut specs = Vec::new();
+                    for pair in t.sequence_values::<String>() {
+                        if let Ok(s) = pair {
+                            specs.push(s);
+                        }
+                    }
+                    match crate::portforward::parse_specs(&specs) {
+                        Ok(f) => forwards = f,
+                        Err(e) => return Ok((None, Some(e))),
+                    }
+                }
+                // ssh-09b: remote_forwards = { "2080:api:8080", ... } - same
+                // all-or-nothing gate; one bad -R spec refuses the dial too.
+                let mut remote_forwards = Vec::new();
+                if let Ok(t) = opts.get::<Table>("remote_forwards") {
+                    let mut specs = Vec::new();
+                    for pair in t.sequence_values::<String>() {
+                        if let Ok(s) = pair {
+                            specs.push(s);
+                        }
+                    }
+                    match crate::portforward::parse_remote_specs(&specs) {
+                        Ok(f) => remote_forwards = f,
+                        Err(e) => return Ok((None, Some(e))),
+                    }
+                }
                 let on_connect = opts
                     .get::<Function>("on_connect")
                     .ok()
@@ -3101,6 +3132,8 @@ impl LuaVm {
                     rows,
                     extra_args,
                     program,
+                    forwards,
+                    remote_forwards,
                 }) {
                     Ok(id) => {
                         ssh_cb_c.borrow_mut().insert(
@@ -3152,6 +3185,51 @@ impl LuaVm {
                     tbl.set(idx + 1, row)?;
                 }
                 Ok(tbl)
+            })?,
+        )?;
+        // ssh-09a: per-session forward table. local_forwards(id) returns
+        // { {spec=..., active=..., kind="L"|"R"}, ... } or (nil, err).
+        // ssh-09b: the table carries -R rows too; kind names them.
+        // stop/start flip a forward for the session's NEXT connect (the
+        // running ssh process keeps its listener; docs/manual/ssh/terminal.md).
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "local_forwards",
+            self.lua.create_function(move |lua, id: usize| {
+                match ssh_mgr_c.borrow().list_forwards_flagged(id) {
+                    None => Ok((Option::<mlua::Table>::None, Some(format!("no such ssh session: {id}")))),
+                    Some(rows) => {
+                        let tbl = lua.create_table()?;
+                        for (idx, (kind, spec, active)) in rows.into_iter().enumerate() {
+                            let row = lua.create_table()?;
+                            row.set("kind", kind)?;
+                            row.set("spec", spec)?;
+                            row.set("active", active)?;
+                            tbl.set(idx + 1, row)?;
+                        }
+                        Ok((Some(tbl), Option::<String>::None))
+                    }
+                }
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "stop_local_forward",
+            self.lua.create_function(move |_, (id, spec): (usize, String)| {
+                match ssh_mgr_c.borrow_mut().set_forward_active(id, &spec, false) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "start_local_forward",
+            self.lua.create_function(move |_, (id, spec): (usize, String)| {
+                match ssh_mgr_c.borrow_mut().set_forward_active(id, &spec, true) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
             })?,
         )?;
         // ssh-04b: probe the peer host key BEFORE dialing (ssh-keyscan on a
@@ -5653,6 +5731,75 @@ mod tests {
     }
 
     #[test]
+    fn test_pyro_ssh_local_forwards_bindings() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        #[cfg(unix)]
+        let prog_snippet = r#"program = "sh", extra_args = { "-c", "sleep 30" }"#;
+        #[cfg(windows)]
+        let prog_snippet = r#"program = "cmd.exe", extra_args = { "/C", "ping -n 30 127.0.0.1" }"#;
+        let script = format!(
+            r#"
+            -- one bad spec refuses the whole connect, nothing is dialed
+            local cid, err = pyro.ssh.connect({{
+                {prog_snippet},
+                local_forwards = {{ "8080:db:3306", "broken" }},
+            }})
+            assert(cid == nil and err:find("broken"), tostring(err))
+            assert(#pyro.ssh.list() == 0, "bad forward must not dial")
+
+            cid, err = pyro.ssh.connect({{
+                {prog_snippet},
+                local_forwards = {{ "8080:db:3306", "[::1]:18080:metrics:9090" }},
+                remote_forwards = {{ "2080:api:8080" }},
+            }})
+            assert(cid ~= nil, tostring(err))
+            local fw = pyro.ssh.local_forwards(cid)
+            assert(#fw == 3 and fw[1].spec == "8080:db:3306" and fw[1].active
+                and fw[2].spec == "[::1]:18080:metrics:9090" and fw[2].active)
+            assert(fw[1].kind == "L" and fw[2].kind == "L", "ssh-09a rows keep their kind")
+            -- ssh-09b: -R rows ride the same per-session table and toggle too
+            assert(fw[3].kind == "R" and fw[3].spec == "2080:api:8080" and fw[3].active)
+            assert(pyro.ssh.stop_local_forward(cid, "2080:api:8080"))
+            assert(pyro.ssh.local_forwards(cid)[3].active == false)
+            assert(pyro.ssh.start_local_forward(cid, "2080:api:8080"))
+            assert(pyro.ssh.local_forwards(cid)[3].active)
+
+            local ok, e = pyro.ssh.stop_local_forward(cid, "8080:db:3306")
+            assert(ok, tostring(e))
+            fw = pyro.ssh.local_forwards(cid)
+            assert(fw[1].active == false and fw[2].active)
+            -- stopping again is fine; unknown specs and ids fail with text
+            assert(pyro.ssh.stop_local_forward(cid, " 8080:db:3306 "))
+            local ok2, e2 = pyro.ssh.stop_local_forward(cid, "2222:x:22")
+            assert(not ok2 and e2:find("no such forward"), tostring(e2))
+            assert(pyro.ssh.start_local_forward(cid, "8080:db:3306"))
+            assert(pyro.ssh.local_forwards(cid)[1].active)
+            local ok3, e3 = pyro.ssh.stop_local_forward(999999, "8080:db:3306")
+            assert(not ok3 and e3:find("no such ssh session"), tostring(e3))
+
+            -- ssh-09b: one bad -R spec refuses the whole dial as well
+            local bad2, err2 = pyro.ssh.connect({{
+                {prog_snippet},
+                remote_forwards = {{ "2080:api:8080", "nope" }},
+            }})
+            assert(bad2 == nil and err2:find("nope"), tostring(err2))
+            assert(#pyro.ssh.list() == 1, "bad remote forward must not dial either")
+
+            pyro.ssh.close(cid)
+            local rows, e4 = pyro.ssh.local_forwards(cid)
+            assert(rows == nil and e4 ~= nil)
+            "#,
+            prog_snippet = prog_snippet
+        );
+        vm.lua.load(&script).exec().unwrap();
+    }
+
+    #[test]
     fn test_pyro_sftp_and_ftp_plugin_load() {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
@@ -7929,6 +8076,126 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh_terminal_forwards_pure_layer() {
+        // ssh-09b: the plugin-side per-site forwards layer. Forwards is the
+        // pure on/off bookkeeping (no pyro.* calls): rows/toggle/
+        // enabled_lists/summary, plus Auth.split_specs for the form input
+        // and the serialize round-trip for all three forward lists.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_fw_layer_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_fw.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_fw_test"))
+                local M = assert(fn())
+                local F = assert(M.Forwards, "plugin must export Forwards")
+                local A = assert(M.Auth, "plugin must export Auth")
+
+                -- a site with two -L and one -R, nothing switched off yet
+                local e = { name = "db", host = "db.example",
+                  local_forwards = { "8080:db:3306", "1080" },
+                  remote_forwards = { "2080:api:80" } }
+
+                -- rows: -L entries first, then -R, each with flag/spec/key/on
+                local rows = F.rows(e)
+                assert(#rows == 3, "three saved forwards")
+                assert(rows[1].flag == "L" and rows[1].spec == "8080:db:3306", "L first")
+                assert(rows[2].key == "L 1080", "key carries the flag")
+                assert(rows[3].flag == "R" and rows[3].on, "R listed and on")
+
+                -- toggle flips state, persists via forwards_off, flips back
+                assert(F.toggle(e, "R 2080:api:80") == false, "toggle returns NEW state (off)")
+                assert(F.is_off(e, "R 2080:api:80"), "off is remembered")
+                assert(F.toggle(e, "L 1080") == false, "flip a -L off too")
+                assert(F.toggle(e, "R 2080:api:80") == true, "flip back on")
+                assert(not F.is_off(e, "R 2080:api:80"), "on again")
+
+                -- unknown keys refuse and change nothing
+                local before = #(e.forwards_off or {})
+                assert(F.toggle(e, "L 9999") == nil, "unknown key -> nil")
+                assert(F.toggle(e, "R 9999:x") == nil, "unknown -R key -> nil")
+                assert(#(e.forwards_off or {}) == before, "unknown key changes nothing")
+
+                -- enabled_lists: only the ON specs, split per flag, nil when empty
+                local loc, rem = F.enabled_lists(e)
+                assert(loc and #loc == 1 and loc[1] == "8080:db:3306", "only the one on -L")
+                assert(rem and #rem == 1 and rem[1] == "2080:api:80", "R back on")
+                F.toggle(e, "R 2080:api:80")
+                F.toggle(e, "L 8080:db:3306")
+                local l2, r2 = F.enabled_lists(e)
+                assert(l2 == nil and r2 == nil, "all off -> nil lists (connect contract)")
+
+                -- summary lines for the list rows / details pane
+                local e2 = { local_forwards = { "1234:localhost:80" } }
+                assert(F.summary(e2) == "1 on", "one on")
+                F.toggle(e2, "L 1234:localhost:80")
+                assert(F.summary(e2) == "1 off", "one off")
+                e2.remote_forwards = { "2080:api:80", "9000:0.0.0.0:3000" }
+                assert(F.summary(e2) == "2 on, 1 off", "mixed tally")
+                F.toggle(e2, "L 1234:localhost:80")
+                assert(F.summary(e2) == "3 on", "back to all on")
+                assert(F.summary({}) == nil, "no forwards -> nil")
+
+                -- Auth.split_specs: the form's semicolon-separated input
+                local sp = A.split_specs(" 8080:db:3306; 9000:0.0.0.0:3000 ;; ")
+                assert(sp and #sp == 2 and sp[2] == "9000:0.0.0.0:3000", "split + trim")
+                assert(A.split_specs("") == nil, "empty -> nil")
+                assert(A.split_specs(";  ;") == nil, "blanks -> nil")
+
+                -- the three forward lists survive a serialize -> load round-trip
+                local body = A.serialize({ { name = "x", host = "h", port = 22, user = "",
+                  identity_file = "", use_agent = true,
+                  local_forwards = { "8080:db:3306" },
+                  remote_forwards = { "2080:api:80" },
+                  forwards_off = { "R 2080:api:80" } } })
+                local back = assert(ms.loadstring(body, "@roundtrip"))()
+                local b1 = back[1]
+                assert(b1.local_forwards[1] == "8080:db:3306", "-L round-trip")
+                assert(b1.remote_forwards[1] == "2080:api:80", "-R round-trip")
+                assert(b1.forwards_off[1] == "R 2080:api:80", "off-set round-trip")
+
+                -- wiring contract: the dial consults enabled_lists, connect
+                -- gets BOTH forward params, Ctrl+F opens the manager, and the
+                -- quick input toggles the option scan.
+                assert(src:find("Forwards.enabled_lists entry", 1, true), "dial uses enabled_lists")
+                assert(src:find("local_forwards: loc_fw", 1, true), "connect -L param")
+                assert(src:find("remote_forwards: rem_fw", 1, true), "connect -R param")
+                assert(src:find('ctrl_ch == "f"', 1, true), "Ctrl+F opens the manager")
+                assert(src:find("state.parse_local = not state.parse_local", 1, true), "Ctrl+P toggle")
+                assert(src:find("state.parse_remote = not state.parse_remote", 1, true), "Ctrl+R toggle")
+                -- scope: moonscript locals only bind from their assignment on,
+                -- so Forwards must precede connect_host (closure capture).
+                local f_at = src:find("\nForwards =", 1, true)
+                local c_at = src:find("\nconnect_host = ", 1, true)
+                assert(f_at and c_at and f_at < c_at, "Forwards must be defined before connect_host")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_fw.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_ssh_terminal_hostkey_gate_and_connect_wiring() {
         // ssh-04b: the plugin-side trust gate. HostKeyGate is the pure
         // decision table (no pyro.* calls) that the Popup TUI prompts act
@@ -8103,6 +8370,25 @@ mod tests {
                 assert(back[1].use_agent == false, "bool survives the file")
                 assert(back[2].use_agent == true, "missing flag serializes as true")
 
+                -- ssh-09a: local_forwards is a plain string list; normalize
+                -- keeps it, serialize round-trips it through the file, and
+                -- the connect passes it through untouched.
+                local e3 = A.normalize({ host = "h", local_forwards = { "8080:db:3306", "", "[::1]:1:metrics:9" } })
+                assert(e3.local_forwards and #e3.local_forwards == 2, "empty entries dropped")
+                assert(e3.local_forwards[1] == "8080:db:3306" and e3.local_forwards[2] == "[::1]:1:metrics:9")
+                assert(A.normalize({ host = "h" }).local_forwards == nil, "no forwards -> nil, not {}")
+                assert(A.normalize({ host = "h", local_forwards = "8080:db:3306" }).local_forwards == nil, "not a table -> dropped")
+                local raw2 = A.serialize({ { host = "a" }, { host = "b", local_forwards = { '8080:db:3306', "18080:m:9" } } })
+                local rf2 = assert(ms.loadstring(raw2, "@fw_roundtrip"))
+                local ok2, back2 = pcall(rf2)
+                assert(ok2 and back2[1].local_forwards == nil, "forwardless entry serializes as before")
+                assert(back2[2].local_forwards and #back2[2].local_forwards == 2 and back2[2].local_forwards[1] == '8080:db:3306', "forwards survive the file")
+                -- ssh-09b: the dial asks Forwards.enabled_lists and passes BOTH
+                -- filtered lists to pyro.ssh.connect (off forwards never dial).
+                assert(src:find("Forwards.enabled_lists entry", 1, true), "connect gates through Forwards")
+                assert(src:find('local_forwards: loc_fw', 1, true), "connect passes the ON -L list to pyro.ssh.connect")
+                assert(src:find('remote_forwards: rem_fw', 1, true), "connect passes the ON -R list to pyro.ssh.connect")
+
                 -- extra_args: the agent toggle is plain ssh(1) args
                 local ea = A.extra_args({ use_agent = false })
                 assert(ea[1] == "-o" and ea[2] == "IdentitiesOnly=yes" and #ea == 2, "identities only")
@@ -8135,6 +8421,50 @@ mod tests {
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_plugin_sources_are_lf_and_wiring_patterns_intact() {
+        // win-fix-01: Windows CI checked plugins/ out with CRLF (no
+        // .gitattributes + the runner-default core.autocrlf=true), and the
+        // source-pinning wiring asserts in the ssh_terminal Lua tests match
+        // EXACT "...\n..." sequences read through pyro.fs.read_text - the
+        // stray \r made them die only on Windows. .gitattributes now forces
+        // LF checkouts; this test keeps every plugin source CR-free on
+        // every platform and pins the exact LF-sensitive wiring snippets
+        // the asserts look for, so a regression names itself.
+        let plugins_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+        let mut entries: Vec<_> = std::fs::read_dir(&plugins_dir)
+            .expect("plugins/ dir must exist")
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut checked = 0usize;
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("moon") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                !text.contains('\r'),
+                "{} contains a CR - plugin sources must checkout LF on Windows too (.gitattributes eol=lf, win-fix-01)",
+                path.display()
+            );
+            checked += 1;
+        }
+        assert!(checked >= 4, "expected several .moon plugin sources, found {checked}");
+
+        // the exact multi-line wiring patterns the Windows-failing asserts scan for
+        let ssh = include_str!("../plugins/ssh_terminal.moon");
+        for pat in [
+            "if ok\n        start_ssh!",
+            "reconnect_key(bytes)\n        check_and_connect!",
+            "state.status_msg = \"\"\n  load_hosts!",
+        ] {
+            assert!(ssh.contains(pat), "ssh_terminal.moon lost wiring pattern {pat:?}");
+        }
     }
 
     #[test]

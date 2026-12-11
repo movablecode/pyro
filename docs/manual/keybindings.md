@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 25 contexts.
+Audit result: **0** same-context conflict(s) across 26 contexts.
 
 No context binds the same key twice.
 
@@ -29,9 +29,10 @@ No context binds the same key twice.
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
 - [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 5 keys
 - [TUI Chart Demo (fake quotes)](#workarea.tui_chart_demo) - Workarea TUI, 2 keys
-- [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
-- [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
+- [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 13 keys
+- [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 6 keys
 - [SSH Site Manager (host form)](#popup.ssh_terminal.form) - Popup TUI, 6 keys
+- [SSH Saved Forwards (ssh-09b)](#popup.ssh_terminal.forwards) - Popup TUI, 3 keys
 - [SSH Host Key Check (ssh-04b)](#popup.ssh_terminal.hostkey) - Popup TUI, 4 keys
 - [SSH Rename Tab (ssh-06)](#popup.ssh_terminal.rename) - Popup TUI, 4 keys
 - [SSH Close Confirm (ssh-06)](#popup.ssh_terminal.tabclose) - Popup TUI, 2 keys
@@ -344,6 +345,7 @@ No context binds the same key twice.
 | Ctrl+E | Edit the selected host |
 | Ctrl+K | Clone the selected host ("(Copy)") |
 | Ctrl+D | Delete the selected host |
+| Ctrl+F | (ssh-09b) Toggle this site's saved -L/-R forwards on/off |
 | Any text | Filter the host list as you type |
 | Backspace | Delete one filter character |
 
@@ -356,6 +358,8 @@ No context binds the same key twice.
 | Key | Action |
 | --- | --- |
 | Enter | Connect the typed target user@host[:port] |
+| Ctrl+P | (ssh-09b) Scan the input for -L forward specs (on/off) |
+| Ctrl+R | (ssh-09b) Scan the input for -R forward specs (on/off) |
 | Esc | Back to the host list |
 | Backspace | Delete one character |
 | Any text | Type the target |
@@ -374,6 +378,18 @@ No context binds the same key twice.
 | Esc | Discard the form |
 | Backspace | Delete one character in the field |
 | Any text | Type into the current field |
+
+## SSH Saved Forwards (ssh-09b)
+
+- Context id: `popup.ssh_terminal.forwards`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`on_key`; open with `Ctrl+Alt+T` or command `ssh_terminal:open`)
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Move the forward cursor |
+| Enter / Space | Toggle the selected forward (saved to disk at once) |
+| Esc | Back to the host list |
 
 ## SSH Host Key Check (ssh-04b)
 
