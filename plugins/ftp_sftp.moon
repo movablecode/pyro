@@ -1395,6 +1395,97 @@ Sites =
     return nil, "no such site" unless hosts and tonumber(idx) and hosts[idx]
     table.remove(hosts, idx)
 
+-- ssh-10 cross-open: the SFTP side of the path-handoff contract (unit-tested
+-- from Rust via mlua). Both bundled plugins share the main VM, so payloads
+-- travel on pyro's event bus and are validated BEFORE they reach the other
+-- plugin's UI:
+--   "pyro.open_ssh_here"  {host, port, user, identity_file, name, dir}
+--   "pyro.open_sftp_here" {host, port, user, identity_file, name, dir}
+-- If the receiving plugin is still asleep (lazy activation), publish queues
+-- the payload in the shared pyro._handoff mailbox; the sleeper drains it once
+-- at load, so the handoff is applied the first time that plugin starts.
+Handoff = {}
+
+-- printable host-ish string: no spaces, no control chars, length-capped.
+Handoff.valid_host = (h) ->
+  return false unless type(h) == "string" and h != "" and #h <= 255
+  for i = 1, #h
+    b = h\byte(i)
+    return false if b < 33 or b > 126
+  true
+
+-- absolute remote path with no control characters: the only shape a cd (or a
+-- list_dir target on the other side) may ever be built from.
+Handoff.valid_dir = (d) ->
+  return false unless type(d) == "string" and d\sub(1, 1) == "/"
+  return false if #d > 4096
+  for i = 1, #d
+    b = d\byte(i)
+    return false if b < 32 or b == 127
+  true
+
+-- port: digits in, integer out; anything else is nil (caller defaults).
+Handoff.clean_port = (p) ->
+  n = tonumber(p)
+  return nil unless n
+  n = math.floor(n)
+  return n if n >= 1 and n <= 65535
+  nil
+
+-- Connected SFTP session (its site entry) + the remote pane's folder ->
+-- the payload the SSH plugin dials with. Garbage dirs travel as "" (open
+-- without a cd) rather than poisoning the whole handoff.
+Handoff.ssh_payload = (site, dir) ->
+  return nil, "not on a remote site" unless type(site) == "table" and Handoff.valid_host site.host
+  name = if site.name and site.name != "" then tostring(site.name) else site.host
+  {
+    host: site.host
+    port: Handoff.clean_port(site.port) or 22
+    user: tostring(site.user or "")
+    identity_file: tostring(site.identity_file or "")
+    name: name
+    dir: if Handoff.valid_dir(dir) then dir else ""
+  }
+
+-- SSH tab's payload -> a site entry open_transfer_tab consumes directly.
+-- The folder rides as last_dir, so sftp-10's Sites.start_dir lands the
+-- remote pane there right after the connect (server default as fallback).
+Handoff.sftp_site = (payload) ->
+  return nil, "no handoff payload" unless type(payload) == "table"
+  return nil, "handoff needs a host" unless Handoff.valid_host payload.host
+  dir = payload.dir
+  if dir != nil and dir != "" and not Handoff.valid_dir(dir)
+    dir = ""
+  {
+    protocol: "sftp"
+    host: payload.host
+    port: Handoff.clean_port(payload.port) or 22
+    user: tostring(payload.user or "")
+    password: ""
+    identity_file: tostring(payload.identity_file or "")
+    name: if payload.name and payload.name != "" then tostring(payload.name) else payload.host
+    last_dir: dir or ""
+  }
+
+-- Deliver a handoff: straight over the bus when the other plugin listens,
+-- else into the shared mailbox (latest payload per topic wins - queued
+-- handoffs never burst). Returns "sent" | "queued".
+Handoff.publish = (topic, payload) ->
+  hooks = pyro._hooks
+  if hooks and hooks[topic] and #hooks[topic] > 0
+    pyro.emit topic, payload
+    return "sent"
+  pyro._handoff or= {}
+  pyro._handoff[topic] = payload
+  "queued"
+
+-- Take a queued handoff exactly once (nil when nothing waits).
+Handoff.take = (mailbox, topic) ->
+  return nil unless mailbox
+  p = mailbox[topic]
+  mailbox[topic] = nil
+  p
+
 -- sftp-14: pure directory-comparison helpers behind the pane comparison
 -- highlight (unit-tested from Rust via mlua; no pyro.* calls so they run
 -- anywhere). One pane's rows are looked up in the OTHER pane by name:
@@ -2974,6 +3065,19 @@ open_transfer_tab = (entry) ->
           sess.status = "Compare on (#{Compare.summary cs.stats, cs.rstats})  #{Compare.legend!}"
         else
           sess.status = "Compare off."
+      elseif bytes == "\x05" -- ssh-10: Ctrl+E opens an SSH terminal at the remote pane's folder
+        if sess.xfer_id and sess.remote_cwd != ""
+          payload, err = Handoff.ssh_payload entry, sess.remote_cwd
+          if payload
+            note = Handoff.publish "pyro.open_ssh_here", payload
+            if note == "sent"
+              sess.status = "Opening an SSH terminal at #{sess.remote_cwd}..."
+            else
+              sess.status = "Queued: the SSH tab will open at #{sess.remote_cwd} when it next starts."
+          else
+            sess.status = "SSH here: #{err}"
+        else
+          sess.status = "SSH here: connect the remote pane first (r)."
       elseif bytes == "n" or bytes == "N" or bytes == "s" or bytes == "S" or bytes == "t" or bytes == "T" or bytes == "p" or bytes == "P"
         colmap = { n: "name", s: "size", t: "modified", p: "perms" }
         sess.sort_col, sess.sort_desc = psort.toggle sess.sort_col, sess.sort_desc, colmap[bytes\lower!]
@@ -3280,9 +3384,24 @@ open_ui = ->
 
 pyro.command "open", open_ui, "FTP / SFTP: Site Manager & Dual-Pane Client"
 
+-- ssh-10: cross-open from an SSH tab (F4 there): open a Dual-Pane tab on that
+-- host and land in the folder the terminal reported (best-effort pwd probe on
+-- the SSH side). A handoff queued while this plugin slept is drained now.
+open_from_handoff = (payload) ->
+  site, err = Handoff.sftp_site payload
+  if site
+    open_transfer_tab site
+  else
+    pyro.alert "Open in SFTP", tostring(err)
+
+pyro.on "pyro.open_sftp_here", open_from_handoff
+
+pending_handoff = pyro._handoff and Handoff.take(pyro._handoff, "pyro.open_sftp_here")
+open_from_handoff pending_handoff if pending_handoff
+
 on_deactivate = ->
   if ui.open
     ui.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :TransferLog, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites, :Compare }
+{ :on_deactivate, :pad_right, :SelectionModel, :BulkTransfer, :OverwritePolicy, :TransferQueue, :TransferLog, :RecursePlan, :fops, :psort, :PaneFilter, :Resume, :RemoteEdit, :Reconnect, :Sites, :Compare, :Handoff }

@@ -8661,6 +8661,230 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh10_cross_open_ssh_side_handoff_and_wiring() {
+        // ssh-10: the SSH half of cross-open. Pure Handoff layer (host/dir
+        // validation, shell-quoted cd, best-effort pwd-reply scan, payload ->
+        // connect_host entry, latest-wins mailbox) is unit-tested; the F4
+        // probe + connect-time cd + bus/mailbox drain are pinned by source.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh10_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_fw10.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh10_test"))
+                local L = assert(fn().Handoff, "plugin must export Handoff")
+
+                -- validators: printable host, clean absolute dir, sane port
+                assert(L.valid_host("files.example.org"))
+                assert(not L.valid_host(""), "empty host")
+                assert(not L.valid_host("bad host"), "spaces are out")
+                assert(not L.valid_host("bad\rhost"), "control chars are out")
+                assert(L.valid_dir("/srv/my app"), "spaces allowed in a dir")
+                assert(L.valid_dir("/"))
+                assert(not L.valid_dir("srv"), "relative dir")
+                assert(not L.valid_dir("/bad\npath"), "LF could inject keystrokes")
+                assert(not L.valid_dir("/bad\rpath"), "CR too")
+                assert(L.clean_port("2222") == 2222)
+                assert(L.clean_port(99999) == nil, "port out of range")
+                assert(L.clean_port("ssh") == nil)
+
+                -- cd_command: single-quoted, '\'' -escaped, CRLF terminated;
+                -- anything not a clean absolute path is refused outright.
+                assert(L.cd_command("/srv/my app") == "cd '/srv/my app'\r\n", "spaces survive")
+                assert(L.cd_command("/tmp/it's") == "cd '/tmp/it'\\''s'\r\n", "quote escaped")
+                assert(L.cd_command("/") == "cd '/'\r\n")
+                assert(L.cd_command("etc") == nil, "no relative cd")
+                assert(L.cd_command("") == nil, "no empty cd")
+                assert(L.cd_command("/tmp/a\rb") == nil, "no CR smuggling")
+                assert(L.cd_command("/x'; rm -rf /\r") == nil, "no injection at all")
+
+                -- scan_pwd: the reply line stands alone, printable, no spaces;
+                -- prompt echo and wrapped junk never win.
+                assert(L.scan_pwd("/home/you\r\n") == "/home/you", "bare reply")
+                assert(L.scan_pwd("u@h:~$ pwd\r\n/home/you\r\n") == "/home/you", "echo then reply")
+                assert(L.scan_pwd("u@h:~$ pwd\r") == nil, "nothing yet")
+                assert(L.scan_pwd("/tmp $ pwd\r\n") == nil, "prompt with spaces is not a reply")
+                assert(L.scan_pwd("/tmp $ pwd\r\n/var/log\r\n") == "/var/log", "first clean line wins")
+                assert(L.scan_pwd("x\r\n/a\tb\r\n") == nil, "tabbed path is beyond best effort")
+                assert(L.scan_pwd("\027[0m/broken\r\n") == nil, "escape-polluted line skipped")
+                assert(L.scan_pwd("") == nil, "empty buffer")
+                assert(L.scan_pwd(nil) == nil, "nil buffer")
+
+                -- ssh_entry: payload -> connect_host entry; bad host refuses,
+                -- bad dir degrades to "connect without a cd".
+                local e = assert(L.ssh_entry({ host = "h.example", dir = "/srv/app" }))
+                assert(e.host == "h.example" and e.port == 22, "default port")
+                assert(e.name == "h.example", "host labels the tab")
+                assert(e.cd_dir == "/srv/app", "the folder rides along")
+                local e2 = assert(L.ssh_entry({ host = "h", port = "2222", user = "bob",
+                    identity_file = "/home/bob/.ssh/id", name = "Work", dir = "relative/x" }))
+                assert(e2.port == 2222 and e2.user == "bob" and e2.identity_file == "/home/bob/.ssh/id")
+                assert(e2.name == "Work")
+                assert(e2.cd_dir == "", "junk dir never reaches the shell")
+                local bad1 = { L.ssh_entry(nil) }
+                assert(bad1[1] == nil and bad1[2] ~= nil, "no payload -> reason")
+                local bad2 = { L.ssh_entry({ host = "" }) }
+                assert(bad2[1] == nil, "no host -> refuse")
+
+                -- mailbox: publish with no listener queues (latest wins),
+                -- take drains exactly once.
+                pyro._handoff = {}
+                local p1 = { host = "a", dir = "/x" }
+                assert(L.publish("test.ssh10.topic", p1) == "queued", "asleep receiver -> queued")
+                local p2 = { host = "b", dir = "/y" }
+                assert(L.publish("test.ssh10.topic", p2) == "queued", "latest payload wins")
+                assert(pyro._handoff["test.ssh10.topic"] == p2, "never a burst")
+                assert(L.take(pyro._handoff, "test.ssh10.topic") == p2, "take returns it once")
+                assert(L.take(pyro._handoff, "test.ssh10.topic") == nil, "drained stays drained")
+
+                -- bus: with a listener on the topic publish goes straight in.
+                local got = nil
+                pyro.on("test.ssh10.topic", function(pl) got = pl end)
+                assert(L.publish("test.ssh10.topic", p1) == "sent", "awake receiver -> sent")
+                assert(got == p1, "payload delivered by reference")
+                assert(pyro._handoff["test.ssh10.topic"] == nil, "sent never queues")
+                pyro._handoff = nil
+
+                -- wiring: F4 injects the probe; on_data scans the raw stream;
+                -- a handoff connect cds after settling; load drains the mailbox.
+                assert(src:find([==[elseif bytes == "\x1bOS"]==], 1, true), "F4 intercepted in on_input")
+                assert(src:find([==[pyro.ssh.send conn_id, "pwd\r"]==], 1, true), "pwd probe injected")
+                assert(src:find("Handoff.scan_pwd sess.pwd_buf", 1, true), "reply scanned from on_data")
+                assert(src:find([==[Handoff.publish "pyro.open_sftp_here"]==], 1, true), "answer shipped to SFTP")
+                assert(src:find("cd_cmd = Handoff.cd_command entry.cd_dir", 1, true), "handoff dir -> quoted cd")
+                assert(src:find("pyro.ssh.send sess.conn_id, cd_cmd", 1, true), "cd reaches the live shell")
+                assert(src:find([==[pyro.on "pyro.open_ssh_here", open_from_handoff]==], 1, true), "bus listener")
+                assert(src:find("connect_host entry", 1, true), "handoff opens the tab (gated dial path)")
+                assert(src:find("Handoff.take(pyro._handoff", 1, true), "queued handoff drained at load")
+                return "ok"
+                "##,
+            )
+            .call(tmp_dir.join("ssh_term_fw10.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh10_cross_open_sftp_side_handoff_and_payload_round_trip() {
+        // ssh-10: the SFTP half - Ctrl+E builds the payload from the live
+        // session + remote pane folder; a received payload becomes a site
+        // entry whose last_dir lands the pane there (via sftp-10 start_dir).
+        // The cross-contract is proven end to end in one VM: ftp_sftp's
+        // ssh_payload output must feed ssh_terminal's ssh_entry, and the F4
+        // payload shape must feed back into sftp_site with the path intact.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_sftp10_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("sftp10_a.moon"),
+            include_str!("../plugins/ftp_sftp.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("sftp10_b.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local ftp_path, ssh_path = ...
+                local ftp_src = assert(pyro.fs.read_text(ftp_path))
+                local ssh_src = assert(pyro.fs.read_text(ssh_path))
+                local F = assert(ms.loadstring(ftp_src, "@sftp10_ftp")().Handoff, "ftp must export Handoff")
+                local S = assert(ms.loadstring(ssh_src, "@sftp10_ssh")().Handoff, "ssh must export Handoff")
+                local Fmods = ms.loadstring(ftp_src, "@sftp10_ftp2")()
+
+                -- ssh_payload: connected site + pane folder -> SSH handoff
+                local site = { name = "Work", host = "files.example", port = "2222",
+                    user = "bob", identity_file = "/home/bob/.ssh/id" }
+                local pl = assert(F.ssh_payload(site, "/srv/deploy"))
+                assert(pl.host == "files.example" and pl.port == 2222, "exact dial target")
+                assert(pl.user == "bob" and pl.identity_file == "/home/bob/.ssh/id", "auth travels")
+                assert(pl.name == "Work" and pl.dir == "/srv/deploy", "label + folder")
+                local nop = { F.ssh_payload(nil, "/x") }
+                assert(nop[1] == nil and nop[2] ~= nil, "no site -> reason")
+                assert(F.ssh_payload(site, "relative").dir == "", "junk folder dropped")
+
+                -- sftp_site: payload -> open_transfer_tab site landing on last_dir
+                local site2 = assert(F.sftp_site({ host = "h", port = 22, user = "u",
+                    dir = "/var/log", name = "h" }))
+                assert(site2.protocol == "sftp" and site2.last_dir == "/var/log", "lands via start_dir")
+                assert(Fmods.Sites.start_dir(site2) == "/var/log", "sftp-10 start_dir consumes it")
+                local bare = assert(F.sftp_site({ host = "h" }))
+                assert(bare.port == 22 and bare.last_dir == "", "defaults: 22 + server default cwd")
+                local junk = assert(F.sftp_site({ host = "h", dir = "not/absolute" }))
+                assert(junk.last_dir == "", "junk dir never becomes a listing target")
+                local bad = { F.sftp_site(nil) }
+                assert(bad[1] == nil, "no payload -> refuse")
+
+                -- cross-contract round trip, both directions, one VM:
+                -- SFTP pane -> ssh_entry keeps host/port/user and the folder.
+                local e = assert(S.ssh_entry(F.ssh_payload(site, "/srv/deploy")))
+                assert(e.host == "files.example" and e.port == 2222 and e.user == "bob")
+                assert(e.cd_dir == "/srv/deploy", "path handoff intact SFTP -> SSH")
+                -- F4 payload shape -> sftp_site keeps the pwd'd folder.
+                local s = assert(F.sftp_site({ host = "files.example", port = 2222,
+                    user = "bob", identity_file = "/home/bob/.ssh/id", name = "Work", dir = "/home/bob" }))
+                assert(s.last_dir == "/home/bob", "path handoff intact SSH -> SFTP")
+                assert(s.identity_file == "/home/bob/.ssh/id", "the key travels too")
+
+                -- mailbox on the shared pyro table, drained once by take
+                pyro._handoff = {}
+                assert(F.publish("test.sftp10.topic", { host = "h" }) == "queued")
+                assert(F.take(pyro._handoff, "test.sftp10.topic") ~= nil, "take drains")
+                assert(F.take(pyro._handoff, "test.sftp10.topic") == nil, "only once")
+                pyro._handoff = nil
+
+                -- wiring: Ctrl+E in a session tab hands the pane folder over;
+                -- a payload (bus or queue) opens the Dual-Pane tab; the folder
+                -- lands through the pre-existing sftp-10 start_dir path.
+                assert(ftp_src:find([==[elseif bytes == "\x05"]==], 1, true), "Ctrl+E intercepted")
+                assert(ftp_src:find("Handoff.ssh_payload entry, sess.remote_cwd", 1, true), "pane folder shipped")
+                assert(ftp_src:find([==[Handoff.publish "pyro.open_ssh_here"]==], 1, true), "payload published")
+                assert(ftp_src:find([==[pyro.on "pyro.open_sftp_here", open_from_handoff]==], 1, true), "bus listener")
+                assert(ftp_src:find("Handoff.take(pyro._handoff", 1, true), "queued handoff drained at load")
+                assert(ftp_src:find("open_transfer_tab site", 1, true), "handoff opens a Dual-Pane tab")
+                assert(ftp_src:find("remembered = Sites.start_dir entry", 1, true), "folder lands on connect")
+                return "ok"
+                "##,
+            )
+            .call((tmp_dir.join("sftp10_a.moon").to_string_lossy().to_string(), tmp_dir.join("sftp10_b.moon").to_string_lossy().to_string()))
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_pyro_hostkey_lua_bindings_round_trip() {
         // ssh-04b: the Lua face of src/hostkey.rs that the plugin gate sits
         // on: verify -> accept -> trusted -> changed, plus @revoked lines,
