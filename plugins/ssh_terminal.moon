@@ -72,6 +72,18 @@ Auth =
     s = ((if v == nil then "" else tostring(v)))\gsub("^%s*(.-)%s*$", "%1")\lower!
     if s == "no" or s == "n" or s == "false" or s == "0" or s == "off" then false else true
 
+  -- normalize_forwards: ssh-09a - keep a plain list of non-empty string
+  -- -L specs from a loaded/manual entry; anything else is dropped noise.
+  -- Validity is enforced at connect time (Rust refuses the whole dial and
+  -- the message surfaces in the status line), so loading never fails here.
+  normalize_forwards: (list) ->
+    return nil unless type(list) == "table"
+    out = {}
+    for s in *list
+      if s != nil and tostring(s) != ""
+        table.insert out, tostring(s)
+    if #out > 0 then out else nil
+
   -- normalize: coerce one loaded/parsed entry to the canonical shape and DROP
   -- its password. Second return: true when a non-empty password was present
   -- (a legacy entry whose secret must be scrubbed from disk).
@@ -84,6 +96,7 @@ Auth =
       user: tostring(item.user or "")
       identity_file: tostring(item.identity_file or "")
       use_agent: Auth.parse_flag(item.use_agent)
+      local_forwards: Auth.normalize_forwards(item.local_forwards)
     }, had_pw
 
   -- migrate: normalize a whole loaded list, dropping entries without a host.
@@ -112,7 +125,13 @@ Auth =
     for h in *hosts
       port_num = tonumber(h.port) or 22
       agent = if h.use_agent == false then "false" else "true"
-      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent} }"
+      -- ssh-09a: local_forwards survives the file as a quoted string list;
+      -- entries without forwards serialize EXACTLY as before.
+      fw = ""
+      if h.local_forwards and #h.local_forwards > 0
+        quoted = [Auth.quote(s) for s in *h.local_forwards]
+        fw = ", local_forwards: { " .. table.concat(quoted, ", ") .. " }"
+      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent}#{fw} }"
     table.insert lines, "}"
     table.concat(lines, "\n") .. "\n"
 
@@ -567,6 +586,10 @@ connect_host = (entry) ->
       user: if entry.user and entry.user ~= "" then entry.user else nil
       identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
       extra_args: Auth.extra_args entry
+      -- ssh-09a: optional per-site local_forwards = { "8080:db:3306", ... }
+      -- (plain list of -L specs); Rust validates the whole list BEFORE
+      -- dialing, one bad spec refuses the connect with a status message.
+      local_forwards: if entry.local_forwards and next(entry.local_forwards) then entry.local_forwards else nil
       cols: 100
       rows: 30
       on_connect: (id) ->

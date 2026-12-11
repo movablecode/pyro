@@ -16,6 +16,7 @@ mod package_mgr;
 mod pixel_layer;
 mod plugin_manifest;
 mod pnt;
+mod portforward;
 mod sftp;
 #[cfg(feature = "shot")]
 mod shot;

@@ -264,6 +264,29 @@ read boundary are reassembled. An invalid byte shows as U+FFFD (never two).
 The log file (F3) always keeps the **raw bytes**, so a logged EUC-KR session
 re-opens correctly in any EUC-KR-aware viewer.
 
+## Local port forwarding (-L)
+
+A saved site (or the connect options) can carry a plain list of local
+forwards:
+
+```lua
+local_forwards = {
+  "8080:db.internal:3306",   -- local :8080  ->  db.internal:3306
+  "[::1]:18080:metrics:9090", -- IPv6 bind needs brackets
+}
+```
+
+The grammar is OpenSSH's `-L [bind:]port:host:port`. Every spec is validated
+before dialing — one broken spec refuses the whole connect with a status
+message, so a session never comes up half-ported.
+
+Forwards are listed per session with `pyro.ssh.local_forwards(id)` and can be
+started and stopped with `pyro.ssh.start_local_forward` /
+`pyro.ssh.stop_local_forward`. The listener belongs to the running `ssh`
+process, so **stop takes effect at the session's next connect** — it marks
+the forward inactive instead of killing the live process. Reconnecting the
+tab applies the current on/off set.
+
 ## Wide characters in the grid
 
 CJK and Hangul ideographs, fullwidth forms, and the emoji/pictographic

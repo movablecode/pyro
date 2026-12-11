@@ -3079,6 +3079,22 @@ impl LuaVm {
                         }
                     }
                 }
+                // ssh-09a: local_forwards = { "8080:db:3306", ... } — the
+                // whole list is validated before dialing; one bad spec
+                // refuses the connect instead of half-porting.
+                let mut forwards = Vec::new();
+                if let Ok(t) = opts.get::<Table>("local_forwards") {
+                    let mut specs = Vec::new();
+                    for pair in t.sequence_values::<String>() {
+                        if let Ok(s) = pair {
+                            specs.push(s);
+                        }
+                    }
+                    match crate::portforward::parse_specs(&specs) {
+                        Ok(f) => forwards = f,
+                        Err(e) => return Ok((None, Some(e))),
+                    }
+                }
                 let on_connect = opts
                     .get::<Function>("on_connect")
                     .ok()
@@ -3101,6 +3117,7 @@ impl LuaVm {
                     rows,
                     extra_args,
                     program,
+                    forwards,
                 }) {
                     Ok(id) => {
                         ssh_cb_c.borrow_mut().insert(
@@ -3152,6 +3169,49 @@ impl LuaVm {
                     tbl.set(idx + 1, row)?;
                 }
                 Ok(tbl)
+            })?,
+        )?;
+        // ssh-09a: per-session -L forward table. local_forwards(id) returns
+        // { {spec=..., active=...}, ... } or (nil, err). stop/start flip a
+        // forward for the session's NEXT connect (the running ssh process
+        // keeps its listener; see docs/manual/ssh/terminal.md).
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "local_forwards",
+            self.lua.create_function(move |lua, id: usize| {
+                match ssh_mgr_c.borrow().list_forwards(id) {
+                    None => Ok((Option::<mlua::Table>::None, Some(format!("no such ssh session: {id}")))),
+                    Some(rows) => {
+                        let tbl = lua.create_table()?;
+                        for (idx, (spec, active)) in rows.into_iter().enumerate() {
+                            let row = lua.create_table()?;
+                            row.set("spec", spec)?;
+                            row.set("active", active)?;
+                            tbl.set(idx + 1, row)?;
+                        }
+                        Ok((Some(tbl), Option::<String>::None))
+                    }
+                }
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "stop_local_forward",
+            self.lua.create_function(move |_, (id, spec): (usize, String)| {
+                match ssh_mgr_c.borrow_mut().set_forward_active(id, &spec, false) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        ssh_tbl.set(
+            "start_local_forward",
+            self.lua.create_function(move |_, (id, spec): (usize, String)| {
+                match ssh_mgr_c.borrow_mut().set_forward_active(id, &spec, true) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
             })?,
         )?;
         // ssh-04b: probe the peer host key BEFORE dialing (ssh-keyscan on a
@@ -5653,6 +5713,59 @@ mod tests {
     }
 
     #[test]
+    fn test_pyro_ssh_local_forwards_bindings() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        #[cfg(unix)]
+        let prog_snippet = r#"program = "sh", extra_args = { "-c", "sleep 30" }"#;
+        #[cfg(windows)]
+        let prog_snippet = r#"program = "cmd.exe", extra_args = { "/C", "ping -n 30 127.0.0.1" }"#;
+        let script = format!(
+            r#"
+            -- one bad spec refuses the whole connect, nothing is dialed
+            local cid, err = pyro.ssh.connect({{
+                {prog_snippet},
+                local_forwards = {{ "8080:db:3306", "broken" }},
+            }})
+            assert(cid == nil and err:find("broken"), tostring(err))
+            assert(#pyro.ssh.list() == 0, "bad forward must not dial")
+
+            cid, err = pyro.ssh.connect({{
+                {prog_snippet},
+                local_forwards = {{ "8080:db:3306", "[::1]:18080:metrics:9090" }},
+            }})
+            assert(cid ~= nil, tostring(err))
+            local fw = pyro.ssh.local_forwards(cid)
+            assert(#fw == 2 and fw[1].spec == "8080:db:3306" and fw[1].active
+                and fw[2].spec == "[::1]:18080:metrics:9090" and fw[2].active)
+
+            local ok, e = pyro.ssh.stop_local_forward(cid, "8080:db:3306")
+            assert(ok, tostring(e))
+            fw = pyro.ssh.local_forwards(cid)
+            assert(fw[1].active == false and fw[2].active)
+            -- stopping again is fine; unknown specs and ids fail with text
+            assert(pyro.ssh.stop_local_forward(cid, " 8080:db:3306 "))
+            local ok2, e2 = pyro.ssh.stop_local_forward(cid, "2222:x:22")
+            assert(not ok2 and e2:find("no such forward"), tostring(e2))
+            assert(pyro.ssh.start_local_forward(cid, "8080:db:3306"))
+            assert(pyro.ssh.local_forwards(cid)[1].active)
+            local ok3, e3 = pyro.ssh.stop_local_forward(999999, "8080:db:3306")
+            assert(not ok3 and e3:find("no such ssh session"), tostring(e3))
+
+            pyro.ssh.close(cid)
+            local rows, e4 = pyro.ssh.local_forwards(cid)
+            assert(rows == nil and e4 ~= nil)
+            "#,
+            prog_snippet = prog_snippet
+        );
+        vm.lua.load(&script).exec().unwrap();
+    }
+
+    #[test]
     fn test_pyro_sftp_and_ftp_plugin_load() {
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
@@ -8102,6 +8215,21 @@ mod tests {
                 assert(back[1].port == 2222 and back[1].identity_file == "~/k", "port + key path survive")
                 assert(back[1].use_agent == false, "bool survives the file")
                 assert(back[2].use_agent == true, "missing flag serializes as true")
+
+                -- ssh-09a: local_forwards is a plain string list; normalize
+                -- keeps it, serialize round-trips it through the file, and
+                -- the connect passes it through untouched.
+                local e3 = A.normalize({ host = "h", local_forwards = { "8080:db:3306", "", "[::1]:1:metrics:9" } })
+                assert(e3.local_forwards and #e3.local_forwards == 2, "empty entries dropped")
+                assert(e3.local_forwards[1] == "8080:db:3306" and e3.local_forwards[2] == "[::1]:1:metrics:9")
+                assert(A.normalize({ host = "h" }).local_forwards == nil, "no forwards -> nil, not {}")
+                assert(A.normalize({ host = "h", local_forwards = "8080:db:3306" }).local_forwards == nil, "not a table -> dropped")
+                local raw2 = A.serialize({ { host = "a" }, { host = "b", local_forwards = { '8080:db:3306', "18080:m:9" } } })
+                local rf2 = assert(ms.loadstring(raw2, "@fw_roundtrip"))
+                local ok2, back2 = pcall(rf2)
+                assert(ok2 and back2[1].local_forwards == nil, "forwardless entry serializes as before")
+                assert(back2[2].local_forwards and #back2[2].local_forwards == 2 and back2[2].local_forwards[1] == '8080:db:3306', "forwards survive the file")
+                assert(src:find('local_forwards: if entry.local_forwards and next(entry.local_forwards) then entry.local_forwards else nil', 1, true), "connect passes site forwards to pyro.ssh.connect")
 
                 -- extra_args: the agent toggle is plain ssh(1) args
                 local ea = A.extra_args({ use_agent = false })

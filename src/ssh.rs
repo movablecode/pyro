@@ -3,6 +3,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
+use crate::portforward::{ForwardTable, LocalForward};
+
 #[derive(Clone, Debug)]
 pub struct SshConnectOpts {
     pub host: String,
@@ -13,6 +15,8 @@ pub struct SshConnectOpts {
     pub rows: u16,
     pub extra_args: Vec<String>,
     pub program: Option<String>,
+    /// ssh-09a: local port forwards (-L) baked into the ssh command.
+    pub forwards: Vec<LocalForward>,
 }
 
 impl Default for SshConnectOpts {
@@ -26,6 +30,7 @@ impl Default for SshConnectOpts {
             rows: 24,
             extra_args: Vec::new(),
             program: None,
+            forwards: Vec::new(),
         }
     }
 }
@@ -47,6 +52,8 @@ struct SshSessionHandle {
     target: String,
     backend: Arc<Mutex<PtyBackend>>,
     closed: Arc<AtomicBool>,
+    /// ssh-09a: this session's -L forwards with start/stop state.
+    forwards: ForwardTable,
 }
 
 pub struct SshManager {
@@ -126,9 +133,30 @@ impl SshManager {
                 target,
                 backend: backend_arc,
                 closed,
+                forwards: ForwardTable::from_active(opts.forwards.clone()),
             },
         );
         Ok(id)
+    }
+
+    /// ssh-09a: this session's forwards as (canonical spec, active) rows.
+    pub fn list_forwards(&self, id: usize) -> Option<Vec<(String, bool)>> {
+        self.sessions.get(&id).map(|h| h.forwards.rows())
+    }
+
+    /// ssh-09a: start (active=true) / stop (active=false) one forward of a
+    /// live session. The running ssh process keeps its listener either way;
+    /// the state decides what the session's NEXT connect carries.
+    pub fn set_forward_active(&mut self, id: usize, spec: &str, active: bool) -> Result<(), String> {
+        let h = self
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| format!("no such ssh session: {id}"))?;
+        if active {
+            h.forwards.start(spec)
+        } else {
+            h.forwards.stop(spec)
+        }
     }
 
     /// ssh-04b: probe the peer's host key BEFORE dialing, using ssh-keyscan
@@ -215,6 +243,9 @@ impl SshManager {
 
 fn build_ssh_command(opts: &SshConnectOpts) -> (String, Vec<String>) {
     if let Some(prog) = &opts.program {
+        // Program override is the test/embedded escape hatch: the caller
+        // owns the whole command line, so forwards are NOT injected here
+        // (the session's forward table still reflects them for the UI).
         return (prog.clone(), opts.extra_args.clone());
     }
     let mut args = vec![
@@ -236,6 +267,10 @@ fn build_ssh_command(opts: &SshConnectOpts) -> (String, Vec<String>) {
             args.push("-i".to_string());
             args.push(trimmed.to_string());
         }
+    }
+    // ssh-09a: -L flags before the destination, in list order.
+    for f in &opts.forwards {
+        args.extend(f.ssh_args());
     }
     for extra in &opts.extra_args {
         args.push(extra.clone());
@@ -1223,5 +1258,59 @@ mod tests {
         assert!(args.contains(&"ConnectTimeout=10".to_string()));
         assert!(args.contains(&"ServerAliveInterval=30".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("smlee@192.168.45.62"));
+    }
+
+    // ssh-09a: -L forwards in the command line + per-session start/stop.
+    #[test]
+    fn test_build_ssh_command_local_forwards() {
+        let forwards = crate::portforward::parse_specs(&[
+            "8080:db.internal:3306".into(),
+            "[::1]:18080:metrics:9090".into(),
+        ])
+        .unwrap();
+        let (_prog, args) = build_ssh_command(&SshConnectOpts {
+            host: "gateway".into(),
+            forwards,
+            extra_args: vec!["-N".into()],
+            ..Default::default()
+        });
+        assert_eq!(args.last().map(String::as_str), Some("gateway"));
+        // -L pairs land in list order, always before the destination
+        let l = args.iter().position(|a| a == "-L").unwrap();
+        assert_eq!(&args[l..l + 2], ["-L", "8080:db.internal:3306"]);
+        let l2 = args[l + 2..].iter().position(|a| a == "-L").unwrap() + l + 2;
+        assert_eq!(&args[l2..l2 + 2], ["-L", "[::1]:18080:metrics:9090"]);
+        assert!(args.windows(2).any(|w| w == ["-N", "gateway"]), "extra still lands before dest: {args:?}");
+    }
+
+    #[test]
+    fn test_session_forward_table_start_stop() {
+        let mut mgr = SshManager::new();
+        let opts = SshConnectOpts {
+            program: Some("sh".into()),
+            extra_args: vec!["-c".into(), "sleep 5".into()],
+            forwards: crate::portforward::parse_specs(&[
+                "8080:db:3306".into(),
+                "18080:metrics:9090".into(),
+            ])
+            .unwrap(),
+            ..Default::default()
+        };
+        let id = mgr.connect(opts).expect("PTY spawn");
+        assert_eq!(
+            mgr.list_forwards(id),
+            Some(vec![
+                ("8080:db:3306".into(), true),
+                ("18080:metrics:9090".into(), true),
+            ])
+        );
+        mgr.set_forward_active(id, "8080:db:3306", false).unwrap();
+        assert_eq!(mgr.list_forwards(id).unwrap()[0], ("8080:db:3306".into(), false));
+        mgr.set_forward_active(id, "8080:db:3306", true).unwrap();
+        assert!(mgr.list_forwards(id).unwrap().iter().all(|(_, a)| *a));
+        assert!(mgr.set_forward_active(id, "2222:x:22", false).is_err());
+        assert!(mgr.set_forward_active(99999, "8080:db:3306", false).is_err());
+        mgr.close(id);
+        assert_eq!(mgr.list_forwards(id), None);
     }
 }

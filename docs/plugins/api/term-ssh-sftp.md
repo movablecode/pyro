@@ -18,6 +18,16 @@
 ## `pyro.ssh` (SSH Client)
 
 - `pyro.ssh.connect(opts)` — Starts an async SSH connection session.
+  Accepts optional `local_forwards = { "8080:db:3306", "[::1]:18080:metrics:9090" }` —
+  local port forwards passed to `ssh -L` (grammar `[bind:]port:host:port`).
+  The whole list is validated before dialing; one invalid spec returns
+  `(nil, err)` and dials nothing.
+- `pyro.ssh.local_forwards(id)` — This session's forwards as
+  `{ { spec = "8080:db:3306", active = true }, ... }`, or `(nil, err)`.
+- `pyro.ssh.stop_local_forward(id, spec)` / `pyro.ssh.start_local_forward(id, spec)` —
+  Marks a forward stopped/active for the session's **next** connect; returns
+  `(ok, err)`. The running `ssh` process keeps its current listener either
+  way — see [Local port forwarding](/manual/ssh/terminal#local-port-forwarding-l).
 - `pyro.ssh.send(id, data)` — Sends input bytes to the remote shell.
 - `pyro.ssh.resize(id, cols, rows)` — Notifies the remote PTY of terminal dimension changes.
 - `pyro.ssh.list()` — Lists active SSH sessions.
