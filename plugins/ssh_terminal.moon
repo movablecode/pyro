@@ -433,6 +433,98 @@ Forwards =
     return "#{off} off" if on == 0
     "#{on} on, #{off} off"
 
+-- ssh-10 cross-open: this plugin's half of the path-handoff contract with
+-- the ftp_sftp plugin (unit-tested from Rust via mlua; the pure parts make no
+-- pyro.* calls). SFTP pane -> here: connect_host with cd_dir, dialed with a
+-- quoted cd after the login shell settles. Here -> SFTP: F4 probes the live
+-- shell with pwd and ships the answer over the bus / mailbox (see Handoff
+-- in ftp_sftp.moon for the shared contract).
+Handoff = {}
+
+-- printable host-ish string: no spaces, no control chars, length-capped.
+Handoff.valid_host = (h) ->
+  return false unless type(h) == "string" and h != "" and #h <= 255
+  for i = 1, #h
+    b = h\byte(i)
+    return false if b < 33 or b > 126
+  true
+
+-- absolute remote path with no control characters (CR/LF could inject
+-- keystrokes into the login shell, so they are refused outright).
+Handoff.valid_dir = (d) ->
+  return false unless type(d) == "string" and d\sub(1, 1) == "/"
+  return false if #d > 4096
+  for i = 1, #d
+    b = d\byte(i)
+    return false if b < 32 or b == 127
+  true
+
+-- port: digits in, integer out; anything else is nil (caller defaults).
+Handoff.clean_port = (p) ->
+  n = tonumber(p)
+  return nil unless n
+  n = math.floor(n)
+  return n if n >= 1 and n <= 65535
+  nil
+
+-- Shell-quoted cd for the fresh login shell: single-quotes around it with
+-- the '\'' escape, so spaces, tabs and quotes in the path survive untouched
+-- and nothing else can slip through (valid_dir already banned control chars).
+Handoff.cd_command = (dir) ->
+  return nil unless Handoff.valid_dir dir
+  "cd '" .. (dir\gsub("'", "'\\''")) .. "'\r\n"
+
+-- Best-effort parser for the pwd probe reply. After writing "pwd\r" the
+-- remote echoes the command inside its prompt line; the genuine reply sits
+-- ALONE on its own line: starts with '/', printable-only, no spaces (a path
+-- that breaks this rule is beyond best-effort - the timeout says so). nil
+-- keeps probing; a clean line wins the moment it scrolls in.
+Handoff.scan_pwd = (buf) ->
+  return nil unless type(buf) == "string" and buf != ""
+  for line in (buf .. "\n")\gmatch "([^\r\n]*)[\r\n]"
+    if line\sub(1, 1) == "/" and line != "/"
+      clean = true
+      for i = 1, #line
+        b = line\byte(i)
+        if b < 33 or b == 127
+          clean = false
+          break
+      return line if clean
+  nil
+
+-- SFTP payload -> an entry connect_host accepts. Odd dirs degrade to "no cd"
+-- rather than refusing the whole connect; the host is the one hard part.
+Handoff.ssh_entry = (payload) ->
+  return nil, "no handoff payload" unless type(payload) == "table"
+  return nil, "handoff needs a host" unless Handoff.valid_host payload.host
+  {
+    name: if payload.name and payload.name != "" then tostring(payload.name) else payload.host
+    host: payload.host
+    port: Handoff.clean_port(payload.port) or 22
+    user: tostring(payload.user or "")
+    identity_file: tostring(payload.identity_file or "")
+    cd_dir: if Handoff.valid_dir(payload.dir) then payload.dir else ""
+  }
+
+-- Deliver a handoff: straight over the bus when the other plugin listens,
+-- else into the shared mailbox (latest payload per topic wins). Returns
+-- "sent" | "queued".
+Handoff.publish = (topic, payload) ->
+  hooks = pyro._hooks
+  if hooks and hooks[topic] and #hooks[topic] > 0
+    pyro.emit topic, payload
+    return "sent"
+  pyro._handoff or= {}
+  pyro._handoff[topic] = payload
+  "queued"
+
+-- Take a queued handoff exactly once (nil when nothing waits).
+Handoff.take = (mailbox, topic) ->
+  return nil unless mailbox
+  p = mailbox[topic]
+  mailbox[topic] = nil
+  p
+
 -- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
 -- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
 -- two tabs connecting at once never fight over the one Popup TUI slot.
@@ -688,6 +780,27 @@ connect_host = (entry) ->
       on_data: (id, bytes) ->
         -- ssh-07: the log mirrors raw terminal output while enabled.
         pyro.fs.append_text(sess.log_path, bytes) if sess.log_on
+        -- ssh-10: the F4 pwd probe siphons its answer out of the raw stream
+        -- (everything still lands in the tab untouched; capture only scans).
+        if sess.pwd_pending and not sess.pwd_done
+          sess.pwd_buf = (sess.pwd_buf or "") .. (bytes or "")
+          found = Handoff.scan_pwd sess.pwd_buf
+          if found
+            sess.pwd_done = true
+            sess.pwd_pending = false
+            note = Handoff.publish "pyro.open_sftp_here", {
+              host: entry.host
+              port: tonumber(entry.port) or 22
+              user: entry.user or ""
+              identity_file: entry.identity_file or ""
+              name: entry.name or entry.host
+              dir: found
+            }
+            extra = if note == "sent" then "..." else " (SFTP tab opens it on start)..."
+            write_term "\x1b[90m[pyro] Opening SFTP at #{found}#{extra}\x1b[0m\r\n"
+          elseif #sess.pwd_buf > 8192
+            sess.pwd_pending = false
+            write_term "\x1b[33m[pyro] No readable pwd reply - SFTP handoff cancelled.\x1b[0m\r\n"
         pyro.term.write sess.tid, bytes
       on_close: (id, reason) ->
         sess.conn_id = nil
@@ -701,6 +814,15 @@ connect_host = (entry) ->
       write_term "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
     else
       sess.conn_id = cid
+      -- ssh-10: cross-open from SFTP: have the login shell cd into the folder
+      -- the SFTP pane was looking at. A short settle delay lets the shell
+      -- print its first prompt before the cd reaches it (best effort).
+      if entry.cd_dir and entry.cd_dir != ""
+        cd_cmd = Handoff.cd_command entry.cd_dir
+        if cd_cmd
+          pyro.timer.after 400, ->
+            if not sess.closed and sess.conn_id
+              pyro.ssh.send sess.conn_id, cd_cmd
 
   -- ssh-07: F3 toggles this tab's session log. One timestamped file per
   -- tab under <config>/ssh-logs/, created on the first ON and reused for
@@ -759,6 +881,19 @@ connect_host = (entry) ->
         RenamePrompt.open sess
       elseif bytes == "\x1bOR"
         toggle_log sess
+      elseif bytes == "\x1bOS"
+        -- ssh-10: F4 opens an SFTP Dual-Pane tab at this terminal's current
+        -- folder, found best-effort by asking the live remote shell for pwd.
+        if conn_id and not sess.pwd_pending
+          sess.pwd_pending = true
+          sess.pwd_done = false
+          sess.pwd_buf = ""
+          write_term "\x1b[90m[pyro] Asking the remote shell for its folder...\x1b[0m\r\n"
+          pyro.ssh.send conn_id, "pwd\r"
+          pyro.timer.after 5000, ->
+            if sess.pwd_pending and not sess.pwd_done
+              sess.pwd_pending = false
+              write_term "\x1b[33m[pyro] No pwd reply in time - SFTP handoff cancelled.\x1b[0m\r\n"
       elseif conn_id
         pyro.ssh.send conn_id, bytes
       elseif disconnected and Disconnect.reconnect_key(bytes)
@@ -1192,9 +1327,24 @@ open_ui = (mode) ->
 pyro.command "open", (-> open_ui("list")), "SSH: Connect / Manage Destinations"
 pyro.command "quick", (-> open_ui("quick")), "SSH: Quick Connect"
 
+-- ssh-10: cross-open from an SFTP pane: open right onto that folder (the
+-- host-key gate runs first, exactly like every other dial). A handoff
+-- queued while this plugin slept is drained now, at load.
+open_from_handoff = (payload) ->
+  entry, err = Handoff.ssh_entry payload
+  if entry
+    connect_host entry
+  else
+    pyro.alert "Open in SSH Terminal", tostring(err)
+
+pyro.on "pyro.open_ssh_here", open_from_handoff
+
+pending_handoff = pyro._handoff and Handoff.take(pyro._handoff, "pyro.open_ssh_here")
+open_from_handoff pending_handoff if pending_handoff
+
 on_deactivate = ->
   if state.open
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog, :Forwards }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth, :Sessions, :SessionLog, :Forwards, :Handoff }

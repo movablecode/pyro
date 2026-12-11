@@ -3,9 +3,10 @@ use crate::editor::autocomplete;
 use crate::editor::buffer::{Buffer, ReloadChoice};
 use crate::editor::filetree;
 use crate::editor::treeops;
+use crate::term_group::Group;
 use crate::terminal::TerminalSession;
 use ropey::Rope;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Discriminates editor document tabs from terminal emulator tabs.
@@ -171,8 +172,55 @@ pub struct Workspace {
     pub closed_tabs: Vec<PathBuf>,
     /// ed-14: files opened most recently (front = newest), feeds Ctrl+P ranking.
     pub recent_files: RecentFiles,
+    /// term-02b2: split-pane groups keyed by the terminal tab's own session id
+    /// (the id its `TabKind::Terminal` points at, forever: input, resize and
+    /// close callbacks stay registered under it even when the tab's original
+    /// session pane closes and focus lands on a split pane).
+    pub term_groups: BTreeMap<usize, TermGroupState>,
+    /// term-02b2: `close_tab_at` parks the pane ids of a dying group here so
+    /// every close path (Ctrl-W, close-others, modal close...) can kill each
+    /// pane's PTY via `drain_closed_group_panes` + `emit_term_pane_close`.
+    pub closed_term_groups: Vec<(usize, Vec<usize>)>,
     next_buffer_id: usize,
     next_terminal_id: usize,
+}
+
+/// term-02b2: one split-pane group owned by a terminal tab. The tab's own
+/// TerminalSession joins as pane 0; further panes are extra TerminalSessions
+/// in `Workspace.terminals` without their own tabs (the tab is their only
+/// handle, and closing the tab closes every pane).
+#[derive(Clone, Debug)]
+pub struct TermGroupState {
+    pub group: Group,
+    /// Layout pane id -> TerminalSession id.
+    pub panes: BTreeMap<u32, usize>,
+}
+
+/// What a routed key did to a split-pane group (term-02b2). The caller in
+/// main.rs performs the real side effects: ask the tab's plugin to launch a
+/// shell into an opened pane, and emit the pane close (killing its PTY).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermGroupOutcome {
+    /// Layout did not change (or only focus moved): repaint.
+    Nothing,
+    /// A pane session was created at `cols x rows` and is now focused.
+    /// `resized` lists SURVIVING panes `(session, cols, rows)` whose cells
+    /// shrank: the caller emits one term resize per entry.
+    Opened {
+        pane_sess: usize,
+        cols: usize,
+        rows: usize,
+        resized: Vec<(usize, usize, usize)>,
+    },
+    /// The pane session was destroyed. `tab_closed = true` means the last
+    /// pane closed: the tab is already gone, the caller just emits closes.
+    /// `resized` lists survivors `(session, cols, rows)` that reclaimed the
+    /// closed pane's cells.
+    Closed {
+        pane_sess: usize,
+        tab_closed: bool,
+        resized: Vec<(usize, usize, usize)>,
+    },
 }
 
 impl Workspace {
@@ -197,6 +245,8 @@ impl Workspace {
             active_tab: 0,
             closed_tabs: Vec::new(),
             recent_files: RecentFiles::default(),
+            term_groups: BTreeMap::new(),
+            closed_term_groups: Vec::new(),
             next_buffer_id: 1,
             next_terminal_id: 1,
         };
@@ -453,8 +503,17 @@ impl Workspace {
     fn retain_open_backing_stores(&mut self) {
         self.buffers
             .retain(|b| self.tabs.iter().any(|t| t.buffer_id() == Some(b.id)));
-        self.terminals
-            .retain(|term| self.tabs.iter().any(|t| t.terminal_id() == Some(term.id)));
+        // term-02b2: split panes have no tab of their own; they stay alive as
+        // long as their group's tab is open (groups die in close_tab_at).
+        let pane_ids: Vec<usize> = self
+            .term_groups
+            .values()
+            .flat_map(|st| st.panes.values().copied())
+            .collect();
+        self.terminals.retain(|term| {
+            pane_ids.contains(&term.id)
+                || self.tabs.iter().any(|t| t.terminal_id() == Some(term.id))
+        });
     }
 
     fn close_preview_tabs(&mut self) {
@@ -516,14 +575,32 @@ impl Workspace {
         id
     }
 
+    /// The session keyboard input goes to for a terminal tab: the group's
+    /// focused pane when split, else the tab's own session (term-02b2).
+    fn tab_focused_session(&self, tab_tid: usize) -> usize {
+        self.term_groups
+            .get(&tab_tid)
+            .and_then(|st| st.group.focus().and_then(|p| st.panes.get(&p).copied()))
+            .unwrap_or(tab_tid)
+    }
+
+    /// term-02b2: the id the active terminal TAB points at (its group key).
+    /// Differs from `active_terminal().id` when the tab is split and focus
+    /// sits on a pane other than the tab's own session.
+    pub fn active_terminal_tab_id(&self) -> Option<usize> {
+        self.tabs.get(self.active_tab)?.terminal_id()
+    }
+
     pub fn active_terminal(&self) -> Option<&TerminalSession> {
         let tid = self.tabs.get(self.active_tab)?.terminal_id()?;
-        self.terminals.iter().find(|t| t.id == tid)
+        let sid = self.tab_focused_session(tid);
+        self.terminals.iter().find(|t| t.id == sid)
     }
 
     pub fn active_terminal_mut(&mut self) -> Option<&mut TerminalSession> {
         let tid = self.tabs.get(self.active_tab)?.terminal_id()?;
-        self.terminals.iter_mut().find(|t| t.id == tid)
+        let sid = self.tab_focused_session(tid);
+        self.terminals.iter_mut().find(|t| t.id == sid)
     }
 
     pub fn terminal_by_id_mut(&mut self, id: usize) -> Option<&mut TerminalSession> {
@@ -533,6 +610,179 @@ impl Workspace {
     pub fn close_terminal_id(&mut self, id: usize) {
         if let Some(idx) = self.tabs.iter().position(|t| t.terminal_id() == Some(id)) {
             self.close_tab_at(idx);
+        }
+    }
+
+    /// term-02b2: the active tab's split panes as `(session, x, y, w, h)`
+    /// cell rects, empty when the tab is not split (the single-pane paint
+    /// path). A group that collapsed back to one pane paints as a normal
+    /// tab; the group stays for future splits.
+    pub fn active_group_panes(&self) -> Vec<(&TerminalSession, u32, u32, u32, u32)> {
+        let tid = match self.tabs.get(self.active_tab).and_then(|t| t.terminal_id()) {
+            Some(t) => t,
+            None => return Vec::new(),
+        };
+        let st = match self.term_groups.get(&tid) {
+            Some(st) if st.panes.len() > 1 => st,
+            _ => return Vec::new(),
+        };
+        st.group
+            .rects()
+            .into_iter()
+            .filter_map(|(pid, x, y, w, h)| {
+                let sid = *st.panes.get(&pid)?;
+                self.terminals.iter().find(|t| t.id == sid).map(|t| (t, x, y, w, h))
+            })
+            .collect()
+    }
+
+    /// term-02b2: the tab's content area changed — re-tile the group and
+    /// resize every pane session. Returns the `(session, cols, rows)` that
+    /// actually changed (the caller emits one term resize per entry), or
+    /// None when the active tab has no group (single-session path).
+    pub fn resize_active_group(&mut self, cols: usize, rows: usize) -> Option<Vec<(usize, usize, usize)>> {
+        let tid = self.tabs.get(self.active_tab)?.terminal_id()?;
+        let resizes = self.term_groups.get_mut(&tid)?.group.resize(cols as u32, rows as u32);
+        let st = self.term_groups.get(&tid)?;
+        let mut changed = Vec::new();
+        for (pid, w, h) in resizes {
+            if let Some(sid) = st.panes.get(&pid).copied() {
+                if let Some(idx) = self.terminals.iter().position(|t| t.id == sid) {
+                    let (c, r) = (self.terminals[idx].cols, self.terminals[idx].rows);
+                    if c != w as usize || r != h as usize {
+                        self.terminals[idx].resize(w as usize, h as usize);
+                        changed.push((sid, w as usize, h as usize));
+                    }
+                }
+            }
+        }
+        Some(changed)
+    }
+
+    /// term-02b2: route a key through a terminal tab's split-pane commands
+    /// BEFORE it reaches the shell. Returns None when the caller should send
+    /// the key to the focused pane: either the key is not a group command, or
+    /// this tab has no group yet and `split_supported` is false (the first
+    /// split needs the tab's plugin `on_pane_open` to launch a PTY shell into
+    /// the new pane). The caller passes `tab_tid` = the TAB's id, not the
+    /// focused pane's session id (see `active_terminal_tab_id`).
+    pub fn terminal_group_key(
+        &mut self,
+        tab_tid: usize,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        key_name: &str,
+        text: Option<&str>,
+        split_supported: bool,
+    ) -> Option<TermGroupOutcome> {
+        use crate::term_group::{route_key, Cmd, Effect};
+        let cmd = route_key(ctrl, shift, alt, key_name, text);
+        if !self.term_groups.contains_key(&tab_tid) {
+            if !matches!(cmd, Cmd::SplitH | Cmd::SplitV) || !split_supported {
+                return None;
+            }
+            // First split: the group starts from the tab's own session.
+            let (cols, rows) = self
+                .terminals
+                .iter()
+                .find(|t| t.id == tab_tid)
+                .map(|t| (t.cols as u32, t.rows as u32))?;
+            let mut st = TermGroupState {
+                group: Group::new(cols, rows),
+                panes: BTreeMap::new(),
+            };
+            st.panes.insert(0, tab_tid);
+            self.term_groups.insert(tab_tid, st);
+        }
+        let effect = {
+            let st = self.term_groups.get_mut(&tab_tid)?;
+            let (cmd, e) = st.group.key(ctrl, shift, alt, key_name, text);
+            // `Pane` = not a group chord: the focused pane's shell wants it.
+            if matches!(cmd, Cmd::Pane) {
+                return None;
+            }
+            e
+        };
+        match effect {
+            Effect::Nothing | Effect::Refocus => Some(TermGroupOutcome::Nothing),
+            Effect::Opened { id, resizes } => {
+                let (w, h) = resizes
+                    .iter()
+                    .find(|(pid, _, _)| *pid == id)
+                    .map(|(_, w, h)| (*w, *h))
+                    .unwrap_or((80, 24));
+                let sess_id = self.next_terminal_id;
+                self.next_terminal_id += 1;
+                self.terminals
+                    .push(TerminalSession::new(sess_id, "pane", w as usize, h as usize));
+                let st = self.term_groups.get_mut(&tab_tid)?;
+                st.panes.insert(id, sess_id);
+                let mut resized = Vec::new();
+                for (pid, pw, ph) in resizes {
+                    if pid == id {
+                        continue;
+                    }
+                    if let Some(sid) = st.panes.get(&pid).copied() {
+                        if let Some(term) = self.terminals.iter_mut().find(|t| t.id == sid) {
+                            if term.cols != pw as usize || term.rows != ph as usize {
+                                term.resize(pw as usize, ph as usize);
+                                resized.push((sid, pw as usize, ph as usize));
+                            }
+                        }
+                    }
+                }
+                Some(TermGroupOutcome::Opened {
+                    pane_sess: sess_id,
+                    cols: w as usize,
+                    rows: h as usize,
+                    resized,
+                })
+            }
+            Effect::Closed { id, empty, resizes } => {
+                let closed_sess = self.term_groups.get_mut(&tab_tid)?.panes.remove(&id)?;
+                if empty {
+                    // Last pane: the tab itself closes. `close_tab_at` removes
+                    // the group and parks the surviving pane ids for the
+                    // caller (emit_term_close_tab kills each PTY, then the
+                    // tab's own close) exactly like a normal Ctrl-W here.
+                    if let Some(idx) = self
+                        .tabs
+                        .iter()
+                        .position(|t| t.terminal_id() == Some(tab_tid))
+                    {
+                        self.close_tab_at(idx);
+                    }
+                    return Some(TermGroupOutcome::Closed {
+                        pane_sess: closed_sess,
+                        tab_closed: true,
+                        resized: Vec::new(),
+                    });
+                }
+                self.terminals.retain(|t| t.id != closed_sess);
+                // The tab's own id stays the group key even when pane 0 was
+                // the session that closed: every plugin callback (input,
+                // resize, close) stays registered under it, and the focused
+                // session is resolved through the group on every access.
+                // Survivors reclaim the closed pane's cells.
+                let st = self.term_groups.get_mut(&tab_tid)?;
+                let mut resized = Vec::new();
+                for (pid, pw, ph) in resizes {
+                    if let Some(sid) = st.panes.get(&pid).copied() {
+                        if let Some(term) = self.terminals.iter_mut().find(|t| t.id == sid) {
+                            if term.cols != pw as usize || term.rows != ph as usize {
+                                term.resize(pw as usize, ph as usize);
+                                resized.push((sid, pw as usize, ph as usize));
+                            }
+                        }
+                    }
+                }
+                Some(TermGroupOutcome::Closed {
+                    pane_sess: closed_sess,
+                    tab_closed: false,
+                    resized,
+                })
+            }
         }
     }
 
@@ -778,6 +1028,20 @@ impl Workspace {
             return;
         }
         let removed = self.tabs.remove(idx);
+        // term-02b2: split panes belong to their tab's group; drop the group
+        // so retain_open_backing_stores also reaps the pane sessions (the
+        // caller emits a term close for every id from tab_term_sessions).
+        if let Some(tid) = removed.terminal_id() {
+            if let Some(st) = self.term_groups.remove(&tid) {
+                // Panes other than the tab's own session die with it; their
+                // ids outlive the group only long enough for the caller to
+                // emit one term close each.
+                let panes: Vec<usize> = st.panes.values().copied().filter(|&s| s != tid).collect();
+                if !panes.is_empty() {
+                    self.closed_term_groups.push((tid, panes));
+                }
+            }
+        }
         self.record_closed_tab(&removed);
         self.retain_open_backing_stores();
         if self.tabs.is_empty() {
@@ -790,6 +1054,22 @@ impl Workspace {
     pub fn close_active_tab(&mut self) {
         let idx = self.active_tab;
         self.close_tab_at(idx);
+    }
+
+    /// term-02b2: take the split-pane session ids that died with terminal tab
+    /// `tid` (recorded by `close_tab_at`), so the caller can kill each PTY
+    /// before emitting the tab's own term close.
+    pub fn drain_closed_group_panes(&mut self, tid: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.closed_term_groups.retain(|(k, v)| {
+            if *k == tid {
+                out.extend(v.iter().copied());
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 
     /// Closes all tabs except the currently active tab.
@@ -1845,5 +2125,143 @@ mod tests {
         // same length, same frequency: the caret-buffer mark + distance-0
         // recency is exactly the difference
         assert_eq!(n - f, autocomplete::CURRENT_BUFFER_BONUS + autocomplete::RECENCY_WINDOW);
+    }
+
+    // ---- term-02b2: split-pane group wiring -------------------------------
+
+    fn chord_split(ws: &mut Workspace, tid: usize, ch: &str) -> TermGroupOutcome {
+        ws.terminal_group_key(tid, true, true, false, "Char", Some(ch), true)
+            .expect("split chord must be consumed once the plugin supports panes")
+    }
+
+    fn chord_focus(ws: &mut Workspace, tid: usize, dir: &str) {
+        let out = ws
+            .terminal_group_key(tid, false, false, true, dir, None, true)
+            .expect("Alt+arrow is a group chord once a group exists");
+        assert_eq!(out, TermGroupOutcome::Nothing, "focus move changes no sessions");
+    }
+
+    fn chord_close(ws: &mut Workspace, tid: usize) -> TermGroupOutcome {
+        ws.terminal_group_key(tid, true, true, false, "Char", Some("w"), true)
+            .expect("Ctrl+Shift+W closes the focused pane once a group exists")
+    }
+
+    #[test]
+    fn test_term_group_split_focus_close_and_session_lifecycle() {
+        let mut ws = Workspace::new(None);
+        let tid = ws.open_terminal_tab("shell", 80, 24);
+
+        // Plain tab (no group): the split chord falls through when the tab's
+        // plugin cannot launch a pane shell, and pass-through keys are never
+        // group commands even when panes are supported.
+        assert!(ws.terminal_group_key(tid, true, true, false, "Char", Some("d"), false).is_none());
+        assert!(ws.terminal_group_key(tid, false, false, false, "Char", Some("x"), true).is_none());
+        assert!(ws.term_groups.is_empty());
+
+        // Ctrl+Shift+D: a fresh session joins, focused, and both panes get
+        // less than the full tab; the tab's own session shrank.
+        let pane = match chord_split(&mut ws, tid, "d") {
+            TermGroupOutcome::Opened { pane_sess, cols, rows, resized } => {
+                assert!(cols > 0 && cols < 80 && rows == 24, "new pane at {cols}x{rows}");
+                assert!(!resized.is_empty(), "the old pane gives up cells");
+                pane_sess
+            }
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        assert_eq!(ws.terminals.len(), 2);
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(pane));
+        assert_eq!(ws.active_terminal_tab_id(), Some(tid), "tab keeps its id forever");
+        assert_eq!(ws.active_group_panes().len(), 2, "paint path sees both panes");
+
+        // Alt+Left/Right cycle pane focus; input routing follows the focus.
+        chord_focus(&mut ws, tid, "Left");
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(tid));
+        chord_focus(&mut ws, tid, "Right");
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(pane));
+
+        // Ctrl+Shift+W on the pane: session destroyed, survivors reclaimed.
+        match chord_close(&mut ws, tid) {
+            TermGroupOutcome::Closed { pane_sess, tab_closed: false, resized } => {
+                assert_eq!(pane_sess, pane);
+                assert!(!resized.is_empty(), "the survivor grows back");
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        assert!(ws.terminals.iter().all(|t| t.id != pane), "pane session reaped");
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(tid));
+        assert!(ws.active_group_panes().is_empty(), "one pane paints as a plain tab");
+        assert!(ws.term_groups.contains_key(&tid), "group stays for the next split");
+    }
+
+    #[test]
+    fn test_term_group_last_pane_close_closes_the_tab() {
+        let mut ws = Workspace::new(None);
+        let tid = ws.open_terminal_tab("shell", 80, 24);
+        let pane = match chord_split(&mut ws, tid, "o") {
+            TermGroupOutcome::Opened { pane_sess, .. } => pane_sess,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        // Close the tab's own session first: the tab must SURVIVE anchored on
+        // the pane (callbacks keep using the tab's id as the group key).
+        chord_focus(&mut ws, tid, "Left");
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(tid));
+        match chord_close(&mut ws, tid) {
+            TermGroupOutcome::Closed { pane_sess, tab_closed: false, .. } => {
+                assert_eq!(pane_sess, tid);
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        assert!(ws.tabs.iter().any(|t| t.terminal_id() == Some(tid)));
+        assert_eq!(ws.active_terminal().map(|t| t.id), Some(pane));
+
+        // Last pane: closing it closes the whole tab (fresh empty tab in).
+        match chord_close(&mut ws, tid) {
+            TermGroupOutcome::Closed { pane_sess, tab_closed: true, .. } => {
+                assert_eq!(pane_sess, pane);
+            }
+            other => panic!("expected tab-closing Closed, got {other:?}"),
+        }
+        assert!(ws.terminals.iter().all(|t| t.id != pane && t.id != tid));
+        assert!(!ws.term_groups.contains_key(&tid));
+    }
+
+    #[test]
+    fn test_term_group_tab_close_parks_panes_for_pty_teardown() {
+        let mut ws = Workspace::new(None);
+        let tid = ws.open_terminal_tab("shell", 80, 24);
+        let pane = match chord_split(&mut ws, tid, "d") {
+            TermGroupOutcome::Opened { pane_sess, .. } => pane_sess,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let idx = ws.tabs.iter().position(|t| t.terminal_id() == Some(tid)).unwrap();
+        ws.close_tab_at(idx);
+        // Ctrl-W on a split tab: every pane id survives the group long enough
+        // for the caller to kill its PTY, and the sessions are reaped.
+        assert_eq!(ws.drain_closed_group_panes(tid), vec![pane]);
+        assert!(ws.drain_closed_group_panes(tid).is_empty(), "drained once");
+        assert!(ws.terminals.iter().all(|t| t.id != pane && t.id != tid));
+    }
+
+    #[test]
+    fn test_term_group_tab_resize_tiles_all_panes() {
+        let mut ws = Workspace::new(None);
+        let tid = ws.open_terminal_tab("shell", 80, 24);
+        let pane = match chord_split(&mut ws, tid, "d") {
+            TermGroupOutcome::Opened { pane_sess, .. } => pane_sess,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        // The tab's content area shrank: BOTH pane sessions resize.
+        let changes = ws
+            .resize_active_group(60, 20)
+            .expect("active tab has a group");
+        let ids: Vec<usize> = changes.iter().map(|(id, _, _)| *id).collect();
+        assert!(ids.contains(&tid) && ids.contains(&pane), "both panes resized: {changes:?}");
+        for t in &ws.terminals {
+            assert_eq!((t.cols, t.rows), changes.iter().find(|(id, _, _)| *id == t.id).map(|(_, c, r)| (*c, *r)).unwrap());
+            assert!(t.cols < 60, "neither pane keeps the old width");
+        }
+        // A plain tab has no group: the caller keeps the single-session path.
+        ws.open_terminal_tab("plain", 80, 24);
+        assert!(ws.resize_active_group(50, 20).is_none(), "plain tab keeps the single path");
     }
 }

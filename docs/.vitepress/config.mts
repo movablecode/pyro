@@ -59,9 +59,10 @@ export default defineConfig({
           ],
         },
         {
-          text: 'SSH Terminal',
+          text: 'Terminals',
           items: [
-            { text: 'Connect, Search, Paste & Reconnect', link: '/manual/ssh/terminal' },
+            { text: 'SSH Terminal: Connect, Search, Paste & Reconnect', link: '/manual/ssh/terminal' },
+            { text: 'Local Terminal: Profiles & Split Panes', link: '/manual/terminal/local-terminal' },
           ],
         },
         {

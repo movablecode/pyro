@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 26 contexts.
+Audit result: **0** same-context conflict(s) across 27 contexts.
 
 No context binds the same key twice.
 
@@ -21,13 +21,14 @@ No context binds the same key twice.
 - [FTP/SFTP Site Manager (list)](#popup.ftp_sftp.sites) - Popup TUI, 12 keys
 - [FTP/SFTP Site Manager (quick connect)](#popup.ftp_sftp.quick) - Popup TUI, 4 keys
 - [FTP/SFTP Site Manager (site form)](#popup.ftp_sftp.form) - Popup TUI, 6 keys
-- [FTP/SFTP Transfer Tab (panes)](#workarea.ftp_sftp.transfer) - Workarea TUI, 30 keys
+- [FTP/SFTP Transfer Tab (panes)](#workarea.ftp_sftp.transfer) - Workarea TUI, 31 keys
 - [FTP/SFTP Transfer Queue View](#workarea.ftp_sftp.queue) - Workarea TUI, 5 keys
 - [FTP/SFTP Transfer Log Panel](#workarea.ftp_sftp.log) - Workarea TUI, 3 keys
 - [FTP/SFTP Text Prompt](#workarea.ftp_sftp.prompt) - Workarea TUI, 4 keys
 - [FTP/SFTP Overwrite Prompt](#workarea.ftp_sftp.overwrite) - Workarea TUI, 5 keys
 - [FTP/SFTP Confirm Prompt](#workarea.ftp_sftp.confirm) - Workarea TUI, 3 keys
-- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 5 keys
+- [SSH Terminal](#workarea.ssh_terminal) - Workarea TUI, 6 keys
+- [Local Terminal (shell + split panes)](#workarea.term_profiles) - Workarea TUI, 6 keys
 - [TUI Chart Demo (fake quotes)](#workarea.tui_chart_demo) - Workarea TUI, 2 keys
 - [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 13 keys
 - [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 6 keys
@@ -236,6 +237,7 @@ No context binds the same key twice.
 | P | Sort by permissions |
 | Q | Open the transfer queue view |
 | L | Open the transfer log panel |
+| Ctrl+E | Cross-open: open an SSH terminal tab at the remote pane's current folder (ssh-10) |
 
 ## FTP/SFTP Transfer Queue View
 
@@ -314,7 +316,23 @@ No context binds the same key twice.
 | R / Enter | (only after a drop or a refused check) re-run the host key check + reconnect |
 | F2 | Rename this SSH tab (type the new name in the Popup TUI) |
 | F3 | Toggle the session log; the timestamped log file path is shown in the tab |
+| F4 | Cross-open: probe this tab's current directory and open an SFTP Dual-Pane tab there (ssh-10) |
 | Ctrl+W | Close the tab; while a session is live a confirm Popup TUI asks first |
+
+## Local Terminal (shell + split panes)
+
+- Context id: `workarea.term_profiles`
+- Kind: Workarea TUI
+- Handled in: `src/term_group.rs` (`route_key`; open a tab with `pyro.term_profiles.open()`, term-01/term-02)
+
+| Key | Action |
+| --- | --- |
+| Ctrl+Shift+D | Split the focused pane left/right; the new pane gets its own shell |
+| Ctrl+Shift+O | Split the focused pane top/bottom; the new pane gets its own shell |
+| Ctrl+Shift+W | Close the focused pane; closing the last pane closes the tab |
+| Alt+Right | Focus the next pane (visual order, wraps) |
+| Alt+Left | Focus the previous pane (visual order, wraps) |
+| Any other key | Goes to the focused pane's shell untouched - Ctrl+D included (EOF belongs to the shell) |
 
 ## TUI Chart Demo (fake quotes)
 

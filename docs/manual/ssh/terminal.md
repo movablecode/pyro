@@ -102,6 +102,55 @@ the tab shows a red
 Resizing the tab window forwards to the SSH session (pty resize), so full-screen
 apps reflow like they would in any terminal.
 
+## Host key checking (known_hosts)
+
+Before **every** dial — the first connect and every reconnect — pyro probes the
+server's host key and checks it against `<config dir>/known_hosts` (an
+OpenSSH-format file pyro owns; it does not read `~/.ssh/known_hosts`). A
+**trusted** key connects with no extra prompt. Anything else opens a Popup TUI
+first, and the dial only continues if you clear it:
+
+**First connection** (key unknown — a `[y/N]` question, Enter is No):
+
+```
+ SSH Host Key
+First connection to example.com:22 - this key is new.
+
+Host key for example.com is not in your known_hosts file.
+  Type: ssh-ed25519   Fingerprint: SHA256:3N0t...
+  Trust this key and connect? [y/N]
+
+  [y] Trust and connect    [N] / [Esc] Cancel
+```
+
+`y` saves the key to `known_hosts` and connects; from then on the host is
+silent. `N`/`Esc`/Enter cancels with `host key not accepted` — nothing was
+dialed.
+
+**Key changed or revoked** (red popup, refuses by default):
+
+```
+ !! HOST KEY MISMATCH !!
+WARNING: host key MISMATCH - possible man-in-the-middle attack.
+  known:    ssh-ed25519 SHA256:3N0t...
+  received: ssh-ed25519 SHA256:Kp9w...
+  If the server was NOT re-keyed, disconnect and check with its admin.
+  Refusing to connect. Type YES to override this once:
+ Type yes + Enter to connect ONCE | [Esc] refuse | typed: _
+```
+
+A revoked key (`@revoked` in the file) warns the same way with
+`WARNING: host key REVOKED.` The default answer is **refuse**: `Esc` (or
+Enter with anything else typed) cancels the connection. Typing the full word
+`yes` + Enter — never a bare `y` — connects **once** and does **not** update
+`known_hosts`, so the warning repeats next time. Use the override only when
+you know why the key changed (reinstall, rekey), then accept the new key
+deliberately by removing the stale line and reconnecting. `@cert-authority`
+and `@revoked` markers, comma host lists, `[host]:port` entries, and `*`/`?`
+wildcards in the file are honoured OpenSSH-style (one match accepts, revoked
+beats everything); re-accepting a host replaces its previous entry for that
+key type.
+
 ## Scrollback navigation
 
 | Input | Action |
@@ -310,6 +359,22 @@ a saved spec of either flag (same text under `-L` and `-R` resolves to the
 process, so **stop takes effect at the session's next connect** — it marks
 the forward inactive instead of killing the live process. Reconnecting the
 tab applies the current on/off set.
+
+## Cross-open with SFTP (Ctrl+E / F4)
+
+The SSH Terminal and the FTP/SFTP client hand directories to each other
+(ssh-10), so you can hop from a shell to the file pane at the same spot:
+
+| From | Key | What happens |
+| --- | --- | --- |
+| SFTP Dual-Pane tab, **remote** pane active | `Ctrl+E` | Opens an SSH terminal tab, logged in with that site, `cd`'d into the remote pane's current folder. |
+| SSH terminal tab | `F4` | Probes the live shell's current directory (a `pwd` round-trip through the raw stream — your prompt may flicker for a moment) and opens an SFTP Dual-Pane tab connected to the same site at that directory. |
+
+Both directions ride the destination saved for the site, so the host key
+check, authentication, and port settings are the ones you already trust for
+that host. F4 answers come from a probe marker the plugin writes into the
+shell, not from scrollback; if the probe cannot settle (a full-screen app
+holding the terminal), the tab shows a notice and no SFTP tab is opened.
 
 ## Wide characters in the grid
 

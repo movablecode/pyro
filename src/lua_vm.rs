@@ -82,6 +82,14 @@ struct WorkareaTuiCallbacks {
     /// `pyro.term.close` itself (possibly after asking the user) or leave the
     /// tab open. No handler (or a false return) = plain immediate close.
     on_close_request: Option<RegistryKey>,
+    /// term-02b2: split-pane terminal tabs. Called `(pane_id, cols, rows)`
+    /// when a group chord splits a NEW pane into this tab's grid; the plugin
+    /// must launch its shell into `pane_id` and route the pane's input by
+    /// that id inside this tab's `on_input` (the app tags every input,
+    /// resize, and close event with the SPLIT PANE's session id while the
+    /// callbacks stay registered under the tab). Absent = this tab's plugin
+    /// cannot split (the chords fall through to the shell).
+    on_pane_open: Option<RegistryKey>,
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
@@ -473,6 +481,7 @@ fn open_workarea_tui(
         on_resize: None,
         on_close: None,
         on_close_request: None,
+        on_pane_open: None,
         context: None,
     };
     if let Some(t) = opts {
@@ -510,6 +519,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_close_request") {
             cb.on_close_request = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_pane_open") {
+            cb.on_pane_open = Some(lua.create_registry_value(f)?);
         }
         if let Ok(s) = t.get::<String>("context") {
             if !s.trim().is_empty() {
@@ -734,16 +746,27 @@ impl LuaVm {
         self.xfer_mgr.borrow_mut().set_wake_callback(wake_cb);
     }
 
+    /// Unsplit convenience: `pane_id = cb_id` (see `emit_term_input_as`).
+    #[cfg_attr(not(test), allow(dead_code))] // the app routes via *_as; tests + harness use this
     pub fn emit_term_input(&self, term_id: usize, data: &[u8]) {
+        self.emit_term_input_as(term_id, term_id, data);
+    }
+
+    /// term-02b2: feed stdin to a terminal pane. The callback is registered
+    /// under `cb_id` (the TAB's id); the event carries `pane_id` (the focused
+    /// split pane's session id, == `cb_id` when unsplit). The plugin routes
+    /// `pane_id` to the right PTY; ids beyond its own tab are announced by
+    /// `on_pane_open`.
+    pub fn emit_term_input_as(&self, cb_id: usize, pane_id: usize, data: &[u8]) {
         let cb_opt = self
             .workarea_callbacks
             .borrow()
-            .get(&term_id)
+            .get(&cb_id)
             .and_then(|c| c.on_input.as_ref())
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         if let Some(f) = cb_opt {
             if let Ok(s) = self.lua.create_string(data) {
-                if let Err(e) = f.call::<()>((term_id, s)) {
+                if let Err(e) = f.call::<()>((pane_id, s)) {
                     eprintln!("[pyro.term] on_input error: {e}");
                 }
             }
@@ -751,14 +774,19 @@ impl LuaVm {
     }
 
     pub fn emit_term_resize(&self, term_id: usize, cols: usize, rows: usize) {
+        self.emit_term_resize_as(term_id, term_id, cols, rows);
+    }
+
+    /// term-02b2: `on_resize` under `cb_id` tagged with split pane `pane_id`.
+    pub fn emit_term_resize_as(&self, cb_id: usize, pane_id: usize, cols: usize, rows: usize) {
         let cb_opt = self
             .workarea_callbacks
             .borrow()
-            .get(&term_id)
+            .get(&cb_id)
             .and_then(|c| c.on_resize.as_ref())
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         if let Some(f) = cb_opt {
-            if let Err(e) = f.call::<()>((term_id, cols, rows)) {
+            if let Err(e) = f.call::<()>((pane_id, cols, rows)) {
                 eprintln!("[pyro.term] on_resize error: {e}");
             }
         }
@@ -771,6 +799,23 @@ impl LuaVm {
                 if let Err(e) = f.call::<()>(term_id) {
                     eprintln!("[pyro.term] on_close error: {e}");
                 }
+            }
+        }
+    }
+
+    /// term-02b2: one split pane died while its tab lives. The tab's
+    /// `on_close(pane_id)` kills that pane's PTY; the callback table stays
+    /// registered under `cb_id` for the surviving panes.
+    pub fn emit_term_pane_close(&self, cb_id: usize, pane_id: usize) {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&cb_id)
+            .and_then(|c| c.on_close.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        if let Some(f) = cb_opt {
+            if let Err(e) = f.call::<()>(pane_id) {
+                eprintln!("[pyro.term] on_close (pane {pane_id}) error: {e}");
             }
         }
     }
@@ -791,6 +836,40 @@ impl LuaVm {
                 Ok(handled) => handled,
                 Err(e) => {
                     eprintln!("[pyro.term] on_close_request error: {e}");
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// term-02b2: does this Workarea TUI tab's plugin support split panes
+    /// (registered `on_pane_open`)? The app only consumes the split chords
+    /// for tabs that answer yes; everything else passes keys to the shell.
+    pub fn term_supports_panes(&self, term_id: usize) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .get(&term_id)
+            .and_then(|c| c.on_pane_open.as_ref())
+            .is_some()
+    }
+
+    /// term-02b2: a group chord split a new pane into the tab owned by
+    /// `tab_tid`. Ask its plugin to launch a shell into the pane session
+    /// `pane_id` at `cols x rows` (and route input for `pane_id` inside
+    /// `on_input`). False = no handler / handler error.
+    pub fn emit_term_pane_open(&self, tab_tid: usize, pane_id: usize, cols: usize, rows: usize) -> bool {
+        let cb_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&tab_tid)
+            .and_then(|c| c.on_pane_open.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        match cb_opt {
+            Some(f) => match f.call::<()>((pane_id, cols, rows)) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("[pyro.term] on_pane_open error: {e}");
                     false
                 }
             },
@@ -1254,6 +1333,7 @@ impl LuaVm {
                 view = {{}},
                 theme = {{}},
                 term = {{}},
+                term_profiles = {{}},
                 ssh = {{}},
                 hostkey = {{}},
                 sftp = {{}},
@@ -2792,6 +2872,119 @@ impl LuaVm {
         }
         let clear_interval: mlua::Function = tui_tbl.get("clear_interval")?;
         timer_tbl.set("cancel", clear_interval)?;
+
+        // --- pyro.term_profiles.* (term-01: local terminal profiles) ---
+        // Detection is the pure crate::term_profiles core; `open` below is
+        // defined in Lua because it only composes existing primitives -
+        // a Workarea TUI terminal tab + the PTY connect path with a program
+        // override - exactly like the SSH plugin runs remote shells.
+        let tp_tbl: Table = pyro_tbl.get("term_profiles")?;
+        const TERM_PROFILES_LUA: &str = r#"
+            -- term-01: launch a detected local shell in a NEW terminal tab.
+            -- open() reuses the SSH plugin's primitives: a Workarea TUI
+            -- terminal tab fed by the PTY connect path with a program
+            -- override (no host involved). Bytes flow both ways; closing the
+            -- tab closes the shell, and an exiting shell says so in the tab.
+            -- term-02b2: the tab opts into split panes (on_pane_open) and
+            -- keys every PTY conn by the SESSION id its events carry: the
+            -- tab's own shell under the tab id, one shell per split pane
+            -- under the announced pane id (program override connect).
+            function pyro.term_profiles.open(profile_id)
+              local prof
+              if profile_id == nil or profile_id == "" then
+                prof = pyro.term_profiles.default_profile()
+              else
+                for _, p in ipairs(pyro.term_profiles.detect()) do
+                  if p.id == profile_id then prof = p break end
+                end
+              end
+              if not prof then
+                return nil, "no such terminal profile: " .. tostring(profile_id)
+              end
+              local sess = { closed = false } -- tab teardown latch
+              local conns = {}                -- session id -> PTY conn id
+              local function shell_for(id, cols, rows)
+                local cid, err = pyro.ssh.connect({
+                  program = prof.program,
+                  extra_args = prof.args,
+                  cols = cols,
+                  rows = rows,
+                  on_data = function(_, data)
+                    if not sess.closed then pyro.term.write(id, data) end
+                  end,
+                  on_close = function()
+                    conns[id] = nil
+                    if not sess.closed then
+                      pyro.term.write(id, "\27[90m[pyro] shell exited.\27[0m\r\n")
+                    end
+                  end,
+                })
+                if cid then conns[id] = cid end
+                return cid, err
+              end
+              -- Declare tid BEFORE the callbacks: on_close compares against
+              -- it, and a closure inside `local tid = pyro.tui.open({...})`
+              -- would capture the GLOBAL instead of this local.
+              local tid
+              tid = pyro.tui.open({
+                kind = "workarea",
+                title = "shell:" .. prof.id,
+                context = "workarea.term_profiles",
+                cols = 100,
+                rows = 30,
+                on_input = function(id, bytes)
+                  local cid = conns[id]
+                  if cid then pyro.ssh.send(cid, bytes) end
+                end,
+                on_resize = function(id, cols, rows)
+                  local cid = conns[id]
+                  if cid then pyro.ssh.resize(cid, cols, rows) end
+                end,
+                on_pane_open = function(pane_id, cols, rows)
+                  local cid, err = shell_for(pane_id, cols, rows)
+                  if not cid then
+                    pyro.term.write(pane_id, "\27[31m[pyro] Could not start " .. prof.name .. ": " .. tostring(err) .. "\27[0m\r\n")
+                  end
+                end,
+                on_close = function(id)
+                  local cid = conns[id]
+                  if cid then conns[id] = nil pyro.ssh.close(cid) end
+                  if id == tid then
+                    -- The tab dies: reap every pane shell still running.
+                    sess.closed = true
+                    for _, c in pairs(conns) do pyro.ssh.close(c) end
+                    conns = {}
+                  end
+                end,
+              })
+              local cid, err = shell_for(tid, 100, 30)
+              if not cid then
+                pyro.term.write(tid, "\27[31m[pyro] Could not start " .. prof.name .. ": " .. tostring(err) .. "\27[0m\r\n")
+                return nil, err
+              end
+              return tid, cid
+            end
+        "#;
+        tp_tbl.set(
+            "detect",
+            self.lua.create_function(|lua, ()| {
+                let profiles = crate::term_profiles::detect_real();
+                crate::term_profiles::to_lua(lua, &profiles)
+            })?,
+        )?;
+        tp_tbl.set(
+            "default_profile",
+            self.lua.create_function(|lua, ()| -> mlua::Result<mlua::Value> {
+                let profiles = crate::term_profiles::detect_real();
+                match crate::term_profiles::pick_default_real(&profiles) {
+                    Some(p) => Ok(mlua::Value::Table(crate::term_profiles::profile_to_lua(
+                        lua, p,
+                    )?)),
+                    None => Ok(mlua::Value::Nil),
+                }
+            })?,
+        )?;
+        self.lua.load(TERM_PROFILES_LUA).exec()?;
 
         // --- pyro.fs.* ---
         let fs_tbl: Table = pyro_tbl.get("fs")?;
@@ -4957,6 +5150,58 @@ mod tests {
         }
         assert_eq!(got.as_deref(), Some("ECHO:hello_pnt"));
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_term_pane_open_and_id_tagged_routing() {
+        // term-02b2: the app splits a tab's grid into panes but keeps ONE
+        // callback table per tab. The plugin opts in with `on_pane_open`
+        // (it must launch a PTY shell into the announced pane id) and then
+        // routes input/resize/close events by the id tag they carry.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        let id: f64 = vm
+            .lua
+            .load(
+                r#"
+                _ev = {}
+                local id = pyro.term.create({
+                    title = "term-02b2",
+                    cols = 80,
+                    rows = 24,
+                    on_input = function(tid, data) table.insert(_ev, "in:" .. tostring(tid) .. ":" .. #data) end,
+                    on_resize = function(tid, c, r) table.insert(_ev, "rs:" .. tostring(tid) .. ":" .. c .. "x" .. r) end,
+                    on_close = function(tid) table.insert(_ev, "close:" .. tostring(tid)) end,
+                    on_pane_open = function(tid, c, r) table.insert(_ev, "open:" .. tostring(tid) .. ":" .. c .. "x" .. r) end,
+                })
+                return id
+            "#,
+            )
+            .eval()
+            .expect("term.create with on_pane_open");
+        let tid = id as usize;
+        assert!(vm.term_supports_panes(tid), "on_pane_open opts the tab into splits");
+        assert!(!vm.term_supports_panes(tid + 77), "unknown tabs never split");
+
+        // The group chord split a new pane (session 777) under this tab.
+        assert!(vm.emit_term_pane_open(tid, 777, 40, 24));
+        // Survivors were re-tiled: the app tags the resize with the PANE id.
+        vm.emit_term_resize_as(tid, tid, 39, 24);
+        // Bytes typed while the pane is focused carry the pane's id.
+        vm.emit_term_input_as(tid, 777, b"ls\r");
+        // The pane died; its PTY close is tagged, the tab's callback survives.
+        vm.emit_term_pane_close(tid, 777);
+        vm.emit_term_input_as(tid, tid, b"x");
+
+        let seen: String = vm.lua.load("return table.concat(_ev, '|')").eval().unwrap();
+        let t = tid.to_string();
+        let expect =
+            format!("open:777:40x24|rs:{t}:39x24|in:777:3|close:777|in:{t}:1");
+        assert_eq!(seen, expect, "pane events tagged by id, callbacks registered under the tab");
     }
 
     #[test]
@@ -8658,6 +8903,395 @@ mod tests {
         let written = std::fs::read_to_string(&log_file).unwrap();
         assert_eq!(written, "alpha\nbravo\n");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh10_cross_open_ssh_side_handoff_and_wiring() {
+        // ssh-10: the SSH half of cross-open. Pure Handoff layer (host/dir
+        // validation, shell-quoted cd, best-effort pwd-reply scan, payload ->
+        // connect_host entry, latest-wins mailbox) is unit-tested; the F4
+        // probe + connect-time cd + bus/mailbox drain are pinned by source.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh10_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_fw10.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh10_test"))
+                local L = assert(fn().Handoff, "plugin must export Handoff")
+
+                -- validators: printable host, clean absolute dir, sane port
+                assert(L.valid_host("files.example.org"))
+                assert(not L.valid_host(""), "empty host")
+                assert(not L.valid_host("bad host"), "spaces are out")
+                assert(not L.valid_host("bad\rhost"), "control chars are out")
+                assert(L.valid_dir("/srv/my app"), "spaces allowed in a dir")
+                assert(L.valid_dir("/"))
+                assert(not L.valid_dir("srv"), "relative dir")
+                assert(not L.valid_dir("/bad\npath"), "LF could inject keystrokes")
+                assert(not L.valid_dir("/bad\rpath"), "CR too")
+                assert(L.clean_port("2222") == 2222)
+                assert(L.clean_port(99999) == nil, "port out of range")
+                assert(L.clean_port("ssh") == nil)
+
+                -- cd_command: single-quoted, '\'' -escaped, CRLF terminated;
+                -- anything not a clean absolute path is refused outright.
+                assert(L.cd_command("/srv/my app") == "cd '/srv/my app'\r\n", "spaces survive")
+                assert(L.cd_command("/tmp/it's") == "cd '/tmp/it'\\''s'\r\n", "quote escaped")
+                assert(L.cd_command("/") == "cd '/'\r\n")
+                assert(L.cd_command("etc") == nil, "no relative cd")
+                assert(L.cd_command("") == nil, "no empty cd")
+                assert(L.cd_command("/tmp/a\rb") == nil, "no CR smuggling")
+                assert(L.cd_command("/x'; rm -rf /\r") == nil, "no injection at all")
+
+                -- scan_pwd: the reply line stands alone, printable, no spaces;
+                -- prompt echo and wrapped junk never win.
+                assert(L.scan_pwd("/home/you\r\n") == "/home/you", "bare reply")
+                assert(L.scan_pwd("u@h:~$ pwd\r\n/home/you\r\n") == "/home/you", "echo then reply")
+                assert(L.scan_pwd("u@h:~$ pwd\r") == nil, "nothing yet")
+                assert(L.scan_pwd("/tmp $ pwd\r\n") == nil, "prompt with spaces is not a reply")
+                assert(L.scan_pwd("/tmp $ pwd\r\n/var/log\r\n") == "/var/log", "first clean line wins")
+                assert(L.scan_pwd("x\r\n/a\tb\r\n") == nil, "tabbed path is beyond best effort")
+                assert(L.scan_pwd("\027[0m/broken\r\n") == nil, "escape-polluted line skipped")
+                assert(L.scan_pwd("") == nil, "empty buffer")
+                assert(L.scan_pwd(nil) == nil, "nil buffer")
+
+                -- ssh_entry: payload -> connect_host entry; bad host refuses,
+                -- bad dir degrades to "connect without a cd".
+                local e = assert(L.ssh_entry({ host = "h.example", dir = "/srv/app" }))
+                assert(e.host == "h.example" and e.port == 22, "default port")
+                assert(e.name == "h.example", "host labels the tab")
+                assert(e.cd_dir == "/srv/app", "the folder rides along")
+                local e2 = assert(L.ssh_entry({ host = "h", port = "2222", user = "bob",
+                    identity_file = "/home/bob/.ssh/id", name = "Work", dir = "relative/x" }))
+                assert(e2.port == 2222 and e2.user == "bob" and e2.identity_file == "/home/bob/.ssh/id")
+                assert(e2.name == "Work")
+                assert(e2.cd_dir == "", "junk dir never reaches the shell")
+                local bad1 = { L.ssh_entry(nil) }
+                assert(bad1[1] == nil and bad1[2] ~= nil, "no payload -> reason")
+                local bad2 = { L.ssh_entry({ host = "" }) }
+                assert(bad2[1] == nil, "no host -> refuse")
+
+                -- mailbox: publish with no listener queues (latest wins),
+                -- take drains exactly once.
+                pyro._handoff = {}
+                local p1 = { host = "a", dir = "/x" }
+                assert(L.publish("test.ssh10.topic", p1) == "queued", "asleep receiver -> queued")
+                local p2 = { host = "b", dir = "/y" }
+                assert(L.publish("test.ssh10.topic", p2) == "queued", "latest payload wins")
+                assert(pyro._handoff["test.ssh10.topic"] == p2, "never a burst")
+                assert(L.take(pyro._handoff, "test.ssh10.topic") == p2, "take returns it once")
+                assert(L.take(pyro._handoff, "test.ssh10.topic") == nil, "drained stays drained")
+
+                -- bus: with a listener on the topic publish goes straight in.
+                local got = nil
+                pyro.on("test.ssh10.topic", function(pl) got = pl end)
+                assert(L.publish("test.ssh10.topic", p1) == "sent", "awake receiver -> sent")
+                assert(got == p1, "payload delivered by reference")
+                assert(pyro._handoff["test.ssh10.topic"] == nil, "sent never queues")
+                pyro._handoff = nil
+
+                -- wiring: F4 injects the probe; on_data scans the raw stream;
+                -- a handoff connect cds after settling; load drains the mailbox.
+                assert(src:find([==[elseif bytes == "\x1bOS"]==], 1, true), "F4 intercepted in on_input")
+                assert(src:find([==[pyro.ssh.send conn_id, "pwd\r"]==], 1, true), "pwd probe injected")
+                assert(src:find("Handoff.scan_pwd sess.pwd_buf", 1, true), "reply scanned from on_data")
+                assert(src:find([==[Handoff.publish "pyro.open_sftp_here"]==], 1, true), "answer shipped to SFTP")
+                assert(src:find("cd_cmd = Handoff.cd_command entry.cd_dir", 1, true), "handoff dir -> quoted cd")
+                assert(src:find("pyro.ssh.send sess.conn_id, cd_cmd", 1, true), "cd reaches the live shell")
+                assert(src:find([==[pyro.on "pyro.open_ssh_here", open_from_handoff]==], 1, true), "bus listener")
+                assert(src:find("connect_host entry", 1, true), "handoff opens the tab (gated dial path)")
+                assert(src:find("Handoff.take(pyro._handoff", 1, true), "queued handoff drained at load")
+                return "ok"
+                "##,
+            )
+            .call(tmp_dir.join("ssh_term_fw10.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh10_cross_open_sftp_side_handoff_and_payload_round_trip() {
+        // ssh-10: the SFTP half - Ctrl+E builds the payload from the live
+        // session + remote pane folder; a received payload becomes a site
+        // entry whose last_dir lands the pane there (via sftp-10 start_dir).
+        // The cross-contract is proven end to end in one VM: ftp_sftp's
+        // ssh_payload output must feed ssh_terminal's ssh_entry, and the F4
+        // payload shape must feed back into sftp_site with the path intact.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_sftp10_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("sftp10_a.moon"),
+            include_str!("../plugins/ftp_sftp.moon"),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("sftp10_b.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r##"
+                local ms = require("moonscript.base")
+                local ftp_path, ssh_path = ...
+                local ftp_src = assert(pyro.fs.read_text(ftp_path))
+                local ssh_src = assert(pyro.fs.read_text(ssh_path))
+                local F = assert(ms.loadstring(ftp_src, "@sftp10_ftp")().Handoff, "ftp must export Handoff")
+                local S = assert(ms.loadstring(ssh_src, "@sftp10_ssh")().Handoff, "ssh must export Handoff")
+                local Fmods = ms.loadstring(ftp_src, "@sftp10_ftp2")()
+
+                -- ssh_payload: connected site + pane folder -> SSH handoff
+                local site = { name = "Work", host = "files.example", port = "2222",
+                    user = "bob", identity_file = "/home/bob/.ssh/id" }
+                local pl = assert(F.ssh_payload(site, "/srv/deploy"))
+                assert(pl.host == "files.example" and pl.port == 2222, "exact dial target")
+                assert(pl.user == "bob" and pl.identity_file == "/home/bob/.ssh/id", "auth travels")
+                assert(pl.name == "Work" and pl.dir == "/srv/deploy", "label + folder")
+                local nop = { F.ssh_payload(nil, "/x") }
+                assert(nop[1] == nil and nop[2] ~= nil, "no site -> reason")
+                assert(F.ssh_payload(site, "relative").dir == "", "junk folder dropped")
+
+                -- sftp_site: payload -> open_transfer_tab site landing on last_dir
+                local site2 = assert(F.sftp_site({ host = "h", port = 22, user = "u",
+                    dir = "/var/log", name = "h" }))
+                assert(site2.protocol == "sftp" and site2.last_dir == "/var/log", "lands via start_dir")
+                assert(Fmods.Sites.start_dir(site2) == "/var/log", "sftp-10 start_dir consumes it")
+                local bare = assert(F.sftp_site({ host = "h" }))
+                assert(bare.port == 22 and bare.last_dir == "", "defaults: 22 + server default cwd")
+                local junk = assert(F.sftp_site({ host = "h", dir = "not/absolute" }))
+                assert(junk.last_dir == "", "junk dir never becomes a listing target")
+                local bad = { F.sftp_site(nil) }
+                assert(bad[1] == nil, "no payload -> refuse")
+
+                -- cross-contract round trip, both directions, one VM:
+                -- SFTP pane -> ssh_entry keeps host/port/user and the folder.
+                local e = assert(S.ssh_entry(F.ssh_payload(site, "/srv/deploy")))
+                assert(e.host == "files.example" and e.port == 2222 and e.user == "bob")
+                assert(e.cd_dir == "/srv/deploy", "path handoff intact SFTP -> SSH")
+                -- F4 payload shape -> sftp_site keeps the pwd'd folder.
+                local s = assert(F.sftp_site({ host = "files.example", port = 2222,
+                    user = "bob", identity_file = "/home/bob/.ssh/id", name = "Work", dir = "/home/bob" }))
+                assert(s.last_dir == "/home/bob", "path handoff intact SSH -> SFTP")
+                assert(s.identity_file == "/home/bob/.ssh/id", "the key travels too")
+
+                -- mailbox on the shared pyro table, drained once by take
+                pyro._handoff = {}
+                assert(F.publish("test.sftp10.topic", { host = "h" }) == "queued")
+                assert(F.take(pyro._handoff, "test.sftp10.topic") ~= nil, "take drains")
+                assert(F.take(pyro._handoff, "test.sftp10.topic") == nil, "only once")
+                pyro._handoff = nil
+
+                -- wiring: Ctrl+E in a session tab hands the pane folder over;
+                -- a payload (bus or queue) opens the Dual-Pane tab; the folder
+                -- lands through the pre-existing sftp-10 start_dir path.
+                assert(ftp_src:find([==[elseif bytes == "\x05"]==], 1, true), "Ctrl+E intercepted")
+                assert(ftp_src:find("Handoff.ssh_payload entry, sess.remote_cwd", 1, true), "pane folder shipped")
+                assert(ftp_src:find([==[Handoff.publish "pyro.open_ssh_here"]==], 1, true), "payload published")
+                assert(ftp_src:find([==[pyro.on "pyro.open_sftp_here", open_from_handoff]==], 1, true), "bus listener")
+                assert(ftp_src:find("Handoff.take(pyro._handoff", 1, true), "queued handoff drained at load")
+                assert(ftp_src:find("open_transfer_tab site", 1, true), "handoff opens a Dual-Pane tab")
+                assert(ftp_src:find("remembered = Sites.start_dir entry", 1, true), "folder lands on connect")
+                return "ok"
+                "##,
+            )
+            .call((tmp_dir.join("sftp10_a.moon").to_string_lossy().to_string(), tmp_dir.join("sftp10_b.moon").to_string_lossy().to_string()))
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_term01_local_terminal_profiles_and_open() {
+        // term-01: pyro.term_profiles.detect/default_profile/open are core
+        // Lua API; rows are well-formed and id-unique, the default is one of
+        // them, an unknown profile id is refused with a reason, and (on
+        // unix) opening the default really launches a PTY shell session that
+        // pyro.ssh.close tears down. Detection itself is unit-tested with a
+        // fake probe in crate::term_profiles::tests.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local rows = pyro.term_profiles.detect()
+                assert(type(rows) == "table", "detect() -> table")
+                local seen = {}
+                for i = 1, #rows do
+                    local p = rows[i]
+                    assert(type(p.id) == "string" and p.id ~= "", "profile id")
+                    assert(type(p.name) == "string" and p.name ~= "", "display name")
+                    assert(type(p.program) == "string" and p.program ~= "", "program path")
+                    assert(type(p.args) == "table", "args is an array")
+                    assert(not seen[p.id], "one row per id: " .. p.id)
+                    seen[p.id] = true
+                end
+                local d = pyro.term_profiles.default_profile()
+                if d == nil then
+                    assert(#rows == 0, "default is nil only when nothing is detected")
+                else
+                    local hit = false
+                    for i = 1, #rows do if rows[i].id == d.id then hit = true end end
+                    assert(hit, "the default is one of the detected profiles")
+                end
+                assert(type(pyro.term_profiles.open) == "function", "open() registered")
+
+                -- Unknown profile id: refused with a reason (no tab is opened).
+                local bad, err = pyro.term_profiles.open("no-such-profile-xyz")
+                assert(bad == nil, "unknown id -> nil")
+                assert(tostring(err):find("no such terminal profile", 1, true), tostring(err))
+                return "ok"
+                "#,
+            )
+            .call(())
+            .unwrap();
+        assert_eq!(res, "ok");
+
+        #[cfg(unix)]
+        {
+            // Real launch + teardown of the detected default profile.
+            vm.lua
+                .load(
+                    r#"
+                    assert(pyro.term_profiles.detect()[1], "CI hosts ship at least one profile")
+                    _t01_tid, _t01_cid = pyro.term_profiles.open(nil)
+                    assert(_t01_tid, tostring(_t01_cid))
+                    assert(_t01_cid, "connect id returned")
+                    "#,
+                )
+                .exec()
+                .unwrap();
+            let n = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            assert!(n >= 1, "the profile shell is a live session");
+
+            vm.lua.load("pyro.ssh.close(_t01_cid)").exec().unwrap();
+            let start = std::time::Instant::now();
+            let mut gone = false;
+            while start.elapsed() < std::time::Duration::from_secs(15) {
+                vm.dispatch_pnt_events();
+                let n = vm
+                    .lua
+                    .load("return #pyro.ssh.list()")
+                    .call::<usize>(())
+                    .unwrap();
+                if n == 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(gone, "closing the session tears the profile shell down");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_term_profiles_split_panes_launch_their_own_shells() {
+        // term-02b2: the local-terminal tab opts into split panes.
+        // on_pane_open launches its OWN PTY shell for the announced pane id,
+        // a pane close reaps only that shell, and the tab close reaps the
+        // rest (program-override connect per pane, keyed by session id).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        vm.lua
+            .load(
+                r#"
+                assert(pyro.term_profiles.detect()[1], "CI hosts ship at least one profile")
+                _t02_tid = pyro.term_profiles.open(nil)
+                assert(_t02_tid, "open() launches the tab shell")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let tid = vm.lua.load("return _t02_tid").eval::<f64>().unwrap() as usize;
+        assert!(vm.term_supports_panes(tid), "profile tabs opt into splits");
+
+        // A group chord split pane 9001 into the tab: a SECOND shell launches
+        // for it (the app announces the pane session id, the plugin connects).
+        assert!(vm.emit_term_pane_open(tid, 9001, 40, 24), "on_pane_open fires");
+        let n = vm
+            .lua
+            .load("return #pyro.ssh.list()")
+            .call::<usize>(())
+            .unwrap();
+        assert_eq!(n, 2, "tab shell + pane shell are separate PTYs");
+
+        // The pane dies (Ctrl+Shift+W): only its shell is reaped.
+        vm.emit_term_pane_close(tid, 9001);
+        let mut left = 2;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(15) {
+            vm.dispatch_pnt_events();
+            left = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            if left == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(left, 1, "pane close reaps only the pane's shell");
+        assert!(vm.term_supports_panes(tid), "tab callbacks survive a pane close");
+
+        // The tab dies: every remaining shell goes with it.
+        vm.emit_term_close(tid);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(15) {
+            vm.dispatch_pnt_events();
+            left = vm
+                .lua
+                .load("return #pyro.ssh.list()")
+                .call::<usize>(())
+                .unwrap();
+            if left == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("tab close must reap every shell (left {left})");
     }
 
     #[test]
