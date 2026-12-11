@@ -7,9 +7,9 @@ use mlua::prelude::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -297,42 +297,104 @@ pub struct UiBusEvent {
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// h-02c3c1: the owned bus/thread-runtime halves the h-02c2 note said had
+/// "no smaller cohesive struct" — the exact trio is held by `PntHandle`,
+/// cloned into `PntCtx`, and was fed position-by-position to `push_ui_event`.
+/// One cloneable bundle now.
+#[derive(Clone)]
+struct UiNotifier {
+    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
+    wake_pending: Arc<AtomicBool>,
+    wake_cb: WakeCallback,
+}
+
+/// One UI-bus event en route to the UI queue (the payload half of the
+/// h-02c2 split; [`UiNotifier`] carries the runtime half).
+struct UiBusMessage {
+    topic: String,
+    publisher_id: String,
+    conn_owner: Option<String>,
+    val: NetValue,
+    coalesce: bool,
+}
+
+impl UiNotifier {
+    fn wake(&self) {
+        if self
+            .wake_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            (self.wake_cb)();
+        }
+    }
+
+    fn push_ui_event(&self, msg: UiBusMessage) {
+        let UiBusMessage {
+            topic,
+            publisher_id,
+            conn_owner,
+            val,
+            coalesce,
+        } = msg;
+        {
+            let mut q = self.ui_queue.lock().unwrap();
+            let slot = if coalesce {
+                q.iter_mut()
+                    .rfind(|ev| ev.topic == topic && ev.publisher_id == publisher_id)
+            } else {
+                None
+            };
+            if let Some(slot) = slot {
+                slot.val = val;
+            } else {
+                if q.len() >= MAX_UI_QUEUE {
+                    q.pop_front();
+                }
+                q.push_back(UiBusEvent {
+                    topic,
+                    publisher_id,
+                    conn_owner,
+                    val,
+                });
+            }
+        }
+        self.wake();
+    }
+}
+
 /// Handle to the lazily-spawned Pyro Network Thread (PNT).
 pub struct PntHandle {
     cmd_tx: UnboundedSender<PntCommand>,
-    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
+    ui: UiNotifier,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
-    wake_pending: Arc<AtomicBool>,
-    wake_cb: WakeCallback,
     join: Option<JoinHandle<()>>,
 }
 
 impl PntHandle {
     fn spawn(wake_cb: WakeCallback, budget: PntBudgetConfig, clock: Arc<dyn PntClock>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let ui_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let ui = UiNotifier {
+            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            wake_cb,
+        };
         let alert_queue = Arc::new(Mutex::new(VecDeque::new()));
-        let wake_pending = Arc::new(AtomicBool::new(false));
 
-        let q_c = ui_queue.clone();
-        let a_c = alert_queue.clone();
-        let wp_c = wake_pending.clone();
-        let wc_c = wake_cb.clone();
         let tx_c = cmd_tx.clone();
-
+        let thread_ui = ui.clone();
+        let thread_alerts = alert_queue.clone();
         let join = std::thread::Builder::new()
             .name("pyro-pnt".into())
             .spawn(move || {
-                run_pnt_thread(cmd_rx, tx_c, q_c, a_c, wp_c, wc_c, budget, clock);
+                run_pnt_thread(cmd_rx, tx_c, thread_ui, thread_alerts, budget, clock);
             })
             .expect("failed to spawn pyro-pnt thread");
 
         Self {
             cmd_tx,
-            ui_queue,
+            ui,
             alert_queue,
-            wake_pending,
-            wake_cb,
             join: Some(join),
         }
     }
@@ -348,21 +410,18 @@ impl PntHandle {
         val: NetValue,
         coalesce: bool,
     ) {
-        push_ui_event(
-            &self.ui_queue,
-            &self.wake_pending,
-            &self.wake_cb,
+        self.ui.push_ui_event(UiBusMessage {
             topic,
             publisher_id,
-            None,
+            conn_owner: None,
             val,
             coalesce,
-        );
+        });
     }
 
     pub fn drain_ui_events(&self) -> Vec<UiBusEvent> {
-        self.wake_pending.store(false, Ordering::Release);
-        let mut q = self.ui_queue.lock().unwrap();
+        self.ui.wake_pending.store(false, Ordering::Release);
+        let mut q = self.ui.ui_queue.lock().unwrap();
         q.drain(..).collect()
     }
 
@@ -393,7 +452,11 @@ pub struct PntManager {
 impl PntManager {
     #[allow(dead_code)]
     pub fn new(wake_cb: WakeCallback) -> Self {
-        Self::new_with_clock_and_budget(wake_cb, Arc::new(RealClock::new()), PntBudgetConfig::default())
+        Self::new_with_clock_and_budget(
+            wake_cb,
+            Arc::new(RealClock::new()),
+            PntBudgetConfig::default(),
+        )
     }
 
     pub fn new_with_clock_and_budget(
@@ -417,7 +480,7 @@ impl PntManager {
     pub fn set_wake_callback(&mut self, wake_cb: WakeCallback) {
         self.wake_cb = wake_cb.clone();
         if let Some(h) = &mut self.handle {
-            h.wake_cb = wake_cb;
+            h.ui.wake_cb = wake_cb;
         }
     }
 
@@ -513,49 +576,6 @@ impl PntManager {
     }
 }
 
-// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
-    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
-fn push_ui_event(
-    ui_queue: &Arc<Mutex<VecDeque<UiBusEvent>>>,
-    wake_pending: &Arc<AtomicBool>,
-    wake_cb: &WakeCallback,
-    topic: String,
-    publisher_id: String,
-    conn_owner: Option<String>,
-    val: NetValue,
-    coalesce: bool,
-) {
-    {
-        let mut q = ui_queue.lock().unwrap();
-        let slot = if coalesce {
-            q.iter_mut()
-                .rfind(|ev| ev.topic == topic && ev.publisher_id == publisher_id)
-        } else {
-            None
-        };
-        if let Some(slot) = slot {
-            slot.val = val;
-        } else {
-            if q.len() >= MAX_UI_QUEUE {
-                q.pop_front();
-            }
-            q.push_back(UiBusEvent {
-                topic,
-                publisher_id,
-                conn_owner,
-                val,
-            });
-        }
-    }
-    if wake_pending
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        wake_cb();
-    }
-}
-
 struct Ledger {
     conns: HashSet<u64>,
     state: PluginState,
@@ -598,9 +618,7 @@ struct PntCtx {
     budget: PntBudgetConfig,
     clock: Arc<dyn PntClock>,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
-    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
-    wake_pending: Arc<AtomicBool>,
-    wake_cb: WakeCallback,
+    ui: UiNotifier,
 }
 
 impl PntCtx {
@@ -616,13 +634,7 @@ impl PntCtx {
                 message,
             });
         }
-        if self
-            .wake_pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            (self.wake_cb)();
-        }
+        self.ui.wake();
     }
 
     fn is_suspended(&self, plugin_id: &str) -> bool {
@@ -673,7 +685,10 @@ impl PntCtx {
                 ledger.state = PluginState::Warned;
                 alert_msg = Some((
                     PluginState::Warned,
-                    format!("PNT plugin '{plugin_id}' warned (strikes={count} in {}s)", self.budget.window_s),
+                    format!(
+                        "PNT plugin '{plugin_id}' warned (strikes={count} in {}s)",
+                        self.budget.window_s
+                    ),
                 ));
             }
         }
@@ -682,16 +697,7 @@ impl PntCtx {
             self.push_alert(plugin_id, st, msg);
         }
         if should_suspend {
-            release_all_for_plugin(
-                plugin_id,
-                &self.ledgers,
-                &self.writers,
-                &self.handlers,
-                &self.plugin_envs,
-                &self.deactivate_hooks,
-                &self.lua,
-                true,
-            );
+            self.release_all_for_plugin(plugin_id, true);
         }
     }
 }
@@ -705,7 +711,11 @@ struct ConnCallbacks {
     abort: Option<tokio::task::AbortHandle>,
 }
 
-fn ledger_insert_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id: &str, conn_id: u64) {
+fn ledger_insert_conn(
+    ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
+    plugin_id: &str,
+    conn_id: u64,
+) {
     ledgers
         .borrow_mut()
         .entry(plugin_id.to_string())
@@ -714,7 +724,11 @@ fn ledger_insert_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id:
         .insert(conn_id);
 }
 
-fn ledger_remove_conn(ledgers: &Rc<RefCell<HashMap<String, Ledger>>>, plugin_id: &str, conn_id: u64) {
+fn ledger_remove_conn(
+    ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
+    plugin_id: &str,
+    conn_id: u64,
+) {
     let mut map = ledgers.borrow_mut();
     if let Some(ledger) = map.get_mut(plugin_id) {
         ledger.conns.remove(&conn_id);
@@ -784,8 +798,9 @@ pub(crate) fn load_scoped_module_in_env(
         if !cand.is_file() {
             continue;
         }
-        let src = std::fs::read_to_string(&cand)
-            .map_err(|e| LuaError::RuntimeError(format!("Failed to read {}: {e}", cand.display())))?;
+        let src = std::fs::read_to_string(&cand).map_err(|e| {
+            LuaError::RuntimeError(format!("Failed to read {}: {e}", cand.display()))
+        })?;
         let chunk_name = format!("@{}", cand.display());
         let val: LuaValue = if is_moon {
             let loadstring = moonscript_loadstring(lua)?;
@@ -853,7 +868,10 @@ pub(crate) fn apply_plugin_permissions(
         return Ok(());
     }
     if !perms.process {
-        let setup: LuaFunction = if let Ok(f) = lua.globals().get::<LuaFunction>("__pyro_apply_process_gate") {
+        let setup: LuaFunction = if let Ok(f) = lua
+            .globals()
+            .get::<LuaFunction>("__pyro_apply_process_gate")
+        {
             f
         } else {
             let gate_lua = r#"
@@ -934,48 +952,41 @@ fn remove_conn_handler(
     }
 }
 
-// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
-    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
-fn release_all_for_plugin(
-    plugin_id: &str,
-    ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
-    writers: &Rc<RefCell<HashMap<u64, ConnWriter>>>,
-    handlers: &Rc<RefCell<HashMap<u64, ConnCallbacks>>>,
-    plugin_envs: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
-    deactivate_hooks: &Rc<RefCell<HashMap<String, LuaRegistryKey>>>,
-    lua: &Lua,
-    keep_suspended_ledger: bool,
-) {
-    if let Some(hook_key) = deactivate_hooks.borrow_mut().remove(plugin_id) {
-        if let Ok(f) = lua.registry_value::<LuaFunction>(&hook_key) {
-            if let Err(err) = f.call::<()>(()) {
-                log_plugin_error(plugin_id, "on_deactivate", &err);
+// h-02c3c1: became a `PntCtx` method - every argument except `plugin_id`
+// and the keep-ledger flag was a field the context already owns.
+impl PntCtx {
+    fn release_all_for_plugin(&self, plugin_id: &str, keep_suspended_ledger: bool) {
+        let lua = &*self.lua;
+        if let Some(hook_key) = self.deactivate_hooks.borrow_mut().remove(plugin_id) {
+            if let Ok(f) = lua.registry_value::<LuaFunction>(&hook_key) {
+                if let Err(err) = f.call::<()>(()) {
+                    log_plugin_error(plugin_id, "on_deactivate", &err);
+                }
             }
+            let _ = lua.remove_registry_value(hook_key);
         }
-        let _ = lua.remove_registry_value(hook_key);
-    }
-    let conns: Vec<u64> = {
-        let mut map = ledgers.borrow_mut();
-        if keep_suspended_ledger {
-            map.get_mut(plugin_id)
-                .map(|l| l.conns.drain().collect())
-                .unwrap_or_default()
-        } else {
-            map.remove(plugin_id)
-                .map(|l| l.conns.into_iter().collect())
-                .unwrap_or_default()
+        let conns: Vec<u64> = {
+            let mut map = self.ledgers.borrow_mut();
+            if keep_suspended_ledger {
+                map.get_mut(plugin_id)
+                    .map(|l| l.conns.drain().collect())
+                    .unwrap_or_default()
+            } else {
+                map.remove(plugin_id)
+                    .map(|l| l.conns.into_iter().collect())
+                    .unwrap_or_default()
+            }
+        };
+        for conn_id in conns {
+            self.writers.borrow_mut().remove(&conn_id);
+            remove_conn_handler(lua, &self.handlers, conn_id, true);
         }
-    };
-    for conn_id in conns {
-        writers.borrow_mut().remove(&conn_id);
-        remove_conn_handler(lua, handlers, conn_id, true);
+        if let Some(env_key) = self.plugin_envs.borrow_mut().remove(plugin_id) {
+            let _ = lua.remove_registry_value(env_key);
+        }
+        clear_scoped_package_loaded(lua, plugin_id);
+        lua.expire_registry_values();
     }
-    if let Some(env_key) = plugin_envs.borrow_mut().remove(plugin_id) {
-        let _ = lua.remove_registry_value(env_key);
-    }
-    clear_scoped_package_loaded(lua, plugin_id);
-    lua.expire_registry_values();
 }
 
 fn try_send_conn_bytes(ctx: &PntCtx, conn_id: u64, data: Vec<u8>) -> bool {
@@ -1004,16 +1015,11 @@ fn try_send_conn_bytes(ctx: &PntCtx, conn_id: u64, data: Vec<u8>) -> bool {
     false
 }
 
-// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
-    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn run_pnt_thread(
     mut cmd_rx: UnboundedReceiver<PntCommand>,
     cmd_tx: UnboundedSender<PntCommand>,
-    ui_queue: Arc<Mutex<VecDeque<UiBusEvent>>>,
+    ui: UiNotifier,
     alert_queue: Arc<Mutex<VecDeque<PntAlert>>>,
-    wake_pending: Arc<AtomicBool>,
-    wake_cb: WakeCallback,
     budget: PntBudgetConfig,
     clock: Arc<dyn PntClock>,
 ) {
@@ -1039,8 +1045,7 @@ fn run_pnt_thread(
     let lua_rc = Rc::new(lua);
     let ledgers: Rc<RefCell<HashMap<String, Ledger>>> = Rc::new(RefCell::new(HashMap::new()));
     let writers: Rc<RefCell<HashMap<u64, ConnWriter>>> = Rc::new(RefCell::new(HashMap::new()));
-    let handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let handlers: Rc<RefCell<HashMap<u64, ConnCallbacks>>> = Rc::new(RefCell::new(HashMap::new()));
     let plugin_envs: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let deactivate_hooks: Rc<RefCell<HashMap<String, LuaRegistryKey>>> =
@@ -1056,17 +1061,13 @@ fn run_pnt_thread(
         budget,
         clock,
         alert_queue,
-        ui_queue: ui_queue.clone(),
-        wake_pending: wake_pending.clone(),
-        wake_cb: wake_cb.clone(),
+        ui: ui.clone(),
     });
 
     // Register PNT-side `pyro.bus.publish(topic, val, opts)` and `pyro.net.send/close`
     if let Ok(pyro_tbl) = lua_rc.globals().get::<LuaTable>("pyro") {
         if let Ok(bus_tbl) = pyro_tbl.get::<LuaTable>("bus") {
-            let q_c = ui_queue.clone();
-            let wp_c = wake_pending.clone();
-            let wc_c = wake_cb.clone();
+            let ui_c = ui.clone();
             let ctx_b = ctx.clone();
             let _ = bus_tbl.set(
                 "publish",
@@ -1095,7 +1096,13 @@ fn run_pnt_thread(
                                 .and_then(|t| t.get::<bool>("coalesce").ok())
                                 .unwrap_or(false);
                             let nv = NetValue::from_lua(val)?;
-                            push_ui_event(&q_c, &wp_c, &wc_c, topic, publisher_id, None, nv, coalesce);
+                            ui_c.push_ui_event(UiBusMessage {
+                                topic,
+                                publisher_id,
+                                conn_owner: None,
+                                val: nv,
+                                coalesce,
+                            });
                             Ok(())
                         },
                     )
@@ -1215,16 +1222,7 @@ fn run_pnt_thread(
                     ctx.record_strike(&plugin_id, kind);
                 }
                 PntCommand::ReleaseAll { plugin_id, ack } => {
-                    release_all_for_plugin(
-                        &plugin_id,
-                        &ledgers,
-                        &writers,
-                        &handlers,
-                        &plugin_envs,
-                        &deactivate_hooks,
-                        &lua_rc,
-                        false,
-                    );
+                    ctx.release_all_for_plugin(&plugin_id, false);
                     if let Some(tx) = ack {
                         let _ = tx.send(());
                     }
@@ -1536,16 +1534,13 @@ fn call_on_connect(ctx: &PntCtx, conn_id: u64) {
             .borrow()
             .get(&conn_id)
             .map(|cb| cb.plugin_id.clone());
-        push_ui_event(
-            &ctx.ui_queue,
-            &ctx.wake_pending,
-            &ctx.wake_cb,
-            format!("net.connected.{conn_id}"),
-            "core".to_string(),
+        ctx.ui.push_ui_event(UiBusMessage {
+            topic: format!("net.connected.{conn_id}"),
+            publisher_id: "core".to_string(),
             conn_owner,
-            NetValue::Bool(true),
-            false,
-        );
+            val: NetValue::Bool(true),
+            coalesce: false,
+        });
     }
 }
 
@@ -1573,16 +1568,13 @@ fn call_on_receive(ctx: &PntCtx, conn_id: u64, payload: &[u8]) {
             Ok(txt) => NetValue::Str(txt.to_owned()),
             Err(_) => NetValue::Bytes(payload.to_vec()),
         };
-        push_ui_event(
-            &ctx.ui_queue,
-            &ctx.wake_pending,
-            &ctx.wake_cb,
-            format!("net.data.{conn_id}"),
-            "core".to_string(),
+        ctx.ui.push_ui_event(UiBusMessage {
+            topic: format!("net.data.{conn_id}"),
+            publisher_id: "core".to_string(),
             conn_owner,
             val,
-            false,
-        );
+            coalesce: false,
+        });
     }
 }
 
@@ -1605,16 +1597,13 @@ fn call_on_close(ctx: &PntCtx, conn_id: u64, reason: &str) {
             .borrow()
             .get(&conn_id)
             .map(|cb| cb.plugin_id.clone());
-        push_ui_event(
-            &ctx.ui_queue,
-            &ctx.wake_pending,
-            &ctx.wake_cb,
-            format!("net.closed.{conn_id}"),
-            "core".to_string(),
+        ctx.ui.push_ui_event(UiBusMessage {
+            topic: format!("net.closed.{conn_id}"),
+            publisher_id: "core".to_string(),
             conn_owner,
-            NetValue::Str(reason.to_owned()),
-            false,
-        );
+            val: NetValue::Str(reason.to_owned()),
+            coalesce: false,
+        });
     }
 }
 
@@ -1732,9 +1721,11 @@ mod tests {
             budget,
             clock: clock.clone(),
             alert_queue: Arc::new(Mutex::new(VecDeque::new())),
-            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-            wake_cb: Arc::new(|| {}),
+            ui: UiNotifier {
+                ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+                wake_pending: Arc::new(AtomicBool::new(false)),
+                wake_cb: Arc::new(|| {}),
+            },
         });
 
         let clock_c = clock.clone();
@@ -1746,27 +1737,69 @@ mod tests {
             .unwrap();
 
         // 1. Two slow calls (6ms > soft_ms=5) -> Active -> Warned
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
         assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Active);
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
         assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Warned);
         assert_eq!(ctx.alert_queue.lock().unwrap().len(), 1);
 
         // 2. Advance MockClock past window_s (11s) -> strikes expire; 1 slow call stays Warned (count=1)
         clock.advance_s(11);
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
         assert_eq!(ctx.ledgers.borrow()["plug_a"].strike_times_us.len(), 1);
         assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Warned);
 
         // 3. Three more slow calls in window (total 4 == suspend) -> Suspended + release_all + blocked
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
-        assert!(invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
+        assert!(invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
         assert_eq!(ctx.ledgers.borrow()["plug_a"].state, PluginState::Suspended);
         assert_eq!(ctx.ledgers.borrow()["plug_a"].calls, 6);
 
         // Subsequent invoke while Suspended must NOT execute Lua or increment calls
-        assert!(!invoke_pnt_callback(&ctx, "plug_a", "on_receive", &slow_fn, 6_u64));
+        assert!(!invoke_pnt_callback(
+            &ctx,
+            "plug_a",
+            "on_receive",
+            &slow_fn,
+            6_u64
+        ));
         assert_eq!(ctx.ledgers.borrow()["plug_a"].calls, 6);
 
         // 4. Hard budget (250ms x 3) on plug_b -> Suspended even if suspend=100
@@ -1831,7 +1864,9 @@ mod tests {
         }
 
         let alerts = mgr.drain_alerts();
-        assert!(alerts.iter().any(|a| a.plugin_id == "err_plug" && a.state == PluginState::Suspended));
+        assert!(alerts
+            .iter()
+            .any(|a| a.plugin_id == "err_plug" && a.state == PluginState::Suspended));
         assert!(mgr.resume_plugin("err_plug"));
         let _ = done_tx.send(());
         let stats_after = mgr.query_plugin_stats();
@@ -1868,9 +1903,11 @@ mod tests {
             budget,
             clock,
             alert_queue: Arc::new(Mutex::new(VecDeque::new())),
-            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-            wake_cb: Arc::new(|| {}),
+            ui: UiNotifier {
+                ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+                wake_pending: Arc::new(AtomicBool::new(false)),
+                wake_cb: Arc::new(|| {}),
+            },
         });
 
         let (tx, _rx) = mpsc::channel::<Vec<u8>>(MAX_CONN_SEND_MSGS);
@@ -1902,7 +1939,10 @@ mod tests {
         // Two more backpressure strikes -> Suspended (total 3 == suspend)
         assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
         assert!(!try_send_conn_bytes(&ctx, 1, vec![b'y'; 1]));
-        assert_eq!(ctx.ledgers.borrow()["bp_plug"].state, PluginState::Suspended);
+        assert_eq!(
+            ctx.ledgers.borrow()["bp_plug"].state,
+            PluginState::Suspended
+        );
     }
 
     #[test]
@@ -2026,47 +2066,48 @@ mod tests {
         use std::collections::VecDeque;
         use std::sync::atomic::AtomicUsize;
 
-        let ui_queue = Arc::new(Mutex::new(VecDeque::new()));
-        let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_calls = Arc::new(AtomicUsize::new(0));
-        let wake_calls_c = Arc::clone(&wake_calls);
-        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            wake_calls_c.fetch_add(1, Ordering::Relaxed);
-        });
+        let ui = UiNotifier {
+            ui_queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            wake_cb: {
+                let wake_calls_c = Arc::clone(&wake_calls);
+                Arc::new(move || {
+                    wake_calls_c.fetch_add(1, Ordering::Relaxed);
+                }) as Arc<dyn Fn() + Send + Sync>
+            },
+        };
 
         for i in 0..(MAX_UI_QUEUE + 5) {
-            push_ui_event(
-                &ui_queue,
-                &wake_pending,
-                &wake_cb,
-                format!("topic.{i}"),
-                "pub".into(),
-                None,
-                NetValue::Int(i as i64),
-                false,
-            );
+            ui.push_ui_event(UiBusMessage {
+                topic: format!("topic.{i}"),
+                publisher_id: "pub".into(),
+                conn_owner: None,
+                val: NetValue::Int(i as i64),
+                coalesce: false,
+            });
         }
         assert_eq!(wake_calls.load(Ordering::Relaxed), 1);
 
         {
-            let q = ui_queue.lock().unwrap();
+            let q = ui.ui_queue.lock().unwrap();
             assert_eq!(q.len(), MAX_UI_QUEUE);
             assert_eq!(q.front().unwrap().topic, "topic.5");
-            assert_eq!(q.back().unwrap().topic, format!("topic.{}", MAX_UI_QUEUE + 4));
+            assert_eq!(
+                q.back().unwrap().topic,
+                format!("topic.{}", MAX_UI_QUEUE + 4)
+            );
         }
 
         // Coalesce updates existing slot in-place without evicting or growing
-        push_ui_event(
-            &ui_queue,
-            &wake_pending,
-            &wake_cb,
-            "topic.5".into(),
-            "pub".into(),
-            None,
-            NetValue::Int(999_999),
-            true,
-        );
-        let q = ui_queue.lock().unwrap();
+        ui.push_ui_event(UiBusMessage {
+            topic: "topic.5".into(),
+            publisher_id: "pub".into(),
+            conn_owner: None,
+            val: NetValue::Int(999_999),
+            coalesce: true,
+        });
+        let q = ui.ui_queue.lock().unwrap();
         assert_eq!(q.len(), MAX_UI_QUEUE);
         assert!(matches!(q.front().unwrap().val, NetValue::Int(999_999)));
     }
@@ -2100,7 +2141,9 @@ mod tests {
         assert!(cbs.on_receive.is_some());
         assert!(cbs.on_close.is_none());
 
-        let on_conn: LuaFunction = lua.registry_value(cbs.on_connect.as_ref().unwrap()).unwrap();
+        let on_conn: LuaFunction = lua
+            .registry_value(cbs.on_connect.as_ref().unwrap())
+            .unwrap();
         let cfg_v: LuaValue = lua.registry_value(&cbs.config).unwrap();
         let out: String = on_conn.call((LuaValue::Nil, cfg_v)).unwrap();
         assert_eq!(out, "moon_env:127.0.0.1");
