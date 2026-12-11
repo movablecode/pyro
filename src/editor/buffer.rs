@@ -6911,6 +6911,44 @@ mod tests {
     }
 
     #[test]
+    fn test_st06_auto_pair_surround_acceptance() {
+        // st-06 acceptance in one walk: for EVERY trigger char ( [ { " '
+        // selection wrap, closer overtype skip, empty-pair backspace. The
+        // mechanisms were already present (test_auto_pair_surround_overtype_
+        // and_empty_backspace proves them for '(' / ')' / '[' / '"'); this
+        // walks all five triggers end to end, so a per-char table drift fails.
+        let mut buf = Buffer::new(1);
+        for open in ['(', '[', '{', '"', '\''] {
+            let close = match open {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                _ => open,
+            };
+            // 1. typing with a selection WRAPS it; selection kept over the text
+            buf.set_text("wrap me");
+            buf.select_all();
+            buf.insert_typing_str(&open.to_string());
+            assert_eq!(buf.rope.to_string(), format!("{open}wrap me{close}"), "surround {open}");
+            assert_eq!(buf.selected_text().as_deref(), Some("wrap me"), "surround keeps selection {open}");
+            // 2. typing the closer at the closer SKIPS it (no duplicate)
+            buf.set_text("");
+            buf.insert_typing_str(&open.to_string());
+            assert_eq!(buf.rope.to_string(), format!("{open}{close}"), "auto-close {open}");
+            assert_eq!(buf.cursor_col, 1);
+            buf.insert_typing_str("hi");
+            buf.insert_typing_str(&close.to_string());
+            assert_eq!(buf.rope.to_string(), format!("{open}hi{close}"), "overtype {open}");
+            assert_eq!(buf.cursor_col, 4, "overtype skips PAST the closer {open}");
+            // 3. backspace on the empty pair deletes BOTH chars
+            buf.set_text("");
+            buf.insert_typing_str(&open.to_string());
+            buf.backspace();
+            assert_eq!(buf.rope.to_string(), "", "empty-pair backspace {open}");
+        }
+    }
+
+    #[test]
     fn test_st05_bracket_ops_acceptance() {
         // st-05 acceptance in one walk: Ctrl+M jump to matching bracket,
         // Ctrl+Shift+M select to matching bracket, Ctrl+Shift+J expand to
