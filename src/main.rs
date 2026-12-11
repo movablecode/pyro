@@ -339,6 +339,109 @@ fn editor_shaping() -> Shaping {
     Shaping::Advanced
 }
 
+/// h-02c3c2: the live editor layout `GpuState::hit_test_editor` maps physical
+/// coordinates onto (params bundle replacing the h-02c2 arg wall).
+#[derive(Clone, Copy)]
+struct EditorHitLayout {
+    show_line_numbers: bool,
+    show_menu_bar: bool,
+    show_sidebar: bool,
+    scroll_y: f32,
+    scroll_x: f32,
+    line_count: usize,
+    ends_with_newline: bool,
+    // ed-17b2c: active split pane's paint rect (x, y, w, h); text maps
+    // through ITS origin/bounds. None = whole editor (unchanged).
+    pane: Option<(f32, f32, f32, f32)>,
+}
+
+/// h-02c3c2: tab strip + sidebar inputs of `GpuState::render`.
+#[derive(Clone, Copy)]
+struct ChromePaint<'a> {
+    tabs: &'a [(String, bool, bool)],
+    sidebar_items: &'a [SidebarItem],
+    selected_sidebar_idx: Option<usize>,
+    sidebar_scroll_y: f32,
+}
+
+/// h-02c3c2: active buffer's text/caret state for `GpuState::render`.
+#[derive(Clone, Copy)]
+struct EditorPaint<'a> {
+    buf_id: usize,
+    edit_version: u64,
+    preedit_hash: u64,
+    body_text: &'a str,
+    line_count: usize,
+    body_is_empty: bool,
+    ends_with_newline: bool,
+    file_path: Option<&'a Path>,
+    cursor_line: usize,
+    cursor_col: usize,
+    cursor_byte_in_line: usize,
+    selection: Option<(usize, usize)>,
+    selected_chars: usize,
+    is_crlf: bool,
+    encoding_label: &'a str,
+    bracket_bytes: Option<(usize, usize)>,
+    extra_cursors: &'a [crate::editor::buffer::ExtraRenderInfo],
+    bookmarks: &'a std::collections::BTreeSet<usize>,
+    find_highlights: &'a [(usize, usize)],
+    // ed-17b2c: split view. Each pane's gutter + text are drawn inside
+    // its own rect (clipped), 1px divider bars sit on the child
+    // boundaries; the active pane comes from the live Buffer state,
+    // the others from their PaneView. None = single pane (unchanged).
+    split: Option<&'a SplitDraw>,
+}
+
+/// h-02c3c2: the scroll state `GpuState::render` reads and adjusts in place.
+struct ScrollPaint<'a> {
+    scroll_y: &'a mut f32,
+    scroll_x: &'a mut f32,
+    ensure_cursor_visible: bool,
+}
+
+/// h-02c3c2: menus, dialogs and floating overlays painted by `GpuState::render`.
+#[derive(Clone, Copy)]
+struct OverlayPaint<'a> {
+    open_menu: Option<usize>,
+    collapsed_menu_open: bool,
+    hover_top_menu: Option<usize>,
+    hover_dropdown: Option<usize>,
+    modal: Option<&'a ModalDialog>,
+    palette: Option<&'a CommandPalette>,
+    search_bar: Option<&'a SearchBar>,
+    // ed-19b: autocomplete popup anchored at the caret (None = closed).
+    completion: Option<&'a CompletionPopup>,
+    context_menu: Option<&'a SidebarContextMenu>,
+    tab_fm: Option<&'a TabFloatingMenu>,
+    hover_tab_fm: Option<usize>,
+    editor_fm: Option<&'a EditorFloatingMenu>,
+    hover_editor_fm: Option<usize>,
+}
+
+/// h-02c3c2: status-line notices and whole-frame paints (IME, screenshot).
+#[derive(Clone, Copy)]
+struct StatusPaint<'a> {
+    pending_chord: Option<&'a str>,
+    available_update: Option<&'a str>,
+    pnt_notice: Option<&'a str>,
+    ime_preedit: &'a str,
+    screenshot_out: Option<&'a Path>,
+}
+
+/// h-02c3c2: active-tab content (Popup TUI overlay, terminal panes) and the
+/// window config `GpuState::render` paints from.
+#[derive(Clone, Copy)]
+struct ViewPaint<'a> {
+    tui: &'a PopupTui,
+    active_terminal: Option<&'a TerminalSession>,
+    // term-02b2: split-pane terminal tabs — every pane's session with its
+    // `(x, y, w, h)` cell rect inside the tab's grid (empty = the normal
+    // single-session paint of `active_terminal`).
+    term_panes: &'a [(&'a TerminalSession, u32, u32, u32, u32)],
+    cfg: &'a PyroConfig,
+}
+
 impl GpuState {
     fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
@@ -548,25 +651,24 @@ impl GpuState {
         );
     }
 
-    // h-02c2: hit-test / draw facade over the live editor layout; every argument is a
-        // separate layout input the caller already holds. Params struct queued as h-02c3.
-    #[allow(clippy::too_many_arguments)] // reason: see the note above
+    // h-02c3c2: layout inputs bundled in EditorHitLayout (params struct).
     fn hit_test_editor(
         &self,
         phys_x: f32,
         phys_y: f32,
-        show_line_numbers: bool,
-        show_menu_bar: bool,
-        show_sidebar: bool,
-        scroll_y: f32,
-        scroll_x: f32,
-        line_count: usize,
-        ends_with_newline: bool,
         for_drag: bool,
-        // ed-17b2c: active split pane's paint rect (x, y, w, h); text maps
-        // through ITS origin/bounds. None = whole editor (unchanged).
-        pane: Option<(f32, f32, f32, f32)>,
+        layout: EditorHitLayout,
     ) -> Option<(usize, usize)> {
+        let EditorHitLayout {
+            show_line_numbers,
+            show_menu_bar,
+            show_sidebar,
+            scroll_y,
+            scroll_x,
+            line_count,
+            ends_with_newline,
+            pane,
+        } = layout;
         let raw_x = phys_x / self.scale_factor;
         let raw_y = phys_y / self.scale_factor;
         let mut ed_top = editor_top(show_menu_bar);
@@ -926,69 +1028,60 @@ impl GpuState {
         )
     }
 
-    // h-02c2: hit-test / draw facade over the live editor layout; every argument is a
-        // separate layout input the caller already holds. Params struct queued as h-02c3.
-    #[allow(clippy::too_many_arguments)] // reason: see the note above
+    // h-02c3c2: the paint inputs arrive bundled per surface (ChromePaint /
+    // EditorPaint / ScrollPaint / OverlayPaint / StatusPaint / ViewPaint params
+    // structs); destructuring below keeps the body's local names unchanged.
     fn render(
         &mut self,
-        tabs: &[(String, bool, bool)],
-        sidebar_items: &[SidebarItem],
-        selected_sidebar_idx: Option<usize>,
-        sidebar_scroll_y: f32,
-        buf_id: usize,
-        edit_version: u64,
-        preedit_hash: u64,
-        body_text: &str,
-        line_count: usize,
-        body_is_empty: bool,
-        ends_with_newline: bool,
-        file_path: Option<&Path>,
-        cursor_line: usize,
-        cursor_col: usize,
-        cursor_byte_in_line: usize,
-        selection: Option<(usize, usize)>,
-        selected_chars: usize,
-        is_crlf: bool,
-        encoding_label: &str,
-        bracket_bytes: Option<(usize, usize)>,
-        extra_cursors: &[crate::editor::buffer::ExtraRenderInfo],
-        bookmarks: &std::collections::BTreeSet<usize>,
-        find_highlights: &[(usize, usize)],
-        // ed-17b2c: split view. Each pane's gutter + text are drawn inside
-        // its own rect (clipped), 1px divider bars sit on the child
-        // boundaries; the active pane comes from the live Buffer state,
-        // the others from their PaneView. None = single pane (unchanged).
-        split: Option<&SplitDraw>,
-        scroll_y: &mut f32,
-        scroll_x: &mut f32,
-        ensure_cursor_visible: bool,
-        open_menu: Option<usize>,
-        collapsed_menu_open: bool,
-        hover_top_menu: Option<usize>,
-        hover_dropdown: Option<usize>,
-        modal: Option<&ModalDialog>,
-        palette: Option<&CommandPalette>,
-        search_bar: Option<&SearchBar>,
-        // ed-19b: autocomplete popup anchored at the caret (None = closed).
-        completion: Option<&CompletionPopup>,
-        pending_chord: Option<&str>,
-        available_update: Option<&str>,
-        pnt_notice: Option<&str>,
-        context_menu: Option<&SidebarContextMenu>,
-        tab_fm: Option<&TabFloatingMenu>,
-        hover_tab_fm: Option<usize>,
-        editor_fm: Option<&EditorFloatingMenu>,
-        hover_editor_fm: Option<usize>,
-        tui: &PopupTui,
-        active_terminal: Option<&TerminalSession>,
-        // term-02b2: split-pane terminal tabs — every pane's session with its
-        // `(x, y, w, h)` cell rect inside the tab's grid (empty = the normal
-        // single-session paint of `active_terminal`).
-        term_panes: &[(&TerminalSession, u32, u32, u32, u32)],
-        ime_preedit: &str,
-        screenshot_out: Option<&Path>,
-        cfg: &PyroConfig,
+        chrome: ChromePaint<'_>,
+        editor: EditorPaint<'_>,
+        scroll: ScrollPaint<'_>,
+        overlays: OverlayPaint<'_>,
+        status: StatusPaint<'_>,
+        view: ViewPaint<'_>,
     ) {
+        let ChromePaint { tabs, sidebar_items, selected_sidebar_idx, sidebar_scroll_y } = chrome;
+        let EditorPaint {
+            buf_id,
+            edit_version,
+            preedit_hash,
+            body_text,
+            line_count,
+            body_is_empty,
+            ends_with_newline,
+            file_path,
+            cursor_line,
+            cursor_col,
+            cursor_byte_in_line,
+            selection,
+            selected_chars,
+            is_crlf,
+            encoding_label,
+            bracket_bytes,
+            extra_cursors,
+            bookmarks,
+            find_highlights,
+            split,
+        } = editor;
+        let ScrollPaint { scroll_y, scroll_x, ensure_cursor_visible } = scroll;
+        let OverlayPaint {
+            open_menu,
+            collapsed_menu_open,
+            hover_top_menu,
+            hover_dropdown,
+            modal,
+            palette,
+            search_bar,
+            completion,
+            context_menu,
+            tab_fm,
+            hover_tab_fm,
+            editor_fm,
+            hover_editor_fm,
+        } = overlays;
+        let StatusPaint { pending_chord, available_update, pnt_notice, ime_preedit, screenshot_out } =
+            status;
+        let ViewPaint { tui, active_terminal, term_panes, cfg } = view;
         let s = self.scale_factor;
         let logical_w = self.width as f32 / s;
         let tbar_top = tab_bar_top(cfg.show_menu_bar);
@@ -2556,19 +2649,15 @@ impl GpuState {
             if term_panes.is_empty() {
                 render_terminal_to_frame(
                     frame,
-                    bw,
-                    bh,
-                    s,
-                    term_x,
-                    term_y,
-                    term_w,
-                    term_h,
+                    PaintArea { bw, bh, s, tx0: term_x, ty0: term_y, tui_w: term_w, tui_h: term_h },
                     term,
                     &self.ui_theme,
-                    &mut self.font_system,
-                    &mut self.swash_cache,
-                    &mut self.tui_buffer,
-                    &mut self.glyph_cache,
+                    GlyphPainter::new(
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        &mut self.tui_buffer,
+                        &mut self.glyph_cache,
+                    ),
                     ime_preedit,
                 );
             } else {
@@ -2592,19 +2681,23 @@ impl GpuState {
                 for (pane, px, py, pw, ph) in term_panes {
                     render_terminal_to_frame(
                         frame,
-                        bw,
-                        bh,
-                        s,
-                        term_x + *px as f32 * cell_w,
-                        term_y + *py as f32 * cell_h,
-                        *pw as f32 * cell_w,
-                        *ph as f32 * cell_h,
+                        PaintArea {
+                            bw,
+                            bh,
+                            s,
+                            tx0: term_x + *px as f32 * cell_w,
+                            ty0: term_y + *py as f32 * cell_h,
+                            tui_w: *pw as f32 * cell_w,
+                            tui_h: *ph as f32 * cell_h,
+                        },
                         pane,
                         &self.ui_theme,
-                        &mut self.font_system,
-                        &mut self.swash_cache,
-                        &mut self.tui_buffer,
-                        &mut self.glyph_cache,
+                        GlyphPainter::new(
+                            &mut self.font_system,
+                            &mut self.swash_cache,
+                            &mut self.tui_buffer,
+                            &mut self.glyph_cache,
+                        ),
                         ime_preedit,
                     );
                 }
@@ -2696,9 +2789,13 @@ impl GpuState {
                 color: [0.0, 0.0, 0.0, 0.55],
             });
             render_tui_to_frame(
-                frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
-                &mut self.font_system, &mut self.swash_cache, &mut self.tui_buffer,
-                &mut self.glyph_cache,
+                frame,
+                TuiGeom::new(bw, bh, s, tx0, ty0, cell_w, cell_h),
+                tui,
+                GlyphPainter::new(
+                    &mut self.font_system, &mut self.swash_cache, &mut self.tui_buffer,
+                    &mut self.glyph_cache,
+                ),
             );
         }
 
@@ -2733,11 +2830,11 @@ impl GpuState {
     }
 }
 
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
-fn render_tui_to_frame(
-    frame: &mut [u32],
+/// h-02c3c2: Popup TUI geometry for the paint passes — frame size in physical
+/// px, DPI scale `s`, the TUI origin in logical px, and the cell size (Copy
+/// params bundle replacing the h-02c2 positional arg wall).
+#[derive(Clone, Copy)]
+struct TuiGeom {
     bw: u32,
     bh: u32,
     s: f32,
@@ -2745,24 +2842,72 @@ fn render_tui_to_frame(
     ty0: f32,
     cell_w: f32,
     cell_h: f32,
+}
+
+impl TuiGeom {
+    fn new(bw: u32, bh: u32, s: f32, tx0: f32, ty0: f32, cell_w: f32, cell_h: f32) -> Self {
+        Self { bw, bh, s, tx0, ty0, cell_w, cell_h }
+    }
+}
+
+/// h-02c3c2: logical-px paint area of the shared pixel-command / Workarea TUI
+/// renderer paths: frame size, DPI scale, area origin and its logical size
+/// (`tui_w`/`tui_h` = the cell grid's extents; same field names serve the
+/// terminal grid).
+#[derive(Clone, Copy)]
+struct PaintArea {
+    bw: u32,
+    bh: u32,
+    s: f32,
+    tx0: f32,
+    ty0: f32,
+    tui_w: f32,
+    tui_h: f32,
+}
+
+/// h-02c3c2: the text-shaping kit shared by the TUI/terminal paint passes.
+/// Moved by value so each pass destructures plain `&mut` locals; callers pass
+/// fresh reborrows (`GlyphPainter::new(..)` / `painter.reborrow()`).
+struct GlyphPainter<'a> {
+    font_system: &'a mut FontSystem,
+    swash_cache: &'a mut SwashCache,
+    shaper: &'a mut TextBuffer,
+    glyph_cache: &'a mut GlyphCache,
+}
+
+impl<'a> GlyphPainter<'a> {
+    fn new(
+        font_system: &'a mut FontSystem,
+        swash_cache: &'a mut SwashCache,
+        shaper: &'a mut TextBuffer,
+        glyph_cache: &'a mut GlyphCache,
+    ) -> Self {
+        Self { font_system, swash_cache, shaper, glyph_cache }
+    }
+
+    fn reborrow(&mut self) -> GlyphPainter<'_> {
+        GlyphPainter {
+            font_system: &mut *self.font_system,
+            swash_cache: &mut *self.swash_cache,
+            shaper: &mut *self.shaper,
+            glyph_cache: &mut *self.glyph_cache,
+        }
+    }
+}
+
+// h-02c3c2: geometry bundled in TuiGeom, shaping kit in GlyphPainter.
+fn render_tui_to_frame(
+    frame: &mut [u32],
+    geom: TuiGeom,
     tui: &PopupTui,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    tui_buffer: &mut TextBuffer,
-    glyph_cache: &mut GlyphCache,
+    mut painter: GlyphPainter<'_>,
 ) {
-    paint_tui_cells(frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui);
-    paint_tui_text(
-        frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
-        font_system, swash_cache, tui_buffer, glyph_cache,
-    );
+    paint_tui_cells(frame, geom, tui);
+    paint_tui_text(frame, geom, tui, painter.reborrow());
     // g-03b: the per-TUI pixel draw pass — after the cell backgrounds, lines
     // and glyphs, clipped to the TUI rect
     // `(tx0, ty0, cols * cell_w, rows * cell_h)` in logical px (scale `s`).
-    paint_tui_pixel_layer(
-        frame, bw, bh, s, tx0, ty0, cell_w, cell_h, tui,
-        font_system, swash_cache, tui_buffer,
-    );
+    paint_tui_pixel_layer(frame, geom, tui, painter.reborrow());
 }
 
 /// Font the fixed grids draw with (the glyph cache is built for this family).
@@ -2771,20 +2916,13 @@ const TUI_FONT_SIZE: f32 = 14.0;
 const TUI_LINE_H: f32 = 20.0;
 
 /// Cell backgrounds, boxes and lines of a Popup TUI (everything below the text).
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+// h-02c3c2: geometry bundled in TuiGeom.
 fn paint_tui_cells(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    s: f32,
-    tx0: f32,
-    ty0: f32,
-    cell_w: f32,
-    cell_h: f32,
+    geom: TuiGeom,
     tui: &PopupTui,
 ) {
+    let TuiGeom { bw, bh, s, tx0, ty0, cell_w, cell_h } = geom;
     for row in 0..tui.rows {
         let mut col = 0;
         while col < tui.cols {
@@ -2851,24 +2989,15 @@ fn paint_tui_cells(
 /// g-02: Popup TUI text. One glyph per cell from the glyph cache - no
 /// per-frame shaping. Wide (CJK) chars own two cells; palette colours resolve
 /// at paint time (`TuiColor::rgb`), RGB colours are literal (g-01 semantics).
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+// h-02c3c2: geometry bundled in TuiGeom, shaping kit in GlyphPainter.
 fn paint_tui_text(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    s: f32,
-    tx0: f32,
-    ty0: f32,
-    cell_w: f32,
-    cell_h: f32,
+    geom: TuiGeom,
     tui: &PopupTui,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    shaper: &mut TextBuffer,
-    glyph_cache: &mut GlyphCache,
+    painter: GlyphPainter<'_>,
 ) {
+    let TuiGeom { bw, bh, s, tx0, ty0, cell_w, cell_h } = geom;
+    let GlyphPainter { font_system, swash_cache, shaper, glyph_cache } = painter;
     let tui_clip = ClipBounds {
         left: (tx0 * s) as i32,
         top: (ty0 * s) as i32,
@@ -2904,49 +3033,45 @@ fn paint_tui_text(
 /// rasterizes shapes anti-aliased through tiny-skia and composites them
 /// over the frame (text prims are shaped here, in command order). An empty
 /// list returns before anything is laid out or allocated.
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+// h-02c3c2: geometry bundled in TuiGeom, shaping kit in GlyphPainter.
 fn paint_tui_pixel_layer(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    s: f32,
-    tx0: f32,
-    ty0: f32,
-    cell_w: f32,
-    cell_h: f32,
+    geom: TuiGeom,
     tui: &PopupTui,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    shaper: &mut TextBuffer,
+    painter: GlyphPainter<'_>,
 ) {
+    let TuiGeom { bw, bh, s, tx0, ty0, cell_w, cell_h } = geom;
+    let GlyphPainter { font_system, swash_cache, shaper, .. } = painter;
     paint_px_commands(
-        frame, bw, bh, s, tx0, ty0,
-        tui.cols as f32 * cell_w, tui.rows as f32 * cell_h,
-        &tui.px_cmds, font_system, swash_cache, shaper,
+        frame,
+        PaintArea {
+            bw,
+            bh,
+            s,
+            tx0,
+            ty0,
+            tui_w: tui.cols as f32 * cell_w,
+            tui_h: tui.rows as f32 * cell_h,
+        },
+        &tui.px_cmds,
+        font_system,
+        swash_cache,
+        shaper,
     );
 }
 
 /// Shared by the Popup TUI and the Workarea TUI (terminal tab): draw a
 /// pixel command list into the logical rect `(tx0, ty0, tui_w, tui_h)`.
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+// h-02c3c2: area geometry bundled in PaintArea.
 fn paint_px_commands(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    s: f32,
-    tx0: f32,
-    ty0: f32,
-    tui_w: f32,
-    tui_h: f32,
+    area: PaintArea,
     cmds: &[crate::tui::PxCommand],
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
     shaper: &mut TextBuffer,
 ) {
+    let PaintArea { bw, bh, s, tx0, ty0, tui_w, tui_h } = area;
     if cmds.is_empty() {
         return;
     }
@@ -2988,26 +3113,18 @@ fn paint_px_commands(
     );
 }
 
-// h-02c2: every argument is a distinct paint input of this renderer helper; a
-    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
+// h-02c3c2: area geometry bundled in PaintArea, shaping kit in GlyphPainter
+// (the Workarea TUI shapes with its own `term_buffer` in the `shaper` slot).
 fn render_terminal_to_frame(
     frame: &mut [u32],
-    bw: u32,
-    bh: u32,
-    s: f32,
-    tx0: f32,
-    ty0: f32,
-    term_w: f32,
-    term_h: f32,
+    area: PaintArea,
     term: &TerminalSession,
     ui_theme: &theme::UiTheme,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    term_buffer: &mut TextBuffer,
-    glyph_cache: &mut GlyphCache,
+    painter: GlyphPainter<'_>,
     ime_preedit: &str,
 ) {
+    let PaintArea { bw, bh, s, tx0, ty0, tui_w: term_w, tui_h: term_h } = area;
+    let GlyphPainter { font_system, swash_cache, shaper: term_buffer, glyph_cache } = painter;
     let cell_w = crate::tui::PX_CELL_W;
     let cell_h = crate::tui::PX_CELL_H;
     fill_rect(
@@ -3186,9 +3303,20 @@ fn render_terminal_to_frame(
     // under the cursor/IME/search chrome; clipped to the cell grid rect
     // `(tx0, ty0, cols * cell_w, rows * cell_h)` like the Popup TUI's.
     paint_px_commands(
-        frame, bw, bh, s, tx0, ty0,
-        (term.cols as f32 * cell_w).min(term_w), (term.rows as f32 * cell_h).min(term_h),
-        &term.px_cmds, font_system, swash_cache, term_buffer,
+        frame,
+        PaintArea {
+            bw,
+            bh,
+            s,
+            tx0,
+            ty0,
+            tui_w: (term.cols as f32 * cell_w).min(term_w),
+            tui_h: (term.rows as f32 * cell_h).min(term_h),
+        },
+        &term.px_cmds,
+        &mut *font_system,
+        &mut *swash_cache,
+        &mut *term_buffer,
     );
 
     if term.cursor_visible && term.scroll_offset == 0 && term.cursor_row < term.rows {
@@ -4063,19 +4191,25 @@ fn floating_menu_layout(
     (cx, cy, ch, row_ys, sep_ys, labels)
 }
 
-// h-02c2: hit-test / draw facade over the live editor layout; every argument is a
-    // separate layout input the caller already holds. Params struct queued as h-02c3.
-#[allow(clippy::too_many_arguments)] // reason: see the note above
-fn hit_floating_menu_item(
+/// h-02c3c2: a floating menu's placement plus the window's logical size
+/// (params bundle replacing the h-02c2 positional arg wall).
+#[derive(Clone, Copy)]
+struct FloatingMenuPos {
     x: f32,
     y: f32,
     w: f32,
-    entries: &[FloatingMenuEntry],
     logical_w: f32,
     logical_h: f32,
+}
+
+// h-02c3c2: placement bundled in FloatingMenuPos.
+fn hit_floating_menu_item(
+    entries: &[FloatingMenuEntry],
+    pos: FloatingMenuPos,
     lx: f32,
     ly: f32,
 ) -> Option<usize> {
+    let FloatingMenuPos { x, y, w, logical_w, logical_h } = pos;
     let (cx, _, _, row_ys, _, _) = floating_menu_layout(x, y, w, entries, logical_w, logical_h);
     if lx < cx || lx > cx + w {
         return None;
@@ -8648,9 +8782,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let tx0 = ((lw - tui_ref.cols as f32 * cell_w) * 0.5).max(0.0);
                             let ty0 = ((lh - tui_ref.rows as f32 * cell_h) * 0.5).max(0.0);
                             render_tui_to_frame(
-                                &mut frame, tw.width, tw.height, s, tx0, ty0, cell_w, cell_h,
-                                &tui_ref, &mut gpu.font_system, &mut gpu.swash_cache, &mut gpu.tui_buffer,
-                                &mut gpu.glyph_cache,
+                                &mut frame,
+                                TuiGeom::new(tw.width, tw.height, s, tx0, ty0, cell_w, cell_h),
+                                &tui_ref,
+                                GlyphPainter::new(
+                                    &mut gpu.font_system, &mut gpu.swash_cache, &mut gpu.tui_buffer,
+                                    &mut gpu.glyph_cache,
+                                ),
                             );
                             let _ = frame.present();
                         }
@@ -8863,7 +9001,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if let Some((line, byte_in_line)) = self
                         .gpu
                         .as_ref()
-                        .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, true, split_pane))
+                        .and_then(|g| g.hit_test_editor(x, y, true, EditorHitLayout { show_line_numbers: show_ln, show_menu_bar: show_mb, show_sidebar: show_sb, scroll_y: sy, scroll_x: sx, line_count: lc, ends_with_newline: ends_nl, pane: split_pane }))
                     {
                         if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                             if let Some((al, ac)) = self.column_drag_anchor {
@@ -8912,7 +9050,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    let new_hover = hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly);
+                    let new_hover = hit_floating_menu_item(TAB_FM_ENTRIES, FloatingMenuPos { x: tfm.x, y: tfm.y, w: TAB_FM_W, logical_w: lw, logical_h: lh }, lx, ly);
                     if new_hover != self.hover_tab_fm {
                         self.hover_tab_fm = new_hover;
                         self.request_redraw();
@@ -8925,7 +9063,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    let new_hover = hit_floating_menu_item(efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, lw, lh, lx, ly);
+                    let new_hover = hit_floating_menu_item(EDITOR_FM_ENTRIES, FloatingMenuPos { x: efm.x, y: efm.y, w: EDITOR_FM_W, logical_w: lw, logical_h: lh }, lx, ly);
                     if new_hover != self.hover_editor_fm {
                         self.hover_editor_fm = new_hover;
                         self.request_redraw();
@@ -9050,7 +9188,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
+                    .and_then(|g| g.hit_test_editor(x, y, false, EditorHitLayout { show_line_numbers: show_ln, show_menu_bar: show_mb, show_sidebar: show_sb, scroll_y: sy, scroll_x: sx, line_count: lc, ends_with_newline: ends_nl, pane: split_pane }))
                 {
                     let mut ws = self.workspace.borrow_mut();
                     if let Some(buf) = ws.active_buffer_mut() {
@@ -9119,7 +9257,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
+                    .and_then(|g| g.hit_test_editor(x, y, false, EditorHitLayout { show_line_numbers: show_ln, show_menu_bar: show_mb, show_sidebar: show_sb, scroll_y: sy, scroll_x: sx, line_count: lc, ends_with_newline: ends_nl, pane: split_pane }))
                 {
                     if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                         let (tl, tc) = buf.line_byte_to_line_col(line, byte_in_line);
@@ -9149,7 +9287,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    match hit_floating_menu_item(tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, lw, lh, lx, ly) {
+                    match hit_floating_menu_item(TAB_FM_ENTRIES, FloatingMenuPos { x: tfm.x, y: tfm.y, w: TAB_FM_W, logical_w: lw, logical_h: lh }, lx, ly) {
                         Some(0) => {
                             self.execute_action(MenuAction::NewTab, Some(event_loop));
                             return;
@@ -9220,7 +9358,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         .as_ref()
                         .map(|g| (g.width as f32 / s, g.height as f32 / s))
                         .unwrap_or((1200.0, 800.0));
-                    match hit_floating_menu_item(efm.x, efm.y, EDITOR_FM_W, EDITOR_FM_ENTRIES, lw, lh, lx, ly) {
+                    match hit_floating_menu_item(EDITOR_FM_ENTRIES, FloatingMenuPos { x: efm.x, y: efm.y, w: EDITOR_FM_W, logical_w: lw, logical_h: lh }, lx, ly) {
                         Some(0) => self.execute_action(MenuAction::Cut, Some(event_loop)),
                         Some(1) => self.execute_action(MenuAction::Copy, Some(event_loop)),
                         Some(2) => self.execute_action(MenuAction::Paste, Some(event_loop)),
@@ -9680,7 +9818,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if let Some((line, byte_in_line)) = self
                     .gpu
                     .as_ref()
-                    .and_then(|g| g.hit_test_editor(x, y, show_ln, show_mb, show_sb, sy, sx, lc, ends_nl, false, split_pane))
+                    .and_then(|g| g.hit_test_editor(x, y, false, EditorHitLayout { show_line_numbers: show_ln, show_menu_bar: show_mb, show_sidebar: show_sb, scroll_y: sy, scroll_x: sx, line_count: lc, ends_with_newline: ends_nl, pane: split_pane }))
                 {
                     let shift = self.modifiers.shift_key();
                     let ctrl_mod = self.modifiers.control_key();
@@ -11371,56 +11509,69 @@ impl PyroApp {
         let clip_notice = self.clipboard.notice();
         if let Some(gpu) = &mut self.gpu {
             let cfg = self.config.borrow();
+            let tui = self.tui.borrow();
             gpu.render(
-                &tabs,
-                &ws.sidebar_items,
-                self.selected_sidebar_idx,
-                self.sidebar_scroll_y,
-                buf_id,
-                edit_version,
-                preedit_hash,
-                &body_text,
-                line_count,
-                body_is_empty,
-                ends_with_newline,
-                file_path,
-                cursor_line,
-                cursor_col,
-                raw_cbyte_in_line,
-                selection,
-                selected_chars,
-                is_crlf,
-                encoding_label,
-                bracket_bytes,
-                &extra_cursors,
-                bookmarks,
-                &find_highlights,
-                split_draw.as_ref(),
-                &mut cur_scroll_y,
-                &mut cur_scroll_x,
-                ensure_vis,
-                self.open_menu,
-                self.collapsed_menu_open,
-                self.hover_top_menu,
-                self.hover_dropdown,
-                self.modal.as_ref(),
-                self.palette.as_ref(),
-                self.search_bar.as_ref(),
-                self.completion.as_ref(),
-                self.pending_chord.as_deref(),
-                self.available_update.as_deref(),
-                clip_notice.as_deref().or(self.pnt_status_notice.as_deref()),
-                self.context_menu.as_ref(),
-                self.tab_fm.as_ref(),
-                self.hover_tab_fm,
-                self.editor_fm.as_ref(),
-                self.hover_editor_fm,
-                &self.tui.borrow(),
-                ws.active_terminal(),
-                &term_panes,
-                &self.ime_preedit,
-                shot_path.as_deref(),
-                &cfg,
+                ChromePaint {
+                    tabs: &tabs,
+                    sidebar_items: &ws.sidebar_items,
+                    selected_sidebar_idx: self.selected_sidebar_idx,
+                    sidebar_scroll_y: self.sidebar_scroll_y,
+                },
+                EditorPaint {
+                    buf_id,
+                    edit_version,
+                    preedit_hash,
+                    body_text: &body_text,
+                    line_count,
+                    body_is_empty,
+                    ends_with_newline,
+                    file_path,
+                    cursor_line,
+                    cursor_col,
+                    cursor_byte_in_line: raw_cbyte_in_line,
+                    selection,
+                    selected_chars,
+                    is_crlf,
+                    encoding_label,
+                    bracket_bytes,
+                    extra_cursors: &extra_cursors,
+                    bookmarks,
+                    find_highlights: &find_highlights,
+                    split: split_draw.as_ref(),
+                },
+                ScrollPaint {
+                    scroll_y: &mut cur_scroll_y,
+                    scroll_x: &mut cur_scroll_x,
+                    ensure_cursor_visible: ensure_vis,
+                },
+                OverlayPaint {
+                    open_menu: self.open_menu,
+                    collapsed_menu_open: self.collapsed_menu_open,
+                    hover_top_menu: self.hover_top_menu,
+                    hover_dropdown: self.hover_dropdown,
+                    modal: self.modal.as_ref(),
+                    palette: self.palette.as_ref(),
+                    search_bar: self.search_bar.as_ref(),
+                    completion: self.completion.as_ref(),
+                    context_menu: self.context_menu.as_ref(),
+                    tab_fm: self.tab_fm.as_ref(),
+                    hover_tab_fm: self.hover_tab_fm,
+                    editor_fm: self.editor_fm.as_ref(),
+                    hover_editor_fm: self.hover_editor_fm,
+                },
+                StatusPaint {
+                    pending_chord: self.pending_chord.as_deref(),
+                    available_update: self.available_update.as_deref(),
+                    pnt_notice: clip_notice.as_deref().or(self.pnt_status_notice.as_deref()),
+                    ime_preedit: &self.ime_preedit,
+                    screenshot_out: shot_path.as_deref(),
+                },
+                ViewPaint {
+                    tui: &tui,
+                    active_terminal: ws.active_terminal(),
+                    term_panes: &term_panes,
+                    cfg: &cfg,
+                },
             );
         }
         drop(ws);
@@ -13741,10 +13892,10 @@ mod g02_bench {
             let bh = ((rows as f32 * ch + 16.0) * s) as u32;
             let mut a = vec![0u32; (bw * bh) as usize];
             let mut b = a.clone();
-            paint_tui_cells(&mut a, bw, bh, s, 8.0, 8.0, cw, ch, &tui);
+            paint_tui_cells(&mut a, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui);
             b.copy_from_slice(&a);
             legacy_paint_tui_text(&mut a, bw, bh, s, 8.0, 8.0, cw, ch, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf);
-            paint_tui_text(&mut b, bw, bh, s, 8.0, 8.0, cw, ch, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+            paint_tui_text(&mut b, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui, GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache));
             let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             assert!(a.iter().any(|&p| p != a[0]), "legacy drew something");
             assert_eq!(diff, 0, "scale {s}: {diff} differing pixels between legacy and glyph cache");
@@ -13796,8 +13947,7 @@ mod g02_bench {
                 let (mut old_text, mut new_text, mut old_full, mut new_full) = (vec![], vec![], vec![], vec![]);
                 // warm-up (fills the glyph cache; the cache is warm in steady state)
                 for _ in 0..3 {
-                    render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
-                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                    render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui, GlyphPainter::new(&mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache));
                 }
                 for _ in 0..iters {
                     let t = Instant::now();
@@ -13805,17 +13955,15 @@ mod g02_bench {
                         &mut gpu.fs, &mut gpu.swash, &mut gpu.buf);
                     old_text.push(t.elapsed().as_secs_f64() * 1e3);
                     let t = Instant::now();
-                    paint_tui_text(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
-                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                    paint_tui_text(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui, GlyphPainter::new(&mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache));
                     new_text.push(t.elapsed().as_secs_f64() * 1e3);
                     let t = Instant::now();
-                    paint_tui_cells(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui);
+                    paint_tui_cells(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui);
                     legacy_paint_tui_text(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
                         &mut gpu.fs, &mut gpu.swash, &mut gpu.buf);
                     old_full.push(t.elapsed().as_secs_f64() * 1e3);
                     let t = Instant::now();
-                    render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, cw, ch, &tui,
-                        &mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache);
+                    render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, cw, ch), &tui, GlyphPainter::new(&mut gpu.fs, &mut gpu.swash, &mut gpu.buf, &mut gpu.cache));
                     new_full.push(t.elapsed().as_secs_f64() * 1e3);
                 }
                 let (a, b) = stats(old_text);
@@ -13834,8 +13982,7 @@ mod g02_bench {
         let (bw, bh) = (700u32, 500u32);
         let mut frame = vec![0u32; (bw * bh) as usize];
         let t0 = Instant::now();
-        render_tui_to_frame(&mut frame, bw, bh, 1.0, 8.0, 8.0, 8.4, 20.0, &tui,
-            &mut cold_gpu.fs, &mut cold_gpu.swash, &mut cold_gpu.buf, &mut cold_gpu.cache);
+        render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, 1.0, 8.0, 8.0, 8.4, 20.0), &tui, GlyphPainter::new(&mut cold_gpu.fs, &mut cold_gpu.swash, &mut cold_gpu.buf, &mut cold_gpu.cache));
         println!("G02BENCH cold first frame 80x24 (cache empty): {:.3} ms (setup {:.1} ms), {} glyphs", t0.elapsed().as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, cold_gpu.cache.len());
     }
 }
@@ -13868,8 +14015,8 @@ mod g04_px {
     fn render_popup(tui: &PopupTui, s: f32, rig: &mut Rig, bw: u32, bh: u32) -> Vec<u32> {
         let mut frame = vec![0x00_0A_0B_0Cu32; (bw * bh) as usize];
         render_tui_to_frame(
-            &mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, tui,
-            &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache,
+            &mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, 8.4, 20.0), tui,
+            GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache),
         );
         frame
     }
@@ -13951,8 +14098,8 @@ mod g04_px {
         let theme = theme::UiTheme::default();
         let (tw, th) = (term.cols as f32 * 8.4, term.rows as f32 * 20.0);
         render_terminal_to_frame(
-            &mut frame, bw, bh, s, 20.0, 10.0, tw, th, term, &theme,
-            &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache, "",
+            &mut frame, PaintArea { bw, bh, s, tx0: 20.0, ty0: 10.0, tui_w: tw, tui_h: th }, term, &theme,
+            GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache), "",
         );
         frame
     }
@@ -14070,17 +14217,17 @@ mod g04_px {
             let empty = popup(cols, rows, vec![]);
             let (mut with, mut without, mut layer_only) = (vec![], vec![], vec![]);
             for _ in 0..3 {
-                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+                render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, 8.4, 20.0), &tui, GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache));
             }
             for _ in 0..200 {
                 let t = Instant::now();
-                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &empty, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+                render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, 8.4, 20.0), &empty, GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache));
                 without.push(t.elapsed().as_secs_f64() * 1e3);
                 let t = Instant::now();
-                render_tui_to_frame(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache);
+                render_tui_to_frame(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, 8.4, 20.0), &tui, GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache));
                 with.push(t.elapsed().as_secs_f64() * 1e3);
                 let t = Instant::now();
-                paint_tui_pixel_layer(&mut frame, bw, bh, s, 8.0, 8.0, 8.4, 20.0, &tui, &mut rig.fs, &mut rig.swash, &mut rig.buf);
+                paint_tui_pixel_layer(&mut frame, TuiGeom::new(bw, bh, s, 8.0, 8.0, 8.4, 20.0), &tui, GlyphPainter::new(&mut rig.fs, &mut rig.swash, &mut rig.buf, &mut rig.cache));
                 layer_only.push(t.elapsed().as_secs_f64() * 1e3);
             }
             let med = |mut v: Vec<f64>| {
