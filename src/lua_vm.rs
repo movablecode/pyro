@@ -7906,6 +7906,119 @@ mod tests {
     }
 
     #[test]
+    fn test_ssh_terminal_auth_never_persists_passwords() {
+        // ssh-05: key file + ssh-agent are the persistable auth methods; the
+        // plugin's pure Auth layer scrubs legacy passwords from loaded
+        // configs, serializes WITHOUT a password field, and turns the
+        // per-site agent toggle into ssh(1) args. Interactive password auth
+        // still works (typed straight into the PTY, never stored).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_ssh_auth_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_auth.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_auth_test"))
+                local A = assert(fn().Auth, "plugin must export Auth")
+
+                -- parse_flag: only explicit no-ish answers turn ssh-agent OFF
+                assert(A.parse_flag(nil) == true, "missing flag -> agent ON")
+                assert(A.parse_flag("") == true, "empty -> agent ON")
+                assert(A.parse_flag("y") == true and A.parse_flag("YES") == true, "yes -> ON")
+                assert(A.parse_flag("no") == false and A.parse_flag("N") == false, "no -> OFF")
+                assert(A.parse_flag(" false ") == false, "padded false -> OFF")
+                assert(A.parse_flag("0") == false and A.parse_flag("OFF") == false, "0/off -> OFF")
+                assert(A.parse_flag(false) == false, "boolean false stays OFF")
+
+                -- normalize: canonical shape, password DROPPED, scrub flagged
+                local e, had = A.normalize({ host = "10.0.0.8", port = "2222", user = "bc", password = "hunter2" })
+                assert(e.password == nil, "password dropped from the entry")
+                assert(had == true, "legacy password noticed")
+                assert(e.port == 2222 and e.use_agent == true, "port coerced; agent defaults ON")
+                assert(e.name == "10.0.0.8", "name falls back to host")
+                local e2, had2 = A.normalize({ host = "h", password = "", use_agent = "no" })
+                assert(had2 == false, "an empty password field is not a secret")
+                assert(e2.use_agent == false, "explicit no sticks")
+
+                -- migrate: junk dropped, only REAL passwords counted
+                local list, n = A.migrate({ { host = "a", password = "x" }, { host = "", password = "y" }, "junk", { host = "b", use_agent = false }, { host = "c", password = "" } })
+                assert(n == 1, "count = entries that really carried a password, got " .. n)
+                assert(#list == 3, "hostless + non-table entries skipped")
+                assert(list[1].password == nil and list[1].use_agent == true, "secret gone, agent on")
+                assert(list[2].use_agent == false, "agent OFF survives migration")
+
+                -- notice: shown only when something was actually scrubbed
+                assert(A.notice(nil) == nil and A.notice(0) == nil, "nothing scrubbed, no notice")
+                assert(A.notice(1):find("1 saved password ", 1, true), "singular")
+                assert(A.notice(2):find("2 saved passwords", 1, true), "plural")
+                assert(A.notice(2):find("ssh_hosts.moon", 1, true), "names the file")
+
+                -- serialize: round-trips through the same moon parser and
+                -- a password field NEVER exists again
+                local raw = A.serialize({ { name = 'Ni"na', host = "h", port = "2222", user = "u", identity_file = "~/k", use_agent = false }, { host = "x" } })
+                assert(not raw:find("password", 1, true), "serialization never writes a password field")
+                assert(raw:find("use_agent: false", 1, true), "agent OFF persists")
+                assert(raw:find("use_agent: true", 1, true), "agent defaults ON on disk")
+                local rf = assert(ms.loadstring(raw, "@roundtrip"))
+                local okk, back = pcall(rf)
+                assert(okk and type(back) == "table" and #back == 2, "file reparses")
+                assert(back[1].name == 'Ni"na', "quote round-trip")
+                assert(back[1].port == 2222 and back[1].identity_file == "~/k", "port + key path survive")
+                assert(back[1].use_agent == false, "bool survives the file")
+                assert(back[2].use_agent == true, "missing flag serializes as true")
+
+                -- extra_args: the agent toggle is plain ssh(1) args
+                local ea = A.extra_args({ use_agent = false })
+                assert(ea[1] == "-o" and ea[2] == "IdentitiesOnly=yes" and #ea == 2, "identities only")
+                assert(#A.extra_args({ use_agent = true }) == 0, "agent ON touches nothing")
+                assert(#A.extra_args({}) == 0, "missing flag keeps agent ON")
+
+                -- summary: honest about what a connect will try
+                local s1 = A.summary({ identity_file = "~/id_ed", use_agent = true })
+                assert(s1:find("key ~/id_ed", 1, true), "names the key file")
+                assert(s1:find("ssh-agent", 1, true) and s1:find("password (interactive)", 1, true), "agent + live password")
+                local s2 = A.summary({ use_agent = false })
+                assert(not s2:find("ssh%-agent"), "agent OFF is not advertised")
+                assert(not s2:find("key ", 1, true), "no key file, no key claim")
+                assert(s2:find("password (interactive)", 1, true), "live password stays true")
+
+                -- wiring: load migrates (and rewrites), save serializes,
+                -- the flag reaches ssh(1), no auto-type sender survives
+                assert(src:find("Auth.migrate res", 1, true), "load scrubs through Auth")
+                assert(src:find("state.status_msg = Auth.notice scrubbed", 1, true), "scrub is reported")
+                assert(src:find("Auth.serialize state.hosts", 1, true), "save uses the pure serializer")
+                assert(src:find("extra_args: Auth.extra_args entry", 1, true), "agent toggle reaches ssh(1)")
+                assert(src:find('state.status_msg = ""\n  load_hosts!', 1, true), "scrub notice survives the open_ui reset")
+                assert(not src:find("saved_pw", 1, true), "no stored-password sender")
+                assert(not src:find("password:%s*$", 1, true), "no password-prompt matcher")
+                assert(not src:find('password: "', 1, true), "no password form/default field")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_auth.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_pyro_hostkey_lua_bindings_round_trip() {
         // ssh-04b: the Lua face of src/hostkey.rs that the plugin gate sits
         // on: verify -> accept -> trusted -> changed, plus @revoked lines,

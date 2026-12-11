@@ -25,8 +25,9 @@ Open the manager with `Ctrl+Alt+T` or the command `ssh_terminal:open`
 
 Typing filters case-insensitively over `name`, `user`, and `host:port`.
 The right-hand panel shows the selected destination: name, host, port, user
-(`(default)` when empty), password as up to 12 `*` or `(prompt)` when none is
-saved, and the key file path or `(agent/default)`.
+(`(default)` when empty), the auth summary (`key <path> + ssh-agent +
+password (interactive)`, minus the parts a destination does not use), and the
+key file path or `(default)`.
 
 Destinations live in `ssh_hosts.moon` inside `pyro.fs.config_dir()` and are
 written back on every save/delete. The bottom status line shows that file path,
@@ -36,12 +37,15 @@ or the result of the last action (`Saved 'work-box' to ssh_hosts.moon`,
 ```lua
 -- pyro SSH Destinations
 {
-  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "", use_agent: true }
 }
 ```
 
-`password` and `identity_file` are read by the connector at dial time; the
-manager only ever displays the password masked.
+There is **no `password` field** (ssh-05): pyro never stores passwords. A
+legacy file that still contains one is migrated on load — the secret is
+scrubbed, the file is rewritten without it, and the status line reports how
+many passwords were scrubbed. `identity_file` is passed to `ssh` as `-i`;
+`use_agent: false` adds `-o IdentitiesOnly=yes` so only the key file is tried.
 
 ## Quick connect
 
@@ -69,11 +73,12 @@ Quick-connect entries are not saved to `ssh_hosts.moon`; use `Ctrl+N` for that.
 | Enter | Save the destination |
 | Esc | Discard without saving |
 
-Fields: Profile Name, Host / IP, Port (default `22`), Username, Password
-(displayed as `*`), Key File Path. Host is required — `Enter` without it shows
-`Host is required.`. An empty name defaults to the host.
+Fields: Profile Name, Host / IP, Port (default `22`), Username, Key File Path,
+Ssh-Agent (`yes` by default; any `n`/`no`/`off` answer sets `use_agent:
+false`). There is deliberately no password field. Host is required — `Enter`
+without it shows `Host is required.`. An empty name defaults to the host.
 
-## Connecting & password auto-answer
+## Connecting & authentication
 
 `Enter` on a destination opens the tab and dials the system `ssh` with
 `-tt`, `ConnectTimeout=10`, and `ServerAliveInterval=30` /
@@ -85,10 +90,12 @@ they are set). A gray banner appears first:
 [pyro] Connecting to example.com:22...
 ```
 
-When the destination has a saved password, the client watches the last 256
-bytes of output and, as soon as a `password:` prompt appears, sends the stored
-password followed by Enter — once per attempt. You never type it and it is
-never echoed. If the process cannot even start, the tab shows a red
+Authentication is handled by `ssh` itself: the key file (`-i`), then any
+identity offered by the inherited `ssh-agent` (unless the destination sets
+Ssh-Agent off). If the server falls back to password auth, `ssh` prints its
+own prompt into the tab and you type the password live — the PTY never echoes
+it and pyro never stores or re-sends it. If the process cannot even start,
+the tab shows a red
 `[pyro] Failed to start SSH: <error>` line instead.
 
 Resizing the tab window forwards to the SSH session (pty resize), so full-screen
@@ -184,8 +191,8 @@ a killed session surfaces as a yellow banner inside the tab:
 ```
 
 When the close event carries no reason it reads `closed (eof)`. While
-disconnected, `r`, `R`, or `Enter` dials the same destination again (password
-auto-answer state resets per attempt); every other key is a no-op, so you
+disconnected, `r`, `R`, or `Enter` dials the same destination again (the whole
+host-key check + connect sequence re-runs); every other key is a no-op, so you
 cannot mistype into a dead tab. Each press starts a fresh attempt — if the
 server is still down you get the red `Failed to start SSH: ...` line and can
 press `Enter` again later. Closing the tab closes the underlying SSH process.

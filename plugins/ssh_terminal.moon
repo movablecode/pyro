@@ -24,7 +24,7 @@ C =
 
 DEFAULT_HOSTS_MOON = [[-- pyro SSH Destinations
 {
-  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", password: "", identity_file: "" }
+  { name: "Localhost SSH", host: "127.0.0.1", port: 22, user: "", identity_file: "", use_agent: true }
 }
 ]]
 
@@ -45,25 +45,97 @@ state =
     host: ""
     port: "22"
     user: ""
-    password: ""
     identity_file: ""
+    use_agent: "yes"
   cols: 88
   rows: 26
 
 hosts_file_path = ->
   pyro.fs.join pyro.fs.config_dir!, "ssh_hosts.moon"
 
-quote_moon_str = (s) ->
-  escaped = (s or "")\gsub("\\", "\\\\")\gsub("\"", "\\\"")
-  "\"#{escaped}\""
+-- ssh-05: pure auth/config layer (unit-tested from Rust via mlua; no pyro.*
+-- calls here on purpose). Persistent auth is KEY FILE (-i) and SSH-AGENT —
+-- both handled by ssh(1) itself. Passwords are NEVER persisted: loading a
+-- legacy file scrubs any password field, serialization never writes one, and
+-- PasswordAuthentication happens by typing into the terminal when ssh asks.
+-- (Declared nil first so the methods below close over this LOCAL Auth —
+-- moonscript would otherwise compile those references as global lookups.)
+Auth = nil
+Auth =
+  quote: (s) ->
+    escaped = (s or "")\gsub("\\", "\\\\")\gsub("\"", "\\\"")
+    "\"#{escaped}\""
+
+  -- parse_flag: only an explicit no-ish answer turns ssh-agent OFF;
+  -- empty/missing/garbage keeps it ON (mirrors plain ssh(1) behaviour).
+  parse_flag: (v) ->
+    s = ((if v == nil then "" else tostring(v)))\gsub("^%s*(.-)%s*$", "%1")\lower!
+    if s == "no" or s == "n" or s == "false" or s == "0" or s == "off" then false else true
+
+  -- normalize: coerce one loaded/parsed entry to the canonical shape and DROP
+  -- its password. Second return: true when a non-empty password was present
+  -- (a legacy entry whose secret must be scrubbed from disk).
+  normalize: (item) ->
+    had_pw = item.password != nil and tostring(item.password) != ""
+    {
+      name: tostring(item.name or item.host or "")
+      host: tostring(item.host or "")
+      port: tonumber(item.port) or 22
+      user: tostring(item.user or "")
+      identity_file: tostring(item.identity_file or "")
+      use_agent: Auth.parse_flag(item.use_agent)
+    }, had_pw
+
+  -- migrate: normalize a whole loaded list, dropping entries without a host.
+  -- Returns (entries, scrubbed_password_count).
+  migrate: (items) ->
+    out = {}
+    scrubbed = 0
+    for item in *items
+      if type(item) == "table" and item.host and tostring(item.host) != ""
+        entry, had_pw = Auth.normalize(item)
+        scrubbed += 1 if had_pw
+        table.insert out, entry
+    out, scrubbed
+
+  -- notice: what the list pane shows after rewriting a legacy file (nil =
+  -- nothing was scrubbed, keep the normal footer).
+  notice: (count) ->
+    return nil if not count or count <= 0
+    word = if count == 1 then "password" else "passwords"
+    "Scrubbed #{count} saved #{word} from ssh_hosts.moon - keys/ssh-agent persist; type a password when prompted."
+
+  -- serialize: the exact file body. The password field simply does not
+  -- exist any more, so a secret can never come back through a save.
+  serialize: (hosts) ->
+    lines = { "-- pyro SSH Destinations", "{" }
+    for h in *hosts
+      port_num = tonumber(h.port) or 22
+      agent = if h.use_agent == false then "false" else "true"
+      table.insert lines, "  { name: #{Auth.quote h.name}, host: #{Auth.quote h.host}, port: #{port_num}, user: #{Auth.quote h.user}, identity_file: #{Auth.quote h.identity_file}, use_agent: #{agent} }"
+    table.insert lines, "}"
+    table.concat(lines, "\n") .. "\n"
+
+  -- extra_args: ssh(1) args for the per-site agent toggle. use_agent ==
+  -- false (strictly) -> IdentitiesOnly so ssh tries ONLY the -i key file.
+  extra_args: (entry) ->
+    if entry and entry.use_agent == false
+      { "-o", "IdentitiesOnly=yes" }
+    else
+      {}
+
+  -- summary: what this destination will try, for the details pane.
+  summary: (entry) ->
+    parts = {}
+    if entry and entry.identity_file and entry.identity_file != ""
+      table.insert parts, "key #{entry.identity_file}"
+    if entry == nil or entry.use_agent != false
+      table.insert parts, "ssh-agent"
+    table.insert parts, "password (interactive)"
+    table.concat parts, " + "
 
 save_hosts = ->
-  lines = { "-- pyro SSH Destinations", "{" }
-  for h in *state.hosts
-    port_num = tonumber(h.port) or 22
-    table.insert lines, "  { name: #{quote_moon_str h.name}, host: #{quote_moon_str h.host}, port: #{port_num}, user: #{quote_moon_str h.user}, password: #{quote_moon_str h.password}, identity_file: #{quote_moon_str h.identity_file} }"
-  table.insert lines, "}"
-  pyro.fs.write_text hosts_file_path!, table.concat(lines, "\n") .. "\n"
+  pyro.fs.write_text hosts_file_path!, Auth.serialize state.hosts
 
 load_hosts = ->
   path = hosts_file_path!
@@ -78,17 +150,12 @@ load_hosts = ->
     return
   ok, res = pcall fn
   if ok and type(res) == "table"
-    state.hosts = {}
-    for item in *res
-      if type(item) == "table" and item.host and item.host ~= ""
-        table.insert state.hosts, {
-          name: tostring(item.name or item.host)
-          host: tostring(item.host)
-          port: tonumber(item.port) or 22
-          user: tostring(item.user or "")
-          password: tostring(item.password or "")
-          identity_file: tostring(item.identity_file or "")
-        }
+    -- ssh-05: every load migrates through Auth (passwords scrubbed, agent
+    -- flag normalized); a scrub rewrites the file so the secret is gone.
+    state.hosts, scrubbed = Auth.migrate res
+    if scrubbed > 0
+      save_hosts!
+      state.status_msg = Auth.notice scrubbed
   else
     state.status_msg = "Runtime error in ssh_hosts.moon: #{tostring res}" unless ok
     state.hosts = {}
@@ -303,9 +370,6 @@ connect_host = (entry) ->
 
   conn_id = nil
   disconnected = false
-  sent_pw = false
-  prompt_tail = ""
-  saved_pw = entry.password or ""
   term_id = nil
   -- ssh-04b: the tab can close while a host-key probe or popup is still in
   -- flight; late callbacks must not write into a destroyed terminal.
@@ -316,27 +380,24 @@ connect_host = (entry) ->
     pyro.term.write term_id, s unless closed
 
   start_ssh = ->
-    sent_pw = false
-    prompt_tail = ""
     disconnected = false
+    -- ssh-05: auth is key file (-i) + ssh-agent (inherited SSH_AUTH_SOCK),
+    -- with the per-site agent toggle wired through extra_args. NO password
+    -- auto-typing: if the server falls back to password auth, ssh(1) prints
+    -- its own prompt into the terminal and the user types it live (the PTY
+    -- echoes nothing; pyro never sees or stores the secret).
     cid, err = pyro.ssh.connect
       host: entry.host
       port: tonumber(entry.port) or 22
       user: if entry.user and entry.user ~= "" then entry.user else nil
       identity_file: if entry.identity_file and entry.identity_file ~= "" then entry.identity_file else nil
+      extra_args: Auth.extra_args entry
       cols: 100
       rows: 30
       on_connect: (id) ->
         write_term "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
       on_data: (id, bytes) ->
         pyro.term.write term_id, bytes
-        if saved_pw ~= "" and not sent_pw and conn_id
-          prompt_tail ..= bytes
-          if #prompt_tail > 256
-            prompt_tail = prompt_tail\sub(#prompt_tail - 255)
-          if prompt_tail\lower!\match("password:%s*$")
-            sent_pw = true
-            pyro.ssh.send conn_id, saved_pw .. "\r"
       on_close: (id, reason) ->
         conn_id = nil
         disconnected = true
@@ -453,9 +514,8 @@ render = ->
       pyro.tui.print info_x + 1, 5, "Host: #{pad_right(h.host, info_w - 8)}", C.LCYAN, C.BLUE
       pyro.tui.print info_x + 1, 6, "Port: #{h.port}", C.LGRAY, C.BLUE
       pyro.tui.print info_x + 1, 7, "User: #{pad_right(h.user ~= '' and h.user or '(default)', info_w - 8)}", C.LGRAY, C.BLUE
-      pw_disp = if h.password and h.password ~= "" then string.rep("*", math.min(#h.password, 12)) else "(prompt)"
-      pyro.tui.print info_x + 1, 8, "Pass: #{pad_right(pw_disp, info_w - 8)}", C.LGRAY, C.BLUE
-      key_disp = if h.identity_file ~= "" then h.identity_file else "(agent/default)"
+      pyro.tui.print info_x + 1, 8, "Auth: #{pad_right(Auth.summary(h), info_w - 8)}", C.LGRAY, C.BLUE
+      key_disp = if h.identity_file ~= "" then h.identity_file else "(default)"
       pyro.tui.print info_x + 1, 9, "Key : #{pad_right(key_disp, info_w - 8)}", C.LGRAY, C.BLUE
     else
       pyro.tui.print info_x + 1, 4, "No destinations match.", C.DGRAY, C.BLUE
@@ -480,8 +540,10 @@ render = ->
       { key: "host", label: "Host / IP     ", secret: false }
       { key: "port", label: "Port (22)     ", secret: false }
       { key: "user", label: "Username      ", secret: false }
-      { key: "password", label: "Password      ", secret: true }
       { key: "identity_file", label: "Key File Path ", secret: false }
+      -- ssh-05: no password field. Key file + ssh-agent persist; if the
+      -- server only does passwords, ssh asks live in the terminal tab.
+      { key: "use_agent", label: "Ssh-Agent    ", secret: false }
     }
     pyro.tui.print 4, 3, "Fill destination fields (Tab/Up/Down to move, Enter to save):", C.WHITE, C.BLUE
     for i, f in ipairs fields
@@ -525,7 +587,7 @@ on_key = (ev) ->
     return
 
   if state.mode == "new"
-    field_keys = { "name", "host", "port", "user", "password", "identity_file" }
+    field_keys = { "name", "host", "port", "user", "identity_file", "use_agent" }
     cur_k = field_keys[state.form_idx]
     if key == "Escape"
       state.edit_idx = nil
@@ -541,8 +603,8 @@ on_key = (ev) ->
           host: state.form.host\match "^%s*(.-)%s*$"
           port: tonumber(state.form.port) or 22
           user: state.form.user\match "^%s*(.-)%s*$"
-          password: state.form.password or ""
           identity_file: state.form.identity_file\match "^%s*(.-)%s*$"
+          use_agent: Auth.parse_flag state.form.use_agent
         if state.edit_idx and state.hosts[state.edit_idx]
           state.hosts[state.edit_idx] = entry
         else
@@ -593,7 +655,7 @@ on_key = (ev) ->
     state.mode = "new"
     state.edit_idx = nil
     state.form_idx = 1
-    state.form = { name: "", host: "", port: "22", user: "", password: "", identity_file: "" }
+    state.form = { name: "", host: "", port: "22", user: "", identity_file: "", use_agent: "yes" }
   elseif ctrl_ch == "e"
     cur = state.filtered[state.selected]
     if cur
@@ -606,8 +668,8 @@ on_key = (ev) ->
         host: h.host or ""
         port: tostring(h.port or 22)
         user: h.user or ""
-        password: h.password or ""
         identity_file: h.identity_file or ""
+        use_agent: if h.use_agent == false then "no" else "yes"
       }
   elseif ctrl_ch == "k"
     cur = state.filtered[state.selected]
@@ -621,8 +683,8 @@ on_key = (ev) ->
         host: h.host or ""
         port: tostring(h.port or 22)
         user: h.user or ""
-        password: h.password or ""
         identity_file: h.identity_file or ""
+        use_agent: if h.use_agent == false then "no" else "yes"
       }
   elseif ctrl_ch == "d"
     cur = state.filtered[state.selected]
@@ -641,9 +703,11 @@ on_key = (ev) ->
   render!
 
 open_ui = (mode) ->
-  load_hosts!
+  -- ssh-05: clear the status line BEFORE loading so a migrate/scrub notice
+  -- from load_hosts survives into the first render.
   state.filter = ""
   state.status_msg = ""
+  load_hosts!
   state.mode = mode or "list"
   state.quick_input = ""
   apply_filter!
@@ -669,4 +733,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate, :Auth }
