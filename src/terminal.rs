@@ -376,12 +376,35 @@ impl TerminalSession {
         }
     }
 
+    /// ssh-08b half-cell rule: a wide char owns two cells; when the cursor
+    /// lands on the continuation (`ch == '\0'`) of a pair, the lead half is
+    /// blanked before the new glyph is written, so no stale half of the old
+    /// wide char can ever render beside the overwrite (xterm behaviour).
+    fn clear_half_cell(&mut self, col: usize) {
+        if col == 0 {
+            return;
+        }
+        let row = self.cursor_row;
+        let blank = self.blank_cell();
+        if let Some(r) = self.grid.get_mut(row) {
+            if r.get(col).map(|c| c.ch == '\0').unwrap_or(false) {
+                if let Some(head) = r.get_mut(col - 1) {
+                    *head = TermCell {
+                        ch: ' ',
+                        ..blank
+                    };
+                }
+            }
+        }
+    }
+
     #[inline]
     fn put_ascii(&mut self, b: u8) {
         if self.cursor_col >= self.cols {
             self.cursor_col = 0;
             self.line_feed();
         }
+        self.clear_half_cell(self.cursor_col);
         let default_fg = TermCell::default().fg;
         let cell = TermCell {
             ch: b as char,
@@ -405,6 +428,7 @@ impl TerminalSession {
             self.cursor_col = 0;
             self.line_feed();
         }
+        self.clear_half_cell(self.cursor_col);
         let default_fg = TermCell::default().fg;
         let cell = TermCell {
             ch,
@@ -1099,6 +1123,15 @@ fn is_wide_term_char(ch: char) -> bool {
         || (0xFE10..=0xFE6F).contains(&cp)
         || (0xFF01..=0xFF60).contains(&cp)
         || (0xFFE0..=0xFFE6).contains(&cp)
+        // ssh-08b: modern terminals (and Pyro's own glyph run) lay emoji and
+        // pictographic symbol blocks out two cells wide; without these the
+        // grid put one cell under a two-cell glyph and everything after it
+        // shifted left. Kept as a superset of crate::tui::is_wide_char.
+        || (0x1F1E0..=0x1F1FF).contains(&cp) // regional indicators (flags)
+        || (0x1F300..=0x1F64F).contains(&cp) // misc symbols, emoticons
+        || (0x1F680..=0x1F6FF).contains(&cp) // transport & map
+        || (0x1F900..=0x1F9FF).contains(&cp) // supplemental symbols
+        || (0x1FA70..=0x1FAFF).contains(&cp) // symbols ext-A
         || (0x20000..=0x2FFFD).contains(&cp)
 }
 
@@ -1794,4 +1827,106 @@ mod tests {
         assert!(found, "split UTF-8 reads still land on their own row");
     }
 
+    // ---- ssh-08b: wide-char column-width audit ----------------------------
+
+    /// A row exactly as stored, continuation cells kept as NUL.
+    fn row_raw(term: &TerminalSession, r: usize) -> String {
+        term.visible_row(r)
+            .unwrap()
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+    }
+
+    #[test]
+    fn test_wide_char_right_margin_wraps_whole_pair() {
+        let mut term = TerminalSession::new(1, "ssh", 12, 4);
+        // cols 10-11 exactly fit 한; cursor parks at col 12; the emoji pair
+        // does NOT fit and must wrap whole (never split, never clipped).
+        term.write_bytes("0123456789\u{d55c}\u{1f600}".as_bytes());
+        let r0 = row_raw(&term, 0);
+        assert!(r0.starts_with("0123456789한\0"), "{r0:?}");
+        let r1 = row_raw(&term, 1);
+        assert!(r1.starts_with("\u{1F600}\0"), "emoji wraps as a whole pair: {r1:?}");
+        // a narrow char right after a full-width wrap lands at row 1 col 2
+        term.write_bytes(b"X");
+        assert_eq!(row_raw(&term, 1).chars().nth(2), Some('X'));
+
+        // wide char that would straddle the margin (col 11 + 2 > 12) wraps
+        let mut term = TerminalSession::new(2, "ssh", 12, 4);
+        term.write_bytes("0123456789\u{ac00}a\u{d55c}Y".as_bytes());
+        let r0 = row_raw(&term, 0);
+        assert!(r0.starts_with("0123456789"));
+        assert!(r0.chars().nth(10) == Some('\u{AC00}') && r0.chars().nth(11) == Some('\0'));
+        let r1 = row_raw(&term, 1);
+        assert!(r1.starts_with("a\u{D55C}\0"), "{r1:?}");
+        assert_eq!(r1.chars().nth(3), Some('Y'));
+    }
+
+    #[test]
+    fn test_wide_overwrite_by_narrow_blanks_lead_half() {
+        let mut term = TerminalSession::new(1, "ssh", 12, 4);
+        term.write_bytes("한글\r\n".as_bytes()); // cells: 한 \0 글 \0
+        assert_eq!(row_raw(&term, 0).chars().take(4).collect::<Vec<_>>(), vec!['한', '\0', '글', '\0']);
+        // CUP to row 0, col 1 (한's continuation) and write a narrow X
+        term.write_bytes(b"\x1b[1;2HX");
+        let r0: Vec<char> = row_raw(&term, 0).chars().take(4).collect();
+        assert_eq!(r0, vec![' ', 'X', '글', '\0'], "lead half must blank, never leave a stale half");
+    }
+
+    #[test]
+    fn test_wide_overwrite_by_wide_at_continuation() {
+        let mut term = TerminalSession::new(1, "ssh", 12, 4);
+        term.write_bytes("한글\r\n".as_bytes());
+        // wide 글 starting on 한's continuation cell
+        term.write_bytes("\x1b[1;2H\u{ae00}".as_bytes());
+        let r0: Vec<char> = row_raw(&term, 0).chars().take(4).collect();
+        assert_eq!(r0, vec![' ', '글', '\0', '\0'], "new pair starts at col 1; old lead blanked");
+    }
+
+    #[test]
+    fn test_emoji_is_two_cells_combining_stays_one() {
+        let mut term = TerminalSession::new(1, "ssh", 12, 4);
+        term.write_bytes("\u{1F600}ok".as_bytes());
+        let r0: Vec<char> = row_raw(&term, 0).chars().take(4).collect();
+        assert_eq!(r0, vec!['\u{1F600}', '\0', 'o', 'k']);
+        // combining marks and ZWJ take a regular cell each: layout stays
+        // addressable, nothing panics, no NUL half is produced for them.
+        let mut term = TerminalSession::new(2, "ssh", 12, 4);
+        term.write_bytes("e\u{0301}\u{1F468}\u{200D}\u{1F469}".as_bytes());
+        let r0: Vec<char> = row_raw(&term, 0).chars().take(7).collect();
+        assert_eq!(r0, vec!['e', '\u{0301}', '\u{1F468}', '\0', '\u{200D}', '\u{1F469}', '\0']);
+    }
+
+    #[test]
+    fn test_wide_table_agrees_with_editor_renderer() {
+        // Drift guard: for every char the editor/Popup-TUI renderer
+        // (crate::tui::is_wide_char) lays out two cells wide, the terminal
+        // grid must agree - except isolated Hangul jungseong/jongseong
+        // (U+1160..U+11FF), which the terminal keeps narrow per wcwidth.
+        let ranges = [
+            (0x1100u32, 0x11FFu32),
+            (0x2E80, 0x9FFF),
+            (0xAC00, 0xD7AF),
+            (0xF900, 0xFAFF),
+            (0xFF01, 0xFF60),
+        ];
+        for (lo, hi) in ranges {
+            for cp in lo..=hi {
+                let Some(c) = char::from_u32(cp) else { continue };
+                if (0x1160..=0x11FF).contains(&cp) {
+                    assert!(!is_wide_term_char(c), "jungseong U+{cp:X} stays narrow in the grid");
+                    continue;
+                }
+                if crate::tui::is_wide_char(c) {
+                    assert!(is_wide_term_char(c), "U+{cp:X} {c:?} wide in tui but narrow in grid");
+                }
+            }
+        }
+        // deliberate terminal-only extensions (modern terminals + glyph run)
+        for cp in [0x1F300u32, 0x1F600, 0x1F680, 0x1F900, 0x1FA70, 0x1F1E6] {
+            let c = char::from_u32(cp).unwrap();
+            assert!(is_wide_term_char(c), "U+{cp:X} must be wide in the grid");
+        }
+    }
 }

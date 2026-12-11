@@ -263,3 +263,21 @@ byte-level in either charset, and two-byte KS X 1001 pairs that straddle a
 read boundary are reassembled. An invalid byte shows as U+FFFD (never two).
 The log file (F3) always keeps the **raw bytes**, so a logged EUC-KR session
 re-opens correctly in any EUC-KR-aware viewer.
+
+## Wide characters in the grid
+
+CJK and Hangul ideographs, fullwidth forms, and the emoji/pictographic
+blocks (flags, misc symbols, emoticons, transport, supplemental symbols)
+occupy **two cells**: the glyph in the left cell, a continuation cell after
+it. The terminal keeps the grid aligned with what is actually drawn:
+
+- a wide character that would straddle the right margin wraps to the next
+  row **whole** — it is never split in half or clipped;
+- overwriting the second cell of a wide character blanks its left half
+  first, so a stale half-glyph can never linger next to the new text
+  (xterm's rule);
+- combining marks and ZWJ sequences take one cell each, so the grid stays
+  byte-for-byte addressable.
+
+Scrollback search spans a wide character by its pair, so `Find:` matches CJK
+and shows the match across both cells.
