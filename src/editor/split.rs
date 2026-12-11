@@ -238,6 +238,9 @@ impl SplitLayout {
         // Local coordinates are SIGNED: a point outside a child's half
         // must never grab that child's dividers (saturating subtraction
         // would wrap it back inside).
+        // h-02c2: recursive divider walk carries cursor + accumulator state; a struct
+            // would rename the walk, not shorten it.
+        #[allow(clippy::too_many_arguments)] // reason: see the note above
         fn walk(
             node: &Node,
             x: i64,
@@ -745,6 +748,9 @@ pub fn plan_panes(
 
 /// Clamp a pane's pixel scroll to its own viewport (independent of every
 /// other pane showing the same buffer).
+// h-02c2: pure clamp over 6 scroll/viewport metrics; named-struct input is queued
+    // as h-02c3 (7 call sites today read clearer with field names).
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn clamp_pane_scroll(
     scroll_y: f32,
     scroll_x: f32,

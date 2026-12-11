@@ -166,8 +166,9 @@ fn program_matches(profile: &TerminalProfile, want: &str) -> bool {
 /// 1. $SHELL exactly or by basename (login shell wins on unix),
 /// 2. on Windows: pwsh, then cmd,
 /// 3. otherwise the first detected profile.
-///     (%COMSPEC% is NOT an override: Windows always sets it, so honoring
-///     it would out-rank the pwsh preference for every user.)
+///
+/// (%COMSPEC% is NOT an override: Windows always sets it, so honoring it
+/// would out-rank the pwsh preference for every user.)
 ///
 /// None only when nothing was detected.
 pub fn pick_default<'a>(

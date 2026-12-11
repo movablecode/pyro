@@ -36,6 +36,7 @@ impl Node {
 
     // h-02b: membership probe used by cfg(test) proofs only.
     #[cfg(test)]
+    #[allow(dead_code)] // h-02c2: reserved; no current cfg(test) caller.
     pub fn contains(&self, id: u32) -> bool {
         match self {
             Node::Leaf(x) => *x == id,
@@ -127,6 +128,7 @@ impl Layout {
 
     // h-02b: empty-layout constructor used by cfg(test) proofs only.
     #[cfg(test)]
+    #[allow(dead_code)] // h-02c2: reserved; no current cfg(test) caller.
     pub fn empty() -> Layout {
         Layout { root: None, focus: None, next_id: 0 }
     }
@@ -136,10 +138,7 @@ impl Layout {
     pub fn split(&mut self, pane: u32, dir: Dir) -> Option<u32> {
         let new_id = self.next_id;
         self.next_id += 1;
-        let root = match &mut self.root {
-            Some(root) => root,
-            None => return None,
-        };
+        let root = self.root.as_mut()?;
         if !root.split_leaf(pane, dir, new_id) {
             return None;
         }
@@ -273,7 +272,7 @@ mod tests {
     fn focus_next_and_prev_cycle_in_visual_order() {
         let mut l = Layout::new();
         let p1 = l.split_focus(Dir::SideBySide).unwrap();
-        let p2 = l.split(p1, Dir::SideBySide).unwrap(); // panes 0,1,2 (focus 2)
+        let _p2 = l.split(p1, Dir::SideBySide).unwrap(); // panes 0,1,2 (focus 2)
         assert_eq!(l.panes(), [0, 1, 2]);
         assert_eq!(l.focus_next(), Some(0), "wraps past the end");
         assert_eq!(l.focus_next(), Some(1));

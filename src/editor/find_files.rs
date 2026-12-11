@@ -140,9 +140,7 @@ pub fn snippet_for(line: &str) -> String {
 #[allow(dead_code)] // reason: standalone find-in-files entry, palette uses search_files
 pub fn find_in_files(root: &Path, opts: &FindOptions) -> FindResults {
     if let Err(err) = LineMatcher::new(&opts.query, opts.match_opts) {
-        let mut out = FindResults::default();
-        out.invalid_regex = Some(err);
-        return out;
+        return FindResults { invalid_regex: Some(err), ..Default::default() };
     }
     let files = collect_files(root, opts);
     search_files(&files, opts)
@@ -463,9 +461,7 @@ pub fn plan_replacements_in_files(
 #[allow(dead_code)] // reason: standalone replace planner, palette uses plan_replacements_in_files
 pub fn plan_replacements(root: &Path, opts: &FindOptions, replacement: &str) -> ReplacePlan {
     if let Err(err) = LineMatcher::new(&opts.query, opts.match_opts) {
-        let mut out = ReplacePlan::default();
-        out.invalid_regex = Some(err);
-        return out;
+        return ReplacePlan { invalid_regex: Some(err), ..Default::default() };
     }
     if opts.query.is_empty() {
         return ReplacePlan::default();

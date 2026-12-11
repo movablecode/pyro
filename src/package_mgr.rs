@@ -1031,6 +1031,9 @@ pub fn extract_archive_to_dir(archive_path: &Path, dest_dir: &Path) -> Result<()
     Ok(())
 }
 
+// h-02c2: install request (archive + provenance + expected digest/name). An
+    // InstallRequest struct is a fair refactor, but out of a lint sweep's scope.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn install_from_archive(
     compiler_lua: &Lua,
     plugins_dir: &Path,

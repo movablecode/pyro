@@ -260,6 +260,7 @@ impl ForwardTable {
     }
 
     #[cfg(test)] // h-02b: cfg(test) assertion helper (see rows()).
+    #[allow(dead_code)] // h-02c2: reserved; no current cfg(test) caller.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

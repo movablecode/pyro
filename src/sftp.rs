@@ -890,6 +890,9 @@ impl FtpClient {
             // tail beyond it, then append the remainder the server sends.
             let f = std::fs::OpenOptions::new()
                 .create(true)
+                // Explicit: never truncate - the partial copy's first
+                // `offset` bytes are the resume point.
+                .truncate(false)
                 .write(true)
                 .open(local)
                 .map_err(|e| format!("Local open for resume failed: {e}"))?;

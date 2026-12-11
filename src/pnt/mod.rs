@@ -513,6 +513,9 @@ impl PntManager {
     }
 }
 
+// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
+    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn push_ui_event(
     ui_queue: &Arc<Mutex<VecDeque<UiBusEvent>>>,
     wake_pending: &Arc<AtomicBool>,
@@ -931,6 +934,9 @@ fn remove_conn_handler(
     }
 }
 
+// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
+    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn release_all_for_plugin(
     plugin_id: &str,
     ledgers: &Rc<RefCell<HashMap<String, Ledger>>>,
@@ -998,6 +1004,9 @@ fn try_send_conn_bytes(ctx: &PntCtx, conn_id: u64, data: Vec<u8>) -> bool {
     false
 }
 
+// h-02c2: runtime plumbing - the arguments are the owned halves of the bus /
+    // thread runtime handed over by the caller; no smaller cohesive struct exists here.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn run_pnt_thread(
     mut cmd_rx: UnboundedReceiver<PntCommand>,
     cmd_tx: UnboundedSender<PntCommand>,

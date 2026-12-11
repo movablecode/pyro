@@ -171,12 +171,13 @@ pub fn detect(bytes: &[u8]) -> Encoding {
 
 fn decode_utf16(bytes: &[u8], le: bool) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    let mut chunks = bytes.chunks_exact(2);
-    for c in &mut chunks {
+    // h-02c2: const-N as_chunks: a trailing odd byte (a truncated UTF-16
+    // stream) is the remainder and is dropped, exactly as chunks_exact did.
+    for c in bytes.as_chunks::<2>().0 {
         units.push(if le {
-            u16::from_le_bytes([c[0], c[1]])
+            u16::from_le_bytes(*c)
         } else {
-            u16::from_be_bytes([c[0], c[1]])
+            u16::from_be_bytes(*c)
         });
     }
     String::from_utf16_lossy(&units)

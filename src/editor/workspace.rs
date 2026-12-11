@@ -156,6 +156,7 @@ impl RecentFiles {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // h-02c2: reserved cfg(test) helper (parity with len()).
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }
@@ -672,6 +673,9 @@ impl Workspace {
     /// split needs the tab's plugin `on_pane_open` to launch a PTY shell into
     /// the new pane). The caller passes `tab_tid` = the TAB's id, not the
     /// focused pane's session id (see `active_terminal_tab_id`).
+    // h-02c2: (tab, modifiers, key, text, capability) mirrors term_group::route_key's
+        // chord args; a shared KeyEvent struct is a cross-module refactor (h-02c3).
+    #[allow(clippy::too_many_arguments)] // reason: see the note above
     pub fn terminal_group_key(
         &mut self,
         tab_tid: usize,

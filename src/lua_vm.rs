@@ -557,11 +557,15 @@ struct LazyPluginEntry {
     activated: bool,
 }
 
+/// One live event-bus subscription: `(sub_id, topic, publisher_filter, callback)`.
+type BusSub = (u64, String, String, RegistryKey);
+type BusSubs = Rc<RefCell<Vec<BusSub>>>;
+
 /// Embedded LuaJIT VM with FFI, LPeg, and MoonScript 1st-class support.
 pub struct LuaVm {
     pub lua: Lua,
     pnt: Rc<RefCell<PntManager>>,
-    bus_subs: Rc<RefCell<Vec<(u64, String, String, RegistryKey)>>>,
+    bus_subs: BusSubs,
     next_sub_id: Rc<Cell<u64>>,
     workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
@@ -6547,7 +6551,7 @@ mod tests {
         let (summary_f, line_f, fmt_f) = (f("summary_text"), f("line_text"), f("fmt_bytes"));
         let find_f = f("find");
         let text = |v: LuaString| v.to_str().unwrap().to_string();
-        let is_nil = |v: LuaValue| matches!(v, LuaValue::Nil);
+        let _is_nil = |v: LuaValue| matches!(v, LuaValue::Nil); // reserved for future nil-asserts
         let state_of = |q: &Table, id: i64| -> String {
             let it: Table = find_f.call((q.clone(), id)).unwrap();
             it.get::<String>("state").unwrap()

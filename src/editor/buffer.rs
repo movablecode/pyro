@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use super::encoding::{self, Encoding, LineEnding};
 use super::search;
 
+/// One extra-cursor paint record handed to the renderer:
+/// `(cursor_char_index, cursor_render_byte, Option<(selection_start, selection_end)>)`.
+pub type ExtraRenderInfo = (usize, usize, Option<(usize, usize)>);
+
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
     pub start: usize,
@@ -793,7 +797,7 @@ impl Buffer {
         self.apply_cursors_list(list);
     }
 
-    pub fn extra_render_info(&self, preedit_len: usize, raw_render_cbyte: usize) -> Vec<(usize, usize, Option<(usize, usize)>)> {
+    pub fn extra_render_info(&self, preedit_len: usize, raw_render_cbyte: usize) -> Vec<ExtraRenderInfo> {
         if self.extra_cursors.is_empty() {
             return Vec::new();
         }
@@ -3246,6 +3250,10 @@ impl Buffer {
         removed_count
     }
 
+    // h-02c2: `to_title_case` is the user-facing command id (keymap value,
+    // palette id and pyro.buffer.to_title_case); it transforms in place, so the
+    // lint's by-reference `to_*` convention does not describe it.
+    #[allow(clippy::wrong_self_convention)] // reason: user-facing command name
     pub fn to_title_case(&mut self) -> bool {
         self.transform_selections_with(|orig| {
             let mut transformed = String::with_capacity(orig.len());
@@ -3291,6 +3299,8 @@ impl Buffer {
         })
     }
 
+    // h-02c2: see to_title_case - command id shared with keymaps/palette/Lua.
+    #[allow(clippy::wrong_self_convention)] // reason: user-facing command name
     pub fn to_snake_case(&mut self) -> bool {
         self.transform_selections_with(|orig| {
             let mut out = String::with_capacity(orig.len() + 4);
@@ -3318,6 +3328,8 @@ impl Buffer {
         })
     }
 
+    // h-02c2: see to_title_case - command id shared with keymaps/palette/Lua.
+    #[allow(clippy::wrong_self_convention)] // reason: user-facing command name
     pub fn to_camel_case(&mut self) -> bool {
         self.transform_selections_with(|orig| {
             let mut out = String::with_capacity(orig.len());
@@ -5405,7 +5417,7 @@ mod tests {
         assert!(buf.column_select_arrow(-1, 0)); // end 4 -> 3: lines 2..=3
         assert_eq!(buf.cursor_count(), 2);
         let l2 = buf.rope.line_to_char(2);
-        let l3 = buf.rope.line_to_char(3);
+        let _l3 = buf.rope.line_to_char(3); // doc anchor: end row moved 4 -> 3
         assert!(buf
             .extra_cursors
             .iter()

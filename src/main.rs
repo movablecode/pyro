@@ -548,6 +548,9 @@ impl GpuState {
         );
     }
 
+    // h-02c2: hit-test / draw facade over the live editor layout; every argument is a
+        // separate layout input the caller already holds. Params struct queued as h-02c3.
+    #[allow(clippy::too_many_arguments)] // reason: see the note above
     fn hit_test_editor(
         &self,
         phys_x: f32,
@@ -734,11 +737,10 @@ impl GpuState {
         Some((target_run.line_i, best_byte, target_x))
     }
 
+    // h-02c2: the three unused geometry arguments (the runs cache already carries
+    // line count, EOL and line height) are gone instead of being allowed.
     fn visual_move_vertical(
         &self,
-        _line_count: usize,
-        _ends_with_newline: bool,
-        _line_height: f32,
         cursor_line: usize,
         cursor_byte_in_line: usize,
         delta: isize,
@@ -797,10 +799,9 @@ impl GpuState {
         Some((target_run.line_i, best_byte, target_x, scroll_delta))
     }
 
+    // h-02c2: unused line_count/ends_with_newline dropped (see visual_move_vertical).
     fn visual_page_move(
         &self,
-        _line_count: usize,
-        _ends_with_newline: bool,
         line_height: f32,
         cursor_line: usize,
         cursor_byte_in_line: usize,
@@ -925,6 +926,9 @@ impl GpuState {
         )
     }
 
+    // h-02c2: hit-test / draw facade over the live editor layout; every argument is a
+        // separate layout input the caller already holds. Params struct queued as h-02c3.
+    #[allow(clippy::too_many_arguments)] // reason: see the note above
     fn render(
         &mut self,
         tabs: &[(String, bool, bool)],
@@ -947,7 +951,7 @@ impl GpuState {
         is_crlf: bool,
         encoding_label: &str,
         bracket_bytes: Option<(usize, usize)>,
-        extra_cursors: &[(usize, usize, Option<(usize, usize)>)],
+        extra_cursors: &[crate::editor::buffer::ExtraRenderInfo],
         bookmarks: &std::collections::BTreeSet<usize>,
         find_highlights: &[(usize, usize)],
         // ed-17b2c: split view. Each pane's gutter + text are drawn inside
@@ -2716,6 +2720,9 @@ impl GpuState {
     }
 }
 
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn render_tui_to_frame(
     frame: &mut [u32],
     bw: u32,
@@ -2751,6 +2758,9 @@ const TUI_FONT_SIZE: f32 = 14.0;
 const TUI_LINE_H: f32 = 20.0;
 
 /// Cell backgrounds, boxes and lines of a Popup TUI (everything below the text).
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn paint_tui_cells(
     frame: &mut [u32],
     bw: u32,
@@ -2828,6 +2838,9 @@ fn paint_tui_cells(
 /// g-02: Popup TUI text. One glyph per cell from the glyph cache - no
 /// per-frame shaping. Wide (CJK) chars own two cells; palette colours resolve
 /// at paint time (`TuiColor::rgb`), RGB colours are literal (g-01 semantics).
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn paint_tui_text(
     frame: &mut [u32],
     bw: u32,
@@ -2870,6 +2883,9 @@ fn paint_tui_text(
 /// rasterizes shapes anti-aliased through tiny-skia and composites them
 /// over the frame (text prims are shaped here, in command order). An empty
 /// list returns before anything is laid out or allocated.
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn paint_tui_pixel_layer(
     frame: &mut [u32],
     bw: u32,
@@ -2893,6 +2909,9 @@ fn paint_tui_pixel_layer(
 
 /// Shared by the Popup TUI and the Workarea TUI (terminal tab): draw a
 /// pixel command list into the logical rect `(tx0, ty0, tui_w, tui_h)`.
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn paint_px_commands(
     frame: &mut [u32],
     bw: u32,
@@ -2946,6 +2965,9 @@ fn paint_px_commands(
     );
 }
 
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn render_terminal_to_frame(
     frame: &mut [u32],
     bw: u32,
@@ -4007,6 +4029,9 @@ fn floating_menu_layout(
     (cx, cy, ch, row_ys, sep_ys, labels)
 }
 
+// h-02c2: hit-test / draw facade over the live editor layout; every argument is a
+    // separate layout input the caller already holds. Params struct queued as h-02c3.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 fn hit_floating_menu_item(
     x: f32,
     y: f32,
@@ -4221,7 +4246,7 @@ impl CommandPalette {
                     }
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|item| std::cmp::Reverse(item.0));
             self.filtered = scored.into_iter().map(|(_, item)| item.clone()).collect();
         }
         if self.selected >= self.filtered.len() {
@@ -6477,11 +6502,11 @@ impl PyroApp {
     /// it plans first (count + size + path) and only a confirmed modal may
     /// apply. Remove Folder keeps the ed-16 project-workspace meaning: the
     /// folder leaves the project, never the disk.
-    fn sidebar_context_action(&mut self, action: &'static str, target: &PathBuf) {
+    fn sidebar_context_action(&mut self, action: &'static str, target: &Path) {
         match action {
-            "New File" => self.open_tree_name_prompt(TreeOp::NewFile, target.clone()),
-            "New Folder" => self.open_tree_name_prompt(TreeOp::NewFolder, target.clone()),
-            "Rename..." => self.open_tree_name_prompt(TreeOp::Rename, target.clone()),
+            "New File" => self.open_tree_name_prompt(TreeOp::NewFile, target.to_path_buf()),
+            "New Folder" => self.open_tree_name_prompt(TreeOp::NewFolder, target.to_path_buf()),
+            "Rename..." => self.open_tree_name_prompt(TreeOp::Rename, target.to_path_buf()),
             "Delete..." => {
                 let roots = self.workspace.borrow().project.folders.clone();
                 match editor::treeops::plan_delete(&roots, target) {
@@ -7244,16 +7269,14 @@ impl PyroApp {
             "copy" => self.execute_action(MenuAction::Copy, event_loop),
             "paste" => self.execute_action(MenuAction::Paste, event_loop),
             "paste_and_indent" => {
-                match self.clipboard.get_text() {
-                    Ok(text) => {
-                        if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
-                            buf.paste_and_indent(&text);
-                        }
-                        self.workspace.borrow_mut().promote_active_preview();
-                        self.ensure_cursor_visible = true;
+                // bug-01: a failed read is already a status notice inside
+                // AppClipboard::get_text, so only the Ok arm has work to do.
+                if let Ok(text) = self.clipboard.get_text() {
+                    if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
+                        buf.paste_and_indent(&text);
                     }
-                    // bug-01: a failed read must surface its status notice.
-                    Err(_) => {}
+                    self.workspace.borrow_mut().promote_active_preview();
+                    self.ensure_cursor_visible = true;
                 }
                 self.request_redraw();
             }
@@ -10931,9 +10954,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             keep_pref_x = true;
                             if let Some((line, byte, vx)) = self.gpu.as_ref().and_then(|g| {
                                 g.visual_move_vertical(
-                                    line_count,
-                                    ends_with_newline,
-                                    line_h,
                                     cur_line,
                                     cur_byte,
                                     -1,
@@ -10951,9 +10971,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             keep_pref_x = true;
                             if let Some((line, byte, vx)) = self.gpu.as_ref().and_then(|g| {
                                 g.visual_move_vertical(
-                                    line_count,
-                                    ends_with_newline,
-                                    line_h,
                                     cur_line,
                                     cur_byte,
                                     1,
@@ -10971,8 +10988,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             keep_pref_x = true;
                             if let Some((line, byte, vx, scroll_delta)) = self.gpu.as_ref().and_then(|g| {
                                 g.visual_page_move(
-                                    line_count,
-                                    ends_with_newline,
                                     line_h,
                                     cur_line,
                                     cur_byte,
@@ -10992,8 +11007,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             keep_pref_x = true;
                             if let Some((line, byte, vx, scroll_delta)) = self.gpu.as_ref().and_then(|g| {
                                 g.visual_page_move(
-                                    line_count,
-                                    ends_with_newline,
                                     line_h,
                                     cur_line,
                                     cur_byte,
@@ -11178,7 +11191,8 @@ impl PyroApp {
             // term-02b2: a split tab re-tiles its group; every pane whose
             // cells changed gets its own resize event. Plain tabs keep the
             // single-session path (None = active tab has no group).
-            let term_resize_events: Option<(Option<usize>, Vec<(usize, usize, usize)>)> =
+            type TermResizeEvents = (Option<usize>, Vec<(usize, usize, usize)>);
+            let term_resize_events: Option<TermResizeEvents> =
                 match ws_mut.resize_active_group(new_cols, new_rows) {
                     Some(changes) => {
                         let tab_tid = ws_mut.active_terminal_tab_id();

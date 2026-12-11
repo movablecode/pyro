@@ -201,9 +201,8 @@ pub fn remap_path(old: &Path, new: &Path, path: &Path) -> Option<PathBuf> {
         return Some(new.to_path_buf());
     }
     let rel = path.strip_prefix(old).ok()?;
-    if rel.components().next().is_none() {
-        return None;
-    }
+    // `path == old` was handled above; an empty rel means a non-prefix.
+    rel.components().next()?;
     Some(new.join(rel))
 }
 

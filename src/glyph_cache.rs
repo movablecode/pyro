@@ -37,7 +37,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub enum GlyphStyle {
     Regular,
     Bold,
+    #[allow(dead_code)] // h-02c2: reserved for italic cells (see enum docs).
     Italic,
+    #[allow(dead_code)] // h-02c2: reserved for bold-italic cells (see enum docs).
     BoldItalic,
 }
 
@@ -345,6 +347,9 @@ pub fn plan_row_glyphs(chars: impl IntoIterator<Item = char>) -> Vec<CellGlyph> 
 }
 
 /// Alpha-blend `bmp` with its origin at integer pixel `(x, y)`, clipped.
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn blit_glyph(
     pixels: &mut [u32],
     buf_w: u32,

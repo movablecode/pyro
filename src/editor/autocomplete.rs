@@ -152,6 +152,7 @@ impl Dictionary {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // h-02c2: reserved cfg(test) helper (parity with len()).
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

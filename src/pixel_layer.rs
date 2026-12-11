@@ -353,8 +353,7 @@ pub fn shape_path(shape: &PxShape) -> Option<SkPath> {
 /// free-form paths (no miter spikes on chart polylines), miter corners for
 /// rect outlines, butt caps while the line is hairline-thin.
 pub fn stroke_for(shape: &PxShape, width: f32) -> Stroke {
-    let mut s = Stroke::default();
-    s.width = width.max(0.0);
+    let mut s = Stroke { width: width.max(0.0), ..Default::default() };
     match shape {
         PxShape::Rect { .. } | PxShape::RoundRect { .. } => {
             s.line_join = LineJoin::Miter;
@@ -403,15 +402,17 @@ pub fn draw_prim(pm: &mut Pixmap, prim: &PxPrim, tf: Transform) {
                 FilterQuality::Bilinear
             };
             let local = Transform::from_row(sx, 0.0, 0.0, sy, *x, *y);
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
-            paint.shader = Pattern::new(
-                img.0.pixmap.as_ref(),
-                SpreadMode::Pad,
-                quality,
-                alpha.clamp(0.0, 1.0),
-                local,
-            );
+            let paint = Paint {
+                anti_alias: true,
+                shader: Pattern::new(
+                    img.0.pixmap.as_ref(),
+                    SpreadMode::Pad,
+                    quality,
+                    alpha.clamp(0.0, 1.0),
+                    local,
+                ),
+                ..Default::default()
+            };
             pm.fill_rect(rect, &paint, tf, None);
         }
         PxPrim::Text { .. } => {}
@@ -449,17 +450,19 @@ pub fn composite_pixmap(frame: &mut [u32], bw: u32, pm: &Pixmap, cx: i32, cy: i3
         let src_row = &src[row * pw * 4..(row + 1) * pw * 4];
         // 4 pixels at a time: most of a chart's pixmap is fully transparent,
         // so one 128-bit zero test skips four pixels without touching `dst`.
-        let mut d_it = dst_row.chunks_exact_mut(4);
-        let mut s_it = src_row.chunks_exact(16);
-        for (d4, s16) in (&mut d_it).zip(&mut s_it) {
-            if u128::from_ne_bytes(s16.try_into().expect("16 bytes")) == 0 {
+        // h-02c2: `as_chunks` with a const N is the same walk with the chunk
+        // size checked at compile time (no runtime size, no try_into guesswork).
+        let (d4_all, d_rem) = dst_row.as_chunks_mut::<4>();
+        let (s16_all, s_rem) = src_row.as_chunks::<16>();
+        for (d4, s16) in d4_all.iter_mut().zip(s16_all) {
+            if u128::from_ne_bytes(*s16) == 0 {
                 continue;
             }
-            for (d, s) in d4.iter_mut().zip(s16.chunks_exact(4)) {
+            for (d, s) in d4.iter_mut().zip(s16.as_chunks::<4>().0) {
                 blend(d, s);
             }
         }
-        for (d, s) in d_it.into_remainder().iter_mut().zip(s_it.remainder().chunks_exact(4)) {
+        for (d, s) in d_rem.iter_mut().zip(s_rem.as_chunks::<4>().0) {
             blend(d, s);
         }
     }
@@ -476,6 +479,9 @@ pub type TextFn<'a> = dyn FnMut(&mut [u32], f32, f32, f32, &str, [u8; 4]) + 'a;
 /// * `(ox, oy)` = physical position of the TUI origin (prims are relative).
 /// * No shape prims -> no pixmap is touched (text-only lists cost nothing
 ///   here); the scratch buffer is reused across frames, never re-allocated.
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn paint_prims(
     frame: &mut [u32],
     bw: u32,

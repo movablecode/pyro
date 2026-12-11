@@ -1,6 +1,6 @@
 [package]
 name = "pyro"
-version = "0.6.22"
+version = "0.6.23"
 edition = "2021"
 authors = ["movablecode / BillyCrew Inc."]
 license = "Apache-2.0"
@@ -38,8 +38,12 @@ serde_json = { version = "1.0.154", default-features = false, features = ["std"]
 smithay-clipboard = "0.7"
 
 [build-dependencies]
-winres = "0.1"
 cc = "1"
+
+# h-02c2: build.rs only uses winres inside #[cfg(target_os = "windows")],
+# so it is a Windows-only build dependency (was an unused dep warning on Linux).
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.dev.package.syntect]
 opt-level = 3

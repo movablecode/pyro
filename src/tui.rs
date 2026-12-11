@@ -800,6 +800,9 @@ impl PopupTui {
         self.px_cmds.clear();
     }
 
+    // h-02c2: the positional argument list IS the plugin-facing TUI drawing API
+        // (every Popup/Workarea TUI plugin calls it positionally); bundling args breaks plugins.
+    #[allow(clippy::too_many_arguments)] // reason: see the note above
     pub fn fill(
         &mut self,
         x: usize,
@@ -848,6 +851,9 @@ impl PopupTui {
         }
     }
 
+    // h-02c2: the positional argument list IS the plugin-facing TUI drawing API
+        // (every Popup/Workarea TUI plugin calls it positionally); bundling args breaks plugins.
+    #[allow(clippy::too_many_arguments)] // reason: see the note above
     pub fn draw_box(
         &mut self,
         x: usize,

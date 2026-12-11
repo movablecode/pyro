@@ -84,6 +84,9 @@ pub fn fill_rect(pixels: &mut [u32], buf_w: u32, buf_h: u32, r: &Rect) {
     }
 }
 
+// h-02c2: every argument is a distinct paint input of this renderer helper; a
+    // paint-context params struct is queued as h-02c3 instead of riding in a lint sweep.
+#[allow(clippy::too_many_arguments)] // reason: see the note above
 pub fn draw_text_buffer(
     pixels: &mut [u32],
     buf_w: u32,
