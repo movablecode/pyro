@@ -6,6 +6,8 @@ mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
 mod glyph_cache;
 mod harness;
+#[cfg_attr(not(test), allow(dead_code))] // ssh-04b wires the dialer to this
+mod hostkey;
 mod keymap;
 mod lua_vm;
 mod menu;
