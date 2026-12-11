@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-12] — v0.6.18 (M4 SSH/terminal complete)
+
+Milestone M4 complete. Everything in v0.6.12 plus:
+
+### Added
+- ssh-10: cross-open SFTP <-> SSH (Ctrl+E opens SSH at the remote pane folder; F4 opens SFTP at the shell's current dir via pwd probe).
+- term-01: local terminal profiles (detect bash/zsh/pwsh/cmd, default profile, new tab with profile).
+- term-02: local terminal split panes (left/right, top/bottom, focus move, close pane; per-pane profile shells).
+- m4-docs: manual pages for ssh-04..term-02 + regenerated keymap table.
+
 ## [2026-12-11] — v0.6.12
 
 ### Fixed
