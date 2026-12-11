@@ -7689,18 +7689,10 @@ mod tests {
                     false
                 } else if roll < 93 {
                     log.push("u".into());
-                    if buf.undo() {
-                        true
-                    } else {
-                        false
-                    }
+                    buf.undo()
                 } else {
                     log.push("D".into()); // redo (undo/redo are no-ops without effect on the text model until applied)
-                    if buf.redo() {
-                        true
-                    } else {
-                        false
-                    }
+                    buf.redo()
                 };
                 if resync {
                     model.resync_from(&buf);

@@ -1553,6 +1553,221 @@ mod tests {
             vec![("docs", true), ("Src", true), ("Alpha.txt", false), ("zeta.rs", false)]
         );
     }
+
+    // ------------------------------------------------------------------
+    // h-04: SSH/SFTP error paths — auth fail, host unreachable, drop
+    // mid-transfer. Every failure must surface as ONE clear message with
+    // the server's own reason, must not panic, and must return (never
+    // hang) well inside the client's own socket timeouts. All mocks are
+    // in-process 127.0.0.1 listeners; no network, deterministic.
+    // ------------------------------------------------------------------
+
+    fn h04_tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pyro_h04_{}_{}", std::process::id(), name));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn h04_ftp_opts(port: u16) -> TransferConnectOpts {
+        TransferConnectOpts {
+            protocol: TransferProtocol::Ftp,
+            host: "127.0.0.1".into(),
+            port,
+            user: "smlee".into(),
+            password: "pw".into(),
+            identity_file: None,
+        }
+    }
+
+    /// h-04: auth rejection answers with the server's own reason and code,
+    /// FtpClient::connect must not hang on it and reports it verbatim.
+    #[test]
+    fn test_h04_ftp_auth_denied_clear_error() {
+        let mock = mock::MockFtp::spawn(&[]);
+        mock.edit(|s| s.deny_login = Some((530, "Login incorrect".into())));
+        let start = std::time::Instant::now();
+        let err = match FtpClient::connect(&h04_ftp_opts(mock.port)) {
+            Ok(_) => panic!("auth-denied connect must fail"),
+            Err(e) => e,
+        };
+        assert!(err.contains("FTP login failed (530)"), "got: {err}");
+        assert!(err.contains("Login incorrect"), "server reason lost: {err}");
+        // connect() returns as soon as PASS is answered — no retry loop,
+        // no socket-timeout wait: prove it stayed far below the 10s read timeout.
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "auth deny hung");
+    }
+
+    /// h-04: nothing listening -> one connect error naming the cause,
+    /// returned in the connection-refused moment, not after a hang.
+    #[test]
+    fn test_h04_ftp_host_unreachable_clear_and_fast() {
+        // Bind then drop to grab a port that is certainly closed.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let start = std::time::Instant::now();
+        let err = match FtpClient::connect(&h04_ftp_opts(port)) {
+            Ok(_) => panic!("closed port must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("FTP connect failed:"), "got: {err}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(6), "unreachable hung: {:?}", start.elapsed());
+    }
+
+    /// h-04: server refuses at the greeting (421 before any auth) — the
+    /// code + reason must reach the caller instead of a prompt timeout.
+    #[test]
+    fn test_h04_ftp_greeting_error_clear() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(b"421 Service not available, closing store.\r\n");
+            // keep the socket alive until the client read it, then drop
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let err = match FtpClient::connect(&h04_ftp_opts(port)) {
+            Ok(_) => panic!("421 greeting must fail connect"),
+            Err(e) => e,
+        };
+        assert!(err.contains("FTP greeting error 421"), "got: {err}");
+        assert!(err.contains("Service not available"), "server reason lost: {err}");
+        let _ = server.join();
+    }
+
+    /// h-04: control + data die mid-RETR (no 226) -> "Download cut" error,
+    /// and the partial local copy survives so sftp-08 resume can pick it up.
+    #[test]
+    fn test_h04_ftp_retr_cut_reports_download_cut_keeps_partial() {
+        let full = b"0123456789AB";
+        let mock = mock::MockFtp::spawn(&[("/srv/big.bin", &full[..])]);
+        mock.edit(|s| s.cut_retr_after = Some(4));
+        let tmp = h04_tmp("retr_cut");
+        let dst = tmp.join("big.bin");
+        let mut client = FtpClient::connect(&h04_ftp_opts(mock.port)).unwrap();
+        let err = client.retr("/srv/big.bin", &dst, None).unwrap_err();
+        assert!(err.starts_with("Download cut"), "got: {err}");
+        let partial = std::fs::read(&dst).unwrap();
+        assert_eq!(partial, b"0123", "partial copy must survive for resume");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// h-04: control + data die mid-STOR (no 226) -> "Upload cut" error.
+    /// Depending on write-buffer timing the copy itself or the missing 226
+    /// reports it; both must carry the "Upload cut" prefix, never a panic.
+    #[test]
+    fn test_h04_ftp_stor_cut_reports_upload_cut() {
+        let mock = mock::MockFtp::spawn(&[]);
+        mock.edit(|s| s.cut_stor_after = Some(3));
+        let tmp = h04_tmp("stor_cut");
+        let src = tmp.join("up.bin");
+        std::fs::write(&src, b"ABCDEFGH").unwrap();
+        let mut client = FtpClient::connect(&h04_ftp_opts(mock.port)).unwrap();
+        let err = client.stor(&src, "/srv/up.bin", None).unwrap_err();
+        assert!(err.starts_with("Upload cut"), "got: {err}");
+        // The mock stored its partial slice before dying — proof the cut
+        // is reported, not that nothing was sent.
+        assert_eq!(mock.file("/srv/up.bin").as_deref(), Some(&b"ABC"[..]));
+        drop(client);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// h-04: worker-thread failures (auth denied, unreachable host) must
+    /// land as Error{op:"connect"} + Closed events (the plugin's status
+    /// message), prune the session, and never leave send_cmd able to panic
+    /// or hang on a dead session.
+    #[test]
+    fn test_h04_manager_connect_errors_emit_status_and_prune_session() {
+        let denied = mock::MockFtp::spawn(&[]);
+        denied.edit(|s| s.deny_login = Some((530, "Login incorrect".into())));
+        let dead = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let mut mgr = TransferManager::new();
+        let a = mgr.connect(h04_ftp_opts(denied.port)).unwrap();
+        let b = mgr.connect(h04_ftp_opts(dead)).unwrap();
+
+        let start = std::time::Instant::now();
+        let mut err_a = None;
+        let mut err_b = None;
+        let mut closed = 0usize;
+        while start.elapsed() < std::time::Duration::from_secs(15) {
+            for ev in mgr.drain_events() {
+                match ev {
+                    TransferEvent::Error { id, op, message } => {
+                        assert_eq!(op, "connect");
+                        if id == a {
+                            assert!(message.contains("FTP login failed (530)"), "a: {message}");
+                            err_a = Some(message);
+                        } else {
+                            assert!(message.contains("FTP connect failed"), "b: {message}");
+                            err_b = Some(message);
+                        }
+                    }
+                    TransferEvent::Closed { id } => {
+                        assert!(id == a || id == b);
+                        closed += 1;
+                    }
+                    other => panic!("unexpected event on a failed connect: {other:?}"),
+                }
+            }
+            if err_a.is_some() && err_b.is_some() && closed == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(err_a.is_some() && err_b.is_some(), "no status events after 15s");
+        assert_eq!(closed, 2, "sessions must close after a failed connect");
+        // Closed prunes the session map; late commands fail with a message.
+        assert!(mgr.list().is_empty(), "dead sessions lingered: {:?}", mgr.list());
+        let late = mgr.list_dir(a, "/".into()).unwrap_err();
+        assert!(late.contains("Unknown transfer session"), "late cmd: {late}");
+    }
+
+    /// h-04: the SFTP-via-pty path has no protocol to mock — the ssh/sftp
+    /// binary IS the transport. With SshConnectOpts::program as the test
+    /// escape hatch, a fake sftp that prints OpenSSH's own auth rejection
+    /// and exits must surface that text as the connect error (and return
+    /// on the Closed event, not on the 12s prompt timeout).
+    #[test]
+    fn test_h04_sftp_pty_auth_failure_output_surfaces_no_hang() {
+        let mut mgr = SshManager::new();
+        #[cfg(windows)]
+        let opts = SshConnectOpts {
+            program: Some("cmd.exe".into()),
+            extra_args: vec!["/C".into(), "echo Permission denied - Authentication failed".into()],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        let opts = SshConnectOpts {
+            program: Some("sh".into()),
+            extra_args: vec![
+                "-c".into(),
+                "echo 'Permission denied, please try again.'; echo 'Authentication failed.'; exit 255".into(),
+            ],
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let id = mgr.connect(opts).expect("pty spawn");
+        let mut client = SftpPtyClient { mgr, id };
+        let start = std::time::Instant::now();
+        // Empty password: what wait_for_prompt returns can only be the
+        // process output on Closed or the timeout string.
+        let err = client.wait_for_prompt("", std::time::Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("Permission denied"), "auth text lost: {err}");
+        assert!(err.contains("Authentication failed"), "auth reason lost: {err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(9),
+            "wait_for_prompt rode the timeout: {:?}",
+            start.elapsed()
+        );
+    }
 }
 
 /// Stateful, scriptable in-process FTP mock (127.0.0.1 only, no real network)
@@ -1579,6 +1794,9 @@ pub mod mock {
         /// Answer this many more commands, then drop the control connection
         /// without replying (-1 = never).
         pub kill_after_commands: i64,
+        /// h-04: answer PASS with this code + message instead of 230
+        /// (auth-denied error path), keeping the control channel open.
+        pub deny_login: Option<(u16, String)>,
         pub requests: Vec<String>,
         pub connections: usize,
     }
@@ -1669,7 +1887,15 @@ pub mod mock {
             let mut out: Vec<u8> = Vec::new();
             match head.as_str() {
                 "USER" => out.extend_from_slice(b"331 OK\r\n"),
-                "PASS" => out.extend_from_slice(b"230 Logged in\r\n"),
+                "PASS" => {
+                    let deny = state.lock().unwrap().deny_login.clone();
+                    match deny {
+                        Some((code, msg)) => {
+                            out.extend_from_slice(format!("{code} {msg}\r\n").as_bytes());
+                        }
+                        None => out.extend_from_slice(b"230 Logged in\r\n"),
+                    }
+                }
                 "TYPE" | "OPTS" | "NOOP" | "CWD" => out.extend_from_slice(b"200 OK\r\n"),
                 "PWD" => out.extend_from_slice(b"257 \"/\" cwd\r\n"),
                 "QUIT" => {
