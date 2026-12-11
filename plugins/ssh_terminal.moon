@@ -129,6 +129,169 @@ Disconnect =
   reconnect_key: (bytes) ->
     bytes == "r" or bytes == "R" or bytes == "\r"
 
+-- ssh-04b: pure trust-gate layer for the pre-dial host key check. The Rust
+-- side probes the peer key (pyro.ssh.probe_host_key -> ssh-keyscan) and turns
+-- it into a known_hosts decision (pyro.hostkey.verify, src/hostkey.rs); this
+-- table is the decision TABLE the popup UI acts on, unit-tested from Rust via
+-- mlua. No pyro.* calls here on purpose.
+HostKeyGate =
+  -- What the gate does for a probe result: connect straight away, ask once,
+  -- refuse, or refuse because the probe itself failed (never dial blind).
+  action: (probe_ok, decision) ->
+    if not probe_ok then return "probe_failed"
+    switch decision
+      when "trusted" then "connect"
+      when "unknown" then "ask"
+      else "refuse"
+
+  -- Why a connect was refused / aborted (shown in the terminal banner).
+  fail_reason: (probe_ok, decision, err) ->
+    if not probe_ok
+      return "host key probe failed: #{tostring(err ~= "" and err or "unknown error")}"
+    switch decision
+      when "changed" then "host key CHANGED - possible man-in-the-middle"
+      when "revoked" then "host key is REVOKED in known_hosts"
+      when "no_plain_key" then "only cert-authority entries cover this host"
+      else "host key not trusted (#{tostring decision})"
+
+  -- First-connect answer: y/yes trust, anything else (Enter included) is No.
+  answer_is_yes: (t) ->
+    s = ((t or "")\gsub("^%s*(.-)%s*$", "%1"))\lower!
+    s == "y" or s == "yes"
+
+  -- Key-changed override: ONLY the full word yes (never a bare y), typed in
+  -- full + Enter. Mirrors src/hostkey.rs override_answer.
+  override_ok: (t) ->
+    ((t or "")\gsub("^%s*(.-)%s*$", "%1"))\lower! == "yes"
+
+-- ssh-04b wiring: probe -> verify -> (Popup TUI prompt when Unknown, hard
+-- refuse on Changed/Revoked) -> dial. Prompts serialize through `waiting` so
+-- two tabs connecting at once never fight over the one Popup TUI slot.
+HostKeyPrompt =
+  active: false
+  waiting: {}
+
+  run: (entry, done) ->
+    table.insert HostKeyPrompt.waiting, { entry: entry, done: done }
+    HostKeyPrompt.pump!
+
+  pump: ->
+    if HostKeyPrompt.active or #HostKeyPrompt.waiting == 0 then return
+    HostKeyPrompt.active = true
+    HostKeyPrompt.step table.remove(HostKeyPrompt.waiting, 1)
+
+  -- One 78x16 frame for both prompts: box, up to 11 body lines, footer hint.
+  paint: (title, lines, fg, bg, footer) ->
+    pyro.tui.clear fg, bg
+    pyro.tui.box 0, 0, 78, 16, title, C.YELLOW, bg, true
+    for i = 1, math.min(#lines, 11)
+      pyro.tui.print 2, 2 + i, (" " .. tostring(lines[i]))\sub(1, 76), fg, bg
+    if footer
+      pyro.tui.print 2, 14, tostring(footer)\sub(1, 76), C.YELLOW, bg
+
+  -- Probe first (never dial blind), then verify, then act on the decision:
+  -- trusted -> dial; unknown -> one-question Popup TUI; changed/revoked ->
+  -- red Popup TUI that only "yes" + Enter overrides once.
+  step: (job) ->
+    host = job.entry.host
+    port = tonumber(job.entry.port) or 22
+    finish = (ok, reason) ->
+      HostKeyPrompt.active = false
+      job.done(ok, reason)
+      HostKeyPrompt.pump!
+    pyro.ssh.probe_host_key
+      host: host
+      port: port
+      on_result: (id, ok, info) ->
+        unless ok
+          finish false, HostKeyGate.fail_reason(false, nil, info and info.error or "")
+          return
+        decision, vinfo = pyro.hostkey.verify
+          host: host
+          port: port
+          key_type: info.key_type
+          key_b64: info.key_b64
+        act = HostKeyGate.action(true, decision)
+        if act == "connect"
+          finish true
+        elseif act == "ask"
+          HostKeyPrompt.show_trust host, port, info, vinfo, finish
+        elseif act == "refuse"
+          HostKeyPrompt.show_warning host, port, decision, vinfo, finish
+        else -- "probe_failed" (can only come from !ok, guarded above)
+          finish false, HostKeyGate.fail_reason(false, nil, "")
+
+  show_trust: (host, port, probe, vinfo, finish) ->
+    -- ssh-04a first-connect prompt: [y/N], Enter is No.
+    title = " SSH Host Key "
+    lines = { "First connection to #{host}:#{port} - this key is new.", "" }
+    for l in (vinfo.text or "")\gmatch("[^\r\n]+")
+      table.insert lines, l
+    footer = "  [y] Trust and connect    [N] / [Esc] Cancel "
+    on_key = (ev) ->
+      if ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+        finish false, "host key not accepted"
+      elseif ev.text == "y" or ev.text == "Y"
+        ok_acc, err = pyro.hostkey.accept
+          host: host
+          port: port
+          key_type: probe.key_type
+          key_b64: probe.key_b64
+        pyro.tui.close!
+        if ok_acc
+          finish true -- remembered in known_hosts for next time
+        else
+          finish false, "could not save known_hosts: #{tostring err}"
+    pyro.tui.open
+      kind: "popup"
+      -- m2-05: F1 in this popup shows the host-key prompt's keys.
+      context: "popup.ssh_terminal.hostkey"
+      cols: 78
+      rows: 16
+      title: title
+      window: false
+      on_key: on_key
+    HostKeyPrompt.paint title, lines, C.LGRAY, C.BLUE, footer
+
+  show_warning: (host, port, decision, vinfo, finish) ->
+    -- ssh-04a changed-key prompt: refuses by default; only the full word
+    -- "yes" + Enter overrides, and the override is NOT remembered.
+    title = " !! HOST KEY MISMATCH !! "
+    lines = {}
+    for l in (vinfo.text or "")\gmatch("[^\r\n]+")
+      table.insert lines, l
+    typed = ""
+    draw = ->
+      HostKeyPrompt.paint title, lines, C.WHITE, C.RED,
+        " Type yes + Enter to connect ONCE | [Esc] refuse | typed: #{typed}_ "
+    on_key = (ev) ->
+      if ev.key == "Escape" or ev.text == "n" or ev.text == "N"
+        pyro.tui.close!
+        finish false, "#{HostKeyGate.fail_reason(true, decision)} (refused)"
+      elseif ev.key == "Backspace"
+        typed = typed\sub(1, #typed - 1) if #typed > 0
+        draw!
+      elseif ev.key == "Enter"
+        pyro.tui.close!
+        if HostKeyGate.override_ok(typed)
+          finish true -- once, and NOT written to known_hosts
+        else
+          finish false, "#{HostKeyGate.fail_reason(true, decision)} (refused)"
+      elseif ev.text and #ev.text == 1 and not ev.ctrl and not ev.alt and ev.text >= " "
+        typed ..= ev.text
+        draw!
+    pyro.tui.open
+      kind: "popup"
+      context: "popup.ssh_terminal.hostkey"
+      cols: 78
+      rows: 16
+      title: title
+      window: false
+      on_key: on_key
+    draw!
+
+
 connect_host = (entry) ->
   return unless entry and entry.host and entry.host ~= ""
   label = if entry.name and entry.name ~= ""
@@ -144,6 +307,13 @@ connect_host = (entry) ->
   prompt_tail = ""
   saved_pw = entry.password or ""
   term_id = nil
+  -- ssh-04b: the tab can close while a host-key probe or popup is still in
+  -- flight; late callbacks must not write into a destroyed terminal.
+  closed = false
+  checking = false
+
+  write_term = (s) ->
+    pyro.term.write term_id, s unless closed
 
   start_ssh = ->
     sent_pw = false
@@ -157,7 +327,7 @@ connect_host = (entry) ->
       cols: 100
       rows: 30
       on_connect: (id) ->
-        pyro.term.write term_id, "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+        write_term "\x1b[90m[pyro] Connecting to #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
       on_data: (id, bytes) ->
         pyro.term.write term_id, bytes
         if saved_pw ~= "" and not sent_pw and conn_id
@@ -170,13 +340,29 @@ connect_host = (entry) ->
       on_close: (id, reason) ->
         conn_id = nil
         disconnected = true
-        pyro.term.write term_id, Disconnect.notice(reason)
+        write_term Disconnect.notice(reason)
 
     if not cid
       disconnected = true
-      pyro.term.write term_id, "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
+      write_term "\x1b[31m[pyro] Failed to start SSH: #{tostring err}\x1b[0m\r\n"
     else
       conn_id = cid
+
+  -- ssh-04b: probe + known_hosts decision runs BEFORE every dial (first
+  -- connect and [r]-reconnect alike). Only a gate pass reaches start_ssh.
+  check_and_connect = ->
+    return if closed or checking
+    checking = true
+    disconnected = false
+    write_term "\x1b[90m[pyro] Checking host key for #{entry.host}:#{entry.port or 22}...\x1b[0m\r\n"
+    HostKeyPrompt.run entry, (ok, reason) ->
+      checking = false
+      return if closed
+      if ok
+        start_ssh!
+      else
+        disconnected = true
+        write_term "\r\n\x1b[31m[pyro] SSH not started: #{reason}\x1b[0m\r\n\x1b[33m[pyro] Press [r] or [Enter] to retry (host key check + connect).\x1b[0m\r\n"
 
   term_id = pyro.tui.open
     -- m2-07: explicit TUI kind — Workarea TUI (fills this tab, on_resize).
@@ -190,15 +376,16 @@ connect_host = (entry) ->
       if conn_id
         pyro.ssh.send conn_id, bytes
       elseif disconnected and Disconnect.reconnect_key(bytes)
-        start_ssh!
+        check_and_connect!
     on_resize: (tid, cols, rows) ->
       pyro.ssh.resize(conn_id, cols, rows) if conn_id
     on_close: (tid) ->
+      closed = true
       if conn_id
         pyro.ssh.close conn_id
         conn_id = nil
 
-  start_ssh!
+  check_and_connect!
 
 parse_quick_target = (raw) ->
   s = raw\match "^%s*(.-)%s*$"
@@ -482,4 +669,4 @@ on_deactivate = ->
     state.open = false
     pyro.tui.close!
 
-{ :on_deactivate, :pad_right, :Disconnect }
+{ :on_deactivate, :pad_right, :Disconnect, :HostKeyGate }

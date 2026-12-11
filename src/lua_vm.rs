@@ -544,6 +544,8 @@ pub struct LuaVm {
     workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
+    /// ssh-04b: one-shot on_result callbacks for pre-dial host key probes.
+    ssh_probe_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
     xfer_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
     lazy_plugins: Rc<RefCell<Vec<LazyPluginEntry>>>,
@@ -671,6 +673,7 @@ impl LuaVm {
         let workarea_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let ssh_probe_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
         let xfer_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let lazy_plugins = Rc::new(RefCell::new(Vec::new()));
@@ -693,6 +696,7 @@ impl LuaVm {
             workarea_callbacks,
             ssh_mgr,
             ssh_callbacks,
+            ssh_probe_callbacks,
             xfer_mgr,
             xfer_callbacks,
             lazy_plugins,
@@ -814,6 +818,35 @@ impl LuaVm {
                             eprintln!("[pyro.ssh] on_close error: {e}");
                         }
                         dispatched += 1;
+                    }
+                    self.lua.expire_registry_values();
+                }
+                SshEvent::ProbeResult { id, key, error } => {
+                    // ssh-04b: one-shot probe callback on_result(id, ok, info).
+                    let cb = self
+                        .ssh_probe_callbacks
+                        .borrow_mut()
+                        .remove(&id)
+                        .and_then(|k| self.lua.registry_value::<Function>(&k).ok());
+                    if let Some(f) = cb {
+                        if let Ok(info) = self.lua.create_table() {
+                            let ok = key.is_some();
+                            if let Some((key_type, key_b64)) = &key {
+                                info.set("key_type", key_type.as_str()).ok();
+                                info.set("key_b64", key_b64.as_str()).ok();
+                                if let Some(fp) =
+                                    crate::hostkey::fingerprint(key_type, key_b64)
+                                {
+                                    info.set("fingerprint", fp).ok();
+                                }
+                            } else if let Some(e) = &error {
+                                info.set("error", e.as_str()).ok();
+                            }
+                            if let Err(e) = f.call::<()>((id, ok, info)) {
+                                eprintln!("[pyro.ssh] probe on_result error: {e}");
+                            }
+                            dispatched += 1;
+                        }
                     }
                     self.lua.expire_registry_values();
                 }
@@ -1189,6 +1222,7 @@ impl LuaVm {
                 theme = {{}},
                 term = {{}},
                 ssh = {{}},
+                hostkey = {{}},
                 sftp = {{}},
                 tui = {{}},
                 timer = {{}},
@@ -3048,6 +3082,131 @@ impl LuaVm {
                 }
                 Ok(tbl)
             })?,
+        )?;
+        // ssh-04b: probe the peer host key BEFORE dialing (ssh-keyscan on a
+        // worker thread). Returns (probe_id, nil) or (nil, err); on_result
+        // fires exactly once as (id, ok, info) with info = {key_type,
+        // key_b64, fingerprint} or {error}.
+        let ssh_mgr_c = self.ssh_mgr.clone();
+        let ssh_probe_c = self.ssh_probe_callbacks.clone();
+        ssh_tbl.set(
+            "probe_host_key",
+            self.lua.create_function(move |lua, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let on_result = opts
+                    .get::<Function>("on_result")
+                    .ok()
+                    .and_then(|f| lua.create_registry_value(f).ok());
+                match ssh_mgr_c.borrow_mut().probe_host_key(host.trim(), port) {
+                    Ok(id) => {
+                        if let Some(k) = on_result {
+                            ssh_probe_c.borrow_mut().insert(id, k);
+                        }
+                        Ok((Some(id), Option::<String>::None))
+                    }
+                    Err(e) => Ok((None, Some(e))),
+                }
+            })?,
+        )?;
+
+        // --- pyro.hostkey.* (ssh-04b: known_hosts trust decisions for dials) ---
+        // Same file & decisions as the pure layer (src/hostkey.rs, ssh-04a);
+        // `path` overrides the store file (tests; default <config>/known_hosts).
+        let hostkey_tbl: Table = pyro_tbl.get("hostkey")?;
+        fn hostkey_store_path(path: &Option<String>) -> PathBuf {
+            match path {
+                Some(p) => PathBuf::from(p),
+                None => crate::hostkey::KnownHosts::default_path(
+                    &settings_file_path()
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(".")),
+                ),
+            }
+        }
+        hostkey_tbl.set(
+            "verify",
+            self.lua.create_function(move |lua, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let key_type: String = opts.get("key_type").unwrap_or_default();
+                let key_b64: String = opts.get("key_b64").unwrap_or_default();
+                let path: Option<String> = opts.get("path").ok();
+                let kh_path = hostkey_store_path(&path);
+                let kh = crate::hostkey::KnownHosts::load(&kh_path)
+                    .unwrap_or_else(|_| crate::hostkey::KnownHosts::new(&kh_path));
+                let d = kh.verify(host.trim(), port, &key_type, &key_b64);
+                let host_t = host.trim().to_string();
+                let name = match &d {
+                    crate::hostkey::Decision::Unknown => "unknown",
+                    crate::hostkey::Decision::Trusted => "trusted",
+                    crate::hostkey::Decision::Changed { .. } => "changed",
+                    crate::hostkey::Decision::Revoked { .. } => "revoked",
+                    crate::hostkey::Decision::NoPlainKey { .. } => "no_plain_key",
+                };
+                let got_fp = match &d {
+                    crate::hostkey::Decision::Changed { got_fp, .. } => got_fp.clone(),
+                    crate::hostkey::Decision::Revoked { fp, .. } => fp.clone(),
+                    crate::hostkey::Decision::NoPlainKey { got_fp, .. } => got_fp.clone(),
+                    _ => crate::hostkey::fingerprint(&key_type, &key_b64)
+                        .unwrap_or_default(),
+                };
+                let text = match &d {
+                    crate::hostkey::Decision::Unknown => crate::hostkey::first_connect_text(
+                        &host_t,
+                        port,
+                        &key_type,
+                        &got_fp,
+                    ),
+                    crate::hostkey::Decision::Trusted => String::new(),
+                    crate::hostkey::Decision::NoPlainKey { .. } => format!(
+                        "Only cert-authority entries cover {}; no plain host key to match.",
+                        crate::hostkey::canonical_pattern(&host_t, port)
+                    ),
+                    _ => crate::hostkey::changed_key_text(&d),
+                };
+                let info = lua.create_table()?;
+                info.set("fingerprint", got_fp)?;
+                info.set("text", text)?;
+                if let crate::hostkey::Decision::Changed {
+                    stored_type,
+                    stored_fp,
+                    got_type,
+                    ..
+                } = &d
+                {
+                    info.set("stored_type", stored_type.as_str())?;
+                    info.set("stored_fingerprint", stored_fp.as_str())?;
+                    info.set("received_type", got_type.as_str())?;
+                }
+                Ok((name, info))
+            })?,
+        )?;
+        hostkey_tbl.set(
+            "accept",
+            self.lua.create_function(move |_, opts: Table| {
+                let host: String = opts.get("host").unwrap_or_default();
+                let port: u16 = opts.get("port").unwrap_or(22);
+                let key_type: String = opts.get("key_type").unwrap_or_default();
+                let key_b64: String = opts.get("key_b64").unwrap_or_default();
+                let path: Option<String> = opts.get("path").ok();
+                let kh_path = hostkey_store_path(&path);
+                let mut kh = crate::hostkey::KnownHosts::load(&kh_path)
+                    .unwrap_or_else(|_| crate::hostkey::KnownHosts::new(&kh_path));
+                kh.accept(host.trim(), port, &key_type, &key_b64);
+                match kh.save() {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(format!("known_hosts save failed: {e}")))),
+                }
+            })?,
+        )?;
+        hostkey_tbl.set(
+            "fingerprint",
+            self.lua
+                .create_function(|_, (key_type, key_b64): (String, String)| {
+                    Ok(crate::hostkey::fingerprint(&key_type, &key_b64))
+                })?,
         )?;
 
         // --- pyro.sftp.* (FTP / SFTP File Transfer Engine) ---
@@ -7648,6 +7807,165 @@ mod tests {
             .unwrap();
         assert_eq!(res, "ok");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_terminal_hostkey_gate_and_connect_wiring() {
+        // ssh-04b: the plugin-side trust gate. HostKeyGate is the pure
+        // decision table (no pyro.* calls) that the Popup TUI prompts act
+        // on; the wiring contract below pins that a dial only happens after
+        // probe + verify said yes, on first connect AND on reconnect.
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let tmp_dir = std::env::temp_dir().join(format!("pyro_hkgate_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        crate::config::ensure_plugins_in_dir(&tmp_dir).unwrap();
+        assert!(vm.load_plugins_dir(&tmp_dir).is_empty());
+        std::fs::write(
+            tmp_dir.join("ssh_term_gate.moon"),
+            include_str!("../plugins/ssh_terminal.moon"),
+        )
+        .unwrap();
+
+        let res: String = vm
+            .lua
+            .load(
+                r#"
+                local ms = require("moonscript.base")
+                local path = ...
+                local src = assert(pyro.fs.read_text(path))
+                local fn = assert(ms.loadstring(src, "@ssh_gate_test"))
+                local G = assert(fn().HostKeyGate, "plugin must export HostKeyGate")
+
+                -- decision table: probe failure outranks everything (never dial blind)
+                assert(G.action(false, nil) == "probe_failed", "probe down")
+                assert(G.action(false, "trusted") == "probe_failed", "failed probe outranks")
+                assert(G.action(true, "trusted") == "connect", "known key dials")
+                assert(G.action(true, "unknown") == "ask", "new key asks once")
+                for _, d in ipairs({ "changed", "revoked", "no_plain_key" }) do
+                    assert(G.action(true, d) == "refuse", d .. " refuses")
+                end
+
+                -- refusal wording names the actual problem
+                assert(G.fail_reason(false, nil, "keyscan timeout"):find("keyscan timeout", 1, true))
+                assert(G.fail_reason(false, nil, nil):find("unknown error", 1, true))
+                assert(G.fail_reason(true, "changed"):find("CHANGED", 1, true))
+                assert(G.fail_reason(true, "changed"):find("man-in-the-middle", 1, true))
+                assert(G.fail_reason(true, "revoked"):find("REVOKED", 1, true))
+                assert(G.fail_reason(true, "no_plain_key"):find("cert-authority", 1, true))
+                assert(G.fail_reason(true, "unknown"):find("not trusted", 1, true))
+
+                -- first-connect answer: y/yes only, Enter is No (mirrors hostkey.rs)
+                assert(G.answer_is_yes("y") and G.answer_is_yes("Y"), "y trusts")
+                assert(G.answer_is_yes(" yes ") and G.answer_is_yes("Yes"), "yes trusts")
+                assert(not G.answer_is_yes(""), "Enter is No")
+                assert(not G.answer_is_yes("ye"), "half a word is not a word")
+                assert(not G.answer_is_yes("n") and not G.answer_is_yes(nil), "n/nil refuse")
+
+                -- mismatch override: full word yes ONLY, never a bare y
+                assert(G.override_ok("yes") and G.override_ok(" YES "), "full yes overrides once")
+                assert(not G.override_ok("y"), "a stray key must not walk into a MITM")
+                assert(not G.override_ok("") and not G.override_ok(nil), "empty never overrides")
+                assert(not G.override_ok("yes!"), "the word, the whole word")
+
+                -- wiring: dial only after the gate; probe BEFORE verify;
+                -- trust persisted via accept; both prompts are Popup TUIs
+                local p_at = src:find("pyro.ssh.probe_host_key", 1, true)
+                local v_at = src:find("pyro.hostkey.verify", 1, true)
+                assert(p_at and v_at and p_at < v_at, "probe happens before verify")
+                assert(src:find("pyro.hostkey.accept", 1, true), "accepted keys are saved")
+                assert(src:find([[context: "popup.ssh_terminal.hostkey"]], 1, true), "Popup TUI prompts")
+                assert(src:find("HostKeyPrompt.run entry", 1, true), "connect goes through the gate")
+                -- exactly one dial site, inside the gate's success branch
+                local calls = 0
+                local rest = src
+                while true do
+                    local f = rest:find("start_ssh!", 1, true)
+                    if not f then break end
+                    calls = calls + 1
+                    rest = rest:sub(f + 1)
+                end
+                assert(calls == 1, "start_ssh is called only from the gate, got " .. calls)
+                assert(src:find("if ok\n        start_ssh!", 1, true), "dial only on a gate pass")
+                -- reconnect retries the WHOLE check, not a blind redial
+                assert(src:find("reconnect_key(bytes)\n        check_and_connect!", 1, true), "reconnect re-gates")
+                -- a closed tab swallows late probe/prompt callbacks
+                assert(src:find("closed = true", 1, true), "on_close marks the tab gone")
+                assert(src:find("return if closed", 1, true), "late callbacks are no-ops")
+                return "ok"
+                "#,
+            )
+            .call(tmp_dir.join("ssh_term_gate.moon").to_string_lossy().to_string())
+            .unwrap();
+        assert_eq!(res, "ok");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_pyro_hostkey_lua_bindings_round_trip() {
+        // ssh-04b: the Lua face of src/hostkey.rs that the plugin gate sits
+        // on: verify -> accept -> trusted -> changed, plus @revoked lines,
+        // all through the real pyro.hostkey.* table (temp path override).
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let kh = std::env::temp_dir().join(format!(
+            "pyro_hklua_test_{}/known_hosts",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(kh.parent().unwrap());
+        let _ = std::fs::remove_file(&kh);
+
+        vm.lua
+            .load(
+                r#"
+                local kh = ...
+                local k1 = "QUJDRA=="  -- 'ABCD'
+                local k2 = "QUVDRA=="  -- 'ACDE'
+                local q = { host = "example", port = 2222, key_type = "ssh-ed25519" }
+
+                -- empty store: Unknown, with the first-connect question and fp
+                q.key_b64, q.path = k1, kh
+                local d, i = pyro.hostkey.verify(q)
+                assert(d == "unknown", d)
+                assert(i.fingerprint:sub(1, 7) == "SHA256:", i.fingerprint)
+                assert(i.text:find("Trust this key and connect%? %[y/N%]", 1), i.text)
+                assert(i.text:find("%[example%]:2222", 1), "canonical host:port in text")
+                assert(pyro.hostkey.fingerprint("ssh-ed25519", k1) == i.fingerprint, "same fp math")
+
+                -- accept persists; the next verify is Trusted with no prompt
+                local ok, err = pyro.hostkey.accept(q)
+                assert(ok, tostring(err))
+                d = pyro.hostkey.verify(q)
+                assert(d == "trusted", d)
+
+                -- a different key for the same host: hard warning text,
+                -- with both fingerprints for the mismatch popup
+                q.key_b64 = k2
+                d, i = pyro.hostkey.verify(q)
+                assert(d == "changed", d)
+                assert(i.text:find("MISMATCH", 1), i.text)
+                assert(i.stored_fingerprint ~= i.fingerprint, "stored vs received differ")
+                assert(i.text:find("Type YES to override this once", 1), i.text)
+
+                -- @revoked lines decide against the presented key
+                local line = "@revoked [example]:2222 ssh-ed25519 " .. k1 .. "\n"
+                assert(pyro.fs.write_text(kh, line))
+                q.key_b64 = k1
+                d = pyro.hostkey.verify(q)
+                assert(d == "revoked", d)
+                "#,
+            )
+            .call::<()>(kh.to_string_lossy().to_string())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(kh.parent().unwrap());
     }
 
     #[test]

@@ -35,6 +35,12 @@ pub enum SshEvent {
     Connected { id: usize },
     Data { id: usize, bytes: Vec<u8> },
     Closed { id: usize, reason: String },
+    /// ssh-04b: result of a pre-dial host key probe (ssh-keyscan).
+    ProbeResult {
+        id: usize,
+        key: Option<(String, String)>,
+        error: Option<String>,
+    },
 }
 
 struct SshSessionHandle {
@@ -125,6 +131,35 @@ impl SshManager {
         Ok(id)
     }
 
+    /// ssh-04b: probe the peer's host key BEFORE dialing, using ssh-keyscan
+    /// on a worker thread (never blocks the UI). Delivers
+    /// `SshEvent::ProbeResult` with the preferred key or an error string.
+    /// Returns the probe id (shares the session id counter, so ids never
+    /// collide with live sessions).
+    pub fn probe_host_key(&mut self, host: &str, port: u16) -> Result<usize, String> {
+        let host = host.trim().to_string();
+        if host.is_empty() {
+            return Err("probe_host_key: host is empty".to_string());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let tx = self.tx.clone();
+        let wake_cb = self.wake_cb.clone();
+        let wake_pending = self.wake_pending.clone();
+        std::thread::Builder::new()
+            .name(format!("pyro-hostkey-{id}"))
+            .spawn(move || {
+                let (key, error) = match run_keyscan(&host, port) {
+                    Ok(k) => (Some((k.key_type, k.key_b64)), None),
+                    Err(e) => (None, Some(e)),
+                };
+                let _ = tx.send(SshEvent::ProbeResult { id, key, error });
+                SshManager::signal_wake(&wake_cb, &wake_pending);
+            })
+            .map_err(|e| format!("Failed to spawn host key probe: {e}"))?;
+        Ok(id)
+    }
+
     pub fn send(&self, id: usize, bytes: &[u8]) -> Result<(), String> {
         let sess = self
             .sessions
@@ -211,6 +246,121 @@ fn build_ssh_command(opts: &SshConnectOpts) -> (String, Vec<String>) {
     };
     args.push(dest);
     ("ssh".to_string(), args)
+}
+
+// ---------------------------------------------------------------------------
+// ssh-04b: pre-dial host key probe (ssh-keyscan bridge).
+// The pure parts (command builder + output parser + key picker) are unit
+// tested without network; only run_keyscan spawns the helper process.
+// ---------------------------------------------------------------------------
+
+/// ssh-keyscan per-connection timeout, seconds. Below ssh's own ConnectTimeout
+/// so a dead host fails the probe long before a dial would time out.
+pub const KEYSCAN_TIMEOUT_SECS: u16 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerKey {
+    pub key_type: String,
+    pub key_b64: String,
+}
+
+pub fn build_keyscan_command(host: &str, port: u16) -> (String, Vec<String>) {
+    let mut args = vec![
+        "-T".to_string(),
+        KEYSCAN_TIMEOUT_SECS.to_string(),
+    ];
+    if port != 22 && port != 0 {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    args.push(host.trim().to_string());
+    ("ssh-keyscan".to_string(), args)
+}
+
+/// Parse ssh-keyscan stdout. Accepted: `hostkey keytype base64` lines (the
+/// host field is ignored — we know what we probed). Skipped: comments (`#`),
+/// blanks, `@cert-authority`/`@revoked` marker lines (the trust check compares
+/// PLAIN keys against known_hosts), and any line whose keytype/base64 shape is
+/// not a real host key. Order is preserved (picker decides preference).
+pub fn parse_keyscan_output(text: &str) -> Vec<PeerKey> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 || fields[0].starts_with('@') {
+            continue;
+        }
+        let key_type = fields[1];
+        if !crate::hostkey::valid_key_type(key_type)
+            || !(key_type.contains("ed25519")
+                || key_type.contains("ecdsa")
+                || key_type.contains("rsa")
+                || key_type.contains("dss"))
+        {
+            continue;
+        }
+        let key_b64 = fields[2];
+        if key_b64.len() < 32
+            || !key_b64
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            continue;
+        }
+        out.push(PeerKey {
+            key_type: key_type.to_string(),
+            key_b64: key_b64.to_string(),
+        });
+    }
+    out
+}
+
+/// Preference order, matching modern OpenSSH's own algorithm preference:
+/// Ed25519 first, ECDSA next, RSA last. Unknown-but-valid types keep their
+/// scan order behind the known ones.
+pub fn pick_host_key(keys: &[PeerKey]) -> Option<&PeerKey> {
+    let rank = |t: &str| -> u8 {
+        if t.contains("ed25519") {
+            0
+        } else if t.contains("ecdsa") {
+            1
+        } else if t.contains("rsa") || t.contains("dss") {
+            2
+        } else {
+            3
+        }
+    };
+    keys.iter().min_by_key(|k| rank(&k.key_type))
+}
+
+/// Blocking: run ssh-keyscan and return the preferred peer key. Call from a
+/// worker thread only (SshManager::probe_host_key does).
+pub fn run_keyscan(host: &str, port: u16) -> Result<PeerKey, String> {
+    let (program, args) = build_keyscan_command(host, port);
+    let output = std::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| format!("{program} not found - install the OpenSSH client suite"))?;
+    let keys = parse_keyscan_output(&String::from_utf8_lossy(&output.stdout));
+    pick_host_key(&keys).cloned().ok_or_else(|| {
+        format!(
+            "no host key from {} (unreachable, refused, or offline?){}",
+            if port == 0 || port == 22 {
+                host.to_string()
+            } else {
+                format!("{host}:{port}")
+            },
+            if output.status.success() {
+                String::new()
+            } else {
+                format!(" [{program} exit {}]", output.status)
+            }
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -895,6 +1045,92 @@ use win_pty::{pty_read_loop, PtyBackend};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_keyscan_command() {
+        // ssh-04b: timeout always; -p only for non-default ports.
+        let (prog, args) = build_keyscan_command("example.org", 22);
+        assert_eq!(prog, "ssh-keyscan");
+        assert_eq!(args, vec!["-T", &KEYSCAN_TIMEOUT_SECS.to_string(), "example.org"]);
+        let (_, args) = build_keyscan_command(" 10.0.0.5 ", 2222);
+        assert_eq!(args, vec!["-T", &KEYSCAN_TIMEOUT_SECS.to_string(), "-p", "2222", "10.0.0.5"]);
+        let (_, args) = build_keyscan_command("h", 0);
+        assert_eq!(args.last().unwrap(), "h");
+        assert!(!args.contains(&"-p".to_string()), "port 0 means 'default', not '-p 0'");
+    }
+
+    #[test]
+    fn test_parse_keyscan_output_shape() {
+        // Fixture captured from ssh-keyscan output shapes (no network here):
+        // comments and marker lines skipped, plain keys kept in scan order.
+        let ed = "AAAAC3NzaC1lZDI1NTE5AAAAIJZMreE0X9Sg0n1M0VgW8kM0hK2s1x1v7Z3Z0A1kQ9qK";
+        let rsa = "AAAAB3NzaC1yc2EAAAADAQABAAABgQDZ8sW1LmN5Y0m0V0hZ0dK0hV2W1x1v7Z3Z0A1kQ9qK8sW1LmN5Y0m0V0hZ0dK0hV2W";
+        let text = format!(
+            "# 127.0.0.1:2222 SSH-2.0-OpenSSH_9.6p1\n\
+             # 127.0.0.1:2222 ssh-rsa does-not-matter-comment-line\n\
+             \n\
+             [127.0.0.1]:2222 ssh-ed25519 {ed}\n\
+             127.0.0.1 ssh-rsa {rsa}\n\
+             @cert-authority ca.example ssh-ed25519 {ed}\n\
+             @revoked evil.example ssh-rsa {rsa}\n\
+             not-a-keyline\n\
+             host bogus-type {rsa}\n\
+             host ssh-ed25519 short!base64\n"
+        );
+        let keys = parse_keyscan_output(&text);
+        assert_eq!(keys.len(), 2, "comments/blank/markers/malformed lines drop out: {keys:?}");
+        assert_eq!(keys[0].key_type, "ssh-ed25519");
+        assert_eq!(keys[0].key_b64, ed);
+        assert_eq!(keys[1].key_type, "ssh-rsa");
+    }
+
+    #[test]
+    fn test_pick_host_key_preference() {
+        // OpenSSH preference: ed25519 > ecdsa > rsa, and scan order otherwise.
+        let k = |t: &str| PeerKey {
+            key_type: t.to_string(),
+            key_b64: "AAAA".repeat(12),
+        };
+        let rsa_first = vec![k("ssh-rsa"), k("ecdsa-sha2-nistp256"), k("ssh-ed25519")];
+        assert_eq!(pick_host_key(&rsa_first).unwrap().key_type, "ssh-ed25519");
+        let ecdsa_only = vec![k("ssh-rsa"), k("ecdsa-sha2-nistp384")];
+        assert_eq!(pick_host_key(&ecdsa_only).unwrap().key_type, "ecdsa-sha2-nistp384");
+        assert!(pick_host_key(&[]).is_none());
+    }
+
+    #[test]
+    fn test_probe_host_key_events_on_closed_port() {
+        // Loopback to a port no service listens on: ssh-keyscan fails fast,
+        // the probe must surface ProbeResult{error} on the event channel
+        // (never hang, never panic). Skips cleanly where ssh-keyscan is absent.
+        if std::process::Command::new("ssh-keyscan")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let mut mgr = SshManager::new();
+        let id = mgr.probe_host_key("127.0.0.1", 1).unwrap();
+        // Empty host must be refused synchronously, not probed.
+        assert!(mgr.probe_host_key("  ", 22).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for ev in mgr.drain_events() {
+                if let SshEvent::ProbeResult { id: pid, key, error } = ev {
+                    assert_eq!(pid, id);
+                    assert!(key.is_none(), "closed port must not yield a key");
+                    let e = error.unwrap_or_default();
+                    assert!(e.contains("no host key") || e.contains("not found"), "{e}");
+                    return;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "probe never reported");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn test_ssh_pty_echo_and_resize() {

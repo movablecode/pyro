@@ -132,7 +132,8 @@ pub fn canonical_pattern(host: &str, port: u16) -> String {
     }
 }
 
-fn valid_key_type(t: &str) -> bool {
+/// Shape of an SSH wire key-type name (`ssh-ed25519`, `ecdsa-sha2-...`, ...).
+pub fn valid_key_type(t: &str) -> bool {
     !t.is_empty()
         && t.contains('-')
         && t.bytes()

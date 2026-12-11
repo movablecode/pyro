@@ -11,7 +11,7 @@ receives the keystroke before the editor keymap, and one view never sees
 another view's keys. The same chord doing different things in two contexts is
 normal and intentional here.
 
-Audit result: **0** same-context conflict(s) across 22 contexts.
+Audit result: **0** same-context conflict(s) across 23 contexts.
 
 No context binds the same key twice.
 
@@ -32,6 +32,7 @@ No context binds the same key twice.
 - [SSH Site Manager (host list)](#popup.ssh_terminal.list) - Popup TUI, 12 keys
 - [SSH Site Manager (quick connect)](#popup.ssh_terminal.quick) - Popup TUI, 4 keys
 - [SSH Site Manager (host form)](#popup.ssh_terminal.form) - Popup TUI, 6 keys
+- [SSH Host Key Check (ssh-04b)](#popup.ssh_terminal.hostkey) - Popup TUI, 4 keys
 - [Terminal File Selector](#popup.term_file_selector) - Popup TUI, 10 keys
 - [Find / Replace / Go to Line Bar](#overlay.search_bar) - Prompt Overlay, 15 keys
 - [Command Palette & Go-To Lists](#overlay.palette) - Prompt Overlay, 9 keys
@@ -307,7 +308,7 @@ No context binds the same key twice.
 | Key | Action |
 | --- | --- |
 | Any key | Send the keystroke to the remote shell untouched |
-| R / Enter | (only after a drop) reconnect the session |
+| R / Enter | (only after a drop or a refused check) re-run the host key check + reconnect |
 
 ## TUI Chart Demo (fake quotes)
 
@@ -368,6 +369,19 @@ No context binds the same key twice.
 | Esc | Discard the form |
 | Backspace | Delete one character in the field |
 | Any text | Type into the current field |
+
+## SSH Host Key Check (ssh-04b)
+
+- Context id: `popup.ssh_terminal.hostkey`
+- Kind: Popup TUI
+- Handled in: `plugins/ssh_terminal.moon` (`HostKeyPrompt.show_trust` / `show_warning`; opens before any SSH dial when the peer key is new or mismatched)
+
+| Key | Action |
+| --- | --- |
+| y | (new key) trust it, save to known_hosts, connect |
+| N / Esc | Cancel: the tab refuses to dial |
+| Text + Enter | (mismatch) only the full word yes + Enter connects ONCE, never saved |
+| Backspace | Correct the typed override word |
 
 ## Terminal File Selector
 
