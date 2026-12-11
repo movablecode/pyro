@@ -7734,3 +7734,20 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod h05_panic_audit_tests {
+    use super::*;
+
+    #[test]
+    fn move_lines_vertical_guarded_on_empty_buffer() {
+        // h-05 panic audit: move_lines_vertical's `lines.last().unwrap()` sits
+        // behind an is_empty early-return; an empty buffer with stray extra
+        // cursors must be a no-op, never a panic.
+        let mut b = Buffer::new(1);
+        b.extra_cursors.push((0, None));
+        b.move_lines_vertical(true);
+        b.move_lines_vertical(false);
+        assert_eq!(b.rope.len_chars(), 0);
+    }
+}

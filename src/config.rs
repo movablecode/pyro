@@ -1182,6 +1182,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn h05_fit_to_monitors_empty_and_unplugged_never_panics() {
+        // h-05 panic audit: nearest_monitor()'s `.expect("non-empty")` is only
+        // reachable past fit_to_monitors' empty-monitors guard. Headless/Wayland
+        // report no monitors at all: window restore must pass through, never rescue.
+        let saved = WindowGeometry {
+            x: 500,
+            y: 400,
+            w: 800,
+            h: 600,
+            maximized: false,
+            monitor: Some(MonitorGeometry {
+                name: "gone".into(),
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                scale: 1.0,
+            }),
+        };
+        // No monitors at all: pass through untouched, no rescue attempt.
+        let p = fit_to_monitors(&saved, &[], None);
+        assert_eq!((p.x, p.y, p.w, p.h), (500, 400, 800, 600));
+        assert!(!p.moved);
+        // Recorded monitor unplugged, one different monitor present: rescued
+        // onto it (this is the branch whose expect sits on nearest_monitor).
+        let here =
+            MonitorGeometry { name: "eDP-1".into(), x: 0, y: 0, w: 1024, h: 768, scale: 1.0 };
+        let p2 = fit_to_monitors(&saved, &[here.clone()], None);
+        assert!(p2.moved);
+        // (0,0) position-unknown sentinel: pass through even with monitors up.
+        let sentinel = WindowGeometry { x: 0, y: 0, ..saved };
+        let p3 = fit_to_monitors(&sentinel, &[here], None);
+        assert_eq!((p3.x, p3.y), (0, 0));
+        assert!(!p3.moved);
+    }
+
+    #[test]
     fn test_lua_quote_escapes_and_session_text_shape() {
         // ed-10: session content flows through lua_quote; anything that could
         // terminate the Lua string or smuggle raw control bytes must be escaped.
