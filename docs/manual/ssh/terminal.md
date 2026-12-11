@@ -243,3 +243,23 @@ resume markers are written inside it, so gaps are visible when you read it
 back. If the session drops while logging is on, the disconnect banner is
 appended too. The log records raw terminal output, colours and escape
 sequences included — it is a faithful record, not a cleaned transcript.
+
+## Character set per session (UTF-8 / EUC-KR)
+
+Every tab decodes incoming bytes as **UTF-8** by default. Legacy Korean hosts
+that still answer in EUC-KR can be switched per tab, without touching any
+other session:
+
+```lua
+pyro.term.set_encoding(id, "euc-kr")   -- this tab only
+pyro.term.set_encoding(id, "utf-8")    -- back to the default
+```
+
+The name is case-insensitive and accepts `euc_kr` / `euckr` / `korean_euc`
+aliases; an unsupported name raises, so a plugin can show it in the status
+bar. The switch applies to bytes from that moment on — a half-received
+character is dropped, never shown as mojibake. ANSI/escape control bytes stay
+byte-level in either charset, and two-byte KS X 1001 pairs that straddle a
+read boundary are reassembled. An invalid byte shows as U+FFFD (never two).
+The log file (F3) always keeps the **raw bytes**, so a logged EUC-KR session
+re-opens correctly in any EUC-KR-aware viewer.

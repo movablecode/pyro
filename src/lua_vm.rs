@@ -2364,6 +2364,24 @@ impl LuaVm {
                 Ok(())
             })?,
         )?;
+        // ssh-08a: pyro.term.set_encoding(id, "utf-8"|"euc-kr") - per-session
+        // charset for incoming bytes. Unknown names raise (plugins surface
+        // them in the status bar); unknown ids are a silent no-op like write.
+        let ws_c = workspace.clone();
+        term_tbl.set(
+            "set_encoding",
+            self.lua.create_function(move |_, (term_id, name): (usize, String)| {
+                let enc = crate::terminal::TermEncoding::parse(&name).ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "pyro.term.set_encoding: unsupported encoding {name:?} (use \"utf-8\" or \"euc-kr\")"
+                    ))
+                })?;
+                if let Some(term) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
+                    term.set_encoding(enc);
+                }
+                Ok(())
+            })?,
+        )?;
         let ws_c = workspace.clone();
         let tcb_c = self.workarea_callbacks.clone();
         term_tbl.set(
@@ -10209,3 +10227,56 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(res, "ok");
     }
 }
+
+    #[cfg(test)]
+    mod ssh08a_tests {
+        use super::*;
+
+        #[test]
+        fn test_pyro_term_set_encoding_lua_binding() {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let reload_flag = Rc::new(Cell::new(false));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
+            let vm =
+                LuaVm::new(ws.clone(), cfg, reload_flag, tui.clone()).expect("LuaVm::new");
+
+            vm.lua
+                .load(
+                    r#"
+                    local id = pyro.term.create({ title = "ssh:kr", cols = 40, rows = 4 })
+                    _tid = id
+                    pyro.term.set_encoding(id, "EUC_KR")
+                    pyro.term.write(id, "\xc7\xd1\xb1\xb9\xbe\xee abc")
+                    "#,
+                )
+                .exec()
+                .expect("set_encoding + write must succeed");
+            {
+                let ws_ref = ws.borrow();
+                let t = ws_ref.active_terminal().expect("terminal");
+                assert_eq!(t.encoding, crate::terminal::TermEncoding::EucKr);
+                let row: String = t
+                    .visible_row(0)
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.ch)
+                    .filter(|c| *c != '\0')
+                    .collect();
+                assert_eq!(row.trim_end(), "한국어 abc");
+            }
+
+            // unknown charset raises so the plugin can show it in the status
+            let err = vm
+                .lua
+                .load("pyro.term.set_encoding(_tid, 'sjis')")
+                .exec()
+                .expect_err("unsupported encoding must raise");
+            assert!(err.to_string().contains("unsupported encoding"));
+            // unknown id is a silent no-op, like pyro.term.write
+            vm.lua
+                .load("pyro.term.set_encoding(999999, 'utf-8')")
+                .exec()
+                .expect("unknown id must not raise");
+        }
+    }
