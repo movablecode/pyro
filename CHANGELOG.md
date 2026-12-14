@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-14] — v0.6.19
+
+### Fixed
+- Resolved Linux x86_64 GLIBC incompatibility (v0.6.18 required `GLIBC_2.43` on `libm.so.6` and `GLIBC_2.38` on `libc.so.6`, failing on Mint 22 and EL8).
+- Linux CI and release builds now compile and test inside digest-pinned `quay.io/pypa/manylinux2014_x86_64` (`glibc 2.17`, `x86-64` v1 baseline) via Docker on `ubuntu-24.04` with a separate cache namespace, preserving Windows and macOS jobs.
+
+### Added
+- Added `tools/check_linux_abi.py` ELF ABI guard enforcing hard `GLIBC <= 2.17`, `GCC <= 4.2.0`, numeric version ordering, `WEAK` symbol handling, core `DT_NEEDED` allowlist, and `x86-64-v2+` rejection.
+- Added 8 fixture tests in `tools/test_check_linux_abi.py`.
+
 ## [2026-12-12] — v0.6.18 (M4 SSH/terminal complete)
 
 Milestone M4 complete. Everything in v0.6.12 plus:
