@@ -4265,6 +4265,16 @@ impl LuaVm {
     }
 
     pub fn list_plugin_commands(&self) -> Vec<(String, String)> {
+        self.list_plugin_commands_detailed()
+            .into_iter()
+            .map(|(id, desc, _)| (id, desc))
+            .collect()
+    }
+
+    /// Return `(id, desc, plugin)` for every registered plugin command.
+    /// Supports both `plugin` and `plugin_id` metadata fields; entries
+    /// lacking both yield an empty plugin string for backward compatibility.
+    pub fn list_plugin_commands_detailed(&self) -> Vec<(String, String, String)> {
         let mut out = Vec::new();
         let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") else {
             return out;
@@ -4275,7 +4285,11 @@ impl LuaVm {
         for pair in meta.pairs::<String, Table>() {
             if let Ok((id, info)) = pair {
                 let desc = info.get::<String>("desc").unwrap_or_default();
-                out.push((id, desc));
+                let plugin = info
+                    .get::<String>("plugin")
+                    .or_else(|_| info.get::<String>("plugin_id"))
+                    .unwrap_or_default();
+                out.push((id, desc, plugin));
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -11743,5 +11757,55 @@ pyro.bus.publish "live.ready", "PNT_UP"
             vm.emit_term_mouse(id, &e);
             assert_eq!(vm.drain_pending_alerts().len(), 1);
             assert!(vm.term_has_mouse(id));
+        }
+    }
+
+    #[cfg(test)]
+    mod m2_command_meta_tests {
+        use super::*;
+
+        fn make_vm() -> LuaVm {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let reload_flag = Rc::new(std::cell::Cell::new(false));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
+            LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new")
+        }
+
+        #[test]
+        fn list_plugin_commands_detailed_handles_plugin_id_legacy_plugin_and_missing() {
+            let vm = make_vm();
+            vm.lua
+                .load(
+                    r#"
+                    pyro._command_meta = {
+                        ["alpha:run"] = { id = "alpha:run", desc = "Run Alpha", plugin_id = "alpha" },
+                        ["beta:open"] = { id = "beta:open", desc = "Open Beta", plugin = "beta" },
+                        ["legacy:nop"] = { id = "legacy:nop", desc = "Legacy No Owner" },
+                    }
+                "#,
+                )
+                .exec()
+                .unwrap();
+
+            let detailed = vm.list_plugin_commands_detailed();
+            assert_eq!(
+                detailed,
+                vec![
+                    ("alpha:run".to_string(), "Run Alpha".to_string(), "alpha".to_string()),
+                    ("beta:open".to_string(), "Open Beta".to_string(), "beta".to_string()),
+                    ("legacy:nop".to_string(), "Legacy No Owner".to_string(), "".to_string()),
+                ]
+            );
+
+            let basic = vm.list_plugin_commands();
+            assert_eq!(
+                basic,
+                vec![
+                    ("alpha:run".to_string(), "Run Alpha".to_string()),
+                    ("beta:open".to_string(), "Open Beta".to_string()),
+                    ("legacy:nop".to_string(), "Legacy No Owner".to_string()),
+                ]
+            );
         }
     }

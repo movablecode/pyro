@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.8.0
+
+### Added
+- **Startup async plugin index refresh**: When `pyro` starts and the cached plugin index is missing or older than `plugin_index_ttl_hours`, `resumed()` spawns a single non-blocking background refresh (`spawn_index_refresh(false)`). Errors while offline do not block startup or show modals, keeping `Package: Install Plugin...` ready immediately.
+- **Installed badge & grouping in `Package: Install Plugin...`**: Reads `plugins.lock` to append `[installed v<ver>]` to already-installed packages and sorts uninstalled packages first while keeping installed packages at the bottom (preserving relative order within each group).
+- **Plugin launcher (`Package: Open Plugin...`) & command ownership**: `LuaVm::list_plugin_commands_detailed()` surfaces each command's owning plugin (`plugin` or `plugin_id` in `pyro._command_meta`, backward-compatible with older entries). The Command Palette now renders plugin commands as `Plugin: <id>  —  <desc>  [<plugin>]`, and `Package: Open Plugin...` lists all discovered plugins (`builtin`, `installed`, `local`) alphabetically — launching directly when a plugin has 1 command, opening a sub-palette when it has multiple, or showing an info modal when it registers none.
+
 ## [2026-12-19] — v0.7.2
 
 ### Fixed

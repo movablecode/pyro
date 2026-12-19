@@ -16,4 +16,4 @@ pyro.command "notes.timestamp", "Notes: Insert Timestamp", ->
 
 ## Internal Plugin Metadata
 
-`pyro._current_plugin` and `pyro._pending_alerts` are used internally by the host VM during plugin loading and alert dispatch.
+`pyro._current_plugin` and `pyro._pending_alerts` are used internally by the host VM during plugin loading and alert dispatch. Command metadata entries in `pyro._command_meta` also record `plugin_id` (or legacy `plugin`) so the Command Palette and `Package: Open Plugin...` can group commands by owning plugin.
