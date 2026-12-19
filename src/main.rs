@@ -4509,6 +4509,8 @@ struct PyroApp {
     last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
     package_index_refreshing: bool,
+    quit_in_progress: bool,
+    pending_quit: bool,
 }
 
 impl PyroApp {
@@ -4678,6 +4680,8 @@ impl PyroApp {
             last_external_check: None,
             update_check_started: false,
             package_index_refreshing: false,
+            quit_in_progress: false,
+            pending_quit: false,
         }
     }
 
@@ -4809,12 +4813,16 @@ impl PyroApp {
     }
 
     fn save_session(&self) {
-        let session = self.workspace.borrow().to_session(&self.last_dir);
+        let Ok(ws) = self.workspace.try_borrow() else {
+            return;
+        };
+        let session = ws.to_session(&self.last_dir);
+        let stamp = ws.session_stamp();
+        drop(ws);
         let _ = save_session_file(&session);
         // ed-10: record what this call persisted so the hot-exit tick never
         // rewrites a snapshot an explicit save (focus-lost, save, quit, ...)
         // just wrote.
-        let stamp = self.workspace.borrow().session_stamp();
         self.hot_exit_saved_stamp.set(stamp);
         *self.hot_exit_last_save.borrow_mut() = Some(std::time::Instant::now());
     }
@@ -5211,35 +5219,38 @@ impl PyroApp {
     }
 
     fn request_quit(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        if self.quit_in_progress {
+            return;
+        }
+        self.quit_in_progress = true;
+        self.pending_quit = false;
         // win-01a: persist placement on every quit path (the dirty-tabs modal
         // returns here once resolved); cheap and cancel-safe.
         self.save_window_geometry_now();
-        let dirty_first = {
-            let ws = self.workspace.borrow();
-            ws.tabs.iter().enumerate().find_map(|(i, t)| {
-                t.buffer_id().and_then(|bid| {
-                    ws.buffers
-                        .iter()
-                        .find(|b| b.id == bid && b.dirty)
-                        .map(|b| (i, b.title()))
-                })
-            })
-        };
-        if let Some((idx, title)) = dirty_first {
-            self.workspace.borrow_mut().switch_tab(idx);
-            self.preferred_visual_x = None;
-            self.modal = Some(ModalDialog::confirm_close(
-                "Unsaved Changes",
-                format!(
-                    "Save changes to '{title}' before quitting?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
-                ),
-                PendingCloseAction::QuitApp,
-            ));
-            self.request_redraw();
-        } else {
-            self.save_session();
-            if let Some(el) = event_loop {
-                el.exit();
+        match plan_quit_step(&self.workspace, &mut self.pending_quit) {
+            QuitStep::Deferred => {
+                self.quit_in_progress = false;
+                self.request_redraw();
+            }
+            QuitStep::PromptDirty { tab_idx, title } => {
+                let _ = tab_idx;
+                self.preferred_visual_x = None;
+                self.modal = Some(ModalDialog::confirm_close(
+                    "Unsaved Changes",
+                    format!(
+                        "Save changes to '{title}' before quitting?\n\n[Y / S / Enter] Save   |   [N / D] Don't Save   |   [Esc / C] Cancel"
+                    ),
+                    PendingCloseAction::QuitApp,
+                ));
+                self.quit_in_progress = false;
+                self.request_redraw();
+            }
+            QuitStep::ExitNow => {
+                self.save_session();
+                if let Some(el) = event_loop {
+                    el.exit();
+                }
+                self.quit_in_progress = false;
             }
         }
     }
@@ -8350,6 +8361,10 @@ impl ApplicationHandler<UserEvent> for PyroApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_quit {
+            self.pending_quit = false;
+            self.request_quit(Some(event_loop));
+        }
         // Fire main-VM TUI interval timers that are due, then redraw only if a
         // callback actually ran (idle windows stay blocked in `Wait`).
         let fired = self.lua_vm.dispatch_tui_timers(&self.tui);
@@ -11674,6 +11689,42 @@ fn main() {
     event_loop.run_app(&mut app).expect("Event loop error");
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum QuitStep {
+    Deferred,
+    PromptDirty { tab_idx: usize, title: String },
+    ExitNow,
+}
+
+fn plan_quit_step(workspace: &RefCell<Workspace>, pending_quit: &mut bool) -> QuitStep {
+    let dirty_first = match workspace.try_borrow() {
+        Ok(ws) => ws.tabs.iter().enumerate().find_map(|(i, t)| {
+            t.buffer_id().and_then(|bid| {
+                ws.buffers
+                    .iter()
+                    .find(|b| b.id == bid && b.dirty)
+                    .map(|b| (i, b.title()))
+            })
+        }),
+        Err(_) => {
+            *pending_quit = true;
+            return QuitStep::Deferred;
+        }
+    };
+    if let Some((tab_idx, title)) = dirty_first {
+        match workspace.try_borrow_mut() {
+            Ok(mut ws) => ws.switch_tab(tab_idx),
+            Err(_) => {
+                *pending_quit = true;
+                return QuitStep::Deferred;
+            }
+        }
+        QuitStep::PromptDirty { tab_idx, title }
+    } else {
+        QuitStep::ExitNow
+    }
+}
+
 fn encode_terminal_key_bytes(key: &Key, text: Option<&str>, ctrl: bool, shift: bool, alt: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     let xterm_mod = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 });
@@ -13896,5 +13947,34 @@ mod g04_px {
                 tui.px_cmds.len()
             );
         }
+    }
+
+    #[test]
+    fn test_request_quit_reentry_while_workspace_borrowed_defers_without_panic() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let mut pending_quit = false;
+
+        // Simulate Win32 CallWindowProcW re-entering request_quit while workspace is mutably borrowed.
+        {
+            let mut guard = ws.borrow_mut();
+            if let Some(b) = guard.active_buffer_mut() {
+                b.dirty = true;
+            }
+            let step = plan_quit_step(&ws, &mut pending_quit);
+            assert_eq!(step, QuitStep::Deferred);
+            assert!(pending_quit);
+        }
+
+        // Once the outer borrow drops, retrying quit sees the dirty buffer cleanly.
+        pending_quit = false;
+        match plan_quit_step(&ws, &mut pending_quit) {
+            QuitStep::PromptDirty { tab_idx: 0, .. } => assert!(!pending_quit),
+            other => panic!("expected PromptDirty after borrow released, got {other:?}"),
+        }
+
+        // Clean workspace exits normally.
+        ws.borrow_mut().active_buffer_mut().unwrap().dirty = false;
+        assert_eq!(plan_quit_step(&ws, &mut pending_quit), QuitStep::ExitNow);
+        assert!(!pending_quit);
     }
 }
