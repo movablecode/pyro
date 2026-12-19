@@ -28,6 +28,7 @@ mod term_split;
 mod terminal;
 mod theme;
 mod tui;
+mod tui_mouse;
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -4509,6 +4510,12 @@ struct PyroApp {
     last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
     package_index_refreshing: bool,
+    /// tui-mouse: press..release tracker of the Popup TUI subscriber.
+    tui_mouse: tui_mouse::MouseTracker,
+    /// tui-mouse: press..release tracker of the active Workarea TUI tab.
+    wa_mouse: tui_mouse::MouseTracker,
+    /// tui-mouse: last cursor position (physical px) inside the Popup TUI window.
+    tui_cursor_pos: (f32, f32),
     quit_in_progress: bool,
     pending_quit: bool,
 }
@@ -4682,6 +4689,9 @@ impl PyroApp {
             package_index_refreshing: false,
             quit_in_progress: false,
             pending_quit: false,
+            tui_mouse: tui_mouse::MouseTracker::default(),
+            wa_mouse: tui_mouse::MouseTracker::default(),
+            tui_cursor_pos: (0.0, 0.0),
         }
     }
 
@@ -7895,7 +7905,149 @@ impl PyroApp {
         self.request_redraw();
     }
 
+    fn mouse_mods(&self) -> tui_mouse::Mods {
+        tui_mouse::Mods {
+            shift: self.modifiers.shift_key(),
+            ctrl: self.modifiers.control_key(),
+            alt: self.modifiers.alt_key(),
+        }
+    }
+
+    /// tui-mouse: hand one raw mouse input to the Popup TUI subscriber.
+    /// `pos` is logical px in the surface the grid is laid out in. Returns
+    /// true when an event was delivered. An unsubscribed popup costs one nil
+    /// check (and plain cursor motion without a held button not even that).
+    fn deliver_popup_mouse(
+        &mut self,
+        raw: tui_mouse::RawMouse,
+        pos: (f32, f32),
+        grid: tui_mouse::Grid,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        if raw == tui_mouse::RawMouse::Moved && !self.tui_mouse.is_held() {
+            return false;
+        }
+        let subscribed = self.lua_vm.tui_has_mouse(&self.tui);
+        let mods = self.mouse_mods();
+        let Some(ev) = self.tui_mouse.route(raw, pos, &grid, mods, subscribed) else {
+            return false;
+        };
+        self.lua_vm.dispatch_tui_mouse(&self.tui, &ev);
+        self.flush_lua_effects();
+        self.sync_tui_window(event_loop);
+        self.request_redraw();
+        true
+    }
+
+    /// tui-mouse: a mouse event on the Popup TUI's own OS window.
+    fn route_tui_window_mouse(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) {
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            self.tui_cursor_pos = (position.x as f32, position.y as f32);
+        }
+        let Some(raw) = tui_mouse::raw_from_window_event(event) else {
+            return;
+        };
+        let Some(tw) = &self.tui_window else {
+            return;
+        };
+        let s = tw.scale_factor.max(0.1);
+        let (cols, rows) = {
+            let t = self.tui.borrow();
+            (t.cols, t.rows)
+        };
+        let (cw, ch) = (crate::tui::PX_CELL_W, crate::tui::PX_CELL_H);
+        let (ox, oy) = tui_mouse::window_grid_origin(tw.width as f32 / s, tw.height as f32 / s, cols, rows, cw, ch);
+        let grid = tui_mouse::Grid { ox, oy, cell_w: cw, cell_h: ch, cols, rows };
+        let pos = (self.tui_cursor_pos.0 / s, self.tui_cursor_pos.1 / s);
+        self.deliver_popup_mouse(raw, pos, grid, Some(event_loop));
+    }
+
+    /// tui-mouse: mouse routing for the MAIN window — overlay Popup TUI
+    /// first, then the active Workarea TUI tab. Returns true when the event
+    /// was delivered to a subscriber (the editor must not also act on it).
+    /// Targets without a subscriber fall straight through to the existing
+    /// editor/terminal behavior.
+    fn route_main_window_mouse(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
+        let Some(raw) = tui_mouse::raw_from_window_event(event) else {
+            return false;
+        };
+        // Cheap exit: plain motion with nothing held never routes.
+        if raw == tui_mouse::RawMouse::Moved && !self.tui_mouse.is_held() && !self.wa_mouse.is_held() {
+            return false;
+        }
+        let help_open = self.modal.as_ref().is_some_and(|m| m.help_dialog);
+        let overlay = {
+            let t = self.tui.borrow();
+            t.active && !t.is_window && !help_open
+        };
+        let Some((s, w, h)) = self
+            .gpu
+            .as_ref()
+            .map(|g| (g.scale_factor.max(0.1), g.width as f32, g.height as f32))
+        else {
+            return false;
+        };
+        let phys = match event {
+            WindowEvent::CursorMoved { position, .. } => (position.x as f32, position.y as f32),
+            _ => self.cursor_pos,
+        };
+        let pos = (phys.0 / s, phys.1 / s);
+        if overlay {
+            self.wa_mouse.reset();
+            let (cols, rows) = {
+                let t = self.tui.borrow();
+                (t.cols, t.rows)
+            };
+            let (cw, ch) = (crate::tui::PX_CELL_W, crate::tui::PX_CELL_H);
+            let (ox, oy) = tui_mouse::overlay_grid_origin(w / s, h / s, cols, rows, cw, ch);
+            let grid = tui_mouse::Grid { ox, oy, cell_w: cw, cell_h: ch, cols, rows };
+            return self.deliver_popup_mouse(raw, pos, grid, Some(event_loop));
+        }
+        // The overlay closed while a press was held: forget the hold.
+        self.tui_mouse.reset();
+        // Workarea TUI tab under the cursor (only the active tab is visible).
+        if self.modal.is_some() || self.palette.is_some() {
+            return false;
+        }
+        let tab_id = self.workspace.borrow().active_terminal_tab_id();
+        let Some(tab_id) = tab_id else {
+            self.wa_mouse.reset();
+            return false;
+        };
+        if !self.lua_vm.term_has_mouse(tab_id) {
+            self.wa_mouse.reset();
+            return false;
+        }
+        let (show_mb, show_sb) = {
+            let c = self.config.borrow();
+            (c.show_menu_bar, c.show_sidebar)
+        };
+        let sb_w = if show_sb { SIDEBAR_WIDTH } else { 0.0 };
+        // Same cell mapping the terminal click-selection uses.
+        let (cols, rows) = match self.workspace.borrow().active_terminal() {
+            Some(t) => (t.cols, t.rows),
+            None => return false,
+        };
+        let grid = tui_mouse::Grid {
+            ox: sb_w + 8.0,
+            oy: tab_bar_top(show_mb) + TAB_BAR_HEIGHT + 4.0,
+            cell_w: 8.4,
+            cell_h: 20.0,
+            cols,
+            rows,
+        };
+        let mods = self.mouse_mods();
+        let Some(ev) = self.wa_mouse.route(raw, pos, &grid, mods, true) else {
+            return false;
+        };
+        self.lua_vm.emit_term_mouse(tab_id, &ev);
+        self.flush_lua_effects();
+        self.request_redraw();
+        true
+    }
+
     fn request_redraw(&self) {
+
         if let Some(win) = &self.window {
             win.request_redraw();
         }
@@ -8509,6 +8661,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                     self.handle_tui_key(event_loop, &event.logical_key, event.text.as_deref());
                 }
+                // tui-mouse: only a popup with an `on_mouse` subscriber reacts.
+                ev @ (WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }) => {
+                    self.route_tui_window_mouse(&ev, event_loop);
+                }
                 WindowEvent::RedrawRequested => {
                     let tui_ref = self.tui.borrow();
                     if let (Some(tw), Some(gpu)) = (&mut self.tui_window, &mut self.gpu) {
@@ -8537,6 +8695,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 _ => {}
             }
+            return;
+        }
+        // tui-mouse: subscribed TUIs (overlay popup / Workarea tab) get the
+        // mouse first; everything else keeps the existing behavior.
+        if self.route_main_window_mouse(&event, event_loop) {
             return;
         }
         match event {

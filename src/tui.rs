@@ -709,6 +709,12 @@ pub struct PopupTui {
     /// g-03a: pixel-layer command list, rendered after the cells (g-03b).
     pub px_cmds: Vec<PxCommand>,
     pub on_key_cb: Option<RegistryKey>,
+    /// tui-mouse: optional `on_mouse` subscriber. `None` = the popup receives
+    /// no mouse events and the app does no routing work for it.
+    pub on_mouse_cb: Option<RegistryKey>,
+    /// tui-mouse: the first `on_mouse` error of this session was already
+    /// surfaced (alert); later ones only go to stderr so a drag cannot spam.
+    pub mouse_err_reported: bool,
 }
 
 impl PopupTui {
@@ -729,6 +735,8 @@ impl PopupTui {
             lines: Vec::new(),
             px_cmds: Vec::new(),
             on_key_cb: None,
+            on_mouse_cb: None,
+            mouse_err_reported: false,
         }
     }
 
@@ -747,6 +755,8 @@ impl PopupTui {
         self.lines.clear();
         self.px_cmds.clear();
         self.on_key_cb = on_key_cb;
+        self.on_mouse_cb = None;
+        self.mouse_err_reported = false;
         self.is_window = is_window;
         self.window_title = title;
         self.pending_open_window = is_window;
@@ -781,6 +791,7 @@ impl PopupTui {
         self.is_window = false;
         self.pending_open_window = false;
         self.on_key_cb = None;
+        self.on_mouse_cb = None;
         self.context = None;
         self.boxes.clear();
         self.lines.clear();

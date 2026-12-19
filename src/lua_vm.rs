@@ -93,6 +93,11 @@ struct WorkareaTuiCallbacks {
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
+    /// tui-mouse: `pyro.term.on_mouse(id, fn)` subscriber. `None` = this tab
+    /// receives no mouse events and the app routes nothing for it.
+    on_mouse: Option<RegistryKey>,
+    /// tui-mouse: first `on_mouse` error already surfaced to the user.
+    mouse_err_reported: bool,
 }
 
 /// g-01: parse one Popup TUI `fg`/`bg` color argument. Backward compat lives
@@ -483,6 +488,8 @@ fn open_workarea_tui(
         on_close_request: None,
         on_pane_open: None,
         context: None,
+        on_mouse: None,
+        mouse_err_reported: false,
     };
     if let Some(t) = opts {
         // m2-07: this entry point IS the Workarea kind; a `kind` here must
@@ -527,6 +534,9 @@ fn open_workarea_tui(
             if !s.trim().is_empty() {
                 cb.context = Some(s);
             }
+        }
+        if let Ok(f) = t.get::<Function>("on_mouse") {
+            cb.on_mouse = Some(lua.create_registry_value(f)?);
         }
     }
     let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
@@ -2434,6 +2444,38 @@ impl LuaVm {
                 build_px_table(lua, PxSink::Term(ws_c.clone(), term_id))
             })?,
         )?;
+        // tui-mouse: pyro.term.on_mouse(id, fn|nil) -> true. Register/replace
+        // or (nil) unsubscribe the mouse callback of one Workarea TUI tab.
+        let ws_c = workspace.clone();
+        let tcb_c = self.workarea_callbacks.clone();
+        term_tbl.set(
+            "on_mouse",
+            self.lua.create_function(move |lua, (term_id, f): (usize, Option<Function>)| {
+                if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "pyro.term.on_mouse: unknown Workarea TUI id {term_id}"
+                    )));
+                }
+                let key = match f {
+                    Some(f) => Some(lua.create_registry_value(f)?),
+                    None => None,
+                };
+                let mut map = tcb_c.borrow_mut();
+                let entry = map.entry(term_id).or_insert_with(|| WorkareaTuiCallbacks {
+                    on_input: None,
+                    on_resize: None,
+                    on_close: None,
+                    on_close_request: None,
+                    on_pane_open: None,
+                    context: None,
+                    on_mouse: None,
+                    mouse_err_reported: false,
+                });
+                entry.on_mouse = key;
+                entry.mouse_err_reported = false;
+                Ok(true)
+            })?,
+        )?;
         let ws_c = workspace.clone();
         term_tbl.set(
             "set_title",
@@ -2640,6 +2682,11 @@ impl LuaVm {
                     let _ = lua.remove_registry_value(t.cb);
                 }
                 tui_c.borrow_mut().open(cols, rows, is_window, title, key);
+                // tui-mouse: optional subscriber, same options table as on_key.
+                tui_c.borrow_mut().on_mouse_cb = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<mlua::Function>("on_mouse").ok())
+                    .and_then(|f| lua.create_registry_value(f).ok());
                 // m2-05: remember which audit-table context this popup TUI
                 // declared, so F1 shows its keys (set unconditionally: a
                 // popup opened without `context` clears any previous owner's).
@@ -4911,6 +4958,109 @@ impl LuaVm {
             let _ = ev.set("shift", shift);
             let _ = ev.set("alt", alt);
             if let Err(e) = func.call::<()>(ev) {
+                if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                    if let Ok(alert) = pyro.get::<Function>("alert") {
+                        let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn mouse_event_table(&self, ev: &crate::tui_mouse::MouseEvent) -> LuaResult<Table> {
+        let t = self.lua.create_table()?;
+        t.set("type", ev.kind.as_str())?;
+        t.set("col", ev.col)?;
+        t.set("row", ev.row)?;
+        if let Some(b) = ev.button {
+            t.set("button", b.as_str())?;
+        }
+        if ev.kind == crate::tui_mouse::MouseKind::Wheel {
+            t.set("dx", ev.dx)?;
+            t.set("dy", ev.dy)?;
+        }
+        t.set("shift", ev.mods.shift)?;
+        t.set("ctrl", ev.mods.ctrl)?;
+        t.set("alt", ev.mods.alt)?;
+        Ok(t)
+    }
+
+    /// tui-mouse: does the Popup TUI have an `on_mouse` subscriber? (the
+    /// whole routing cost of an unsubscribed popup: this nil check.)
+    pub fn tui_has_mouse(&self, tui: &Rc<RefCell<PopupTui>>) -> bool {
+        tui.borrow().on_mouse_cb.is_some()
+    }
+
+    /// tui-mouse: deliver one event to the Popup TUI's `on_mouse(ev)`. Errors
+    /// surface once per session (stderr + alert); the session survives.
+    pub fn dispatch_tui_mouse(&self, tui: &Rc<RefCell<PopupTui>>, ev: &crate::tui_mouse::MouseEvent) {
+        let func_opt: Option<Function> = {
+            let t = tui.borrow();
+            t.on_mouse_cb
+                .as_ref()
+                .and_then(|rk| self.lua.registry_value::<Function>(rk).ok())
+        };
+        let Some(func) = func_opt else {
+            return;
+        };
+        let Ok(tbl) = self.mouse_event_table(ev) else {
+            return;
+        };
+        if let Err(e) = func.call::<()>(tbl) {
+            eprintln!("[pyro.tui] on_mouse error: {e}");
+            let first = {
+                let mut t = tui.borrow_mut();
+                let first = !t.mouse_err_reported;
+                t.mouse_err_reported = true;
+                first
+            };
+            if first {
+                if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                    if let Ok(alert) = pyro.get::<Function>("alert") {
+                        let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// tui-mouse: does this Workarea TUI tab (callbacks keyed by TAB id)
+    /// have an `on_mouse` subscriber?
+    pub fn term_has_mouse(&self, tab_id: usize) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .get(&tab_id)
+            .is_some_and(|c| c.on_mouse.is_some())
+    }
+
+    /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
+    pub fn emit_term_mouse(&self, tab_id: usize, ev: &crate::tui_mouse::MouseEvent) {
+        let func_opt = self
+            .workarea_callbacks
+            .borrow()
+            .get(&tab_id)
+            .and_then(|c| c.on_mouse.as_ref())
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let Some(func) = func_opt else {
+            return;
+        };
+        let Ok(tbl) = self.mouse_event_table(ev) else {
+            return;
+        };
+        if let Err(e) = func.call::<()>(tbl) {
+            eprintln!("[pyro.term] on_mouse error: {e}");
+            let first = {
+                let mut map = self.workarea_callbacks.borrow_mut();
+                match map.get_mut(&tab_id) {
+                    Some(c) => {
+                        let first = !c.mouse_err_reported;
+                        c.mouse_err_reported = true;
+                        first
+                    }
+                    None => false,
+                }
+            };
+            if first {
                 if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
                     if let Ok(alert) = pyro.get::<Function>("alert") {
                         let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
@@ -11405,5 +11555,193 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 .load("pyro.term.set_encoding(999999, 'utf-8')")
                 .exec()
                 .expect("unknown id must not raise");
+        }
+    }
+
+    #[cfg(test)]
+    mod tui_mouse_tests {
+        use super::*;
+        use crate::tui_mouse::{Mods, MouseBtn, MouseEvent, MouseKind};
+
+        fn vm() -> (LuaVm, Rc<RefCell<PopupTui>>) {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
+            let vm = LuaVm::new(ws, cfg, Rc::new(Cell::new(false)), tui.clone()).expect("LuaVm::new");
+            (vm, tui)
+        }
+
+        fn ev(kind: MouseKind, button: Option<MouseBtn>, col: usize, row: usize) -> MouseEvent {
+            MouseEvent {
+                kind,
+                col,
+                row,
+                button,
+                dx: if kind == MouseKind::Wheel { 0.5 } else { 0.0 },
+                dy: if kind == MouseKind::Wheel { -2.0 } else { 0.0 },
+                mods: Mods { shift: true, ctrl: false, alt: true },
+            }
+        }
+
+        #[test]
+        fn popup_on_mouse_receives_event_table() {
+            let (vm, tui) = vm();
+            assert!(!vm.tui_has_mouse(&tui));
+            vm.lua
+                .load(
+                    r#"
+                    pyro.tui.open({ cols = 40, rows = 12, on_mouse = function(ev, extra)
+                      _n = (_n or 0) + 1
+                      _extra = extra
+                      _ev = ev
+                    end })
+                    "#,
+                )
+                .exec()
+                .unwrap();
+            assert!(vm.tui_has_mouse(&tui));
+            vm.dispatch_tui_mouse(&tui, &ev(MouseKind::Press, Some(MouseBtn::Left), 3, 4));
+            let ok: bool = vm
+                .lua
+                .load(
+                    r#"
+                    return _n == 1 and _extra == nil and _ev.type == "press" and _ev.col == 3
+                      and _ev.row == 4 and _ev.button == "left" and _ev.dx == nil and _ev.dy == nil
+                      and _ev.shift == true and _ev.ctrl == false and _ev.alt == true
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert!(ok, "press table shape");
+            vm.dispatch_tui_mouse(&tui, &ev(MouseKind::Wheel, None, 1, 2));
+            let ok: bool = vm
+                .lua
+                .load(r#"return _ev.type == "wheel" and _ev.button == nil and _ev.dx == 0.5 and _ev.dy == -2.0"#)
+                .eval()
+                .unwrap();
+            assert!(ok, "wheel table shape");
+            for (k, name) in [(MouseKind::Release, "release"), (MouseKind::Drag, "drag")] {
+                vm.dispatch_tui_mouse(&tui, &ev(k, Some(MouseBtn::Middle), 2, 2));
+                let got: String = vm.lua.load("return _ev.type .. ':' .. _ev.button").eval().unwrap();
+                assert_eq!(got, format!("{name}:middle"));
+            }
+            // closing the popup drops the subscription
+            tui.borrow_mut().close();
+            assert!(!vm.tui_has_mouse(&tui));
+            vm.dispatch_tui_mouse(&tui, &ev(MouseKind::Press, Some(MouseBtn::Left), 1, 1));
+            let n: i64 = vm.lua.load("return _n").eval().unwrap();
+            assert_eq!(n, 4);
+        }
+
+        #[test]
+        fn popup_without_on_mouse_has_no_subscriber_and_reopen_resets() {
+            let (vm, tui) = vm();
+            vm.lua
+                .load("pyro.tui.open({ on_key = function() end, on_mouse = function() end })")
+                .exec()
+                .unwrap();
+            assert!(vm.tui_has_mouse(&tui));
+            // a reopen WITHOUT on_mouse must not inherit the old subscriber
+            vm.lua.load("pyro.tui.open({ on_key = function() end })").exec().unwrap();
+            assert!(!vm.tui_has_mouse(&tui));
+            // the positional callback is on_key, never on_mouse
+            vm.lua.load("pyro.tui.open({}, function() end)").exec().unwrap();
+            assert!(!vm.tui_has_mouse(&tui));
+        }
+
+        #[test]
+        fn popup_on_mouse_error_alerts_once_and_session_survives() {
+            let (vm, tui) = vm();
+            vm.lua
+                .load("pyro.tui.open({ on_mouse = function(ev) error('boom') end })")
+                .exec()
+                .unwrap();
+            let e = ev(MouseKind::Drag, Some(MouseBtn::Left), 1, 1);
+            vm.dispatch_tui_mouse(&tui, &e);
+            vm.dispatch_tui_mouse(&tui, &e);
+            vm.dispatch_tui_mouse(&tui, &e);
+            let alerts = vm.drain_pending_alerts();
+            assert_eq!(alerts.len(), 1, "error surfaced once: {alerts:?}");
+            assert!(alerts[0].1.contains("boom"));
+            assert!(tui.borrow().active, "session survives");
+            assert!(vm.tui_has_mouse(&tui));
+        }
+
+        #[test]
+        fn term_on_mouse_register_replace_unsubscribe() {
+            let (vm, _tui) = vm();
+            let id: usize = vm
+                .lua
+                .load("return pyro.term.create({ title = 'm', cols = 40, rows = 10 })")
+                .eval()
+                .unwrap();
+            assert!(!vm.term_has_mouse(id), "unsubscribed by default");
+            // no subscriber -> emit is a silent no-op
+            vm.emit_term_mouse(id, &ev(MouseKind::Press, Some(MouseBtn::Left), 1, 1));
+            let r: bool = vm
+                .lua
+                .load(format!("return pyro.term.on_mouse({id}, function(ev) _a = ev.type end)"))
+                .eval()
+                .unwrap();
+            assert!(r);
+            assert!(vm.term_has_mouse(id));
+            vm.emit_term_mouse(id, &ev(MouseKind::Press, Some(MouseBtn::Right), 5, 6));
+            let a: String = vm.lua.load("return _a").eval().unwrap();
+            assert_eq!(a, "press");
+            // replace
+            vm.lua
+                .load(format!("pyro.term.on_mouse({id}, function(ev) _a = 'second:' .. ev.col .. ',' .. ev.row end)"))
+                .exec()
+                .unwrap();
+            vm.emit_term_mouse(id, &ev(MouseKind::Press, Some(MouseBtn::Left), 5, 6));
+            let a: String = vm.lua.load("return _a").eval().unwrap();
+            assert_eq!(a, "second:5,6");
+            // unsubscribe with nil
+            let r: bool = vm.lua.load(format!("return pyro.term.on_mouse({id}, nil)")).eval().unwrap();
+            assert!(r);
+            assert!(!vm.term_has_mouse(id));
+            vm.lua.load("_a = 'untouched'").exec().unwrap();
+            vm.emit_term_mouse(id, &ev(MouseKind::Press, Some(MouseBtn::Left), 1, 1));
+            let a: String = vm.lua.load("return _a").eval().unwrap();
+            assert_eq!(a, "untouched");
+        }
+
+        #[test]
+        fn term_on_mouse_via_create_option_and_unknown_id_errors() {
+            let (vm, _tui) = vm();
+            let id: usize = vm
+                .lua
+                .load("return pyro.term.create({ cols = 20, rows = 5, on_mouse = function(ev) _b = ev.button end })")
+                .eval()
+                .unwrap();
+            assert!(vm.term_has_mouse(id));
+            vm.emit_term_mouse(id, &ev(MouseKind::Press, Some(MouseBtn::Middle), 1, 1));
+            let b: String = vm.lua.load("return _b").eval().unwrap();
+            assert_eq!(b, "middle");
+            let err = vm
+                .lua
+                .load("pyro.term.on_mouse(987654, function() end)")
+                .exec()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("pyro.term.on_mouse") && err.contains("unknown"), "{err}");
+            // closing the tab drops the subscription
+            vm.emit_term_close(id);
+            assert!(!vm.term_has_mouse(id));
+        }
+
+        #[test]
+        fn term_on_mouse_error_alerts_once() {
+            let (vm, _tui) = vm();
+            let id: usize = vm
+                .lua
+                .load("return pyro.term.create({ cols = 20, rows = 5, on_mouse = function() error('bad') end })")
+                .eval()
+                .unwrap();
+            let e = ev(MouseKind::Press, Some(MouseBtn::Left), 1, 1);
+            vm.emit_term_mouse(id, &e);
+            vm.emit_term_mouse(id, &e);
+            assert_eq!(vm.drain_pending_alerts().len(), 1);
+            assert!(vm.term_has_mouse(id));
         }
     }
