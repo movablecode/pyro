@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.6.20
+
+### Fixed
+- Plugins: bundled builtin plugins (`ftp_sftp`, `ssh_terminal`, `term_file_selector`, `tui_chart_demo`) can no longer be shadowed by same-named copies in `plugins/local/` or `plugins/installed/` — builtins are loaded first and shadowing copies are skipped with a `WARN` log. Legacy flat `plugins/local/<builtin>.moon` files (leftovers of the pre-0.6 layout) are now automatically quarantined to `pyro_legacy_plugins/` (sibling of `plugins/`, outside the scan tree) at startup, fixing multi-hundred-ms-per-file boot delays and silently stale builtin plugins.
+- Migration: modified stale bundled flat `.moon` files at the exe root now move to `pyro_legacy_plugins/` instead of `plugins/local/` so they can never shadow builtins again; non-bundled user `.moon` files still migrate to `plugins/local/` untouched.
+- Windows: fixed `RefCell already borrowed` panic when quit (`request_quit`) re-entered from window-proc callbacks while the workspace was borrowed. The quit plan is now pure logic (`plan_quit_step`), re-entries are deferred and retried from `about_to_wait`, and `save_session()` no longer panics under borrow.
+
+
 ## [2026-12-14] — v0.6.19
 
 ### Fixed
