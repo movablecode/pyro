@@ -1402,7 +1402,7 @@ impl LuaVm {
         // pyro.insert(text) & pyro.buffer.insert(text)
         let ws_c = workspace.clone();
         let insert_fn = self.lua.create_function(move |_, text: String| {
-            if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+            if let Some(buf) = ws_c.borrow_mut().lua_text_buffer_mut() {
                 buf.insert_str(&text);
             }
             Ok(())
@@ -1418,7 +1418,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let text = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .map(|b| b.rope.to_string())
                     .unwrap_or_default();
                 Ok(text)
@@ -1430,7 +1430,7 @@ impl LuaVm {
         buf_tbl.set(
             "set_text",
             self.lua.create_function(move |_, text: String| {
-                if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(buf) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     buf.set_text(&text);
                 }
                 Ok(())
@@ -1444,7 +1444,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let sel = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .and_then(|b| b.selected_text());
                 Ok(sel)
             })?,
@@ -1457,7 +1457,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let n = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .map(|b| b.rope.len_lines())
                     .unwrap_or(0);
                 Ok(n)
@@ -1474,7 +1474,7 @@ impl LuaVm {
                 }
                 let res = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .and_then(|b| b.get_line_text(line_num - 1));
                 Ok(res)
             })?,
@@ -1491,7 +1491,7 @@ impl LuaVm {
                     }
                     let ok = ws_c
                         .borrow_mut()
-                        .active_buffer_mut()
+                        .lua_text_buffer_mut()
                         .map(|b| b.set_line_text(line_num - 1, &text))
                         .unwrap_or(false);
                     Ok(ok)
@@ -1505,7 +1505,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let (l, c) = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .map(|b| (b.cursor_line + 1, b.cursor_col + 1))
                     .unwrap_or((1, 1));
                 Ok((l, c))
@@ -1518,7 +1518,7 @@ impl LuaVm {
             "set_cursor",
             self.lua
                 .create_function(move |_, (line, col): (usize, usize)| {
-                    if let Some(buf) = ws_c.borrow_mut().active_buffer_mut() {
+                    if let Some(buf) = ws_c.borrow_mut().lua_text_buffer_mut() {
                         buf.set_cursor_clamped(line.saturating_sub(1), col.saturating_sub(1));
                     }
                     Ok(())
@@ -1532,7 +1532,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let p = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .and_then(|b| b.path.as_ref())
                     .map(|p| p.to_string_lossy().into_owned());
                 Ok(p)
@@ -1546,7 +1546,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let dirty = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .map(|b| b.dirty)
                     .unwrap_or(false);
                 Ok(dirty)
@@ -1560,7 +1560,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.path.is_some() && b.save().is_ok())
                     .unwrap_or(false);
                 Ok(ok)
@@ -1574,7 +1574,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.undo())
                     .unwrap_or(false);
                 Ok(ok)
@@ -1588,7 +1588,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.redo())
                     .unwrap_or(false);
                 Ok(ok)
@@ -1600,7 +1600,7 @@ impl LuaVm {
         buf_tbl.set(
             "delete_line",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.delete_line();
                 }
                 Ok(())
@@ -1612,7 +1612,7 @@ impl LuaVm {
         buf_tbl.set(
             "paste_and_indent",
             self.lua.create_function(move |_, text: String| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.paste_and_indent(&text);
                 }
                 Ok(())
@@ -1624,7 +1624,7 @@ impl LuaVm {
         buf_tbl.set(
             "duplicate_line",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.duplicate_line();
                 }
                 Ok(())
@@ -1636,7 +1636,7 @@ impl LuaVm {
         buf_tbl.set(
             "select_line",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.select_line_extend();
                 }
                 Ok(())
@@ -1648,7 +1648,7 @@ impl LuaVm {
         buf_tbl.set(
             "toggle_comment",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.toggle_comment();
                 }
                 Ok(())
@@ -1660,7 +1660,7 @@ impl LuaVm {
         buf_tbl.set(
             "indent_lines",
             self.lua.create_function(move |_, tab_size: Option<usize>| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.indent_lines(tab_size.unwrap_or(4));
                 }
                 Ok(())
@@ -1672,7 +1672,7 @@ impl LuaVm {
         buf_tbl.set(
             "unindent_lines",
             self.lua.create_function(move |_, tab_size: Option<usize>| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.unindent(tab_size.unwrap_or(4));
                 }
                 Ok(())
@@ -1686,7 +1686,7 @@ impl LuaVm {
             self.lua.create_function(move |_, tab_size: Option<usize>| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.reindent_lines(tab_size.unwrap_or(4)))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1698,7 +1698,7 @@ impl LuaVm {
         buf_tbl.set(
             "move_line_up",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.move_lines_vertical(true);
                 }
                 Ok(())
@@ -1710,7 +1710,7 @@ impl LuaVm {
         buf_tbl.set(
             "move_line_down",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.move_lines_vertical(false);
                 }
                 Ok(())
@@ -1722,7 +1722,7 @@ impl LuaVm {
         buf_tbl.set(
             "join_lines",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.join_lines();
                 }
                 Ok(())
@@ -1736,7 +1736,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let count = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.trim_trailing_whitespace())
                     .unwrap_or(0);
                 Ok(count)
@@ -1750,7 +1750,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.jump_to_matching_bracket(false))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1764,7 +1764,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.jump_to_matching_bracket(true))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1778,7 +1778,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.transform_selection_case(true))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1792,7 +1792,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.transform_selection_case(false))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1806,7 +1806,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.sort_lines())
                     .unwrap_or(false);
                 Ok(ok)
@@ -1818,7 +1818,7 @@ impl LuaVm {
         buf_tbl.set(
             "insert_line_below",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.insert_line_below();
                 }
                 Ok(())
@@ -1830,7 +1830,7 @@ impl LuaVm {
         buf_tbl.set(
             "insert_line_above",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.insert_line_above();
                 }
                 Ok(())
@@ -1842,7 +1842,7 @@ impl LuaVm {
         buf_tbl.set(
             "delete_to_line_start",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.delete_to_line_start();
                 }
                 Ok(())
@@ -1854,7 +1854,7 @@ impl LuaVm {
         buf_tbl.set(
             "delete_to_line_end",
             self.lua.create_function(move |_, ()| {
-                if let Some(b) = ws_c.borrow_mut().active_buffer_mut() {
+                if let Some(b) = ws_c.borrow_mut().lua_text_buffer_mut() {
                     b.delete_to_line_end();
                 }
                 Ok(())
@@ -1868,7 +1868,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let count = ws_c
                     .borrow()
-                    .active_buffer()
+                    .lua_text_buffer()
                     .map(|b| b.cursor_count())
                     .unwrap_or(1);
                 Ok(count)
@@ -1882,7 +1882,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let count = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.select_all_occurrences())
                     .unwrap_or(0);
                 Ok(count)
@@ -1896,7 +1896,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let count = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.split_selection_into_lines())
                     .unwrap_or(1);
                 Ok(count)
@@ -1919,7 +1919,7 @@ impl LuaVm {
                 self.lua.create_function(move |_, ()| {
                     let ok = ws_c
                         .borrow_mut()
-                        .active_buffer_mut()
+                        .lua_text_buffer_mut()
                         .map(|b| match op {
                             0 => b.sort_lines_case_sensitive(),
                             1 => b.swap_case(),
@@ -1943,7 +1943,7 @@ impl LuaVm {
             self.lua.create_function(move |_, width: Option<usize>| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.wrap_lines(width.unwrap_or(80)))
                     .unwrap_or(false);
                 Ok(ok)
@@ -1957,7 +1957,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let added = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.toggle_bookmark())
                     .unwrap_or(false);
                 Ok(added)
@@ -1971,7 +1971,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let moved = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.next_bookmark())
                     .unwrap_or(false);
                 Ok(moved)
@@ -1985,7 +1985,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let moved = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.prev_bookmark())
                     .unwrap_or(false);
                 Ok(moved)
@@ -1999,7 +1999,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let count = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.clear_bookmarks())
                     .unwrap_or(0);
                 Ok(count)
@@ -2013,7 +2013,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.expand_selection_to_indentation())
                     .unwrap_or(false);
                 Ok(ok)
@@ -2027,7 +2027,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.add_cursor_vertical(-1))
                     .unwrap_or(false);
                 Ok(ok)
@@ -2041,7 +2041,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.add_cursor_vertical(1))
                     .unwrap_or(false);
                 Ok(ok)
@@ -2055,7 +2055,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.transpose())
                     .unwrap_or(false);
                 Ok(ok)
@@ -2069,7 +2069,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.expand_selection())
                     .unwrap_or(false);
                 Ok(ok)
@@ -2083,7 +2083,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let removed = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.unique_lines())
                     .unwrap_or(0);
                 Ok(removed)
@@ -2097,7 +2097,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.reverse_lines())
                     .unwrap_or(false);
                 Ok(ok)
@@ -2111,7 +2111,7 @@ impl LuaVm {
             self.lua.create_function(move |_, ()| {
                 let ok = ws_c
                     .borrow_mut()
-                    .active_buffer_mut()
+                    .lua_text_buffer_mut()
                     .map(|b| b.to_title_case())
                     .unwrap_or(false);
                 Ok(ok)

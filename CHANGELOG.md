@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.7.1
+
+### Fixed
+- Lua `pyro.buffer.*` (and `pyro.insert`/`pyro.replace_selection`): while a terminal/workarea TUI tab is active, every buffer call silently did nothing (`get_text()` returned `""`, `insert()` was a no-op) because the active tab owns no text buffer. Plugins that open a Workarea TUI tab (e.g. ascii-drawer) and then insert their result into the editor reported success while writing nothing. These bindings now fall back to the nearest editor tab (scanning outwards from the active tab, backwards first) via the new `Workspace::lua_text_buffer()`/`lua_text_buffer_mut()` helpers. Editor input routing and all other `active_buffer()` consumers are unchanged; when no editor tab exists the bindings still behave as before (empty/None).
+
 ## [2026-12-19] — v0.7.0
 
 ### Added

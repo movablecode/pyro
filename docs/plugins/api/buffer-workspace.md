@@ -4,6 +4,8 @@
 
 Manipulate the active editor buffer, cursors, selections, and lines.
 
+> When the active tab is a terminal or Workarea TUI tab (it owns no text buffer), all `pyro.buffer.*` calls operate on the nearest editor tab instead — scanning outwards from the active tab, backwards first — so a plugin running from its own workarea tab can still read and insert into the user's file (v0.7.1). If no editor tab exists, the calls behave as before (empty results / no-op).
+
 ### Text & File State
 - `pyro.buffer.path()` — Returns the file path of the active buffer (or `nil`).
 - `pyro.buffer.is_dirty()` — Returns `true` if the buffer has unsaved changes.

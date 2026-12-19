@@ -1003,6 +1003,52 @@ impl Workspace {
         self.buffers.iter_mut().find(|b| b.id == bid)
     }
 
+    /// Index of the nearest tab that owns a text buffer, used as a fallback
+    /// for the Lua `pyro.buffer.*` bindings when the active tab is a terminal
+    /// (workarea) tab with no buffer of its own. Scans outward from the active
+    /// tab: backwards first, then forwards. Returns `None` if no editor tab
+    /// exists. (v0.7.1)
+    pub fn lua_text_tab_index(&self) -> Option<usize> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if let Some(bid) = self.tabs.get(self.active_tab)?.buffer_id() {
+            let _ = bid;
+            return Some(self.active_tab);
+        }
+        let mut i = self.active_tab;
+        loop {
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+            if self.tabs[i].buffer_id().is_some() {
+                return Some(i);
+            }
+        }
+        for j in (self.active_tab + 1)..self.tabs.len() {
+            if self.tabs[j].buffer_id().is_some() {
+                return Some(j);
+            }
+        }
+        None
+    }
+
+    /// Like [`Workspace::active_buffer`] but falls back to the nearest text
+    /// buffer when the active tab has none. Only for the Lua `pyro.buffer.*`
+    /// surface; editor input routing keeps using `active_buffer`.
+    pub fn lua_text_buffer(&self) -> Option<&Buffer> {
+        let idx = self.lua_text_tab_index()?;
+        let bid = self.tabs[idx].buffer_id()?;
+        self.buffers.iter().find(|b| b.id == bid)
+    }
+
+    pub fn lua_text_buffer_mut(&mut self) -> Option<&mut Buffer> {
+        let idx = self.lua_text_tab_index()?;
+        let bid = self.tabs[idx].buffer_id()?;
+        self.buffers.iter_mut().find(|b| b.id == bid)
+    }
+
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
             let next = (self.active_tab + 1) % self.tabs.len();
@@ -1423,6 +1469,36 @@ mod tests {
         assert_eq!(b2.rope.to_string(), "hello\nworld");
         assert_eq!((b2.cursor_line, b2.cursor_col), (1, 3));
         assert!(b2.dirty);
+    }
+
+    #[test]
+    fn test_lua_text_buffer_falls_back_past_terminal_tab() {
+        // v0.7.1: Lua pyro.buffer.* must keep working while a terminal
+        // (workarea) tab is active by falling back to the nearest text tab.
+        let mut ws = Workspace::new(None);
+        if let Some(b) = ws.active_buffer_mut() {
+            b.insert_str("hello\n");
+        }
+        assert_eq!(ws.lua_text_buffer().unwrap().rope.to_string(), "hello\n");
+
+        ws.open_terminal_tab("drawer", 100, 30);
+        assert!(ws.active_buffer().is_none());
+        assert!(ws.active_buffer_mut().is_none());
+        assert_eq!(ws.lua_text_buffer().unwrap().rope.to_string(), "hello\n");
+        ws.lua_text_buffer_mut().unwrap().insert_str("from lua");
+        assert_eq!(
+            ws.lua_text_buffer().unwrap().rope.to_string(),
+            "hello\nfrom lua"
+        );
+
+        // Terminal-only workspace: no text tab to fall back to.
+        let mut ws2 = Workspace::new(None);
+        let first = ws2.tabs[0].buffer_id();
+        assert!(first.is_some());
+        ws2.open_terminal_tab("term", 80, 24);
+        ws2.close_tab_at(0); // remove the only editor tab
+        assert!(ws2.lua_text_tab_index().is_none());
+        assert!(ws2.lua_text_buffer_mut().is_none());
     }
 
     #[test]
