@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.7.2
+
+### Fixed
+- TUI mouse input: `release` events were delivered with the stale `press` cell instead of the cell under the cursor when the button was let go. While a mouse hold was active, drag (`CursorMoved`) events were consumed by the TUI mouse router before the global cursor position was updated, so the subsequent `MouseInput` release — which carries no position of its own — read the position cached at press time. Drawing tools that size themselves by the drag distance (e.g. ascii-drawer rect/line/arrow) therefore always committed at their minimum size no matter how far the drag went. The router now refreshes the global cursor position on every routed `CursorMoved` (drag events themselves were always correct). Found via real-mouse testing on v0.7.1.
+
 ## [2026-12-19] — v0.7.1
 
 ### Fixed

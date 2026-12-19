@@ -7988,7 +7988,17 @@ impl PyroApp {
             return false;
         };
         let phys = match event {
-            WindowEvent::CursorMoved { position, .. } => (position.x as f32, position.y as f32),
+            WindowEvent::CursorMoved { position, .. } => {
+                // tm-07: MouseInput (press/release) events carry no position;
+                // they read `self.cursor_pos`. While a TUI mouse hold is
+                // active, drags are consumed here and never reach the main
+                // match that updates `cursor_pos`, so release used to report
+                // the stale press cell. Keep it fresh for every event that
+                // carries one.
+                let p = (position.x as f32, position.y as f32);
+                self.cursor_pos = p;
+                p
+            }
             _ => self.cursor_pos,
         };
         let pos = (phys.0 / s, phys.1 / s);
