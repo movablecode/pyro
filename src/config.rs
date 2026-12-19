@@ -514,6 +514,25 @@ pub fn plugins_local_dir_path() -> PathBuf {
     plugins_dir_path().join("local")
 }
 
+#[allow(dead_code)]
+pub fn legacy_plugins_dir_path() -> PathBuf {
+    exe_dir_file("pyro_legacy_plugins")
+}
+
+pub(crate) const BUNDLED_PLUGIN_NAMES: &[&str] = &[
+    "term_file_selector",
+    "ssh_terminal",
+    "ftp_sftp",
+    "tui_chart_demo",
+];
+
+pub(crate) fn legacy_plugins_dir_for(plugins_dir: &std::path::Path) -> PathBuf {
+    plugins_dir
+        .parent()
+        .unwrap_or(plugins_dir)
+        .join("pyro_legacy_plugins")
+}
+
 pub fn ensure_default_plugins() -> std::io::Result<()> {
     ensure_plugins_in_dir(&plugins_dir_path())
 }
@@ -554,6 +573,7 @@ pub(crate) fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()
     ];
 
     // Migrate legacy root plugins/* entries without overwriting user customizations.
+    let legacy_dir = legacy_plugins_dir_for(dir);
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -573,7 +593,8 @@ pub(crate) fn ensure_plugins_in_dir(dir: &std::path::Path) -> std::io::Result<()
                 if is_unmodified_bundled {
                     let _ = std::fs::remove_file(&path);
                 } else {
-                    let dst = local_dir.join(fname);
+                    let _ = std::fs::create_dir_all(&legacy_dir);
+                    let dst = legacy_dir.join(fname);
                     if !dst.exists() {
                         let _ = std::fs::rename(&path, &dst);
                     }
@@ -1255,10 +1276,13 @@ mod tests {
         assert!(ssh_src.contains("Press [r] or [Enter] to reconnect"));
         assert!(ftp_src.contains("prompt_mode") && ftp_src.contains("15~"));
 
-        // Stale unmodified bundled ssh_terminal.moon removed from root; user files protected in local/
+        // Stale unmodified bundled ssh_terminal.moon removed from root;
+        // customized bundled copy quarantined outside plugins/ into pyro_legacy_plugins/;
+        // non-bundled user files preserved in local/.
         assert!(!dir.join("ssh_terminal.moon").exists());
+        assert!(!dir.join("local/ftp_sftp.moon").exists());
         assert_eq!(
-            std::fs::read_to_string(dir.join("local/ftp_sftp.moon")).unwrap(),
+            std::fs::read_to_string(legacy_plugins_dir_for(&dir).join("ftp_sftp.moon")).unwrap(),
             "-- user customized"
         );
         assert_eq!(
@@ -1267,6 +1291,7 @@ mod tests {
         );
         assert!(dir.join("installed").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(legacy_plugins_dir_for(&dir));
     }
 
     fn win_geom_full() -> WindowGeometry {

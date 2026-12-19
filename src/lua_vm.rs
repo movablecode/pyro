@@ -3915,15 +3915,51 @@ impl LuaVm {
         *self.bus_grants.borrow_mut() =
             crate::plugin_manifest::load_bus_grants(&self.lua, plugins_dir);
 
+        // Quarantine legacy flat local/*.moon files that collide with builtin plugin names.
+        let builtin_dir = plugins_dir.join("builtin");
+        let mut builtin_names: std::collections::HashSet<String> =
+            crate::config::BUNDLED_PLUGIN_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        if let Ok(entries) = std::fs::read_dir(&builtin_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                        builtin_names.insert(n.to_string());
+                    }
+                }
+            }
+        }
+        Self::quarantine_legacy_local_plugins(plugins_dir, &builtin_names);
+
         let mut seen_names = std::collections::HashSet::<String>::new();
+        // Pre-load bundled builtins so they can never be shadowed by local/installed copies.
+        if builtin_dir.is_dir() {
+            let bundled_only: std::collections::HashSet<String> =
+                crate::config::BUNDLED_PLUGIN_NAMES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            self.load_plugins_from_single_dir(
+                &builtin_dir,
+                crate::plugin_manifest::PluginOrigin::Builtin,
+                &mut seen_names,
+                &mut errors,
+                false,
+                Some(&bundled_only),
+            );
+        }
+
         let tiers = [
             (plugins_dir.join("local"), crate::plugin_manifest::PluginOrigin::Local),
             (plugins_dir.join("installed"), crate::plugin_manifest::PluginOrigin::Installed),
-            (plugins_dir.join("builtin"), crate::plugin_manifest::PluginOrigin::Builtin),
+            (builtin_dir, crate::plugin_manifest::PluginOrigin::Builtin),
         ];
         for (tier_dir, origin) in &tiers {
             if tier_dir.is_dir() {
-                self.load_plugins_from_single_dir(tier_dir, *origin, &mut seen_names, &mut errors, false);
+                self.load_plugins_from_single_dir(tier_dir, *origin, &mut seen_names, &mut errors, false, None);
             }
         }
         // Backward compatibility for flat test directories or unmigrated root entries
@@ -3933,8 +3969,63 @@ impl LuaVm {
             &mut seen_names,
             &mut errors,
             true,
+            None,
         );
         errors
+    }
+
+    fn quarantine_legacy_local_plugins(
+        plugins_dir: &Path,
+        builtin_names: &std::collections::HashSet<String>,
+    ) {
+        let local_dir = plugins_dir.join("local");
+        let Ok(entries) = std::fs::read_dir(&local_dir) else {
+            return;
+        };
+        let legacy_dir = crate::config::legacy_plugins_dir_for(plugins_dir);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("moon") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !builtin_names.contains(stem) {
+                continue;
+            }
+            let Some(fname) = path.file_name() else {
+                continue;
+            };
+            if let Err(e) = std::fs::create_dir_all(&legacy_dir) {
+                eprintln!(
+                    "[pyro-plugin] WARN: failed to create legacy dir '{}': {e}",
+                    legacy_dir.display()
+                );
+                continue;
+            }
+            let dst = legacy_dir.join(fname);
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            match std::fs::rename(&path, &dst) {
+                Ok(()) => eprintln!(
+                    "[pyro-plugin] WARN: quarantined legacy local plugin '{}' to '{}'",
+                    path.display(),
+                    dst.display()
+                ),
+                Err(e) => eprintln!(
+                    "[pyro-plugin] WARN: failed to quarantine legacy local plugin '{}': {e}",
+                    path.display()
+                ),
+            }
+        }
     }
 
     fn load_plugins_from_single_dir(
@@ -3944,6 +4035,7 @@ impl LuaVm {
         seen_names: &mut std::collections::HashSet<String>,
         errors: &mut Vec<(String, String)>,
         skip_tier_dirs: bool,
+        name_filter: Option<&std::collections::HashSet<String>>,
     ) {
         let dir_str = dir.to_string_lossy().replace('\\', "/");
         let add_root_paths = format!(
@@ -3985,7 +4077,20 @@ impl LuaVm {
                             continue;
                         }
                     };
+                    if let Some(filter) = name_filter {
+                        if !filter.contains(&manifest.name) {
+                            continue;
+                        }
+                    }
                     if !seen_names.insert(manifest.name.clone()) {
+                        if origin != crate::plugin_manifest::PluginOrigin::Builtin
+                            && crate::config::BUNDLED_PLUGIN_NAMES.contains(&manifest.name.as_str())
+                        {
+                            eprintln!(
+                                "[pyro-plugin] WARN: local plugin '{}' shadows builtin — builtin wins",
+                                manifest.name
+                            );
+                        }
                         continue;
                     }
                     self.plugin_bus_specs
@@ -4022,7 +4127,20 @@ impl LuaVm {
                     continue;
                 }
 
+                if let Some(filter) = name_filter {
+                    if !filter.contains(&dir_name) {
+                        continue;
+                    }
+                }
                 if !seen_names.insert(dir_name.clone()) {
+                    if origin != crate::plugin_manifest::PluginOrigin::Builtin
+                        && crate::config::BUNDLED_PLUGIN_NAMES.contains(&dir_name.as_str())
+                    {
+                        eprintln!(
+                            "[pyro-plugin] WARN: local plugin '{}' shadows builtin — builtin wins",
+                            dir_name
+                        );
+                    }
                     continue;
                 }
                 let sub_str = path.to_string_lossy().replace('\\', "/");
@@ -4058,7 +4176,20 @@ impl LuaVm {
                     .and_then(|s| s.to_str())
                     .unwrap_or("plugin")
                     .to_string();
+                if let Some(filter) = name_filter {
+                    if !filter.contains(&plugin_name) {
+                        continue;
+                    }
+                }
                 if !seen_names.insert(plugin_name.clone()) {
+                    if origin != crate::plugin_manifest::PluginOrigin::Builtin
+                        && crate::config::BUNDLED_PLUGIN_NAMES.contains(&plugin_name.as_str())
+                    {
+                        eprintln!(
+                            "[pyro-plugin] WARN: local plugin '{}' shadows builtin — builtin wins",
+                            plugin_name
+                        );
+                    }
                     continue;
                 }
                 let _ = self.set_current_plugin(Some(&plugin_name));
@@ -9396,6 +9527,38 @@ mod tests {
                 .unwrap(),
             "installed"
         );
+    }
+
+    #[test]
+    fn test_bundled_builtin_wins_and_quarantines_legacy_local_flat_moon() {
+        let base = std::env::temp_dir().join(format!("pyro_test_shadow_fix_{}", std::process::id()));
+        let plugins_dir = base.join("plugins");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(plugins_dir.join("local/ssh_terminal")).unwrap();
+        // Legacy flat local/*.moon colliding with builtin ftp_sftp
+        std::fs::write(plugins_dir.join("local/ftp_sftp.moon"), "error('legacy ftp_sftp must not run')").unwrap();
+        // Directory-style local plugin shadowing bundled ssh_terminal -> builtin still wins
+        std::fs::write(plugins_dir.join("local/ssh_terminal/init.moon"), "export _shadow_ran = true").unwrap();
+
+        crate::config::ensure_plugins_in_dir(&plugins_dir).unwrap();
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        let errs = vm.load_plugins_dir(&plugins_dir);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        // Flat local/ftp_sftp.moon moved to ../pyro_legacy_plugins/ftp_sftp.moon
+        assert!(!plugins_dir.join("local/ftp_sftp.moon").exists());
+        assert!(base.join("pyro_legacy_plugins/ftp_sftp.moon").is_file());
+        // Builtin ftp_sftp and ssh_terminal won (local dir shadow did not run)
+        let cmds = vm.list_plugin_commands();
+        assert!(cmds.iter().any(|(id, _)| id.starts_with("ftp_sftp:")), "builtin ftp_sftp missing: {cmds:?}");
+        assert!(cmds.iter().any(|(id, _)| id.starts_with("ssh_terminal:")), "builtin ssh_terminal missing: {cmds:?}");
+        let ssh_env = vm.get_or_create_plugin_env("ssh_terminal").unwrap();
+        assert!(ssh_env.get::<mlua::Value>("_shadow_ran").unwrap().is_nil());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
