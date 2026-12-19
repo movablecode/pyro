@@ -592,6 +592,7 @@ pub struct LuaVm {
     plugin_bus_specs: Rc<RefCell<std::collections::HashMap<String, crate::plugin_manifest::BusSpec>>>,
     tui_timers: Rc<RefCell<Vec<TuiTimer>>>,
     tui_timer_next_id: Rc<Cell<u32>>,
+    clipboard: Rc<RefCell<Rc<crate::clipboard::AppClipboard>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -720,6 +721,7 @@ impl LuaVm {
         let plugin_bus_specs = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let tui_timers = Rc::new(RefCell::new(Vec::new()));
         let tui_timer_next_id = Rc::new(Cell::new(1));
+        let clipboard = Rc::new(RefCell::new(Rc::new(crate::clipboard::AppClipboard::new())));
         let vm = Self {
             lua,
             pnt,
@@ -743,11 +745,16 @@ impl LuaVm {
             plugin_bus_specs,
             tui_timers,
             tui_timer_next_id,
+            clipboard,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
         vm.lua.load(crate::pnt::SHARED_GLOBALS_RO_LUA).exec()?;
         Ok(vm)
+    }
+
+    pub fn set_clipboard(&self, clipboard: Rc<crate::clipboard::AppClipboard>) {
+        *self.clipboard.borrow_mut() = clipboard;
     }
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
@@ -3296,6 +3303,34 @@ impl LuaVm {
                 }
             })?,
         )?;
+
+        // --- pyro.clipboard.* ---
+        // No manifest permission required: local clipboard access matches
+        // existing editor copy/paste actions (user-initiated plugin commands).
+        let clip_tbl = self.lua.create_table()?;
+        let clip_set = self.clipboard.clone();
+        clip_tbl.set(
+            "set_text",
+            self.lua.create_function(move |_, text: String| {
+                let cb = clip_set.borrow().clone();
+                match cb.set_text(&text) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let clip_get = self.clipboard.clone();
+        clip_tbl.set(
+            "get_text",
+            self.lua.create_function(move |_, ()| {
+                let cb = clip_get.borrow().clone();
+                match cb.get_text() {
+                    Ok(text) => Ok((Some(text), Option::<String>::None)),
+                    Err(e) => Ok((Option::<String>::None, Some(e))),
+                }
+            })?,
+        )?;
+        pyro_tbl.set("clipboard", clip_tbl)?;
 
         // --- pyro.ssh.* (PTY + OpenSSH Client Bridge) ---
         let ssh_tbl: Table = pyro_tbl.get("ssh")?;
@@ -11807,5 +11842,86 @@ pyro.bus.publish "live.ready", "PNT_UP"
                     ("legacy:nop".to_string(), "Legacy No Owner".to_string()),
                 ]
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod clipboard_api_tests {
+        use super::*;
+
+        fn make_vm() -> LuaVm {
+            let ws = Rc::new(RefCell::new(Workspace::new(None)));
+            let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+            let reload_flag = Rc::new(std::cell::Cell::new(false));
+            let tui = Rc::new(RefCell::new(PopupTui::new()));
+            LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new")
+        }
+
+        #[test]
+        fn pyro_clipboard_roundtrip_empty_and_error_paths() {
+            let vm = make_vm();
+            let (cb, state) = crate::clipboard::fake::fake_clipboard();
+            vm.set_clipboard(Rc::new(cb));
+
+            // Empty clipboard read returns (nil, err) without throwing.
+            let (text, err): (Option<String>, Option<String>) = vm
+                .lua
+                .load("return pyro.clipboard.get_text()")
+                .eval()
+                .unwrap();
+            assert!(text.is_none());
+            assert!(err.as_deref().unwrap_or("").contains("empty"));
+
+            // set_text + get_text round-trip.
+            let (ok, err): (bool, Option<String>) = vm
+                .lua
+                .load(r#"return pyro.clipboard.set_text("hello pyro")"#)
+                .eval()
+                .unwrap();
+            assert!(ok);
+            assert!(err.is_none());
+
+            let (text, err): (Option<String>, Option<String>) = vm
+                .lua
+                .load("return pyro.clipboard.get_text()")
+                .eval()
+                .unwrap();
+            assert_eq!(text.as_deref(), Some("hello pyro"));
+            assert!(err.is_none());
+
+            // Empty string is allowed in set_text.
+            let (ok, err): (bool, Option<String>) = vm
+                .lua
+                .load(r#"return pyro.clipboard.set_text("")"#)
+                .eval()
+                .unwrap();
+            assert!(ok);
+            assert!(err.is_none());
+            let (text, err): (Option<String>, Option<String>) = vm
+                .lua
+                .load("return pyro.clipboard.get_text()")
+                .eval()
+                .unwrap();
+            assert_eq!(text.as_deref(), Some(""));
+            assert!(err.is_none());
+
+            // Error paths return (false/nil, err) instead of throwing.
+            state.borrow_mut().fail_write = true;
+            let (ok, err): (bool, Option<String>) = vm
+                .lua
+                .load(r#"return pyro.clipboard.set_text("fail")"#)
+                .eval()
+                .unwrap();
+            assert!(!ok);
+            assert!(err.as_deref().unwrap_or("").contains("fake write failure"));
+
+            state.borrow_mut().fail_read = true;
+            let (text, err): (Option<String>, Option<String>) = vm
+                .lua
+                .load("return pyro.clipboard.get_text()")
+                .eval()
+                .unwrap();
+            assert!(text.is_none());
+            assert!(err.as_deref().unwrap_or("").contains("fake read failure"));
         }
     }
