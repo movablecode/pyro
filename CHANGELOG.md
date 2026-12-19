@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.7.0
+
+### Added
+- TUI mouse input API (opt-in; unsubscribed TUIs, PTY terminal tabs and editor mouse behavior are unchanged). A Popup TUI subscribes with `pyro.tui.open { on_mouse = fn }`, a Workarea TUI tab with `pyro.term.on_mouse(id, fn)` (`nil` unsubscribes; unknown tab ids raise). The callback receives one event table `{ type = "press"|"release"|"drag"|"wheel", col, row, button, dx, dy, shift, ctrl, alt }` with 1-based, grid-clamped cell coordinates; `drag` is delivered only while a button is held (no hover events), `release` is always delivered, and pixel wheel deltas are converted to lines using the cell height. Routing covers Popup TUI windows, Popup TUI overlays (clicks outside are not delivered) and the active subscribed Workarea TUI tab. The routing decisions are a pure, unit-tested module (`src/tui_mouse.rs`, 21 new tests). Docs: new "Mouse Input" section in `docs/plugins/api/tui.md`, pointer in `docs/plugins/tui-kinds.md`.
+
 ## [2026-12-19] — v0.6.20
 
 ### Fixed

@@ -23,6 +23,7 @@ Workarea entry point) is kept and is an alias for the `kind = "workarea"` path.
 | Drawing | Cell API: `pyro.tui.clear` / `print` / `fill` / `box` / `hline` / `vline` | ANSI bytes: `pyro.term.write(id, text)`, `pyro.term.clear(id)` |
 | Pixel layer (charts, images) | `pyro.tui.px.*` | `pyro.term.px(id).*` (same calls) — see [Pixel Layer](/plugins/api/tui#pixel-layer) |
 | Input | `on_key(ev)` with decoded keys (`{ key, text, ctrl, shift, alt }`) | `on_input(id, bytes)` — raw terminal input bytes |
+| Mouse (0.7) | opt-in `on_mouse(ev)` option | opt-in `pyro.term.on_mouse(id, fn)` |
 | Resize | None — the grid never changes size | `on_resize(id, cols, rows)` on every content-area change |
 | Returns | `nil` | The new tab id (number) |
 | Typical use | Pickers, dialogs, small tools, games (Tetris) | Long-lived full-tab views: SFTP transfer tab, SSH terminal |
@@ -136,6 +137,15 @@ tab = pyro.tui.open
 
 pyro.term.write tab, "type to echo\r\n"  -- the id is returned by the open call
 ```
+
+## Mouse input
+
+Both kinds can opt in to mouse events (new in 0.7): a Popup TUI with the
+`on_mouse = fn` option of `pyro.tui.open`, a Workarea TUI with
+`pyro.term.on_mouse(id, fn)`. The callback gets one table
+`{ type = "press"|"release"|"drag"|"wheel", col, row, button, dx, dy, shift, ctrl, alt }`
+with 1-based cell coordinates of that TUI's grid. TUIs without a subscriber are
+untouched. Full reference and examples: [Mouse Input](/plugins/api/tui#mouse-input).
 
 ## Choosing a kind
 

@@ -17,7 +17,7 @@
 
 ## Methods
 
-- `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
+- `pyro.tui.open(opts[, on_key])` — Opens a **Popup TUI** with options (`title`, `cols` (20..200, default 88), `rows` (10..80, default 26), `window` (own OS window vs overlay), `context`, `on_key`, `on_mouse`), or — with `kind = "workarea"` — a **Workarea TUI** tab (returns its tab id). Unknown kinds error instead of silently opening a popup.
 - `pyro.tui.close()` — Closes the active TUI window.
 - `pyro.tui.size()` — Returns the current `{ cols, rows }` dimensions.
 - `pyro.tui.size_px()` — Returns `w, h, cell_w, cell_h`: the TUI's extent in **logical pixels** and the pixel size of one cell (currently `8.4 x 20`), for laying out the pixel layer.
@@ -248,6 +248,113 @@ These only matter if you tried the pixel layer in a development build before
   will appear darker/more saturated now — that is the color you asked for.
 
 
+## Mouse Input
+
+*New in 0.7.* A TUI can subscribe to the mouse. Nothing changes for a TUI that
+does not: no `on_mouse` means no events and no routing work (one nil check), the
+editor keeps its own mouse behavior, and PTY terminal tabs (SSH, local shells)
+keep selection / paste exactly as before.
+
+| Kind | Subscribe | Unsubscribe |
+| :--- | :--- | :--- |
+| Popup TUI | `pyro.tui.open { ..., on_mouse = fn }` | close / reopen the popup without `on_mouse` |
+| Workarea TUI | `pyro.term.on_mouse(id, fn)` (or `on_mouse = fn` in the `pyro.term.create` / `pyro.tui.open { kind = "workarea" }` options) | `pyro.term.on_mouse(id, nil)` |
+
+`pyro.term.on_mouse(id, fn)` registers or **replaces** the callback and returns
+`true`; it raises on an unknown tab id (like `pyro.term.px`). The callback
+receives exactly one argument, the event table, and runs in the same VM and
+event-loop context as `on_key`. If it raises, the error goes to stderr and a
+`TUI Plugin Error` alert is shown **once** per subscription; the session keeps
+running and later errors are only logged.
+
+### The event table
+
+```
+ev.type    "press" | "release" | "drag" | "wheel"
+ev.col     integer, 1-based cell column inside the grid (clamped to 1..cols)
+ev.row     integer, 1-based cell row (clamped to 1..rows)
+ev.button  "left" | "right" | "middle"      (nil for "wheel")
+ev.dx      wheel horizontal delta in lines  ("wheel" only; absent otherwise)
+ev.dy      wheel vertical delta in lines    ("wheel" only; positive = wheel up)
+ev.shift   boolean
+ev.ctrl    boolean
+ev.alt     boolean
+```
+
+Coordinates are in **cells of that TUI's grid** (the same 1-based `(x, y)` the
+`pyro.tui.print` calls use), never window pixels. Pixel-precise plugins can
+multiply by the cell size from `pyro.tui.size_px()` (`8.4 x 20` logical px).
+
+### When events are delivered
+
+- **press** — a button goes down while the pointer is inside the grid.
+- **drag** — the pointer moves to a new position inside the grid **while a
+  button is held** (between a delivered `press` and its `release`). There are
+  **no hover events** in v1. Motion outside the grid is not delivered.
+- **release** — the held button comes up. It is always delivered, wherever the
+  pointer is; `col`/`row` are clamped into the grid so a drag never loses its end.
+- **wheel** — scrolling while the pointer is inside the grid. `LineDelta`
+  wheels report lines; pixel-precision touchpads are converted with the cell
+  height (`pixels / 20`), so `dy` may be fractional.
+
+One button is tracked at a time: a second button pressed during a hold is
+ignored. Events are not coalesced; throttle by cell change in the plugin if you
+only care about cell transitions.
+
+### Where events go
+
+- **Popup TUI in its own window** — the pointer position inside that window,
+  relative to the grid (which is centered in the window).
+- **Popup TUI overlay** — the centered overlay in the main window. Clicks
+  *outside* the overlay are not delivered to the plugin, and delivering events never
+  changes what the editor does with them.
+- **Workarea TUI** — only the **active** tab, and only if it has a subscriber,
+  using the same grid origin as the terminal-tab click mapping. A delivered
+  event is consumed: the tab does not also start a text selection or paste.
+  Positions outside the tab's grid (sidebar, tab bar, status bar) are not delivered.
+
+### Example
+
+```moonscript
+-- Popup TUI: click to toggle cells, drag to paint.
+cells = {}
+paint = (c, r, on) -> cells["#{c},#{r}"] = on or nil
+
+pyro.tui.open
+  title: "paint"
+  cols: 40
+  rows: 12
+  on_key: (ev) -> pyro.tui.close! if ev.key == "Escape"
+  on_mouse: (ev) ->
+    switch ev.type
+      when "press"
+        paint ev.col, ev.row, ev.button == "left"
+      when "drag"
+        paint ev.col, ev.row, ev.button == "left"
+      when "wheel"
+        -- ev.dy > 0: wheel up
+        nil
+    pyro.tui.print ev.col, ev.row, (cells["#{ev.col},#{ev.row}"] and "#" or "."), 7, 1
+```
+
+```lua
+-- Workarea TUI tab (degrades gracefully on pyro < 0.7).
+local id = pyro.term.create({ title = "board", on_input = function() end })
+if pyro.term.on_mouse then
+  pyro.term.on_mouse(id, function(ev)
+    if ev.type == "press" and ev.button == "left" then
+      pyro.term.write(id, ("\27[%d;%dH*"):format(ev.row, ev.col))
+    end
+  end)
+else
+  -- keyboard-only fallback: pyro < 0.7 has no mouse API
+end
+```
+
+Plugins that need the API should declare `min_pyro: "0.7.0"` or feature-test
+`pyro.term.on_mouse ~= nil` as above. See also
+[TUI Kinds](/plugins/tui-kinds#mouse-input).
+
 ## Text Rendering (glyph cache)
 
 Popup TUIs and Workarea TUIs (terminal tabs) draw on a fixed monospace grid
@@ -276,5 +383,6 @@ blitted per cell with the cell's colour. Consequences for plugins:
 
 - [What's new in 0.6](/plugins/whats-new-0.6) — overview and migration notes
 - [TUI Kinds: Popup vs Workarea](/plugins/tui-kinds)
+- [Mouse Input](#mouse-input) — `on_mouse` / `pyro.term.on_mouse(id, fn)` (0.7)
 - [Example Plugin: tui-chart-demo](/plugins/tui-chart-demo) — truecolor cells + `pyro.term.px(id)` chart, end to end
 - [Terminal, SSH & SFTP](/plugins/api/term-ssh-sftp) — `pyro.term.px(id)` / `pyro.term.clear(id)`
