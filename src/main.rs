@@ -1891,6 +1891,8 @@ impl GpuState {
                 PaletteMode::PackageInstall => format!("Install Plugin: {}|", pal.query),
                 PaletteMode::PackageUpdate => format!("Update Plugin: {}|", pal.query),
                 PaletteMode::PackageRemove => format!("Remove Plugin: {}|", pal.query),
+                PaletteMode::PackageOpenPlugin => format!("Open Plugin: {}|", pal.query),
+                PaletteMode::PackagePluginCommands => format!("Plugin Command: {}|", pal.query),
             };
             self.dropdown_buffers[0].set_size(&mut self.font_system, Some(box_w - 24.0), Some(input_h));
             self.dropdown_buffers[0].set_text(
@@ -4112,6 +4114,8 @@ enum PaletteMode {
     PackageInstall,
     PackageUpdate,
     PackageRemove,
+    PackageOpenPlugin,
+    PackagePluginCommands,
 }
 
 struct CommandPalette {
@@ -4509,6 +4513,7 @@ struct PyroApp {
     /// (focus-in sweeps always run, unthrottled).
     last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
+    index_refresh_started: bool,
     package_index_refreshing: bool,
     /// tui-mouse: press..release tracker of the Popup TUI subscriber.
     tui_mouse: tui_mouse::MouseTracker,
@@ -4518,6 +4523,115 @@ struct PyroApp {
     tui_cursor_pos: (f32, f32),
     quit_in_progress: bool,
     pending_quit: bool,
+}
+
+fn build_package_install_items(
+    packages: Vec<crate::package_mgr::IndexPackage>,
+    lock_versions: &std::collections::HashMap<String, String>,
+    current_pyro: &str,
+) -> Vec<PaletteItem> {
+    let mut uninstalled = Vec::new();
+    let mut installed = Vec::new();
+    for p in packages {
+        let perms = if p.permissions.is_empty() {
+            "none".to_string()
+        } else {
+            p.permissions.join(",")
+        };
+        let ch_badge = if p.channel == "official" {
+            String::new()
+        } else {
+            format!("[{}] ", p.channel)
+        };
+        let installed_ver = lock_versions.get(&p.name);
+        let installed_badge = match installed_ver {
+            Some(v) => format!(" [installed v{v}]"),
+            None => String::new(),
+        };
+        let item = match crate::package_mgr::check_pyro_compat(
+            p.min_pyro.as_deref(),
+            p.max_pyro.as_deref(),
+            current_pyro,
+        ) {
+            Ok(()) => PaletteItem {
+                id: p.name.clone(),
+                label: format!(
+                    "{ch_badge}{} v{} [perms: {perms}] — {}{installed_badge}",
+                    p.name, p.version, p.description
+                ),
+            },
+            Err(reason) => PaletteItem {
+                id: format!("compat_err::{reason}"),
+                label: format!(
+                    "[incompatible] {ch_badge}{} v{} ({reason}){installed_badge}",
+                    p.name, p.version
+                ),
+            },
+        };
+        if installed_ver.is_some() {
+            installed.push(item);
+        } else {
+            uninstalled.push(item);
+        }
+    }
+    uninstalled.extend(installed);
+    uninstalled
+}
+
+fn format_plugin_command_label(id: &str, desc: &str, plugin: &str) -> String {
+    match (desc.is_empty(), plugin.is_empty()) {
+        (false, false) => format!("Plugin: {id}  —  {desc}  [{plugin}]"),
+        (true, false) => format!("Plugin: {id}  [{plugin}]"),
+        (false, true) => format!("Plugin: {id}  —  {desc}"),
+        (true, true) => format!("Plugin: {id}"),
+    }
+}
+
+fn build_open_plugin_items(
+    mut summary: Vec<(
+        String,
+        String,
+        crate::plugin_manifest::PluginOrigin,
+        bool,
+        crate::plugin_manifest::ManifestPermissions,
+    )>,
+) -> Vec<PaletteItem> {
+    summary.sort_by(|a, b| a.0.cmp(&b.0));
+    summary
+        .into_iter()
+        .map(|(name, ver, origin, _active, _perms)| {
+            let org = match origin {
+                crate::plugin_manifest::PluginOrigin::Builtin => "builtin",
+                crate::plugin_manifest::PluginOrigin::Installed => "installed",
+                crate::plugin_manifest::PluginOrigin::Local => "local",
+            };
+            PaletteItem {
+                id: name.clone(),
+                label: format!("{name}  (v{ver}, {org})"),
+            }
+        })
+        .collect()
+}
+
+fn build_plugin_commands_for_plugin(
+    commands: &[(String, String, String)],
+    plugin_name: &str,
+) -> Vec<PaletteItem> {
+    commands
+        .iter()
+        .filter(|(_, _, plugin)| plugin == plugin_name)
+        .map(|(cmd_id, desc, _)| {
+            let label = if desc.is_empty() {
+                cmd_id.clone()
+            } else {
+                format!("{cmd_id} — {desc}")
+            };
+            PaletteItem {
+                id: cmd_id.clone(),
+                label,
+            }
+        })
+        .collect()
 }
 
 impl PyroApp {
@@ -4686,6 +4800,7 @@ impl PyroApp {
             clipboard: clipboard::AppClipboard::new(),
             last_external_check: None,
             update_check_started: false,
+            index_refresh_started: false,
             package_index_refreshing: false,
             quit_in_progress: false,
             pending_quit: false,
@@ -5318,42 +5433,12 @@ impl PyroApp {
             self.pnt_status_notice = Some(format!("Offline — cached {ts}"));
         }
         let current_pyro = env!("CARGO_PKG_VERSION");
-        let items: Vec<PaletteItem> = idx
-            .packages
-            .into_iter()
-            .map(|p| {
-                let perms = if p.permissions.is_empty() {
-                    "none".to_string()
-                } else {
-                    p.permissions.join(",")
-                };
-                let ch_badge = if p.channel == "official" {
-                    String::new()
-                } else {
-                    format!("[{}] ", p.channel)
-                };
-                match crate::package_mgr::check_pyro_compat(
-                    p.min_pyro.as_deref(),
-                    p.max_pyro.as_deref(),
-                    current_pyro,
-                ) {
-                    Ok(()) => PaletteItem {
-                        id: p.name.clone(),
-                        label: format!(
-                            "{ch_badge}{} v{} [perms: {perms}] — {}",
-                            p.name, p.version, p.description
-                        ),
-                    },
-                    Err(reason) => PaletteItem {
-                        id: format!("compat_err::{reason}"),
-                        label: format!(
-                            "[incompatible] {ch_badge}{} v{} ({reason})",
-                            p.name, p.version
-                        ),
-                    },
-                }
-            })
-            .collect();
+        let lock_versions: std::collections::HashMap<String, String> =
+            crate::package_mgr::load_plugins_lock(&self.lua_vm.lua, &plugins_dir_path())
+                .into_iter()
+                .map(|e| (e.name, e.version))
+                .collect();
+        let items = build_package_install_items(idx.packages, &lock_versions, current_pyro);
         self.palette = Some(CommandPalette::new(items, PaletteMode::PackageInstall));
     }
 
@@ -6073,16 +6158,13 @@ impl PyroApp {
             PaletteItem { id: "package_update_plugins".into(), label: "Package: Update Plugins".into() },
             PaletteItem { id: "package_remove_plugin".into(), label: "Package: Remove Plugin...".into() },
             PaletteItem { id: "package_list_plugins".into(), label: "Package: List Installed Plugins".into() },
+            PaletteItem { id: "package_open_plugin".into(), label: "Package: Open Plugin...".into() },
             PaletteItem { id: "package_reload_plugins".into(), label: "Package: Reload Plugins".into() },
             PaletteItem { id: "package_review_bus_grants".into(), label: "Package: Review Bus Grants".into() },
             PaletteItem { id: "about".into(), label: "Help: About pyro".into() },
         ];
-        for (id, desc) in self.lua_vm.list_plugin_commands() {
-            let label = if desc.is_empty() {
-                format!("Plugin: {id}")
-            } else {
-                format!("Plugin: {id}  ?? {desc}")
-            };
+        for (id, desc, plugin) in self.lua_vm.list_plugin_commands_detailed() {
+            let label = format_plugin_command_label(&id, &desc, &plugin);
             items.push(PaletteItem { id, label });
         }
         self.palette = Some(CommandPalette::new(items, PaletteMode::Commands));
@@ -7586,6 +7668,19 @@ impl PyroApp {
                 }
                 self.request_redraw();
             }
+            "package_open_plugin" => {
+                let summary = self.lua_vm.list_plugins_summary();
+                let items = build_open_plugin_items(summary);
+                if items.is_empty() {
+                    self.modal = Some(ModalDialog::new(
+                        "Package: Open Plugin",
+                        "No plugins discovered.".to_string(),
+                    ));
+                } else {
+                    self.palette = Some(CommandPalette::new(items, PaletteMode::PackageOpenPlugin));
+                }
+                self.request_redraw();
+            }
             "package_list_plugins" => {
                 let summary = self.lua_vm.list_plugins_summary();
                 if summary.is_empty() {
@@ -8547,6 +8642,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         {
             self.update_check_started = true;
             self.spawn_update_check(false);
+        }
+        if !self.index_refresh_started
+            && self.screenshot_out.is_none()
+            && self.event_proxy.is_some()
+        {
+            self.index_refresh_started = true;
+            let cache_dir = crate::config::cache_dir_path();
+            let ttl = self.config.borrow().plugin_index_ttl_hours;
+            let now = crate::package_mgr::now_epoch_secs();
+            let stale = crate::package_mgr::load_cached_index(&cache_dir)
+                .map_or(true, |(_, m)| crate::package_mgr::is_cache_stale(&m, ttl, now));
+            if stale {
+                self.spawn_index_refresh(false);
+            }
         }
         if self.window.is_none() {
             let title = self
@@ -10417,6 +10526,31 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                                 self.modal = Some(ModalDialog::new("Remove Failed", e));
                                             }
                                         }
+                                    }
+                                    PaletteMode::PackageOpenPlugin => {
+                                        let cmds = self.lua_vm.list_plugin_commands_detailed();
+                                        let items = build_plugin_commands_for_plugin(&cmds, &cmd_id);
+                                        match items.len() {
+                                            0 => {
+                                                self.modal = Some(ModalDialog::new(
+                                                    "Package: Open Plugin",
+                                                    format!("Plugin '{cmd_id}' registers no commands."),
+                                                ));
+                                            }
+                                            1 => {
+                                                let target_cmd = items[0].id.clone();
+                                                self.execute_command(&target_cmd, Some(event_loop));
+                                            }
+                                            _ => {
+                                                self.palette = Some(CommandPalette::new(
+                                                    items,
+                                                    PaletteMode::PackagePluginCommands,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    PaletteMode::PackagePluginCommands => {
+                                        self.execute_command(&cmd_id, Some(event_loop));
                                     }
                                 }
                             }
@@ -14149,5 +14283,98 @@ mod g04_px {
         ws.borrow_mut().active_buffer_mut().unwrap().dirty = false;
         assert_eq!(plan_quit_step(&ws, &mut pending_quit), QuitStep::ExitNow);
         assert!(!pending_quit);
+    }
+
+    #[test]
+    fn m2_build_package_install_items_badges_and_sorts_installed_last() {
+        let pkg = |name: &str, ver: &str| crate::package_mgr::IndexPackage {
+            name: name.to_string(),
+            version: ver.to_string(),
+            description: format!("{name} desc"),
+            author: "author".to_string(),
+            repo: "example/pkg".to_string(),
+            tag: format!("v{ver}"),
+            tarball_url: "https://example.com/a.tar.gz".to_string(),
+            sha256: "0".repeat(64),
+            min_pyro: None,
+            max_pyro: None,
+            vm: "lua".to_string(),
+            permissions: Vec::new(),
+            tags: Vec::new(),
+            channel: "official".to_string(),
+        };
+        let packages = vec![
+            pkg("alpha", "1.0.0"),
+            pkg("beta", "2.0.0"),
+            pkg("gamma", "1.2.0"),
+            pkg("delta", "0.5.0"),
+        ];
+        let mut lock = std::collections::HashMap::new();
+        lock.insert("alpha".to_string(), "1.0.0".to_string());
+        lock.insert("gamma".to_string(), "1.1.0".to_string());
+
+        let items = build_package_install_items(packages, &lock, "0.8.0");
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        // Uninstalled first (preserving order), installed at bottom (preserving order).
+        assert_eq!(ids, vec!["beta", "delta", "alpha", "gamma"]);
+        assert!(!items[0].label.contains("[installed"));
+        assert!(!items[1].label.contains("[installed"));
+        assert!(items[2].label.ends_with(" [installed v1.0.0]"));
+        assert!(items[3].label.ends_with(" [installed v1.1.0]"));
+    }
+
+    #[test]
+    fn m2_format_plugin_command_label_variants() {
+        assert_eq!(
+            format_plugin_command_label("foo:run", "Run Foo", "foo"),
+            "Plugin: foo:run  —  Run Foo  [foo]"
+        );
+        assert_eq!(
+            format_plugin_command_label("foo:run", "", "foo"),
+            "Plugin: foo:run  [foo]"
+        );
+        assert_eq!(
+            format_plugin_command_label("legacy:run", "Legacy", ""),
+            "Plugin: legacy:run  —  Legacy"
+        );
+        assert_eq!(
+            format_plugin_command_label("legacy:run", "", ""),
+            "Plugin: legacy:run"
+        );
+    }
+
+    #[test]
+    fn m2_open_plugin_and_command_filtering_helpers() {
+        use crate::plugin_manifest::{ManifestPermissions, PluginOrigin};
+        let summary = vec![
+            ("zeta".into(), "0.1.0".into(), PluginOrigin::Installed, false, ManifestPermissions::default()),
+            ("alpha".into(), "1.0.0".into(), PluginOrigin::Builtin, true, ManifestPermissions::default()),
+            ("mid".into(), "0.2.0".into(), PluginOrigin::Local, false, ManifestPermissions::default()),
+        ];
+        let plugins = build_open_plugin_items(summary);
+        let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "mid", "zeta"]);
+        assert_eq!(plugins[0].label, "alpha  (v1.0.0, builtin)");
+        assert_eq!(plugins[1].label, "mid  (v0.2.0, local)");
+        assert_eq!(plugins[2].label, "zeta  (v0.1.0, installed)");
+
+        let cmds = vec![
+            ("alpha:one".into(), "One".into(), "alpha".into()),
+            ("alpha:two".into(), "".into(), "alpha".into()),
+            ("zeta:run".into(), "Run Zeta".into(), "zeta".into()),
+        ];
+        let alpha_cmds = build_plugin_commands_for_plugin(&cmds, "alpha");
+        assert_eq!(alpha_cmds.len(), 2);
+        assert_eq!(alpha_cmds[0].id, "alpha:one");
+        assert_eq!(alpha_cmds[0].label, "alpha:one — One");
+        assert_eq!(alpha_cmds[1].id, "alpha:two");
+        assert_eq!(alpha_cmds[1].label, "alpha:two");
+
+        let zeta_cmds = build_plugin_commands_for_plugin(&cmds, "zeta");
+        assert_eq!(zeta_cmds.len(), 1);
+        assert_eq!(zeta_cmds[0].id, "zeta:run");
+
+        let empty_cmds = build_plugin_commands_for_plugin(&cmds, "mid");
+        assert!(empty_cmds.is_empty());
     }
 }
