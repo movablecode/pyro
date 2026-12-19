@@ -4426,7 +4426,7 @@ fn hot_exit_due(current: u64, saved: u64, elapsed_ms: Option<u128>) -> bool {
 struct PyroApp {
     window: Option<Arc<Window>>,
     /// bug-01: the one app-lifetime system clipboard (see `clipboard.rs`).
-    clipboard: clipboard::AppClipboard,
+    clipboard: Rc<clipboard::AppClipboard>,
     gpu: Option<GpuState>,
     workspace: Rc<RefCell<Workspace>>,
     /// ed-10 hot exit: `Workspace::session_stamp` of the last session file
@@ -4653,6 +4653,8 @@ impl PyroApp {
             tui.clone(),
         )
         .expect("Failed to initialize LuaJIT VM");
+        let clipboard = Rc::new(clipboard::AppClipboard::new());
+        lua_vm.set_clipboard(clipboard.clone());
 
         let sess_path = session_file_path();
         if sess_path.exists() {
@@ -4797,7 +4799,7 @@ impl PyroApp {
             event_proxy: None,
             available_update: None,
             pnt_status_notice: None,
-            clipboard: clipboard::AppClipboard::new(),
+            clipboard,
             last_external_check: None,
             update_check_started: false,
             index_refresh_started: false,
@@ -13371,6 +13373,8 @@ mod tests {
             buf.set_text("");
         }
         let (cb, st) = clipboard::fake::fake_clipboard();
+        let cb = Rc::new(cb);
+        app.lua_vm.set_clipboard(cb.clone());
         app.clipboard = cb;
         (app, st)
     }

@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-19] — v0.8.1
+
+### Added
+- `pyro.clipboard` plugin API (`pyro.clipboard.set_text(s) -> ok, err`, `pyro.clipboard.get_text() -> text, err`), backed by the app's shared `AppClipboard` instance (`src/clipboard.rs`) so plugins share the same OS/Wayland/X11 clipboard lifecycle as editor and terminal copy/paste. No manifest permission is required; backend errors are returned as strings without throwing. Docs: `docs/plugins/api/clipboard.md`.
+
 ## [2026-12-19] — v0.8.0
 
 ### Added
