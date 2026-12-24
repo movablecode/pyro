@@ -2,7 +2,7 @@
 
 `pyro.game` is a lightweight, lazy-loaded 2D framebuffer renderer for plugins that need crisp pixel-art graphics in an independent OS window. It writes directly to a 32-bit RGBA framebuffer (no anti-aliasing) and presents via `winit` and `softbuffer` with **zero new crate dependencies**.
 
-> **Status (G2+G3):** Framebuffer surface, basic drawing primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, `Ctrl+K` game-key mode toggle hook, sprites (`load_sprite`/`free_sprite`/`sprite`), blend modes (`alpha`/`add`/`mul`/`none`), global `alpha`, and tilemaps (`tilemap`/`tiles`). Frame/input callbacks and bitmap font rendering are scheduled for G4–G5. See [Design: `pyro.game`](/design/game-renderer) for the full design.
+> **Status (G1–G4):** Framebuffer surface, primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, `Ctrl+K` game-key mode toggle, sprites (`load_sprite`/`free_sprite`/`sprite`), blend modes (`alpha`/`add`/`mul`/`none`), global `alpha`, tilemaps (`tilemap`/`tiles`), and frame loop / input callbacks (`start`/`run`/`stop`/`on_frame`/`on_key`/`on_mouse`/`key_mode`). Bitmap font rendering is scheduled for G5. See [Design: `pyro.game`](/design/game-renderer) for the full design.
 
 ## Lazy Loading
 
@@ -47,6 +47,12 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `sprite` | `pyro.game.sprite(handle, x, y[, opts])` | Blits a sprite at `(x, y)`. Options: `flip_x`, `flip_y`, `alpha`, `sx`, `sy` (integer scale uses nearest; fractional uses bilinear). |
 | `tilemap` | `pyro.game.tilemap({ tileset, tile_w, tile_h, cols, rows }) -> handle` | Creates a tilemap descriptor reusing a sprite handle as the tileset sheet. |
 | `tiles` | `pyro.game.tiles(handle, map, cam_x, cam_y)` | Draws a flat 1-based tile array (`0` = empty) with pixel camera offset `(cam_x, cam_y)` and viewport culling. |
+| `on_frame` | `pyro.game.on_frame(fn)` | Registers `fn(dt_sec)` called each frame while the loop is running (`nil` clears). |
+| `on_key` | `pyro.game.on_key(fn)` | Registers `fn(key, mods, pressed)` where `mods = { ctrl, shift, alt }` (`nil` clears). |
+| `on_mouse` | `pyro.game.on_mouse(fn)` | Registers `fn(x, y, button, pressed)` in logical game pixels; clicks inside black bars are ignored (`nil` clears). |
+| `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
+| `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale`, `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
+| `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
 
 ## Color Syntax
 
@@ -83,6 +89,6 @@ pyro.game.present()
 | **G1** | `open`/`close`/`size`/`is_open`, window 1:1 + letterbox resize, `Ctrl+0` reset, `Ctrl+K` hook, primitives (`clear`, `pixel`, `fill`/`fill_rect`, `rect`, `line`, `circle`, `fill_circle`, `clip`), `present`, lazy init | Done |
 | **G2** | `load_sprite`/`free_sprite`/`sprite` (PNG, LRU cache, nearest/bilinear, flip, alpha), `blend("alpha"\|"add"\|"mul"\|"none")`, `alpha(a)` | Done |
 | **G3** | `tilemap` + `tiles(handle, map, cam_x, cam_y)` with camera offset & culling | Done |
-| **G4** | `on_frame(dt_ms)` loop, `on_key`/`on_mouse`/`on_resize`, full `Ctrl+K` game-key mode routing | Planned |
+| **G4** | `on_frame(dt_sec)` loop, `on_key`/`on_mouse`, `start`/`run`/`stop`, `key_mode`, `Ctrl+0` reset, `Ctrl+K` toggle, logical mouse mapping | Done |
 | **G5** | Bitmap dot-matrix font (`text`, `text_width` — 8×8 ASCII + 16×16 Hangul atlas) | Planned |
 | **G6** | ROTTK-1 rewrite on `pyro.game` | Planned |

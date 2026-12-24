@@ -4623,6 +4623,7 @@ struct PyroApp {
     tui: Rc<RefCell<PopupTui>>,
     tui_window: Option<TuiWindow>,
     game_window: Option<game::window::GameWindow>,
+    game_cursor_pos: Option<(f64, f64)>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
     nav_back: Vec<(usize, usize, usize)>,
@@ -4916,6 +4917,7 @@ impl PyroApp {
             tui,
             tui_window: None,
             game_window: None,
+            game_cursor_pos: None,
             screenshot_out,
             preferred_visual_x: None,
             nav_back: Vec::new(),
@@ -8814,6 +8816,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         // Always re-arm: callbacks may have added/cancelled timers or closed
         // the TUI, and a stale past deadline would turn the loop busy.
         self.arm_tui_timer_wakeup(event_loop);
+
+        // Drive pyro.game frame loop when running (G4).
+        if self.lua_vm.game_loop.borrow().running && self.game_window.is_some() {
+            let now = std::time::Instant::now();
+            let dt_opt = self.lua_vm.game_loop.borrow_mut().tick_now(now);
+            if let Some(dt) = dt_opt {
+                self.lua_vm.dispatch_game_frame(dt);
+                self.sync_game_window(Some(event_loop));
+                if let Some(gw) = &self.game_window {
+                    gw.request_redraw();
+                }
+            }
+            let deadline = self.lua_vm.game_loop.borrow().next_deadline(now);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -8937,7 +8954,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         if self.game_window.as_ref().map_or(false, |gw| gw.window_id() == window_id) {
             match event {
                 WindowEvent::CloseRequested => {
+                    self.lua_vm.game_loop.borrow_mut().stop();
                     self.game_window = None;
+                    self.game_cursor_pos = None;
                     *self.lua_vm.game_surface.borrow_mut() = None;
                 }
                 WindowEvent::ModifiersChanged(mods) => {
@@ -8958,9 +8977,29 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.game_cursor_pos = Some((position.x, position.y));
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let btn = match button {
+                        winit::event::MouseButton::Left => "left",
+                        winit::event::MouseButton::Right => "right",
+                        winit::event::MouseButton::Middle => "middle",
+                        _ => "other",
+                    };
+                    if let (Some((wx, wy)), Some(gw)) = (self.game_cursor_pos, self.game_window.as_ref()) {
+                        if let Some((lx, ly)) = gw.cursor_logical(wx, wy) {
+                            self.lua_vm
+                                .dispatch_game_mouse(lx, ly, btn, state.is_pressed());
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let pressed = event.state.is_pressed();
                     let ctrl = self.modifiers.control_key();
-                    if ctrl {
+                    let shift = self.modifiers.shift_key();
+                    let alt = self.modifiers.alt_key();
+                    if pressed && ctrl {
                         if let Key::Character(c) = &event.logical_key {
                             if c.as_str() == "0" {
                                 if let (Some(gw), Some(surf)) = (
@@ -8969,13 +9008,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 ) {
                                     gw.reset_to_logical_size(surf.w, surf.h);
                                 }
+                                return;
                             } else if c.eq_ignore_ascii_case("k") {
                                 if let Some(surf) = self.lua_vm.game_surface.borrow_mut().as_mut() {
                                     surf.game_key_mode = !surf.game_key_mode;
                                 }
+                                return;
                             }
                         }
                     }
+                    let key_name = match &event.logical_key {
+                        Key::Character(c) => c.to_string(),
+                        Key::Named(n) => format!("{n:?}"),
+                        _ => "Unknown".to_string(),
+                    };
+                    self.lua_vm
+                        .dispatch_game_key(&key_name, ctrl, shift, alt, pressed);
                 }
                 _ => {}
             }

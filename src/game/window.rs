@@ -39,6 +39,39 @@ pub fn compute_viewport(
     (dst_x, dst_y, dst_w, dst_h, use_nearest)
 }
 
+/// Map window pixel coordinates `(px, py)` into logical game coordinates
+/// inside the aspect-locked letterboxed viewport. Returns `None` when the
+/// cursor falls inside the black bar margins, when coordinates are non-finite,
+/// or when sizes are zero.
+pub fn window_to_logical(
+    px: f64,
+    py: f64,
+    win_w: u32,
+    win_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> Option<(i32, i32)> {
+    if !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    let (vx, vy, vw, vh, _) = compute_viewport(win_w, win_h, logical_w, logical_h);
+    if vw == 0 || vh == 0 {
+        return None;
+    }
+    let vx0 = vx as f64;
+    let vy0 = vy as f64;
+    let vx1 = (vx.saturating_add(vw)) as f64;
+    let vy1 = (vy.saturating_add(vh)) as f64;
+    if px < vx0 || px >= vx1 || py < vy0 || py >= vy1 {
+        return None;
+    }
+    let max_x = (logical_w.saturating_sub(1)) as i32;
+    let max_y = (logical_h.saturating_sub(1)) as i32;
+    let lx = (((px - vx0) * logical_w as f64) / vw as f64).floor() as i32;
+    let ly = (((py - vy0) * logical_h as f64) / vh as f64).floor() as i32;
+    Some((lx.clamp(0, max_x), ly.clamp(0, max_y)))
+}
+
 #[inline]
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
@@ -159,6 +192,13 @@ impl GameWindow {
         self.window.request_redraw();
     }
 
+    /// Map OS window pixel coordinates into logical game coordinates, or `None`
+    /// when outside the aspect-locked viewport (inside black bars).
+    pub fn cursor_logical(&self, win_x: f64, win_y: f64) -> Option<(i32, i32)> {
+        let size = self.window.inner_size();
+        window_to_logical(win_x, win_y, size.width, size.height, self.logical_w, self.logical_h)
+    }
+
     pub fn present(&mut self, surf: &GameSurface) -> Result<(), String> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -239,5 +279,53 @@ mod tests {
         let mid = dst[1 * 3 + 1];
         let r = (mid >> 16) & 0xFF;
         assert!(r >= 120 && r <= 136, "expected mid gray, got r={r}");
+    }
+
+    #[test]
+    fn test_window_to_logical() {
+        // 1:1 exact
+        assert_eq!(window_to_logical(0.0, 0.0, 640, 480, 640, 480), Some((0, 0)));
+        assert_eq!(window_to_logical(639.9, 479.9, 640, 480, 640, 480), Some((639, 479)));
+        assert_eq!(window_to_logical(640.0, 100.0, 640, 480, 640, 480), None);
+        assert_eq!(window_to_logical(-1.0, 10.0, 640, 480, 640, 480), None);
+
+        // 2x integer scale
+        assert_eq!(window_to_logical(20.0, 40.0, 1280, 960, 640, 480), Some((10, 20)));
+        assert_eq!(window_to_logical(1279.0, 959.0, 1280, 960, 640, 480), Some((639, 479)));
+
+        // Pillarbox: 1200x720 -> viewport x=120..1080, y=0..720 (vw=960, vh=720)
+        assert_eq!(window_to_logical(119.9, 360.0, 1200, 720, 640, 480), None); // left bar
+        assert_eq!(window_to_logical(1080.0, 360.0, 1200, 720, 640, 480), None); // right bar
+        assert_eq!(window_to_logical(120.0, 0.0, 1200, 720, 640, 480), Some((0, 0)));
+        assert_eq!(window_to_logical(600.0, 360.0, 1200, 720, 640, 480), Some((320, 240)));
+
+        // Letterbox: 640x600 -> viewport x=0..640, y=60..540 (vw=640, vh=480)
+        assert_eq!(window_to_logical(320.0, 59.9, 640, 600, 640, 480), None); // top bar
+        assert_eq!(window_to_logical(320.0, 540.0, 640, 600, 640, 480), None); // bottom bar
+        assert_eq!(window_to_logical(10.0, 60.0, 640, 600, 640, 480), Some((10, 0)));
+        assert_eq!(window_to_logical(639.0, 539.0, 640, 600, 640, 480), Some((639, 479)));
+
+        // Zero sizes and non-finite coords
+        assert_eq!(window_to_logical(0.0, 0.0, 0, 480, 640, 480), None);
+        assert_eq!(window_to_logical(0.0, 0.0, 640, 480, 0, 480), None);
+        assert_eq!(window_to_logical(f64::NAN, 10.0, 640, 480, 640, 480), None);
+        assert_eq!(window_to_logical(10.0, f64::INFINITY, 640, 480, 640, 480), None);
+    }
+
+    #[test]
+    fn test_compute_viewport_symmetry() {
+        // Ultrawide pillarbox
+        let (vx, vy, vw, vh, _) = compute_viewport(2000, 480, 640, 480);
+        assert_eq!(vy, 0);
+        assert_eq!(vh, 480);
+        assert_eq!(vw, 640);
+        assert_eq!(vx, 2000 - (vx + vw));
+
+        // Ultratall letterbox
+        let (vx2, vy2, vw2, vh2, _) = compute_viewport(640, 1480, 640, 480);
+        assert_eq!(vx2, 0);
+        assert_eq!(vw2, 640);
+        assert_eq!(vh2, 480);
+        assert_eq!(vy2, 1480 - (vy2 + vh2));
     }
 }

@@ -602,6 +602,10 @@ pub struct LuaVm {
     game_next_sprite: Rc<Cell<u32>>,
     game_tilemaps: Rc<RefCell<std::collections::HashMap<u32, crate::game::tilemap::Tilemap>>>,
     game_next_tilemap: Rc<Cell<u32>>,
+    pub game_loop: Rc<RefCell<crate::game::loop_state::GameLoop>>,
+    game_on_frame: Rc<RefCell<Option<RegistryKey>>>,
+    game_on_key: Rc<RefCell<Option<RegistryKey>>>,
+    game_on_mouse: Rc<RefCell<Option<RegistryKey>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -742,6 +746,10 @@ impl LuaVm {
         let game_next_sprite = Rc::new(Cell::new(1));
         let game_tilemaps = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let game_next_tilemap = Rc::new(Cell::new(1));
+        let game_loop = Rc::new(RefCell::new(crate::game::loop_state::GameLoop::default()));
+        let game_on_frame = Rc::new(RefCell::new(None));
+        let game_on_key = Rc::new(RefCell::new(None));
+        let game_on_mouse = Rc::new(RefCell::new(None));
         let vm = Self {
             lua,
             pnt,
@@ -775,6 +783,10 @@ impl LuaVm {
             game_next_sprite,
             game_tilemaps,
             game_next_tilemap,
+            game_loop,
+            game_on_frame,
+            game_on_key,
+            game_on_mouse,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -784,6 +796,55 @@ impl LuaVm {
 
     pub fn set_clipboard(&self, clipboard: Rc<crate::clipboard::AppClipboard>) {
         *self.clipboard.borrow_mut() = clipboard;
+    }
+
+    pub fn dispatch_game_frame(&self, dt_sec: f64) -> bool {
+        let cb: Option<Function> = self
+            .game_on_frame
+            .borrow()
+            .as_ref()
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        if let Some(f) = cb {
+            return invoke_lua_callback("game", "on_frame", &f, dt_sec);
+        }
+        false
+    }
+
+    pub fn dispatch_game_key(
+        &self,
+        key: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        pressed: bool,
+    ) -> bool {
+        let cb: Option<Function> = self
+            .game_on_key
+            .borrow()
+            .as_ref()
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let Some(f) = cb else {
+            return false;
+        };
+        let Ok(mods) = self.lua.create_table() else {
+            return false;
+        };
+        let _ = mods.set("ctrl", ctrl);
+        let _ = mods.set("shift", shift);
+        let _ = mods.set("alt", alt);
+        invoke_lua_callback("game", "on_key", &f, (key.to_string(), mods, pressed))
+    }
+
+    pub fn dispatch_game_mouse(&self, x: i32, y: i32, button: &str, pressed: bool) -> bool {
+        let cb: Option<Function> = self
+            .game_on_mouse
+            .borrow()
+            .as_ref()
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let Some(f) = cb else {
+            return false;
+        };
+        invoke_lua_callback("game", "on_mouse", &f, (x, y, button.to_string(), pressed))
     }
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
@@ -3409,6 +3470,152 @@ impl LuaVm {
                     },
                 )?,
             )?;
+
+            // --- G4: frame loop / input callbacks / key_mode / start / run / stop ---
+            let gof = self.game_on_frame.clone();
+            game_tbl.set(
+                "on_frame",
+                self.lua.create_function(move |lua, cb: Option<Function>| {
+                    let mut slot = gof.borrow_mut();
+                    if let Some(old) = slot.take() {
+                        let _ = lua.remove_registry_value(old);
+                    }
+                    if let Some(f) = cb {
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let gok = self.game_on_key.clone();
+            game_tbl.set(
+                "on_key",
+                self.lua.create_function(move |lua, cb: Option<Function>| {
+                    let mut slot = gok.borrow_mut();
+                    if let Some(old) = slot.take() {
+                        let _ = lua.remove_registry_value(old);
+                    }
+                    if let Some(f) = cb {
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let gom = self.game_on_mouse.clone();
+            game_tbl.set(
+                "on_mouse",
+                self.lua.create_function(move |lua, cb: Option<Function>| {
+                    let mut slot = gom.borrow_mut();
+                    if let Some(old) = slot.take() {
+                        let _ = lua.remove_registry_value(old);
+                    }
+                    if let Some(f) = cb {
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "key_mode",
+                self.lua.create_function(move |_, val: Option<bool>| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Ok(false);
+                    };
+                    if let Some(v) = val {
+                        surf.game_key_mode = v;
+                    }
+                    Ok(surf.game_key_mode)
+                })?,
+            )?;
+
+            let gloop = self.game_loop.clone();
+            game_tbl.set(
+                "stop",
+                self.lua.create_function(move |_, ()| {
+                    gloop.borrow_mut().stop();
+                    Ok(())
+                })?,
+            )?;
+
+            let gloop = self.game_loop.clone();
+            let gs = self.game_surface.clone();
+            let gopen = self.game_pending_open.clone();
+            let gof = self.game_on_frame.clone();
+            let gok = self.game_on_key.clone();
+            let gom = self.game_on_mouse.clone();
+            let start_fn = self.lua.create_function(move |lua, opts: Option<Table>| {
+                let mut w = crate::game::DEFAULT_W;
+                let mut h = crate::game::DEFAULT_H;
+                let mut scale = 1u32;
+                let mut title = "pyro game".to_string();
+                let mut fps = crate::game::loop_state::DEFAULT_FPS;
+                let mut should_open = gs.borrow().is_none();
+                if let Some(t) = opts {
+                    if let Ok(v) = t.get::<u32>("w") {
+                        w = v.clamp(1, 4096);
+                        should_open = true;
+                    }
+                    if let Ok(v) = t.get::<u32>("h") {
+                        h = v.clamp(1, 4096);
+                        should_open = true;
+                    }
+                    if let Ok(v) = t.get::<u32>("scale") {
+                        scale = v.clamp(1, 8);
+                    }
+                    if let Ok(v) = t.get::<String>("title") {
+                        title = v;
+                    }
+                    if let Ok(v) = t.get::<u32>("fps") {
+                        fps = v.clamp(1, 120);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_frame") {
+                        let mut slot = gof.borrow_mut();
+                        if let Some(old) = slot.take() {
+                            let _ = lua.remove_registry_value(old);
+                        }
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_key") {
+                        let mut slot = gok.borrow_mut();
+                        if let Some(old) = slot.take() {
+                            let _ = lua.remove_registry_value(old);
+                        }
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_mouse") {
+                        let mut slot = gom.borrow_mut();
+                        if let Some(old) = slot.take() {
+                            let _ = lua.remove_registry_value(old);
+                        }
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                }
+                if should_open {
+                    let mut surf = crate::game::GameSurface::new(w, h);
+                    surf.title = title.clone();
+                    surf.scale = scale;
+                    surf.fps = fps;
+                    *gs.borrow_mut() = Some(surf);
+                    *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
+                        w,
+                        h,
+                        scale,
+                        title,
+                        fps,
+                    });
+                }
+                let mut lp = gloop.borrow_mut();
+                lp.set_fps(fps);
+                lp.start();
+                Ok((w, h))
+            })?;
+            game_tbl.set("start", start_fn.clone())?;
+            // Non-blocking inside pyro's event loop so editor UI never blocks.
+            game_tbl.set("run", start_fn)?;
 
             pyro_tbl.set("game", game_tbl)?;
         }
@@ -12609,5 +12816,82 @@ pyro.bus.publish "live.ready", "PNT_UP"
             }
 
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_loop_and_input() {
+            let vm = make_vm();
+            vm.lua
+                .load(
+                    r#"
+                    frames = 0
+                    acc_dt = 0
+                    keys = {}
+                    clicks = {}
+                    pyro.game.start({
+                        w = 32,
+                        h = 24,
+                        fps = 60,
+                        title = "G4 Test",
+                        on_frame = function(dt)
+                            frames = frames + 1
+                            acc_dt = acc_dt + dt
+                        end,
+                        on_key = function(key, mods, pressed)
+                            keys[#keys + 1] = { key = key, ctrl = mods.ctrl, pressed = pressed }
+                        end,
+                        on_mouse = function(x, y, btn, pressed)
+                            clicks[#clicks + 1] = { x = x, y = y, btn = btn, pressed = pressed }
+                        end,
+                    })
+                    assert(pyro.game.is_open(), "start should open surface")
+                    assert(pyro.game.key_mode() == false)
+                    assert(pyro.game.key_mode(true) == true)
+                    assert(pyro.game.key_mode() == true)
+                    "#,
+                )
+                .exec()
+                .unwrap();
+
+            // Step 2 frames at 60 fps
+            for _ in 0..2 {
+                let dt = vm
+                    .game_loop
+                    .borrow_mut()
+                    .step(1.0 / 60.0)
+                    .expect("frame should fire at 1/60s");
+                assert!(vm.dispatch_game_frame(dt));
+            }
+            assert!(vm.dispatch_game_key("ArrowLeft", false, false, false, true));
+            assert!(vm.dispatch_game_key("k", true, false, false, false));
+            assert!(vm.dispatch_game_mouse(10, 12, "left", true));
+
+            let (frames, acc_dt, kcount, k1, ccount, cx, cy, cbtn): (
+                i64,
+                f64,
+                i64,
+                String,
+                i64,
+                i64,
+                i64,
+                String,
+            ) = vm
+                .lua
+                .load(
+                    r#"
+                    pyro.game.stop()
+                    return frames, acc_dt, #keys, keys[1].key, #clicks, clicks[1].x, clicks[1].y, clicks[1].btn
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert_eq!(frames, 2);
+            assert!((acc_dt - 2.0 / 60.0).abs() < 1e-6);
+            assert_eq!(kcount, 2);
+            assert_eq!(k1, "ArrowLeft");
+            assert_eq!(ccount, 1);
+            assert_eq!((cx, cy), (10, 12));
+            assert_eq!(cbtn, "left");
+            assert!(vm.game_loop.borrow_mut().step(1.0 / 60.0).is_none());
         }
     }

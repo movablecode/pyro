@@ -4,6 +4,7 @@
 //! `softbuffer 0.4`. Alpha blending is computed against the destination pixel
 //! during writes according to `self.blend`.
 
+pub mod loop_state;
 pub mod sprite;
 pub mod tilemap;
 pub mod window;
