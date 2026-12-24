@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-25] — v0.8.4
+
+### Added
+- **`pyro.game` 2D game renderer (G1–G5)**: lazy-loaded, independent-window 2D framebuffer engine for game plugins — `GameSurface` primitives (clear/pixel/fill/line/rect/circle, clip, global alpha), winit window at 1:1 logical resolution with aspect-preserving black bars on resize, `Ctrl+0` (reset to 1:1) and `Ctrl+K` (game-key mode), PNG sprite loading with LRU cache + nearest/bilinear blit, blend modes (`alpha`/`add`/`mul`/`none`), tilemap drawing with camera + culling, frame loop (`on_frame(dt)`, `on_key`, `on_mouse`, logical mouse mapping), and bitmap dot-matrix fonts (8×8 ASCII + 16×16 KS X 1001 Hangul, 2,350 glyphs). Lua API: `pyro.game.*`. No new crates; TUI/px/editor paths unchanged.
+
 ## [2026-12-25] — v0.8.3
 
 ### Added
