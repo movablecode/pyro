@@ -593,6 +593,10 @@ pub struct LuaVm {
     tui_timers: Rc<RefCell<Vec<TuiTimer>>>,
     tui_timer_next_id: Rc<Cell<u32>>,
     clipboard: Rc<RefCell<Rc<crate::clipboard::AppClipboard>>>,
+    pub game_surface: Rc<RefCell<Option<crate::game::GameSurface>>>,
+    pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
+    pub game_pending_close: Rc<Cell<bool>>,
+    pub game_pending_present: Rc<Cell<bool>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -722,6 +726,10 @@ impl LuaVm {
         let tui_timers = Rc::new(RefCell::new(Vec::new()));
         let tui_timer_next_id = Rc::new(Cell::new(1));
         let clipboard = Rc::new(RefCell::new(Rc::new(crate::clipboard::AppClipboard::new())));
+        let game_surface = Rc::new(RefCell::new(None));
+        let game_pending_open = Rc::new(RefCell::new(None));
+        let game_pending_close = Rc::new(Cell::new(false));
+        let game_pending_present = Rc::new(Cell::new(false));
         let vm = Self {
             lua,
             pnt,
@@ -746,6 +754,10 @@ impl LuaVm {
             tui_timers,
             tui_timer_next_id,
             clipboard,
+            game_surface,
+            game_pending_open,
+            game_pending_close,
+            game_pending_present,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -2926,6 +2938,278 @@ impl LuaVm {
         }
         let clear_interval: mlua::Function = tui_tbl.get("clear_interval")?;
         timer_tbl.set("cancel", clear_interval)?;
+
+        // --- pyro.game.* (G1: lazy 2D framebuffer renderer stub) ---
+        // Zero allocation at startup; GameSurface is created only on open().
+        {
+            fn game_color_arg(v: LuaValue) -> LuaResult<[u8; 4]> {
+                match v {
+                    LuaValue::Integer(i) => {
+                        if !(0..=15).contains(&i) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "game palette index must be 0..=15 (got {i})"
+                            )));
+                        }
+                        crate::game::parse_color_palette(i as u8)
+                            .map_err(mlua::Error::RuntimeError)
+                    }
+                    LuaValue::Number(n) => {
+                        let i = n as i64;
+                        if !(0..=15).contains(&i) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "game palette index must be 0..=15 (got {n})"
+                            )));
+                        }
+                        crate::game::parse_color_palette(i as u8)
+                            .map_err(mlua::Error::RuntimeError)
+                    }
+                    LuaValue::String(s) => crate::game::parse_color_hex(&s.to_string_lossy())
+                        .map_err(mlua::Error::RuntimeError),
+                    other => Err(mlua::Error::RuntimeError(format!(
+                        "game color must be palette 0-15, '#rrggbb', or '#rrggbbaa' (got {})",
+                        other.type_name()
+                    ))),
+                }
+            }
+
+            let game_tbl = self.lua.create_table()?;
+            let gs = self.game_surface.clone();
+            let gopen = self.game_pending_open.clone();
+            let gclose = self.game_pending_close.clone();
+            let gpres = self.game_pending_present.clone();
+            game_tbl.set(
+                "open",
+                self.lua.create_function(move |_, opts: Option<Table>| {
+                    let mut w = crate::game::DEFAULT_W;
+                    let mut h = crate::game::DEFAULT_H;
+                    let mut scale = 1u32;
+                    let mut fps = 30u32;
+                    let mut title = "pyro game".to_string();
+                    if let Some(t) = opts {
+                        if let Ok(Some(v)) = t.get::<Option<i64>>("w") {
+                            w = v.clamp(1, 4096) as u32;
+                        }
+                        if let Ok(Some(v)) = t.get::<Option<i64>>("h") {
+                            h = v.clamp(1, 4096) as u32;
+                        }
+                        if let Ok(Some(v)) = t.get::<Option<i64>>("scale") {
+                            scale = v.clamp(1, 8) as u32;
+                        }
+                        if let Ok(Some(v)) = t.get::<Option<i64>>("fps") {
+                            fps = v.clamp(16, 60) as u32;
+                        }
+                        if let Ok(Some(v)) = t.get::<Option<String>>("title") {
+                            title = v;
+                        }
+                    }
+                    let mut surf = crate::game::GameSurface::new(w, h);
+                    surf.scale = scale;
+                    surf.fps = fps;
+                    surf.title = title.clone();
+                    *gs.borrow_mut() = Some(surf);
+                    *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
+                        w,
+                        h,
+                        scale,
+                        title,
+                        fps,
+                    });
+                    gclose.set(false);
+                    gpres.set(true);
+                    Ok((w, h))
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            let gopen = self.game_pending_open.clone();
+            let gclose = self.game_pending_close.clone();
+            let gpres = self.game_pending_present.clone();
+            game_tbl.set(
+                "close",
+                self.lua.create_function(move |_, ()| {
+                    *gs.borrow_mut() = None;
+                    *gopen.borrow_mut() = None;
+                    gpres.set(false);
+                    gclose.set(true);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "size",
+                self.lua.create_function(move |_, ()| {
+                    match gs.borrow().as_ref() {
+                        Some(s) => Ok((Some(s.w), Some(s.h))),
+                        None => Ok((None, None)),
+                    }
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "is_open",
+                self.lua.create_function(move |_, ()| Ok(gs.borrow().is_some()))?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "clear",
+                self.lua.create_function(move |_, c: LuaValue| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.clear(col);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "pixel",
+                self.lua.create_function(move |_, (x, y, c): (i32, i32, LuaValue)| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.pixel(x, y, col);
+                    Ok(())
+                })?,
+            )?;
+
+            for fname in ["fill", "fill_rect"] {
+                let gs = self.game_surface.clone();
+                game_tbl.set(
+                    fname,
+                    self.lua.create_function(move |_, (x, y, w, h, c): (i32, i32, i32, i32, LuaValue)| {
+                        let col = game_color_arg(c)?;
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        surf.fill(x, y, w, h, col);
+                        Ok(())
+                    })?,
+                )?;
+            }
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "rect",
+                self.lua.create_function(move |_, (x, y, w, h, c): (i32, i32, i32, i32, LuaValue)| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.rect(x, y, w, h, col);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "line",
+                self.lua.create_function(move |_, (x1, y1, x2, y2, c): (i32, i32, i32, i32, LuaValue)| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.line(x1, y1, x2, y2, col);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "circle",
+                self.lua.create_function(move |_, (cx, cy, r, c): (i32, i32, i32, LuaValue)| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.circle(cx, cy, r, col);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "fill_circle",
+                self.lua.create_function(move |_, (cx, cy, r, c): (i32, i32, i32, LuaValue)| {
+                    let col = game_color_arg(c)?;
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.fill_circle(cx, cy, r, col);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "clip",
+                self.lua.create_function(
+                    move |_, (x, y, w, h): (Option<i32>, Option<i32>, Option<i32>, Option<i32>)| {
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        match (x, y, w, h) {
+                            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => {
+                                surf.set_clip(Some(crate::game::ClipRect {
+                                    x,
+                                    y,
+                                    w: w as u32,
+                                    h: h as u32,
+                                }));
+                            }
+                            _ => surf.set_clip(None),
+                        }
+                        Ok(())
+                    },
+                )?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            let gpres = self.game_pending_present.clone();
+            game_tbl.set(
+                "present",
+                self.lua.create_function(move |_, ()| {
+                    if gs.borrow().is_none() {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    }
+                    gpres.set(true);
+                    Ok(())
+                })?,
+            )?;
+
+            pyro_tbl.set("game", game_tbl)?;
+        }
 
         // --- pyro.term_profiles.* (term-01: local terminal profiles) ---
         // Detection is the pure crate::term_profiles core; `open` below is
@@ -11992,5 +12276,70 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 ]
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_lazy_init_and_primitives() {
+            let vm = make_vm();
+            // Lazy: no surface allocated at startup
+            assert!(vm.game_surface.borrow().is_none());
+            let (is_open, w_nil, clear_err): (bool, LuaValue, bool) = vm
+                .lua
+                .load(
+                    r#"
+                    local ok_clear = pcall(pyro.game.clear, 0)
+                    local w = pyro.game.size()
+                    return pyro.game.is_open(), w, (not ok_clear)
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert!(!is_open);
+            assert!(matches!(w_nil, LuaValue::Nil));
+            assert!(clear_err, "clear before open must error");
+
+            // Open default 640x480 and draw primitives
+            let (ow, oh, open_after): (u32, u32, bool) = vm
+                .lua
+                .load(
+                    r##"
+                    local w, h = pyro.game.open({ title = "G1 Test", scale = 2, fps = 30 })
+                    pyro.game.clear("#000000")
+                    pyro.game.pixel(5, 6, "#ff0000")
+                    pyro.game.fill(10, 10, 4, 4, "#00ff00")
+                    pyro.game.rect(20, 20, 5, 5, "#0000ff")
+                    pyro.game.line(0, 0, 3, 3, 15)
+                    pyro.game.circle(40, 40, 5, "#ffff00")
+                    pyro.game.fill_circle(60, 60, 3, "#ff00ff")
+                    pyro.game.clip(2, 2, 2, 2)
+                    pyro.game.fill(0, 0, 10, 10, "#123456")
+                    pyro.game.clip()
+                    pyro.game.present()
+                    return w, h, pyro.game.is_open()
+                    "##,
+                )
+                .eval()
+                .unwrap();
+            assert_eq!((ow, oh), (640, 480));
+            assert!(open_after);
+            assert!(vm.game_pending_open.borrow().is_some());
+            assert!(vm.game_pending_present.get());
+
+            {
+                let guard = vm.game_surface.borrow();
+                let s = guard.as_ref().expect("game surface must exist after open");
+                assert_eq!(s.fb[6 * 640 + 5], 0xFF0000);
+                assert_eq!(s.fb[10 * 640 + 10], 0x00FF00);
+                assert_eq!(s.fb[20 * 640 + 20], 0x0000FF);
+                assert_eq!(s.fb[60 * 640 + 60], 0xFF00FF);
+                // Clip test: (2,2) overwritten by #123456, (1,1) stays white from line(0,0,3,3,15)
+                assert_eq!(s.fb[2 * 640 + 2], 0x123456);
+                assert_eq!(s.fb[1 * 640 + 1], crate::game::pack_rgb(240, 246, 252));
+            }
+
+            // Close drops surface
+            vm.lua.load("pyro.game.close()").exec().unwrap();
+            assert!(vm.game_surface.borrow().is_none());
+            assert!(vm.game_pending_close.get());
         }
     }

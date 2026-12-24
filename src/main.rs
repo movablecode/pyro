@@ -27,6 +27,7 @@ mod term_group;
 mod term_split;
 mod terminal;
 mod theme;
+mod game;
 mod tui;
 mod tui_mouse;
 
@@ -4621,6 +4622,7 @@ struct PyroApp {
     hover_editor_fm: Option<usize>,
     tui: Rc<RefCell<PopupTui>>,
     tui_window: Option<TuiWindow>,
+    game_window: Option<game::window::GameWindow>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
     nav_back: Vec<(usize, usize, usize)>,
@@ -4913,6 +4915,7 @@ impl PyroApp {
             hover_editor_fm: None,
             tui,
             tui_window: None,
+            game_window: None,
             screenshot_out,
             preferred_visual_x: None,
             nav_back: Vec::new(),
@@ -8118,6 +8121,36 @@ impl PyroApp {
                 }
             }
         }
+        self.sync_game_window(event_loop);
+    }
+
+    fn sync_game_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        if self.lua_vm.game_pending_close.replace(false) {
+            self.game_window = None;
+        }
+        if let Some(req) = self.lua_vm.game_pending_open.borrow_mut().take() {
+            self.game_window = None;
+            if let Some(el) = event_loop {
+                match game::window::GameWindow::new(el, req.w, req.h, req.scale, &req.title) {
+                    Ok(mut gw) => {
+                        if let Some(surf) = self.lua_vm.game_surface.borrow().as_ref() {
+                            let _ = gw.present(surf);
+                        }
+                        gw.request_redraw();
+                        self.game_window = Some(gw);
+                    }
+                    Err(e) => eprintln!("[pyro.game] failed to open game window: {e}"),
+                }
+            }
+        }
+        if self.lua_vm.game_pending_present.replace(false) {
+            if let (Some(gw), Some(surf)) = (
+                self.game_window.as_mut(),
+                self.lua_vm.game_surface.borrow().as_ref(),
+            ) {
+                let _ = gw.present(surf);
+            }
+        }
     }
 
     fn handle_tui_key(&mut self, event_loop: &ActiveEventLoop, key: &Key, text: Option<&str>) {
@@ -8901,6 +8934,53 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.game_window.as_ref().map_or(false, |gw| gw.window_id() == window_id) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.game_window = None;
+                    *self.lua_vm.game_surface.borrow_mut() = None;
+                }
+                WindowEvent::ModifiersChanged(mods) => {
+                    self.modifiers = mods.state();
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some(gw) = &self.game_window {
+                        gw.request_redraw();
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if let (Some(gw), Some(surf)) = (
+                        self.game_window.as_mut(),
+                        self.lua_vm.game_surface.borrow().as_ref(),
+                    ) {
+                        if let Err(e) = gw.present(surf) {
+                            eprintln!("[pyro.game] present error: {e}");
+                        }
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                    let ctrl = self.modifiers.control_key();
+                    if ctrl {
+                        if let Key::Character(c) = &event.logical_key {
+                            if c.as_str() == "0" {
+                                if let (Some(gw), Some(surf)) = (
+                                    self.game_window.as_ref(),
+                                    self.lua_vm.game_surface.borrow().as_ref(),
+                                ) {
+                                    gw.reset_to_logical_size(surf.w, surf.h);
+                                }
+                            } else if c.eq_ignore_ascii_case("k") {
+                                if let Some(surf) = self.lua_vm.game_surface.borrow_mut().as_mut() {
+                                    surf.game_key_mode = !surf.game_key_mode;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.tui_window.as_ref().map_or(false, |tw| tw.window.id() == window_id) {
             match event {
                 WindowEvent::CloseRequested => {
