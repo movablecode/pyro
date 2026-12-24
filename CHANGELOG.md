@@ -2,7 +2,7 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-25] — v0.9.0
+## [2026-12-25] — v0.8.3
 
 ### Added
 - **Auto-reload after plugin installation**: Extracted `EditorApp::reload_plugins_and_bindings()` from `package_reload_plugins` and invoked it automatically right after both index (`install_package_from_cache`) and local archive (`package_install_local_archive`) plugin installs so newly installed plugins appear immediately in the Command Palette, key bindings, and menus. Reload errors (if any) are surfaced in the install confirmation modal, and high-risk permission warnings remain intact.
