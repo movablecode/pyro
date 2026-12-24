@@ -2,7 +2,7 @@
 
 `pyro.game` is a lightweight, lazy-loaded 2D framebuffer renderer for plugins that need crisp pixel-art graphics in an independent OS window. It writes directly to a 32-bit RGBA framebuffer (no anti-aliasing) and presents via `winit` and `softbuffer` with **zero new crate dependencies**.
 
-> **Status (G1):** Framebuffer surface, basic drawing primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, and `Ctrl+K` game-key mode toggle hook. Sprites, tilemaps, frame/input callbacks, and bitmap font rendering are scheduled for G2–G5. See [Design: `pyro.game`](/design/game-renderer) for the full design.
+> **Status (G2+G3):** Framebuffer surface, basic drawing primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, `Ctrl+K` game-key mode toggle hook, sprites (`load_sprite`/`free_sprite`/`sprite`), blend modes (`alpha`/`add`/`mul`/`none`), global `alpha`, and tilemaps (`tilemap`/`tiles`). Frame/input callbacks and bitmap font rendering are scheduled for G4–G5. See [Design: `pyro.game`](/design/game-renderer) for the full design.
 
 ## Lazy Loading
 
@@ -40,6 +40,13 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `fill_circle` | `pyro.game.fill_circle(cx, cy, r, color)` | Draws a filled circle centered at `(cx, cy)` with radius `r`. |
 | `clip` | `pyro.game.clip(x, y, w, h)` / `clip()` | Restricts subsequent draws to the given rectangle; call with no arguments to clear the clip region. |
 | `present` | `pyro.game.present()` | Presents the current framebuffer to the game window. |
+| `blend` | `pyro.game.blend(mode)` | Sets blend mode for subsequent sprite/tile draws: `"alpha"` (default, src-over), `"add"`, `"mul"`, or `"none"`. |
+| `alpha` | `pyro.game.alpha(a)` | Sets global alpha multiplier (`0.0..=1.0`) applied to subsequent sprite and tile draws. |
+| `load_sprite` | `pyro.game.load_sprite(path) -> handle, w, h` | Loads a `.png` sprite (sandboxed to plugins dir / cwd, LRU-cached). Returns `nil, err` on failure. |
+| `free_sprite` | `pyro.game.free_sprite(handle)` | Releases a sprite handle. |
+| `sprite` | `pyro.game.sprite(handle, x, y[, opts])` | Blits a sprite at `(x, y)`. Options: `flip_x`, `flip_y`, `alpha`, `sx`, `sy` (integer scale uses nearest; fractional uses bilinear). |
+| `tilemap` | `pyro.game.tilemap({ tileset, tile_w, tile_h, cols, rows }) -> handle` | Creates a tilemap descriptor reusing a sprite handle as the tileset sheet. |
+| `tiles` | `pyro.game.tiles(handle, map, cam_x, cam_y)` | Draws a flat 1-based tile array (`0` = empty) with pixel camera offset `(cam_x, cam_y)` and viewport culling. |
 
 ## Color Syntax
 
@@ -73,9 +80,9 @@ pyro.game.present()
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **G1** | `open`/`close`/`size`/`is_open`, window 1:1 + letterbox resize, `Ctrl+0` reset, `Ctrl+K` hook, primitives (`clear`, `pixel`, `fill`/`fill_rect`, `rect`, `line`, `circle`, `fill_circle`, `clip`), `present`, lazy init | Current |
-| **G2** | `load_sprite`/`free_sprite`/`sprite` (PNG, nearest, alpha), `blend("alpha"\|"add"\|"mul"\|"none")` | Planned |
-| **G3** | `tilemap` + `tiles(map, camera_x, camera_y)` | Planned |
+| **G1** | `open`/`close`/`size`/`is_open`, window 1:1 + letterbox resize, `Ctrl+0` reset, `Ctrl+K` hook, primitives (`clear`, `pixel`, `fill`/`fill_rect`, `rect`, `line`, `circle`, `fill_circle`, `clip`), `present`, lazy init | Done |
+| **G2** | `load_sprite`/`free_sprite`/`sprite` (PNG, LRU cache, nearest/bilinear, flip, alpha), `blend("alpha"\|"add"\|"mul"\|"none")`, `alpha(a)` | Done |
+| **G3** | `tilemap` + `tiles(handle, map, cam_x, cam_y)` with camera offset & culling | Done |
 | **G4** | `on_frame(dt_ms)` loop, `on_key`/`on_mouse`/`on_resize`, full `Ctrl+K` game-key mode routing | Planned |
 | **G5** | Bitmap dot-matrix font (`text`, `text_width` — 8×8 ASCII + 16×16 Hangul atlas) | Planned |
 | **G6** | ROTTK-1 rewrite on `pyro.game` | Planned |

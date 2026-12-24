@@ -4,6 +4,8 @@
 //! `softbuffer 0.4`. Alpha blending is computed against the destination pixel
 //! during writes according to `self.blend`.
 
+pub mod sprite;
+pub mod tilemap;
 pub mod window;
 
 pub const DEFAULT_W: u32 = 640;
@@ -47,6 +49,7 @@ pub struct GameSurface {
     /// Packed `0x00RRGGBB` pixels matching `softbuffer::Buffer`.
     pub fb: Vec<u32>,
     pub blend: BlendMode,
+    pub global_alpha: f32,
     pub clip: Option<ClipRect>,
     pub title: String,
     pub scale: u32,
@@ -141,6 +144,7 @@ impl GameSurface {
             h,
             fb: vec![0u32; (w as usize).saturating_mul(h as usize)],
             blend: BlendMode::Alpha,
+            global_alpha: 1.0,
             clip: None,
             title: "pyro game".to_string(),
             scale: 1,
@@ -152,6 +156,18 @@ impl GameSurface {
 
     pub fn set_clip(&mut self, rect: Option<ClipRect>) {
         self.clip = rect;
+    }
+
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.global_alpha = if alpha.is_nan() {
+            0.0
+        } else {
+            alpha.clamp(0.0, 1.0)
+        };
+    }
+
+    pub fn set_blend(&mut self, mode: BlendMode) {
+        self.blend = mode;
     }
 
     #[inline]

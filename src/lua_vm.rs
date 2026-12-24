@@ -597,6 +597,11 @@ pub struct LuaVm {
     pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
+    game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
+    game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
+    game_next_sprite: Rc<Cell<u32>>,
+    game_tilemaps: Rc<RefCell<std::collections::HashMap<u32, crate::game::tilemap::Tilemap>>>,
+    game_next_tilemap: Rc<Cell<u32>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -730,6 +735,13 @@ impl LuaVm {
         let game_pending_open = Rc::new(RefCell::new(None));
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
+        let game_sprite_cache = Rc::new(RefCell::new(crate::game::sprite::SpriteCache::new(
+            crate::game::sprite::DEFAULT_CACHE_CAP,
+        )));
+        let game_sprites = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let game_next_sprite = Rc::new(Cell::new(1));
+        let game_tilemaps = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let game_next_tilemap = Rc::new(Cell::new(1));
         let vm = Self {
             lua,
             pnt,
@@ -758,6 +770,11 @@ impl LuaVm {
             game_pending_open,
             game_pending_close,
             game_pending_present,
+            game_sprite_cache,
+            game_sprites,
+            game_next_sprite,
+            game_tilemaps,
+            game_next_tilemap,
         };
         register_moonscript_on(&vm.lua)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
@@ -3206,6 +3223,191 @@ impl LuaVm {
                     gpres.set(true);
                     Ok(())
                 })?,
+            )?;
+
+            // --- G2: blend / alpha / load_sprite / free_sprite / sprite ---
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "blend",
+                self.lua.create_function(move |_, mode: String| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    let bm = match mode.to_ascii_lowercase().as_str() {
+                        "alpha" => crate::game::BlendMode::Alpha,
+                        "add" => crate::game::BlendMode::Add,
+                        "mul" => crate::game::BlendMode::Mul,
+                        "none" => crate::game::BlendMode::None,
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid blend mode {other:?} (expected alpha|add|mul|none)"
+                            )))
+                        }
+                    };
+                    surf.set_blend(bm);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "alpha",
+                self.lua.create_function(move |_, a: f64| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    surf.set_alpha(a as f32);
+                    Ok(())
+                })?,
+            )?;
+
+            let scache = self.game_sprite_cache.clone();
+            let sreg = self.game_sprites.clone();
+            let snext = self.game_next_sprite.clone();
+            let proot = self.plugins_root.clone();
+            game_tbl.set(
+                "load_sprite",
+                self.lua.create_function(move |lua, path: String| {
+                    let mut roots = Vec::new();
+                    if let Some(p) = proot.borrow().clone() {
+                        roots.push(p);
+                    }
+                    if let Ok(cwd) = std::env::current_dir() {
+                        roots.push(cwd);
+                    }
+                    let spr = match scache.borrow_mut().load_png_sandboxed(&path, &roots) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok((
+                                LuaValue::Nil,
+                                LuaValue::String(lua.create_string(&e)?),
+                                LuaValue::Nil,
+                            ));
+                        }
+                    };
+                    let h = snext.get();
+                    snext.set(h.saturating_add(1).max(1));
+                    let (w, ht) = (spr.w, spr.h);
+                    sreg.borrow_mut().insert(h, spr);
+                    Ok((
+                        LuaValue::Integer(h as i64),
+                        LuaValue::Integer(w as i64),
+                        LuaValue::Integer(ht as i64),
+                    ))
+                })?,
+            )?;
+
+            let sreg = self.game_sprites.clone();
+            game_tbl.set(
+                "free_sprite",
+                self.lua.create_function(move |_, h: u32| {
+                    sreg.borrow_mut().remove(&h);
+                    Ok(())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            let sreg = self.game_sprites.clone();
+            game_tbl.set(
+                "sprite",
+                self.lua.create_function(
+                    move |_, (h, x, y, opts): (u32, i32, i32, Option<Table>)| {
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        let spr = sreg.borrow().get(&h).cloned().ok_or_else(|| {
+                            mlua::Error::RuntimeError(format!("unknown sprite handle {h}"))
+                        })?;
+                        let mut sopts = crate::game::sprite::SpriteOpts::default();
+                        if let Some(t) = opts {
+                            if let Ok(v) = t.get::<bool>("flip_x") {
+                                sopts.flip_x = v;
+                            }
+                            if let Ok(v) = t.get::<bool>("flip_y") {
+                                sopts.flip_y = v;
+                            }
+                            if let Ok(v) = t.get::<f64>("alpha") {
+                                sopts.alpha = v as f32;
+                            }
+                            if let Ok(v) = t.get::<f64>("sx") {
+                                sopts.sx = v as f32;
+                            }
+                            if let Ok(v) = t.get::<f64>("sy") {
+                                sopts.sy = v as f32;
+                            }
+                        }
+                        sopts.alpha *= surf.global_alpha;
+                        crate::game::sprite::blit(surf, &spr, x, y, sopts);
+                        Ok(())
+                    },
+                )?,
+            )?;
+
+            // --- G3: tilemap / tiles ---
+            let sreg = self.game_sprites.clone();
+            let tmreg = self.game_tilemaps.clone();
+            let tmnext = self.game_next_tilemap.clone();
+            game_tbl.set(
+                "tilemap",
+                self.lua.create_function(move |_, opts: Table| {
+                    let ts_h: u32 = opts.get("tileset")?;
+                    let tile_w: u32 = opts.get::<Option<u32>>("tile_w")?.unwrap_or(16);
+                    let tile_h: u32 = opts.get::<Option<u32>>("tile_h")?.unwrap_or(16);
+                    let cols: u32 = opts.get("cols")?;
+                    let rows: u32 = opts.get("rows")?;
+                    let tileset = sreg.borrow().get(&ts_h).cloned().ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!("unknown tileset sprite handle {ts_h}"))
+                    })?;
+                    let tm = crate::game::tilemap::Tilemap::new(tileset, tile_w, tile_h, cols, rows)
+                        .map_err(mlua::Error::RuntimeError)?;
+                    let h = tmnext.get();
+                    tmnext.set(h.saturating_add(1).max(1));
+                    tmreg.borrow_mut().insert(h, tm);
+                    Ok(h)
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            let tmreg = self.game_tilemaps.clone();
+            game_tbl.set(
+                "tiles",
+                self.lua.create_function(
+                    move |_, (h, map_tbl, cam_x, cam_y): (u32, Table, Option<i32>, Option<i32>)| {
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        let tm = tmreg.borrow().get(&h).cloned().ok_or_else(|| {
+                            mlua::Error::RuntimeError(format!("unknown tilemap handle {h}"))
+                        })?;
+                        let expected = (tm.cols as usize).saturating_mul(tm.rows as usize);
+                        let n = map_tbl.raw_len().min(expected);
+                        let mut map = Vec::with_capacity(n);
+                        for i in 1..=n {
+                            let v: u32 = map_tbl.raw_get::<Option<u32>>(i)?.unwrap_or(0);
+                            map.push(v);
+                        }
+                        tm.draw_tiles_with_alpha(
+                            surf,
+                            &map,
+                            cam_x.unwrap_or(0),
+                            cam_y.unwrap_or(0),
+                            surf.global_alpha,
+                        );
+                        Ok(())
+                    },
+                )?,
             )?;
 
             pyro_tbl.set("game", game_tbl)?;
@@ -12341,5 +12543,71 @@ pyro.bus.publish "live.ready", "PNT_UP"
             vm.lua.load("pyro.game.close()").exec().unwrap();
             assert!(vm.game_surface.borrow().is_none());
             assert!(vm.game_pending_close.get());
+        }
+
+        #[test]
+        fn test_pyro_game_sprites_blend_and_tilemap() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_game_g2_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+
+            // Write a 4x2 PNG tileset (2 tiles per row, each 2x2 px):
+            // tile 1 = red, tile 2 = green
+            let png_path = tmp.join("tiles.png");
+            let mut img = image::RgbaImage::new(4, 2);
+            for y in 0..2 {
+                for x in 0..2 {
+                    img.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+                    img.put_pixel(x + 2, y, image::Rgba([0, 255, 0, 255]));
+                }
+            }
+            img.save(&png_path).unwrap();
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+
+            let png_abs = png_path.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                r##"
+                pyro.game.open({{ w = 16, h = 16, title = "G2 Test" }})
+                pyro.game.clear("#000000")
+                local h, sw, sh = pyro.game.load_sprite("{png_abs}")
+                assert(h and sw == 4 and sh == 2, "load_sprite failed")
+
+                -- Blend none/add/mul/alpha check
+                pyro.game.fill(0, 0, 4, 2, "#102030")
+                pyro.game.blend("add")
+                pyro.game.sprite(h, 0, 0, {{ alpha = 1.0 }})
+
+                -- Tilemap check: 2x2 tileset, 2x1 map = {{2, 1}} at (0, 6)
+                pyro.game.blend("none")
+                pyro.game.alpha(1.0)
+                local tm = pyro.game.tilemap({{ tileset = h, tile_w = 2, tile_h = 2, cols = 2, rows = 1 }})
+                pyro.game.tiles(tm, {{ 2, 1 }}, 0, -6)
+
+                -- Failure case returns nil, err
+                local bad, err = pyro.game.load_sprite("missing.png")
+                assert(bad == nil and type(err) == "string", "expected nil, err")
+                pyro.game.free_sprite(h)
+            "##
+            );
+            vm.lua.load(&script).exec().unwrap();
+
+            {
+                let guard = vm.game_surface.borrow();
+                let s = guard.as_ref().unwrap();
+                // Add blend at (0,0): #102030 + #ff0000 = #ff2030
+                assert_eq!(s.fb[0], 0xFF2030);
+                // Add blend at (2,0): #102030 + #00ff00 = #10ff30
+                assert_eq!(s.fb[2], 0x10FF30);
+                // Tilemap at y=6: tile 2 (green) at x=0..2, tile 1 (red) at x=2..4
+                assert_eq!(s.fb[6 * 16 + 0], 0x00FF00);
+                assert_eq!(s.fb[6 * 16 + 2], 0xFF0000);
+            }
+
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }

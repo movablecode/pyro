@@ -1,0 +1,609 @@
+//! Sprite decoding, LRU cache, and software blitting with blend modes for `pyro.game`.
+//!
+//! Sprite pixels are stored as straight ARGB (`0xAARRGGBB`) packed `u32` values.
+//! Destination `GameSurface.fb` stores `0x00RRGGBB` matching `softbuffer 0.4`.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::game::{pack_rgb, BlendMode, GameSurface};
+
+pub const DEFAULT_CACHE_CAP: usize = 128;
+
+/// Sprite pixel buffer: straight ARGB (`0xAARRGGBB`) packed `u32`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sprite {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteOpts {
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub alpha: f32, // 0.0..=1.0, clamped
+    pub sx: f32,    // scale x (>0, default 1.0)
+    pub sy: f32,    // scale y (>0, default 1.0)
+}
+
+impl Default for SpriteOpts {
+    fn default() -> Self {
+        Self {
+            flip_x: false,
+            flip_y: false,
+            alpha: 1.0,
+            sx: 1.0,
+            sy: 1.0,
+        }
+    }
+}
+
+/// Bounded LRU cache of decoded sprites keyed by canonical PNG path.
+pub struct SpriteCache {
+    cap: usize,
+    entries: HashMap<PathBuf, Arc<Sprite>>,
+    order: VecDeque<PathBuf>,
+}
+
+impl SpriteCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn load_png_sandboxed(
+        &mut self,
+        raw: &str,
+        roots: &[PathBuf],
+    ) -> Result<Arc<Sprite>, String> {
+        let canon = crate::pixel_layer::resolve_image_path(raw, roots)?;
+        if let Some(existing) = self.entries.get(&canon) {
+            let hit = Arc::clone(existing);
+            self.touch(&canon);
+            return Ok(hit);
+        }
+        let sprite = Arc::new(Sprite::load_png(&canon)?);
+        if self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(canon.clone());
+        self.entries.insert(canon, Arc::clone(&sprite));
+        Ok(sprite)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn touch(&mut self, key: &PathBuf) {
+        if let Some(pos) = self.order.iter().position(|p| p == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+    }
+}
+
+impl Sprite {
+    /// Build a sprite from tightly packed RGBA8 bytes (`len == w * h * 4`).
+    pub fn from_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<Self, String> {
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "sprite dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "invalid RGBA buffer length: expected {expected}, got {}",
+                rgba.len()
+            ));
+        }
+        let mut px = Vec::with_capacity((w as usize) * (h as usize));
+        for ch in rgba.chunks_exact(4) {
+            let a = ch[3] as u32;
+            let r = ch[0] as u32;
+            let g = ch[1] as u32;
+            let b = ch[2] as u32;
+            px.push((a << 24) | (r << 16) | (g << 8) | b);
+        }
+        Ok(Self { w, h, px })
+    }
+
+    /// Decode a PNG file from disk into straight ARGB (`0xAARRGGBB`).
+    pub fn load_png(path: &Path) -> Result<Self, String> {
+        let img = image::open(path)
+            .map_err(|e| format!("failed to decode png {}: {e}", path.display()))?
+            .to_rgba8();
+        let (w, h) = img.dimensions();
+        Self::from_rgba(w, h, img.as_raw())
+    }
+}
+
+#[inline]
+fn clamp_alpha(a: f32) -> f32 {
+    if a.is_nan() {
+        0.0
+    } else {
+        a.clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn is_integer_scale(s: f32) -> bool {
+    s.is_finite() && s >= 1.0 && (s - s.round()).abs() < 1e-4
+}
+
+#[inline]
+fn unpack_argb(px: u32) -> (u8, u8, u8, u8) {
+    (
+        ((px >> 24) & 0xFF) as u8,
+        ((px >> 16) & 0xFF) as u8,
+        ((px >> 8) & 0xFF) as u8,
+        (px & 0xFF) as u8,
+    )
+}
+
+#[inline]
+fn unpack_rgb(px: u32) -> (u8, u8, u8) {
+    (
+        ((px >> 16) & 0xFF) as u8,
+        ((px >> 8) & 0xFF) as u8,
+        (px & 0xFF) as u8,
+    )
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn sample_bilinear_region(
+    sprite: &Sprite,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    fx: f32,
+    fy: f32,
+) -> u32 {
+    let max_x = rx + rw - 1;
+    let max_y = ry + rh - 1;
+    let x0 = (fx.floor() as i32).clamp(rx as i32, max_x as i32) as u32;
+    let y0 = (fy.floor() as i32).clamp(ry as i32, max_y as i32) as u32;
+    let x1 = (x0 + 1).min(max_x);
+    let y1 = (y0 + 1).min(max_y);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+
+    let sw = sprite.w as usize;
+    let p00 = sprite.px[(y0 as usize) * sw + (x0 as usize)];
+    let p10 = sprite.px[(y0 as usize) * sw + (x1 as usize)];
+    let p01 = sprite.px[(y1 as usize) * sw + (x0 as usize)];
+    let p11 = sprite.px[(y1 as usize) * sw + (x1 as usize)];
+
+    let ch = |shift: u32| -> u32 {
+        let top = lerp_u8(
+            ((p00 >> shift) & 0xFF) as u8,
+            ((p10 >> shift) & 0xFF) as u8,
+            tx,
+        );
+        let bot = lerp_u8(
+            ((p01 >> shift) & 0xFF) as u8,
+            ((p11 >> shift) & 0xFF) as u8,
+            tx,
+        );
+        lerp_u8(top, bot, ty) as u32
+    };
+    (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+#[inline]
+fn blend_onto_rgb(dst: u32, src_argb: u32, alpha_mult: f32, mode: BlendMode) -> u32 {
+    let (sa_raw, sr, sg, sb) = unpack_argb(src_argb);
+    let sa = ((sa_raw as f32) * alpha_mult).round().clamp(0.0, 255.0) as u32;
+    match mode {
+        BlendMode::None => pack_rgb(sr, sg, sb),
+        BlendMode::Alpha => {
+            if sa == 0 {
+                return dst;
+            }
+            if sa == 255 {
+                return pack_rgb(sr, sg, sb);
+            }
+            let (dr, dg, db) = unpack_rgb(dst);
+            let inv = 255 - sa;
+            let r = ((sr as u32 * sa + dr as u32 * inv + 127) / 255) as u8;
+            let g = ((sg as u32 * sa + dg as u32 * inv + 127) / 255) as u8;
+            let b = ((sb as u32 * sa + db as u32 * inv + 127) / 255) as u8;
+            pack_rgb(r, g, b)
+        }
+        BlendMode::Add => {
+            if sa == 0 {
+                return dst;
+            }
+            let (dr, dg, db) = unpack_rgb(dst);
+            let r = (dr as u32 + (sr as u32 * sa + 127) / 255).min(255) as u8;
+            let g = (dg as u32 + (sg as u32 * sa + 127) / 255).min(255) as u8;
+            let b = (db as u32 + (sb as u32 * sa + 127) / 255).min(255) as u8;
+            pack_rgb(r, g, b)
+        }
+        BlendMode::Mul => {
+            if sa == 0 {
+                return dst;
+            }
+            let (dr, dg, db) = unpack_rgb(dst);
+            let mr = (dr as u32 * sr as u32 + 127) / 255;
+            let mg = (dg as u32 * sg as u32 + 127) / 255;
+            let mb = (db as u32 * sb as u32 + 127) / 255;
+            if sa == 255 {
+                return pack_rgb(mr as u8, mg as u8, mb as u8);
+            }
+            let inv = 255 - sa;
+            let r = ((mr * sa + dr as u32 * inv + 127) / 255) as u8;
+            let g = ((mg * sa + dg as u32 * inv + 127) / 255) as u8;
+            let b = ((mb * sa + db as u32 * inv + 127) / 255) as u8;
+            pack_rgb(r, g, b)
+        }
+    }
+}
+
+#[inline]
+fn clip_bounds(surf: &GameSurface) -> (i32, i32, i32, i32) {
+    let (sw, sh) = (surf.w as i32, surf.h as i32);
+    match surf.clip {
+        None => (0, 0, sw, sh),
+        Some(c) => {
+            let x0 = c.x.max(0).min(sw);
+            let y0 = c.y.max(0).min(sh);
+            let x1 = c.x.saturating_add(c.w as i32).max(x0).min(sw);
+            let y1 = c.y.saturating_add(c.h as i32).max(y0).min(sh);
+            (x0, y0, x1, y1)
+        }
+    }
+}
+
+/// Blit full sprite onto `surf` at `(x, y)` respecting `surf.blend`, `surf.clip`, and `opts`.
+/// Integer scale (`sx`/`sy` close to integer `>= 1`) uses nearest-neighbor; fractional uses bilinear.
+pub fn blit(surf: &mut GameSurface, sprite: &Sprite, x: i32, y: i32, opts: SpriteOpts) {
+    blit_region(surf, sprite, 0, 0, sprite.w, sprite.h, x, y, opts);
+}
+
+/// Blit sub-rectangle `(src_x, src_y, src_w, src_h)` of `sprite` onto `surf` at `(dx, dy)`.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_region(
+    surf: &mut GameSurface,
+    sprite: &Sprite,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    dx: i32,
+    dy: i32,
+    opts: SpriteOpts,
+) {
+    if sprite.w == 0 || sprite.h == 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    if src_x >= sprite.w || src_y >= sprite.h {
+        return;
+    }
+    let rw = src_w.min(sprite.w - src_x);
+    let rh = src_h.min(sprite.h - src_y);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let sx = if opts.sx.is_finite() && opts.sx > 0.0 {
+        opts.sx
+    } else {
+        1.0
+    };
+    let sy = if opts.sy.is_finite() && opts.sy > 0.0 {
+        opts.sy
+    } else {
+        1.0
+    };
+    let alpha_mult = clamp_alpha(opts.alpha);
+    if alpha_mult <= 0.0 && surf.blend != BlendMode::None {
+        return;
+    }
+
+    let dst_w = (rw as f32 * sx).round().max(1.0) as i32;
+    let dst_h = (rh as f32 * sy).round().max(1.0) as i32;
+
+    let (cx0, cy0, cx1, cy1) = clip_bounds(surf);
+    let x0 = dx.max(cx0);
+    let y0 = dy.max(cy0);
+    let x1 = dx.saturating_add(dst_w).min(cx1);
+    let y1 = dy.saturating_add(dst_h).min(cy1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let use_nearest = is_integer_scale(sx) && is_integer_scale(sy);
+    let stride = surf.w as usize;
+    let sw = sprite.w as usize;
+    let mode = surf.blend;
+
+    if use_nearest {
+        let isx = sx.round() as u32;
+        let isy = sy.round() as u32;
+        for py in y0..y1 {
+            let local_y = (py - dy) as u32;
+            let oy = (local_y / isy).min(rh - 1);
+            let sy_idx = src_y + if opts.flip_y { rh - 1 - oy } else { oy };
+            let src_row = (sy_idx as usize) * sw;
+            let dst_row = (py as usize) * stride;
+            for px in x0..x1 {
+                let local_x = (px - dx) as u32;
+                let ox = (local_x / isx).min(rw - 1);
+                let sx_idx = src_x + if opts.flip_x { rw - 1 - ox } else { ox };
+                let src_px = sprite.px[src_row + (sx_idx as usize)];
+                let dst_idx = dst_row + (px as usize);
+                surf.fb[dst_idx] = blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
+            }
+        }
+    } else {
+        let x_ratio = if dst_w > 1 {
+            (rw - 1) as f32 / (dst_w - 1) as f32
+        } else {
+            0.0
+        };
+        let y_ratio = if dst_h > 1 {
+            (rh - 1) as f32 / (dst_h - 1) as f32
+        } else {
+            0.0
+        };
+        for py in y0..y1 {
+            let local_y = (py - dy) as f32;
+            let mut fy = local_y * y_ratio;
+            if opts.flip_y {
+                fy = (rh - 1) as f32 - fy;
+            }
+            fy += src_y as f32;
+            let dst_row = (py as usize) * stride;
+            for px in x0..x1 {
+                let local_x = (px - dx) as f32;
+                let mut fx = local_x * x_ratio;
+                if opts.flip_x {
+                    fx = (rw - 1) as f32 - fx;
+                }
+                fx += src_x as f32;
+                let src_px = sample_bilinear_region(sprite, src_x, src_y, rw, rh, fx, fy);
+                let dst_idx = dst_row + (px as usize);
+                surf.fb[dst_idx] = blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
+            }
+        }
+    }
+    surf.dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::ClipRect;
+
+    fn sprite_2x2() -> Sprite {
+        let rgba = [
+            255, 0, 0, 255, // red
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // blue
+            255, 255, 255, 255, // white
+        ];
+        Sprite::from_rgba(2, 2, &rgba).unwrap()
+    }
+
+    #[test]
+    fn test_nearest_2x_scale() {
+        let mut s = GameSurface::new(4, 4);
+        s.clear([0, 0, 0, 255]);
+        let sp = sprite_2x2();
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                sx: 2.0,
+                sy: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], 0xFF0000);
+        assert_eq!(s.fb[1], 0xFF0000);
+        assert_eq!(s.fb[4], 0xFF0000);
+        assert_eq!(s.fb[2], 0x00FF00);
+        assert_eq!(s.fb[8], 0x0000FF);
+        assert_eq!(s.fb[15], 0xFFFFFF);
+    }
+
+    #[test]
+    fn test_flip_x_and_flip_y() {
+        let mut s = GameSurface::new(2, 2);
+        let sp = sprite_2x2();
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                flip_x: true,
+                flip_y: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], 0x00FF00);
+        assert_eq!(s.fb[1], 0xFF0000);
+
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                flip_x: false,
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], 0x0000FF);
+        assert_eq!(s.fb[1], 0xFFFFFF);
+    }
+
+    #[test]
+    fn test_blend_modes_alpha_add_mul_none() {
+        let sp = Sprite::from_rgba(1, 1, &[200, 100, 50, 255]).unwrap();
+
+        // Alpha 0.5 over (0, 0, 0)
+        let mut s = GameSurface::new(1, 1);
+        s.blend = BlendMode::Alpha;
+        s.clear([0, 0, 0, 255]);
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                alpha: 0.5,
+                ..Default::default()
+            },
+        );
+        let (r, g, b) = unpack_rgb(s.fb[0]);
+        assert!((r as i32 - 100).abs() <= 1);
+        assert!((g as i32 - 50).abs() <= 1);
+        assert!((b as i32 - 25).abs() <= 1);
+
+        // Add over (100, 200, 10) -> (255, 255, 60)
+        s.blend = BlendMode::Add;
+        s.clear([100, 200, 10, 255]);
+        blit(&mut s, &sp, 0, 0, SpriteOpts::default());
+        assert_eq!(s.fb[0], pack_rgb(255, 255, 60));
+
+        // Mul (200, 100, 50) over (255, 128, 255) -> (200, 50, 50)
+        s.blend = BlendMode::Mul;
+        s.clear([255, 128, 255, 255]);
+        blit(&mut s, &sp, 0, 0, SpriteOpts::default());
+        let (mr, mg, mb) = unpack_rgb(s.fb[0]);
+        assert_eq!(mr, 200);
+        assert!((mg as i32 - 50).abs() <= 1);
+        assert_eq!(mb, 50);
+
+        // None overwrites even with alpha=0
+        s.blend = BlendMode::None;
+        s.clear([10, 20, 30, 255]);
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                alpha: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], pack_rgb(200, 100, 50));
+    }
+
+    #[test]
+    fn test_bilinear_fractional_scale() {
+        let sp = Sprite::from_rgba(
+            2,
+            2,
+            &[
+                0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+            ],
+        )
+        .unwrap();
+        let mut s = GameSurface::new(3, 3);
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                sx: 1.5,
+                sy: 1.5,
+                ..Default::default()
+            },
+        );
+        let (r, _, _) = unpack_rgb(s.fb[1 * 3 + 1]);
+        assert!(r >= 120 && r <= 136, "expected mid gray, got r={r}");
+    }
+
+    #[test]
+    fn test_clip_respected() {
+        let mut s = GameSurface::new(4, 4);
+        s.clear([0, 0, 0, 255]);
+        s.set_clip(Some(ClipRect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        }));
+        let sp = sprite_2x2();
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                sx: 2.0,
+                sy: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], 0);
+        assert_eq!(s.fb[1 * 4 + 1], 0xFF0000);
+        assert_eq!(s.fb[2 * 4 + 2], 0xFFFFFF);
+        assert_eq!(s.fb[3 * 4 + 3], 0);
+    }
+
+    #[test]
+    fn test_sprite_cache_lru_eviction() {
+        let tmp = std::env::temp_dir().join("pyro_game_sprite_lru_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let write_png = |name: &str, rgb: [u8; 3]| -> PathBuf {
+            let p = tmp.join(name);
+            let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            img.save(&p).unwrap();
+            p
+        };
+
+        let p1 = write_png("a.png", [255, 0, 0]);
+        let p2 = write_png("b.png", [0, 255, 0]);
+        let p3 = write_png("c.png", [0, 0, 255]);
+
+        let mut cache = SpriteCache::new(2);
+        let roots = vec![tmp.clone()];
+        cache.load_png_sandboxed(p1.to_str().unwrap(), &roots).unwrap();
+        cache.load_png_sandboxed(p2.to_str().unwrap(), &roots).unwrap();
+        // Touch p1 so p2 becomes least-recently-used
+        cache.load_png_sandboxed(p1.to_str().unwrap(), &roots).unwrap();
+        assert_eq!(cache.len(), 2);
+        cache.load_png_sandboxed(p3.to_str().unwrap(), &roots).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.entries.contains_key(&std::fs::canonicalize(&p1).unwrap()));
+        assert!(!cache.entries.contains_key(&std::fs::canonicalize(&p2).unwrap()));
+        assert!(cache.entries.contains_key(&std::fs::canonicalize(&p3).unwrap()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
