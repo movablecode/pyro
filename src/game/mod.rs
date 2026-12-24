@@ -4,6 +4,8 @@
 //! `softbuffer 0.4`. Alpha blending is computed against the destination pixel
 //! during writes according to `self.blend`.
 
+pub mod font;
+pub mod hangul;
 pub mod loop_state;
 pub mod sprite;
 pub mod tilemap;
@@ -345,6 +347,48 @@ impl GameSurface {
             self.fill(cx - dx, cy + dy, dx * 2 + 1, 1, color);
         }
     }
+}
+
+/// Measure mixed ASCII (8x8) + Hangul (16x16) text width in logical pixels.
+pub fn text_width_mixed(text: &str, opts: font::TextOpts) -> u32 {
+    let scale = opts.scale.clamp(1, 8);
+    let hfont = hangul::HangulFont::builtin();
+    let mut w = 0u32;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            if (0x20..=0x7E).contains(&(ch as u32)) {
+                w = w.saturating_add(font::GLYPH_W * scale);
+            }
+        } else if hfont.glyph(ch).is_some() {
+            w = w.saturating_add(hangul::HANGUL_W * scale);
+        }
+    }
+    w
+}
+
+/// Draw mixed ASCII (8x8, vertically centered to 16px line) + Hangul (16x16) text.
+/// Returns total horizontal advance in logical pixels.
+pub fn draw_text_mixed(
+    surf: &mut GameSurface,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: [u8; 4],
+    opts: font::TextOpts,
+) -> u32 {
+    let scale = opts.scale.clamp(1, 8);
+    let clamped = font::TextOpts { scale };
+    let ascii_y_off = (4 * scale) as i32;
+    let mut cx = x;
+    for ch in text.chars() {
+        let adv = if ch.is_ascii() {
+            font::draw_glyph_8x8(surf, ch, cx, y + ascii_y_off, color, clamped)
+        } else {
+            hangul::draw_hangul_char(surf, ch, cx, y, color, clamped)
+        };
+        cx = cx.saturating_add(adv as i32);
+    }
+    cx.saturating_sub(x).max(0) as u32
 }
 
 #[cfg(test)]

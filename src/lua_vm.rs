@@ -3617,6 +3617,53 @@ impl LuaVm {
             // Non-blocking inside pyro's event loop so editor UI never blocks.
             game_tbl.set("run", start_fn)?;
 
+            // --- G5: bitmap font text / text_width (8x8 ASCII + 16x16 Hangul) ---
+            let parse_text_scale = |v: Option<LuaValue>| -> u32 {
+                match v {
+                    Some(LuaValue::Table(t)) => t.get::<u32>("scale").unwrap_or(1).clamp(1, 8),
+                    Some(LuaValue::Integer(n)) => (n.max(1) as u32).clamp(1, 8),
+                    Some(LuaValue::Number(n)) => (n.max(1.0) as u32).clamp(1, 8),
+                    _ => 1,
+                }
+            };
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "text",
+                self.lua.create_function(
+                    move |_, (x, y, text, color, opts): (i32, i32, String, LuaValue, Option<LuaValue>)| {
+                        let col = game_color_arg(color)?;
+                        let scale = parse_text_scale(opts);
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        let adv = crate::game::draw_text_mixed(
+                            surf,
+                            &text,
+                            x,
+                            y,
+                            col,
+                            crate::game::font::TextOpts { scale },
+                        );
+                        Ok(adv)
+                    },
+                )?,
+            )?;
+
+            game_tbl.set(
+                "text_width",
+                self.lua.create_function(move |_, (text, opts): (String, Option<LuaValue>)| {
+                    let scale = parse_text_scale(opts);
+                    Ok(crate::game::text_width_mixed(
+                        &text,
+                        crate::game::font::TextOpts { scale },
+                    ))
+                })?,
+            )?;
+
             pyro_tbl.set("game", game_tbl)?;
         }
 
@@ -12893,5 +12940,48 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert_eq!((cx, cy), (10, 12));
             assert_eq!(cbtn, "left");
             assert!(vm.game_loop.borrow_mut().step(1.0 / 60.0).is_none());
+        }
+
+        #[test]
+        fn test_pyro_game_bitmap_text() {
+            let vm = make_vm();
+            let (w_hello, w_mix1, w_mix2, adv): (u32, u32, u32, u32) = vm
+                .lua
+                .load(
+                    r##"
+                    pyro.game.open({ w = 128, h = 64, title = "G5 Test" })
+                    pyro.game.clear("#000000")
+                    local adv = pyro.game.text(4, 4, "가A", "#ffffff", { scale = 1 })
+                    return pyro.game.text_width("Hello"),
+                           pyro.game.text_width("삼국지1"),
+                           pyro.game.text_width("삼국지1", { scale = 2 }),
+                           adv
+                    "##,
+                )
+                .eval()
+                .unwrap();
+            assert_eq!(w_hello, 40);
+            assert_eq!(w_mix1, 56);
+            assert_eq!(w_mix2, 112);
+            assert_eq!(adv, 24);
+
+            let guard = vm.game_surface.borrow();
+            let s = guard.as_ref().unwrap();
+            let mut hangul_px = 0usize;
+            let mut ascii_px = 0usize;
+            for y in 4..20 {
+                for x in 4..20 {
+                    if s.fb[(y * 128 + x) as usize] != 0 {
+                        hangul_px += 1;
+                    }
+                }
+                for x in 20..28 {
+                    if s.fb[(y * 128 + x) as usize] != 0 {
+                        ascii_px += 1;
+                    }
+                }
+            }
+            assert!(hangul_px > 10, "Hangul glyph '가' should render pixels (got {hangul_px})");
+            assert!(ascii_px > 5, "ASCII glyph 'A' should render pixels (got {ascii_px})");
         }
     }

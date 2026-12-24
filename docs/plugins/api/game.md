@@ -2,7 +2,7 @@
 
 `pyro.game` is a lightweight, lazy-loaded 2D framebuffer renderer for plugins that need crisp pixel-art graphics in an independent OS window. It writes directly to a 32-bit RGBA framebuffer (no anti-aliasing) and presents via `winit` and `softbuffer` with **zero new crate dependencies**.
 
-> **Status (G1–G4):** Framebuffer surface, primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, `Ctrl+K` game-key mode toggle, sprites (`load_sprite`/`free_sprite`/`sprite`), blend modes (`alpha`/`add`/`mul`/`none`), global `alpha`, tilemaps (`tilemap`/`tiles`), and frame loop / input callbacks (`start`/`run`/`stop`/`on_frame`/`on_key`/`on_mouse`/`key_mode`). Bitmap font rendering is scheduled for G5. See [Design: `pyro.game`](/design/game-renderer) for the full design.
+> **Status (G1–G5):** Framebuffer surface, primitives, independent window with aspect-ratio-preserving letterboxing, `Ctrl+0` 1:1 reset, `Ctrl+K` game-key mode toggle, sprites (`load_sprite`/`free_sprite`/`sprite`), blend modes (`alpha`/`add`/`mul`/`none`), global `alpha`, tilemaps (`tilemap`/`tiles`), frame loop / input callbacks (`start`/`run`/`stop`/`on_frame`/`on_key`/`on_mouse`/`key_mode`), and bitmap dot-matrix font (`text`/`text_width`). See [Design: `pyro.game`](/design/game-renderer) for the full design.
 
 ## Lazy Loading
 
@@ -53,6 +53,14 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale`, `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
+| `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws bitmap dot-matrix text (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8 }` or integer scale. ASCII glyphs are vertically centered to match 16 px Hangul height. |
+| `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
+
+## Bitmap Font Coverage & Limits
+
+- **ASCII (`Font8x8`):** Built-in 8×8 1bpp glyphs for printable ASCII `0x20..=0x7E` (95 characters).
+- **Hangul (`HangulFont`):** Embedded `assets/fonts/hangul16.bin` (84,608 bytes / 82.6 KB) containing 2,350 KS X 1001 precomposed Hangul syllables at 16×16 1bpp, generated offline via `tools/gen_hangul_font.py` from Noto Sans CJK KR.
+- Characters outside printable ASCII and KS X 1001 Hangul are safely skipped without panicking.
 
 ## Color Syntax
 
@@ -90,5 +98,5 @@ pyro.game.present()
 | **G2** | `load_sprite`/`free_sprite`/`sprite` (PNG, LRU cache, nearest/bilinear, flip, alpha), `blend("alpha"\|"add"\|"mul"\|"none")`, `alpha(a)` | Done |
 | **G3** | `tilemap` + `tiles(handle, map, cam_x, cam_y)` with camera offset & culling | Done |
 | **G4** | `on_frame(dt_sec)` loop, `on_key`/`on_mouse`, `start`/`run`/`stop`, `key_mode`, `Ctrl+0` reset, `Ctrl+K` toggle, logical mouse mapping | Done |
-| **G5** | Bitmap dot-matrix font (`text`, `text_width` — 8×8 ASCII + 16×16 Hangul atlas) | Planned |
+| **G5** | Bitmap dot-matrix font (`text`, `text_width` — 8×8 ASCII + 16×16 Hangul KS X 1001 atlas) | Done |
 | **G6** | ROTTK-1 rewrite on `pyro.game` | Planned |
