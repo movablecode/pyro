@@ -69,6 +69,7 @@ pub enum MenuAction {
     SshTerminals,
     SshQuickConnect,
     FtpSftp,
+    PluginsSubmenu,
     CheckUpdates,
     About,
 }
@@ -161,6 +162,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuItem { label: "SSH Terminals   Ctrl+Alt+T", action: MenuAction::SshTerminals },
             MenuItem { label: "SSH Quick Conn...", action: MenuAction::SshQuickConnect },
             MenuItem { label: "FTP / SFTP...", action: MenuAction::FtpSftp },
+            MenuItem { label: "Plugins          ▸", action: MenuAction::PluginsSubmenu },
         ],
     },
     TopMenu {
@@ -230,4 +232,74 @@ pub fn hit_dropdown_item(open_menu: usize, show_menu_bar: bool, x: f32, y: f32) 
         }
     }
     None
+}
+
+pub const SUBMENU_WIDTH: f32 = 220.0;
+
+pub fn plugins_submenu_index(open_menu: usize) -> Option<usize> {
+    TOP_MENUS
+        .get(open_menu)?
+        .items
+        .iter()
+        .position(|it| it.action == MenuAction::PluginsSubmenu)
+}
+
+pub fn submenu_origin(open_menu: usize, parent_item_idx: usize, show_menu_bar: bool) -> (f32, f32) {
+    let (dx, dy) = dropdown_origin(open_menu, show_menu_bar);
+    (
+        dx + DROPDOWN_WIDTH + 2.0,
+        dy + parent_item_idx as f32 * DROPDOWN_ITEM_HEIGHT,
+    )
+}
+
+pub fn hit_submenu_item(
+    open_menu: usize,
+    parent_item_idx: usize,
+    show_menu_bar: bool,
+    item_count: usize,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    if item_count == 0 {
+        return None;
+    }
+    let (sx, sy) = submenu_origin(open_menu, parent_item_idx, show_menu_bar);
+    let total_h = item_count as f32 * DROPDOWN_ITEM_HEIGHT;
+    if x >= sx && x <= sx + SUBMENU_WIDTH && y >= sy && y <= sy + total_h {
+        let idx = ((y - sy) / DROPDOWN_ITEM_HEIGHT) as usize;
+        if idx < item_count {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_plugins_submenu_geometry_and_hit() {
+        let tools_idx = TOP_MENUS.iter().position(|m| m.title == "Tools").unwrap();
+        let parent_idx = plugins_submenu_index(tools_idx).expect("Tools must contain Plugins submenu");
+        assert_eq!(TOP_MENUS[tools_idx].items[parent_idx].action, MenuAction::PluginsSubmenu);
+        assert_eq!(plugins_submenu_index(0), None);
+
+        let (dx, dy) = dropdown_origin(tools_idx, true);
+        let (sx, sy) = submenu_origin(tools_idx, parent_idx, true);
+        assert!(sx > dx + DROPDOWN_WIDTH);
+        assert_eq!(sy, dy + parent_idx as f32 * DROPDOWN_ITEM_HEIGHT);
+
+        assert_eq!(hit_submenu_item(tools_idx, parent_idx, true, 0, sx + 5.0, sy + 5.0), None);
+        assert_eq!(hit_submenu_item(tools_idx, parent_idx, true, 3, sx + 5.0, sy + 5.0), Some(0));
+        assert_eq!(
+            hit_submenu_item(tools_idx, parent_idx, true, 3, sx + 5.0, sy + DROPDOWN_ITEM_HEIGHT + 5.0),
+            Some(1)
+        );
+        assert_eq!(
+            hit_submenu_item(tools_idx, parent_idx, true, 3, sx + 5.0, sy + 3.0 * DROPDOWN_ITEM_HEIGHT + 5.0),
+            None
+        );
+        assert_eq!(hit_submenu_item(tools_idx, parent_idx, true, 3, sx - 10.0, sy + 5.0), None);
+    }
 }

@@ -962,6 +962,9 @@ impl GpuState {
         collapsed_menu_open: bool,
         hover_top_menu: Option<usize>,
         hover_dropdown: Option<usize>,
+        plugins_submenu_open: bool,
+        hover_submenu: Option<usize>,
+        standalone_plugins: &[(String, String)],
         modal: Option<&ModalDialog>,
         palette: Option<&CommandPalette>,
         search_bar: Option<&SearchBar>,
@@ -2358,6 +2361,60 @@ impl GpuState {
                             ClipBounds { left: (dx * s) as i32, top: (dy * s) as i32, right: ((dx + DROPDOWN_WIDTH) * s) as i32, bottom: ((dy + total_h) * s) as i32 },
                         ));
                     }
+                    if plugins_submenu_open {
+                        if let Some(parent_idx) = crate::menu::plugins_submenu_index(m_idx) {
+                            let (sx_raw, sy) = crate::menu::submenu_origin(m_idx, parent_idx, false);
+                            let sx = sb_w + sx_raw;
+                            let row_count = standalone_plugins.len().max(1);
+                            let sub_h = row_count as f32 * DROPDOWN_ITEM_HEIGHT;
+                            orects.push(Rect { x: sx - 1.0, y: sy - 1.0, w: crate::menu::SUBMENU_WIDTH + 2.0, h: sub_h + 2.0, color: [0.06, 0.08, 0.11, 1.0] });
+                            orects.push(Rect { x: sx, y: sy, w: crate::menu::SUBMENU_WIDTH, h: sub_h, color: [0.012, 0.014, 0.018, 0.98] });
+                            if !standalone_plugins.is_empty() {
+                                if let Some(sh_idx) = hover_submenu {
+                                    orects.push(Rect {
+                                        x: sx + 2.0,
+                                        y: sy + sh_idx as f32 * DROPDOWN_ITEM_HEIGHT + 1.0,
+                                        w: crate::menu::SUBMENU_WIDTH - 4.0,
+                                        h: DROPDOWN_ITEM_HEIGHT - 2.0,
+                                        color: [0.05, 0.12, 0.24, 1.0],
+                                    });
+                                }
+                            }
+                            let base = menu.items.len();
+                            while self.dropdown_buffers.len() < base + row_count {
+                                let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+                                buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                                self.dropdown_buffers.push(buf);
+                            }
+                            if standalone_plugins.is_empty() {
+                                let buf = &mut self.dropdown_buffers[base];
+                                buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                                buf.set_text(&mut self.font_system, "(No standalone plugins)", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                                buf.shape_until_scroll(&mut self.font_system, false);
+                                overlay_draws.push((
+                                    base,
+                                    (sx + 10.0) * s,
+                                    (sy + 3.0) * s,
+                                    TextColor::rgb(130, 140, 155),
+                                    ClipBounds { left: (sx * s) as i32, top: (sy * s) as i32, right: ((sx + crate::menu::SUBMENU_WIDTH) * s) as i32, bottom: ((sy + sub_h) * s) as i32 },
+                                ));
+                            } else {
+                                for (j, (label, _)) in standalone_plugins.iter().enumerate() {
+                                    let buf = &mut self.dropdown_buffers[base + j];
+                                    buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                                    buf.set_text(&mut self.font_system, label, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                                    buf.shape_until_scroll(&mut self.font_system, false);
+                                    overlay_draws.push((
+                                        base + j,
+                                        (sx + 10.0) * s,
+                                        (sy + j as f32 * DROPDOWN_ITEM_HEIGHT + 3.0) * s,
+                                        TextColor::rgb(225, 232, 240),
+                                        ClipBounds { left: (sx * s) as i32, top: (sy * s) as i32, right: ((sx + crate::menu::SUBMENU_WIDTH) * s) as i32, bottom: ((sy + sub_h) * s) as i32 },
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for r in orects {
@@ -2380,6 +2437,26 @@ impl GpuState {
                         color: [0.05, 0.12, 0.24, 1.0],
                     });
                 }
+                if plugins_submenu_open {
+                    if let Some(parent_idx) = crate::menu::plugins_submenu_index(menu_idx) {
+                        let (sx, sy) = crate::menu::submenu_origin(menu_idx, parent_idx, true);
+                        let row_count = standalone_plugins.len().max(1);
+                        let sub_h = row_count as f32 * DROPDOWN_ITEM_HEIGHT;
+                        orects.push(Rect { x: sx - 1.0, y: sy - 1.0, w: crate::menu::SUBMENU_WIDTH + 2.0, h: sub_h + 2.0, color: [0.06, 0.08, 0.11, 1.0] });
+                        orects.push(Rect { x: sx, y: sy, w: crate::menu::SUBMENU_WIDTH, h: sub_h, color: [0.012, 0.014, 0.018, 0.98] });
+                        if !standalone_plugins.is_empty() {
+                            if let Some(sh_idx) = hover_submenu {
+                                orects.push(Rect {
+                                    x: sx + 2.0,
+                                    y: sy + sh_idx as f32 * DROPDOWN_ITEM_HEIGHT + 1.0,
+                                    w: crate::menu::SUBMENU_WIDTH - 4.0,
+                                    h: DROPDOWN_ITEM_HEIGHT - 2.0,
+                                    color: [0.05, 0.12, 0.24, 1.0],
+                                });
+                            }
+                        }
+                    }
+                }
                 for r in orects {
                     overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
                 }
@@ -2400,6 +2477,46 @@ impl GpuState {
                         TextColor::rgb(225, 232, 240),
                         ClipBounds { left: (dx * s) as i32, top: (dy * s) as i32, right: ((dx + DROPDOWN_WIDTH) * s) as i32, bottom: ((dy + total_h) * s) as i32 },
                     ));
+                }
+                if plugins_submenu_open {
+                    if let Some(parent_idx) = crate::menu::plugins_submenu_index(menu_idx) {
+                        let (sx, sy) = crate::menu::submenu_origin(menu_idx, parent_idx, true);
+                        let row_count = standalone_plugins.len().max(1);
+                        let sub_h = row_count as f32 * DROPDOWN_ITEM_HEIGHT;
+                        let base = menu.items.len();
+                        while self.dropdown_buffers.len() < base + row_count {
+                            let mut buf = TextBuffer::new(&mut self.font_system, Metrics::new(14.0, 20.0));
+                            buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                            self.dropdown_buffers.push(buf);
+                        }
+                        if standalone_plugins.is_empty() {
+                            let buf = &mut self.dropdown_buffers[base];
+                            buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                            buf.set_text(&mut self.font_system, "(No standalone plugins)", Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                            buf.shape_until_scroll(&mut self.font_system, false);
+                            overlay_draws.push((
+                                base,
+                                (sx + 10.0) * s,
+                                (sy + 3.0) * s,
+                                TextColor::rgb(130, 140, 155),
+                                ClipBounds { left: (sx * s) as i32, top: (sy * s) as i32, right: ((sx + crate::menu::SUBMENU_WIDTH) * s) as i32, bottom: ((sy + sub_h) * s) as i32 },
+                            ));
+                        } else {
+                            for (j, (label, _)) in standalone_plugins.iter().enumerate() {
+                                let buf = &mut self.dropdown_buffers[base + j];
+                                buf.set_size(&mut self.font_system, Some(crate::menu::SUBMENU_WIDTH - 16.0), Some(DROPDOWN_ITEM_HEIGHT));
+                                buf.set_text(&mut self.font_system, label, Attrs::new().family(Family::Name("Fira Code")), Shaping::Advanced);
+                                buf.shape_until_scroll(&mut self.font_system, false);
+                                overlay_draws.push((
+                                    base + j,
+                                    (sx + 10.0) * s,
+                                    (sy + j as f32 * DROPDOWN_ITEM_HEIGHT + 3.0) * s,
+                                    TextColor::rgb(225, 232, 240),
+                                    ClipBounds { left: (sx * s) as i32, top: (sy * s) as i32, right: ((sx + crate::menu::SUBMENU_WIDTH) * s) as i32, bottom: ((sy + sub_h) * s) as i32 },
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         } else if let Some(cmp) = completion {
@@ -4483,6 +4600,8 @@ struct PyroApp {
     collapsed_menu_open: bool,
     hover_top_menu: Option<usize>,
     hover_dropdown: Option<usize>,
+    plugins_submenu_open: bool,
+    hover_submenu: Option<usize>,
     modal: Option<ModalDialog>,
     palette: Option<CommandPalette>,
     previous_theme_backup: Option<(String, String)>,
@@ -4777,6 +4896,8 @@ impl PyroApp {
             collapsed_menu_open: false,
             hover_top_menu: None,
             hover_dropdown: None,
+            plugins_submenu_open: false,
+            hover_submenu: None,
             modal: initial_modal,
             palette: None,
             previous_theme_backup: None,
@@ -5495,6 +5616,24 @@ impl PyroApp {
         self.palette = Some(CommandPalette::new(items, PaletteMode::PackageUpdate));
     }
 
+    /// Reloads all plugins from `plugins_dir_path()`, refreshes plugin key
+    /// bindings and chord prefixes, and returns any `(file, error)` pairs.
+    fn reload_plugins_and_bindings(&mut self) -> Vec<(String, String)> {
+        let errs = self.lua_vm.reload_plugins_dir(&plugins_dir_path());
+        for (k, v) in self.lua_vm.collect_plugin_bindings() {
+            self.key_bindings.insert(k, v);
+        }
+        self.chord_prefixes = build_chord_prefixes(&self.key_bindings);
+        errs
+    }
+
+    fn format_reload_errors(errs: Vec<(String, String)>) -> String {
+        errs.into_iter()
+            .map(|(f, e)| format!("{f}:\n{e}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     fn install_package_from_cache(&mut self, pkg_name: &str) {
         let cache_dir = crate::config::cache_dir_path();
         let Some((idx, _)) = crate::package_mgr::load_cached_index(&cache_dir) else {
@@ -5512,7 +5651,6 @@ impl PyroApp {
             return;
         };
         let client = crate::package_mgr::CurlHttpClient;
-        let was_active = self.lua_vm.is_plugin_activated(pkg_name);
         match crate::package_mgr::install_from_index_package(
             &self.lua_vm.lua,
             &plugins_dir_path(),
@@ -5531,10 +5669,14 @@ impl PyroApp {
                 } else {
                     ""
                 };
-                let reload_hint = if was_active {
-                    "Plugin was already loaded in memory.\nRun 'Package: Reload Plugins' or restart pyro to apply."
+                let reload_errs = self.reload_plugins_and_bindings();
+                let reload_hint = if reload_errs.is_empty() {
+                    "Plugins reloaded automatically.".to_string()
                 } else {
-                    "Run 'Package: Reload Plugins' or restart pyro to register the plugin."
+                    format!(
+                        "Reload completed with errors:\n{}",
+                        Self::format_reload_errors(reload_errs)
+                    )
                 };
                 self.modal = Some(ModalDialog::new(
                     "Plugin Installed",
@@ -7737,23 +7879,17 @@ impl PyroApp {
                 self.request_redraw();
             }
             "package_reload_plugins" => {
-                let errs = self.lua_vm.reload_plugins_dir(&plugins_dir_path());
-                for (k, v) in self.lua_vm.collect_plugin_bindings() {
-                    self.key_bindings.insert(k, v);
-                }
-                self.chord_prefixes = build_chord_prefixes(&self.key_bindings);
+                let errs = self.reload_plugins_and_bindings();
                 if errs.is_empty() {
                     self.modal = Some(ModalDialog::new(
                         "Package: Reload Plugins",
                         "Plugins reloaded cleanly.".to_string(),
                     ));
                 } else {
-                    let msg = errs
-                        .into_iter()
-                        .map(|(f, e)| format!("{f}:\n{e}"))
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    self.modal = Some(ModalDialog::new("Plugin Reload Error", msg));
+                    self.modal = Some(ModalDialog::new(
+                        "Plugin Reload Error",
+                        Self::format_reload_errors(errs),
+                    ));
                 }
                 self.request_redraw();
             }
@@ -7782,10 +7918,19 @@ impl PyroApp {
                             } else {
                                 ""
                             };
+                            let reload_errs = self.reload_plugins_and_bindings();
+                            let reload_hint = if reload_errs.is_empty() {
+                                "Plugins reloaded automatically.".to_string()
+                            } else {
+                                format!(
+                                    "Reload completed with errors:\n{}",
+                                    Self::format_reload_errors(reload_errs)
+                                )
+                            };
                             self.modal = Some(ModalDialog::new(
                                 "Plugin Installed",
                                 format!(
-                                    "Installed '{}' v{} to plugins/installed/.{warn}\n\nRun 'Package: Reload Plugins' or restart pyro to apply.",
+                                    "Installed '{}' v{} to plugins/installed/.{warn}\n\n{reload_hint}",
                                     m.name, m.version
                                 ),
                             ));
@@ -8461,6 +8606,7 @@ impl PyroApp {
                     ));
                 }
             }
+            MenuAction::PluginsSubmenu => {}
             MenuAction::CheckUpdates => {
                 self.spawn_update_check(true);
             }
@@ -9054,6 +9200,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         if self.open_menu != Some(root_idx) {
                             self.open_menu = Some(root_idx);
                             self.hover_dropdown = None;
+                            self.plugins_submenu_open = false;
+                            self.hover_submenu = None;
                             self.request_redraw();
                         }
                         return;
@@ -9064,8 +9212,44 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let new_drop = self
                     .open_menu
                     .and_then(|m| hit_dropdown_item(m, show_mb, adj_lx, ly));
+                let mut new_sub_open = self.plugins_submenu_open;
+                let mut new_sub_hover = self.hover_submenu;
+                if let Some(open_m) = self.open_menu {
+                    if let Some(parent_idx) = crate::menu::plugins_submenu_index(open_m) {
+                        if new_drop == Some(parent_idx) {
+                            new_sub_open = true;
+                            new_sub_hover = None;
+                        } else if self.plugins_submenu_open {
+                            let count = self.lua_vm.list_standalone_plugins().len();
+                            if let Some(sh) = crate::menu::hit_submenu_item(
+                                open_m,
+                                parent_idx,
+                                show_mb,
+                                count,
+                                adj_lx,
+                                ly,
+                            ) {
+                                new_sub_open = true;
+                                new_sub_hover = Some(sh);
+                            } else if new_drop.is_some() {
+                                new_sub_open = false;
+                                new_sub_hover = None;
+                            }
+                        }
+                    } else {
+                        new_sub_open = false;
+                        new_sub_hover = None;
+                    }
+                } else {
+                    new_sub_open = false;
+                    new_sub_hover = None;
+                }
                 if self.open_menu.is_some() && show_mb {
                     if let Some(m) = new_top {
+                        if self.open_menu != Some(m) {
+                            new_sub_open = false;
+                            new_sub_hover = None;
+                        }
                         self.open_menu = Some(m);
                     }
                 }
@@ -9095,9 +9279,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     }
                     return;
                 }
-                if new_top != self.hover_top_menu || new_drop != self.hover_dropdown {
+                if new_top != self.hover_top_menu
+                    || new_drop != self.hover_dropdown
+                    || new_sub_open != self.plugins_submenu_open
+                    || new_sub_hover != self.hover_submenu
+                {
                     self.hover_top_menu = new_top;
                     self.hover_dropdown = new_drop;
+                    self.plugins_submenu_open = new_sub_open;
+                    self.hover_submenu = new_sub_hover;
                     self.request_redraw();
                 }
             }
@@ -9593,6 +9783,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     if let Some(root_idx) = hit_collapsed_root_item(lx - sb_w, ly) {
                         self.open_menu = Some(root_idx);
                         self.hover_dropdown = None;
+                        self.plugins_submenu_open = false;
+                        self.hover_submenu = None;
                         self.request_redraw();
                         return;
                     }
@@ -9604,22 +9796,59 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         Some(m)
                     };
                     self.hover_dropdown = None;
+                    self.plugins_submenu_open = false;
+                    self.hover_submenu = None;
                     self.request_redraw();
                     return;
                 }
                 if let Some(open_m) = self.open_menu {
                     let adj_lx = if !show_mb { lx - sb_w } else { lx };
+                    if self.plugins_submenu_open {
+                        if let Some(parent_idx) = crate::menu::plugins_submenu_index(open_m) {
+                            let standalone = self.lua_vm.list_standalone_plugins();
+                            if let Some(sub_idx) = crate::menu::hit_submenu_item(
+                                open_m,
+                                parent_idx,
+                                show_mb,
+                                standalone.len().max(1),
+                                adj_lx,
+                                ly,
+                            ) {
+                                self.open_menu = None;
+                                self.collapsed_menu_open = false;
+                                self.hover_dropdown = None;
+                                self.plugins_submenu_open = false;
+                                self.hover_submenu = None;
+                                if let Some((_, cmd_id)) = standalone.get(sub_idx) {
+                                    self.execute_command(cmd_id, Some(event_loop));
+                                } else {
+                                    self.request_redraw();
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if let Some(item_idx) = hit_dropdown_item(open_m, show_mb, adj_lx, ly) {
                         let action = TOP_MENUS[open_m].items[item_idx].action;
+                        if action == MenuAction::PluginsSubmenu {
+                            self.plugins_submenu_open = !self.plugins_submenu_open;
+                            self.hover_submenu = None;
+                            self.request_redraw();
+                            return;
+                        }
                         self.open_menu = None;
                         self.collapsed_menu_open = false;
                         self.hover_dropdown = None;
+                        self.plugins_submenu_open = false;
+                        self.hover_submenu = None;
                         self.execute_action(action, Some(event_loop));
                         return;
                     }
                     self.open_menu = None;
                     self.collapsed_menu_open = false;
                     self.hover_dropdown = None;
+                    self.plugins_submenu_open = false;
+                    self.hover_submenu = None;
                     self.request_redraw();
                     return;
                 }
@@ -10791,6 +11020,55 @@ impl ApplicationHandler<UserEvent> for PyroApp {
 
                 // Menu keyboard navigation when open
                 if let Some(open_m) = self.open_menu {
+                    if self.plugins_submenu_open {
+                        let standalone = self.lua_vm.list_standalone_plugins();
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::ArrowLeft) => {
+                                self.plugins_submenu_open = false;
+                                self.hover_submenu = None;
+                                self.request_redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                if !standalone.is_empty() {
+                                    let cur = self.hover_submenu.unwrap_or(0);
+                                    self.hover_submenu = Some((cur + 1) % standalone.len());
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowUp) => {
+                                if !standalone.is_empty() {
+                                    let cur = self.hover_submenu.unwrap_or(0);
+                                    self.hover_submenu = Some(if cur == 0 {
+                                        standalone.len() - 1
+                                    } else {
+                                        cur - 1
+                                    });
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::Enter) => {
+                                let idx = self.hover_submenu.unwrap_or(0);
+                                self.open_menu = None;
+                                self.collapsed_menu_open = false;
+                                self.hover_dropdown = None;
+                                self.plugins_submenu_open = false;
+                                self.hover_submenu = None;
+                                if let Some((_, cmd_id)) = standalone.get(idx) {
+                                    self.execute_command(cmd_id, Some(event_loop));
+                                } else {
+                                    self.request_redraw();
+                                }
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowRight) => {
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     let item_count = TOP_MENUS[open_m].items.len();
                     let menu_count = TOP_MENUS.len();
                     match &event.logical_key {
@@ -10798,6 +11076,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             self.open_menu = None;
                             self.collapsed_menu_open = false;
                             self.hover_dropdown = None;
+                            self.plugins_submenu_open = false;
+                            self.hover_submenu = None;
                             self.request_redraw();
                             return;
                         }
@@ -10805,12 +11085,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             let prev_m = if open_m == 0 { menu_count - 1 } else { open_m - 1 };
                             self.open_menu = Some(prev_m);
                             self.hover_dropdown = Some(0);
+                            self.plugins_submenu_open = false;
+                            self.hover_submenu = None;
                             self.request_redraw();
                             return;
                         }
                         Key::Named(NamedKey::ArrowRight) => {
-                            self.open_menu = Some((open_m + 1) % menu_count);
-                            self.hover_dropdown = Some(0);
+                            if self.hover_dropdown == crate::menu::plugins_submenu_index(open_m) {
+                                self.plugins_submenu_open = true;
+                                self.hover_submenu = Some(0);
+                            } else {
+                                self.open_menu = Some((open_m + 1) % menu_count);
+                                self.hover_dropdown = Some(0);
+                                self.plugins_submenu_open = false;
+                                self.hover_submenu = None;
+                            }
                             self.request_redraw();
                             return;
                         }
@@ -10829,9 +11118,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         Key::Named(NamedKey::Enter) => {
                             let idx = self.hover_dropdown.unwrap_or(0);
                             let action = TOP_MENUS[open_m].items[idx].action;
+                            if action == MenuAction::PluginsSubmenu {
+                                self.plugins_submenu_open = true;
+                                self.hover_submenu = Some(0);
+                                self.request_redraw();
+                                return;
+                            }
                             self.open_menu = None;
                             self.collapsed_menu_open = false;
                             self.hover_dropdown = None;
+                            self.plugins_submenu_open = false;
+                            self.hover_submenu = None;
                             self.execute_action(action, Some(event_loop));
                             return;
                         }
@@ -11634,6 +11931,13 @@ impl PyroApp {
                 self.collapsed_menu_open,
                 self.hover_top_menu,
                 self.hover_dropdown,
+                self.plugins_submenu_open,
+                self.hover_submenu,
+                &if self.plugins_submenu_open {
+                    self.lua_vm.list_standalone_plugins()
+                } else {
+                    Vec::new()
+                },
                 self.modal.as_ref(),
                 self.palette.as_ref(),
                 self.search_bar.as_ref(),

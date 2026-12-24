@@ -3949,6 +3949,28 @@ impl LuaVm {
             .collect()
     }
 
+    /// Returns `(label, command_id)` for standalone plugins declaring at least
+    /// one command, sorted case-insensitively by label.
+    pub fn list_standalone_plugins(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .lazy_plugins
+            .borrow()
+            .iter()
+            .filter(|e| e.manifest.standalone)
+            .filter_map(|e| {
+                let cmd_id = e.manifest.commands.first()?.id.clone();
+                let label = if !e.manifest.name.is_empty() {
+                    e.manifest.name.clone()
+                } else {
+                    cmd_id.clone()
+                };
+                Some((label, cmd_id))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out
+    }
+
     pub fn reload_plugins_dir(&self, plugins_dir: &Path) -> Vec<(String, String)> {
         let active_names: Vec<String> = self
             .lazy_plugins
@@ -11923,5 +11945,52 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 .unwrap();
             assert!(text.is_none());
             assert!(err.as_deref().unwrap_or("").contains("fake read failure"));
+        }
+
+        #[test]
+        fn test_reload_picks_up_standalone_plugins_only() {
+            let vm = make_vm();
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_standalone_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let installed = tmp.join("installed");
+
+            let write_plugin = |dir: &str, name: &str, standalone: Option<bool>, cmds: &str| {
+                let p = installed.join(dir);
+                std::fs::create_dir_all(&p).unwrap();
+                let sa = match standalone {
+                    Some(true) => "standalone: true\n",
+                    Some(false) => "standalone: false\n",
+                    None => "",
+                };
+                std::fs::write(
+                    p.join("pyro-plugin.moon"),
+                    format!("{{\n  name: \"{name}\"\n  version: \"0.1.0\"\n  {sa}  commands: {{ {cmds} }}\n}}\n"),
+                )
+                .unwrap();
+                std::fs::write(p.join("init.moon"), "nil\n").unwrap();
+            };
+
+            write_plugin("z_tetris", "Z-Tetris", Some(true), "{ id: \"tetris:open\", desc: \"Open Tetris\" }, { id: \"tetris:reset\", desc: \"Reset\" }");
+            write_plugin("a_drawer", "ascii-drawer", Some(true), "{ id: \"drawer:open\", desc: \"Open Drawer\" }");
+            write_plugin("helper", "helper", Some(false), "{ id: \"helper:run\", desc: \"Helper\" }");
+            write_plugin("legacy", "legacy", None, "{ id: \"legacy:run\", desc: \"Legacy\" }");
+            write_plugin("nocmd", "nocmd", Some(true), "");
+
+            assert!(vm.list_standalone_plugins().is_empty());
+            let errs = vm.reload_plugins_dir(&tmp);
+            assert!(errs.is_empty(), "unexpected reload errors: {errs:?}");
+
+            let listed = vm.list_standalone_plugins();
+            assert_eq!(
+                listed,
+                vec![
+                    ("ascii-drawer".to_string(), "drawer:open".to_string()),
+                    ("Z-Tetris".to_string(), "tetris:open".to_string()),
+                ]
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }

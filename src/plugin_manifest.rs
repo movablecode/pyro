@@ -78,6 +78,7 @@ pub struct PluginManifest {
     pub dependencies: HashMap<String, String>,
     pub permissions: ManifestPermissions,
     pub bus: BusSpec,
+    pub standalone: bool,
 }
 
 impl Default for PluginManifest {
@@ -99,6 +100,7 @@ impl Default for PluginManifest {
             dependencies: HashMap::new(),
             permissions: ManifestPermissions::default(),
             bus: BusSpec::default(),
+            standalone: false,
         }
     }
 }
@@ -393,6 +395,12 @@ fn extract_manifest_from_table(tbl: &LuaTable) -> Result<PluginManifest, String>
         }
     }
 
+    m.standalone = match tbl.get::<LuaValue>("standalone").map_err(|e| e.to_string())? {
+        LuaValue::Nil => false,
+        LuaValue::Boolean(b) => b,
+        _ => return Err("Manifest field 'standalone' must be a boolean".into()),
+    };
+
     Ok(m)
 }
 
@@ -492,6 +500,23 @@ mod tests {
         assert_eq!(m.commands[0].default_key.as_deref(), Some("Ctrl+Alt+B"));
         assert!(m.permissions.net);
         assert!(!m.permissions.ffi);
+        assert!(!m.standalone);
+    }
+
+    #[test]
+    fn test_manifest_standalone_flag() {
+        let compiler = make_compiler_lua();
+
+        let default_m = parse_plugin_manifest_str(&compiler, "{ name: 'a' }").unwrap();
+        assert!(!default_m.standalone);
+
+        let true_m = parse_plugin_manifest_str(&compiler, "{ name: 'b', standalone: true }").unwrap();
+        assert!(true_m.standalone);
+
+        let false_m = parse_plugin_manifest_str(&compiler, "{ name: 'c', standalone: false }").unwrap();
+        assert!(!false_m.standalone);
+
+        assert!(parse_plugin_manifest_str(&compiler, "{ name: 'd', standalone: 'yes' }").is_err());
     }
 
     #[test]
