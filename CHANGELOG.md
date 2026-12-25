@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-26] — v0.8.6
+
+### Fixed
+- **Release packaging**: Updated `Cargo.lock` to match `0.8.6` so `--locked` CI release builds succeed (fixes `v0.8.5` release build failure where `Cargo.lock` remained at `0.8.4`). Includes `Ctrl+2` / `Ctrl+3` integer scaling hotkeys from `v0.8.5`.
+
 ## [2026-12-26] — v0.8.5
 
 ### Added
