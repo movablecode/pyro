@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-26] — v0.8.5
+
+### Added
+- **`pyro.game` integer scaling hotkeys (`Ctrl+2` / `Ctrl+3`)**: Added `scaled_logical_size` and `GameWindow::resize_to_scale` in `src/game/window.rs` and wired `Ctrl+2` (`2×`) and `Ctrl+3` (`3×`) alongside `Ctrl+0` (`1:1`) in `src/main.rs` so the game window inner size resizes to exact integer multiples of the logical resolution. Updated `docs/plugins/api/game.md` and `docs/design/game-renderer.md` with unit tests.
+
 ## [2026-12-25] — v0.8.4
 
 ### Added
