@@ -9001,12 +9001,22 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let alt = self.modifiers.alt_key();
                     if pressed && ctrl {
                         if let Key::Character(c) = &event.logical_key {
-                            if c.as_str() == "0" {
+                            let scale_opt = match c.as_str() {
+                                "0" => Some(1u32),
+                                "2" => Some(2u32),
+                                "3" => Some(3u32),
+                                _ => None,
+                            };
+                            if let Some(scale) = scale_opt {
                                 if let (Some(gw), Some(surf)) = (
                                     self.game_window.as_ref(),
                                     self.lua_vm.game_surface.borrow().as_ref(),
                                 ) {
-                                    gw.reset_to_logical_size(surf.w, surf.h);
+                                    if scale == 1 {
+                                        gw.reset_to_logical_size(surf.w, surf.h);
+                                    } else {
+                                        gw.resize_to_scale(surf.w, surf.h, scale);
+                                    }
                                 }
                                 return;
                             } else if c.eq_ignore_ascii_case("k") {

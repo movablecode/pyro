@@ -19,6 +19,8 @@ At editor startup, `pyro.game` does not allocate a framebuffer or create a windo
   - Integer scale factors use nearest-neighbour scaling.
   - Non-integer scale factors use bilinear scaling.
 - **`Ctrl+0`:** resets the window size to the exact logical resolution 1:1 (`w × h`).
+- **`Ctrl+2`:** resizes the window to exact `2×` integer scaling (`2w × 2h`, nearest-neighbour, no black bars).
+- **`Ctrl+3`:** resizes the window to exact `3×` integer scaling (`3w × 3h`, nearest-neighbour, no black bars).
 - **`Ctrl+K`:** toggles the game-key mode hook. In G1 this flips a state flag for input routing; full editor-shortcut suppression and configurable chords are scheduled for G4.
 
 ## G1 API Reference

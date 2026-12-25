@@ -32,9 +32,11 @@ editor and loads **only when a plugin actually uses it**.
   **black bars** (letterbox/pillarbox). Integer or fractional scaling is allowed
   for the resized case (nearest-neighbour when the scale is integral; bilinear
   otherwise).
-- **Reset-to-1:1 hotkey**: `Ctrl+0` resets the window to the exact logical size
-  (`w x h`). (Chosen because Ctrl+0 is not bound by any other pyro/TUI plugin
-  shortcut; it is a chord so it cannot clash with plain game keys.)
+- **Integer-scale hotkeys**:
+  - `Ctrl+0` resets the window to the exact logical size 1:1 (`w x h`).
+  - `Ctrl+2` resizes the window to exact `2x` integer scale (`2w x 2h`, nearest-neighbour, zero black bars).
+  - `Ctrl+3` resizes the window to exact `3x` integer scale (`3w x 3h`, nearest-neighbour, zero black bars).
+  (Chosen because `Ctrl+0`/`Ctrl+2`/`Ctrl+3` are chords that do not clash with plain game keys.)
 - **Game-key mode**: a chord (e.g. `Ctrl+K` like a sidebar toggle) enters a
   "game key mode" — while active, game keys are delivered to the game window and
   editor shortcuts are suppressed, so a game can bind any plain key safely.

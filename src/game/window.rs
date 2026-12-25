@@ -11,6 +11,18 @@ use winit::window::{Window, WindowId};
 
 use super::GameSurface;
 
+/// Compute exact integer-scaled OS window logical dimensions (`Ctrl+0`/`Ctrl+2`/`Ctrl+3`).
+///
+/// Clamps `logical_w`, `logical_h`, and `scale` to at least `1` and uses
+/// saturating multiplication so callers never produce a zero or overflowing size.
+pub fn scaled_logical_size(logical_w: u32, logical_h: u32, scale: u32) -> (u32, u32) {
+    let s = scale.max(1);
+    (
+        logical_w.max(1).saturating_mul(s),
+        logical_h.max(1).saturating_mul(s),
+    )
+}
+
 /// Compute aspect-ratio-preserving viewport inside `(win_w, win_h)`.
 ///
 /// Returns `(dst_x, dst_y, dst_w, dst_h, use_nearest)`.
@@ -186,9 +198,16 @@ impl GameWindow {
 
     /// Reset OS window inner size to exact 1:1 logical pixels (`Ctrl+0`).
     pub fn reset_to_logical_size(&self, logical_w: u32, logical_h: u32) {
+        self.resize_to_scale(logical_w, logical_h, 1);
+    }
+
+    /// Resize OS window inner size to an exact integer multiple of logical pixels
+    /// (`Ctrl+0` = 1x, `Ctrl+2` = 2x, `Ctrl+3` = 3x).
+    pub fn resize_to_scale(&self, logical_w: u32, logical_h: u32, scale: u32) {
+        let (w, h) = scaled_logical_size(logical_w, logical_h, scale);
         let _ = self
             .window
-            .request_inner_size(LogicalSize::new(logical_w.max(1) as f64, logical_h.max(1) as f64));
+            .request_inner_size(LogicalSize::new(w as f64, h as f64));
         self.window.request_redraw();
     }
 
@@ -327,5 +346,21 @@ mod tests {
         assert_eq!(vw2, 640);
         assert_eq!(vh2, 480);
         assert_eq!(vy2, 1480 - (vy2 + vh2));
+    }
+
+    #[test]
+    fn test_scaled_logical_size_integer_hotkeys() {
+        // Ctrl+0 -> 1x, Ctrl+2 -> 2x, Ctrl+3 -> 3x
+        assert_eq!(scaled_logical_size(640, 480, 1), (640, 480));
+        assert_eq!(scaled_logical_size(640, 480, 2), (1280, 960));
+        assert_eq!(scaled_logical_size(640, 480, 3), (1920, 1440));
+        // Zero clamping safety
+        assert_eq!(scaled_logical_size(640, 480, 0), (640, 480));
+        assert_eq!(scaled_logical_size(0, 0, 2), (2, 2));
+        // Exact integer viewport match with zero black bars & nearest-neighbour
+        for s in [1u32, 2, 3] {
+            let (w, h) = scaled_logical_size(640, 480, s);
+            assert_eq!(compute_viewport(w, h, 640, 480), (0, 0, w, h, true));
+        }
     }
 }
