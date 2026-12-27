@@ -13436,3 +13436,82 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert!(ascii_px > 5, "ASCII glyph 'A' should render pixels (got {ascii_px})");
         }
     }
+
+mod sound_api_tests {
+    use super::*;
+
+    fn make_vm() -> LuaVm {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(std::cell::Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new")
+    }
+
+    #[test]
+    fn pyro_sound_api_exists_and_is_fail_open() {
+        let vm = make_vm();
+        // The whole table exists and every function is callable without panicking.
+        let (avail, play_ok, stop_ok, vol_ok, vol_err): (bool, bool, bool, bool, Option<String>) = vm
+            .lua
+            .load(
+                r#"
+                local a = pyro.sound.available()
+                local ok = pyro.sound.play("does_not_exist")
+                pyro.sound.stop("sfx")
+                local vok, verr = pyro.sound.volume("sfx", 0.5)
+                return a, ok, true, vok, verr
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let _ = avail; // device presence depends on the host; must not throw either way
+        assert!(!play_ok, "unknown id must fail-open with false");
+        assert!(stop_ok);
+        assert!(vol_ok, "valid channel volume must succeed");
+        assert!(vol_err.is_none());
+    }
+
+    #[test]
+    fn pyro_sound_rejects_bad_args_and_path_traversal() {
+        let vm = make_vm();
+        let (load_ok, load_err, vol_ok, vol_err, bad_chan): (
+            bool,
+            Option<String>,
+            bool,
+            Option<String>,
+            Option<String>,
+        ) = vm
+            .lua
+            .load(
+                r#"
+                local lok, lerr = pyro.sound.load("x", "../../etc/passwd")
+                local vok, verr = pyro.sound.volume("sfx", 0/0)
+                local _, cerr = pyro.sound.volume("nope", 0.5)
+                return lok, lerr, vok, verr, cerr
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!load_ok, "path traversal must be rejected");
+        assert!(load_err.unwrap_or_default().len() > 0);
+        assert!(!vol_ok, "NaN volume must be rejected");
+        assert!(vol_err.unwrap_or_default().len() > 0);
+        assert!(bad_chan.unwrap_or_default().len() > 0, "unknown channel must error");
+    }
+
+    #[test]
+    fn pyro_sound_load_without_plugin_dir_fails_closed() {
+        // Outside a plugin context there is no sandbox root: load must return false, err
+        // (never panic, never read an arbitrary path).
+        let vm = make_vm();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/audio/mono_44100.wav");
+        let (ok, err): (bool, Option<String>) = vm
+            .lua
+            .load(&format!(r#"return pyro.sound.load("fx", {:?})"#, path))
+            .eval()
+            .unwrap();
+        assert!(!ok, "load without a plugin directory must fail closed");
+        assert!(err.unwrap_or_default().contains("plugin directory"));
+    }
+}
