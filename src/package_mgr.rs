@@ -41,6 +41,7 @@ pub struct IndexPackage {
     pub permissions: Vec<String>,
     pub tags: Vec<String>,
     pub channel: String,
+    pub dependencies: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -463,6 +464,15 @@ pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<Plugi
             permissions: str_list("permissions"),
             tags: str_list("tags"),
             channel,
+            dependencies: item
+                .get("dependencies")
+                .and_then(|x| x.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
     }
     Ok(PluginIndex {
@@ -492,6 +502,7 @@ fn serialize_plugin_index_json(idx: &PluginIndex) -> String {
                 "permissions": p.permissions,
                 "tags": p.tags,
                 "channel": p.channel,
+                "dependencies": p.dependencies,
             })
         })
         .collect();
@@ -837,6 +848,57 @@ pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     parse_semver_tuple(a).cmp(&parse_semver_tuple(b))
 }
 
+fn eval_single_version_req(version: &str, token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t == "*" {
+        return true;
+    }
+    let v = parse_semver_tuple(version);
+    if let Some(rest) = t.strip_prefix(">=") {
+        return v >= parse_semver_tuple(rest);
+    }
+    if let Some(rest) = t.strip_prefix("<=") {
+        return v <= parse_semver_tuple(rest);
+    }
+    if let Some(rest) = t.strip_prefix('>') {
+        return v > parse_semver_tuple(rest);
+    }
+    if let Some(rest) = t.strip_prefix('<') {
+        return v < parse_semver_tuple(rest);
+    }
+    if let Some(rest) = t.strip_prefix('=') {
+        return v == parse_semver_tuple(rest);
+    }
+    if let Some(rest) = t.strip_prefix('^') {
+        let r = parse_semver_tuple(rest);
+        if r.0 == 0 {
+            return v.0 == 0 && v.1 == r.1 && v >= r;
+        }
+        return v.0 == r.0 && v >= r;
+    }
+    if let Some(rest) = t.strip_prefix('~') {
+        let r = parse_semver_tuple(rest);
+        return v.0 == r.0 && v.1 == r.1 && v >= r;
+    }
+    // Bare X.Y.Z is treated as >=X.Y.Z
+    v >= parse_semver_tuple(t)
+}
+
+pub fn version_satisfies(version: &str, req: &str) -> bool {
+    let trimmed = req.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|tok| eval_single_version_req(version, tok))
+}
+
 pub fn check_pyro_compat(
     min_pyro: Option<&str>,
     max_pyro: Option<&str>,
@@ -1147,6 +1209,96 @@ pub fn install_from_index_package(
     );
     let _ = std::fs::remove_file(&tmp_archive);
     res
+}
+
+const MAX_DEP_DEPTH: usize = 8;
+
+fn install_with_dependencies_inner(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    pkg: &IndexPackage,
+    index: &PluginIndex,
+    client: &dyn IndexHttpClient,
+    current_pyro: &str,
+    visited: &mut std::collections::BTreeSet<String>,
+    depth: usize,
+    installed: &mut Vec<PluginManifest>,
+) -> Result<(), String> {
+    if depth > MAX_DEP_DEPTH {
+        return Err(format!(
+            "dependency depth limit ({MAX_DEP_DEPTH}) exceeded while installing '{}'",
+            pkg.name
+        ));
+    }
+    if !visited.insert(pkg.name.clone()) {
+        return Err(format!("circular dependency detected involving '{}'", pkg.name));
+    }
+
+    let lock = load_plugins_lock(compiler_lua, plugins_dir);
+    for (dep_name, req) in &pkg.dependencies {
+        if let Some(entry) = lock.iter().find(|e| e.name == *dep_name) {
+            if version_satisfies(&entry.version, req) {
+                continue;
+            }
+        }
+        let dep_pkg = index
+            .packages
+            .iter()
+            .filter(|p| p.name == *dep_name && version_satisfies(&p.version, req))
+            .max_by(|a, b| compare_semver(&a.version, &b.version));
+        let Some(dep_pkg) = dep_pkg else {
+            let exists_any = index.packages.iter().any(|p| p.name == *dep_name);
+            if exists_any {
+                return Err(format!(
+                    "dependency '{dep_name}' matching '{req}' not found in index"
+                ));
+            }
+            return Err(format!(
+                "missing dependency '{dep_name}' ({req}) not in index"
+            ));
+        };
+        install_with_dependencies_inner(
+            compiler_lua,
+            plugins_dir,
+            dep_pkg,
+            index,
+            client,
+            current_pyro,
+            visited,
+            depth + 1,
+            installed,
+        )?;
+    }
+
+    let manifest =
+        install_from_index_package(compiler_lua, plugins_dir, pkg, client, current_pyro)?;
+    installed.push(manifest);
+    visited.remove(&pkg.name);
+    Ok(())
+}
+
+pub fn install_with_dependencies(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    pkg: &IndexPackage,
+    index: &PluginIndex,
+    client: &dyn IndexHttpClient,
+    current_pyro: &str,
+) -> Result<Vec<PluginManifest>, String> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut installed = Vec::new();
+    install_with_dependencies_inner(
+        compiler_lua,
+        plugins_dir,
+        pkg,
+        index,
+        client,
+        current_pyro,
+        &mut visited,
+        0,
+        &mut installed,
+    )?;
+    Ok(installed)
 }
 
 pub fn find_updatable_packages(
@@ -1530,6 +1682,7 @@ mod tests {
             permissions: vec![],
             tags: vec![],
             channel: "official".into(),
+            dependencies: std::collections::BTreeMap::new(),
         };
         let err = install_from_index_package(&compiler, &tmp, &bad_pkg, &client, "0.5.81").unwrap_err();
         assert!(err.contains("SHA-256 mismatch"));
@@ -1595,6 +1748,7 @@ mod tests {
                 permissions: vec![],
                 tags: vec![],
                 channel: "official".into(),
+                dependencies: std::collections::BTreeMap::new(),
             }],
         };
 
@@ -2094,6 +2248,7 @@ mod tests {
             permissions: vec![],
             tags: vec![],
             channel: "official".to_string(),
+            dependencies: std::collections::BTreeMap::new(),
         }
     }
 
@@ -2255,6 +2410,123 @@ mod tests {
         assert_eq!(staging_residue(&tmp.join("installed")), 0);
         assert_eq!(tmp_install_archives("upd2"), 0);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn version_satisfies_operators() {
+        assert!(version_satisfies("0.2.0", ">=0.2.0"));
+        assert!(!version_satisfies("0.1.9", ">=0.2.0"));
+        assert!(version_satisfies("0.2.1", ">0.2.0"));
+        assert!(!version_satisfies("0.2.0", ">0.2.0"));
+        assert!(version_satisfies("0.2.0", "<=0.2.0"));
+        assert!(!version_satisfies("0.2.1", "<=0.2.0"));
+        assert!(version_satisfies("0.1.9", "<0.2.0"));
+        assert!(version_satisfies("1.5.0", "^1.2.3"));
+        assert!(!version_satisfies("2.0.0", "^1.2.3"));
+        assert!(version_satisfies("0.2.5", "^0.2.0"));
+        assert!(!version_satisfies("0.3.0", "^0.2.0"));
+        assert!(version_satisfies("1.2.9", "~1.2.3"));
+        assert!(!version_satisfies("1.3.0", "~1.2.3"));
+        assert!(version_satisfies("0.2.0", "=0.2.0"));
+        assert!(!version_satisfies("0.2.1", "=0.2.0"));
+        assert!(version_satisfies("0.3.0", "0.2.0"));
+        assert!(version_satisfies("9.9.9", "*"));
+        assert!(version_satisfies("0.2.3", ">=0.2.0 <0.3.0"));
+        assert!(version_satisfies("0.2.3", ">=0.2.0, <0.3.0"));
+        assert!(!version_satisfies("0.3.0", ">=0.2.0, <0.3.0"));
+    }
+
+    #[test]
+    fn index_dependencies_parse_and_serialize() {
+        let raw = r#"{
+            "schema_version": 1,
+            "updated_at": "2026-12-28T00:00:00Z",
+            "packages": [{
+                "name": "adventure-pack-kq4",
+                "version": "0.1.0",
+                "tarball_url": "https://mock/kq4.tar.gz",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "dependencies": { "adventure": ">=0.2.0" }
+            }]
+        }"#;
+        let idx = parse_plugin_index_json(raw, "official").unwrap();
+        assert_eq!(idx.packages.len(), 1);
+        assert_eq!(
+            idx.packages[0].dependencies.get("adventure").map(|s| s.as_str()),
+            Some(">=0.2.0")
+        );
+        let ser = serialize_plugin_index_json(&idx);
+        let rt = parse_plugin_index_json(&ser, "official").unwrap();
+        assert_eq!(rt.packages[0].dependencies, idx.packages[0].dependencies);
+    }
+
+    #[test]
+    fn install_with_dependencies_transitive_skip_missing_and_cycle() {
+        let tmp = std::env::temp_dir().join(format!("pyro_test_install_deps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let compiler = make_compiler_lua();
+
+        let dep_tar = build_targz(&[
+            ("adventure/pyro-plugin.moon", "{ name: \"adventure\", version: \"0.2.0\", entry: \"init.lua\" }"),
+            ("adventure/init.lua", "return {}"),
+        ]);
+        let dep_sha = sha256_hex(&dep_tar);
+        let pack_tar = build_targz(&[
+            ("kq4_pack/pyro-plugin.moon", "{ name: \"kq4_pack\", version: \"0.1.0\", entry: \"init.lua\" }"),
+            ("kq4_pack/init.lua", "return {}"),
+        ]);
+        let pack_sha = sha256_hex(&pack_tar);
+
+        let mut dep_pkg = index_pkg("adventure", "0.2.0", "https://mock/adventure.tar.gz", dep_sha);
+        let mut pack_pkg = index_pkg("kq4_pack", "0.1.0", "https://mock/kq4_pack.tar.gz", pack_sha);
+        pack_pkg.dependencies.insert("adventure".into(), ">=0.2.0".into());
+
+        let client = MockHttpClient::new();
+        client.blobs.lock().unwrap().insert("https://mock/adventure.tar.gz".to_string(), Ok(dep_tar.clone()));
+        client.blobs.lock().unwrap().insert("https://mock/kq4_pack.tar.gz".to_string(), Ok(pack_tar.clone()));
+
+        let idx = PluginIndex {
+            schema_version: 1,
+            updated_at: "2026-12-28".into(),
+            packages: vec![dep_pkg.clone(), pack_pkg.clone()],
+        };
+
+        // 1. Installs dependency first, then pack
+        let installed =
+            install_with_dependencies(&compiler, &tmp, &pack_pkg, &idx, &client, "0.8.11").unwrap();
+        let names: Vec<&str> = installed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["adventure", "kq4_pack"]);
+
+        // 2. Re-installing skips already-satisfied dependency
+        let installed2 =
+            install_with_dependencies(&compiler, &tmp, &pack_pkg, &idx, &client, "0.8.11").unwrap();
+        let names2: Vec<&str> = installed2.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names2, vec!["kq4_pack"]);
+
+        // 3. Missing dependency returns clear error
+        let mut miss_pkg = pack_pkg.clone();
+        miss_pkg.dependencies.insert("ghost_lib".into(), ">=1.0.0".into());
+        let err = install_with_dependencies(&compiler, &tmp, &miss_pkg, &idx, &client, "0.8.11")
+            .unwrap_err();
+        assert!(err.contains("missing dependency 'ghost_lib'"), "got: {err}");
+
+        // 4. Cycle guard detects circular dependency
+        let mut cyc_a = index_pkg("cyc_a", "1.0.0", "https://mock/a.tar.gz", "0".repeat(64));
+        cyc_a.dependencies.insert("cyc_b".into(), ">=1.0.0".into());
+        let mut cyc_b = index_pkg("cyc_b", "1.0.0", "https://mock/b.tar.gz", "0".repeat(64));
+        cyc_b.dependencies.insert("cyc_a".into(), ">=1.0.0".into());
+        let cyc_idx = PluginIndex {
+            schema_version: 1,
+            updated_at: "2026-12-28".into(),
+            packages: vec![cyc_a.clone(), cyc_b],
+        };
+        let cerr = install_with_dependencies(&compiler, &tmp, &cyc_a, &cyc_idx, &client, "0.8.11")
+            .unwrap_err();
+        assert!(cerr.contains("circular dependency"), "got: {cerr}");
+
+        dep_pkg.dependencies.clear();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

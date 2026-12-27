@@ -5709,7 +5709,7 @@ impl PyroApp {
             ));
             return;
         };
-        let Some(pkg) = idx.packages.into_iter().find(|p| p.name == pkg_name) else {
+        let Some(pkg) = idx.packages.iter().find(|p| p.name == pkg_name).cloned() else {
             self.modal = Some(ModalDialog::new(
                 "Install Failed",
                 format!("Package '{pkg_name}' not found in cached index."),
@@ -5717,14 +5717,26 @@ impl PyroApp {
             return;
         };
         let client = crate::package_mgr::CurlHttpClient;
-        match crate::package_mgr::install_from_index_package(
+        match crate::package_mgr::install_with_dependencies(
             &self.lua_vm.lua,
             &plugins_dir_path(),
             &pkg,
+            &idx,
             &client,
             env!("CARGO_PKG_VERSION"),
         ) {
-            Ok(m) => {
+            Ok(installed) => {
+                let m = installed.last().expect("install_with_dependencies returns installed pkg");
+                let deps_line = if installed.len() > 1 {
+                    let dep_summary = installed[..installed.len() - 1]
+                        .iter()
+                        .map(|d| format!("{} v{}", d.name, d.version))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("\nDependencies installed: {dep_summary}")
+                } else {
+                    String::new()
+                };
                 let perms = if pkg.permissions.is_empty() {
                     "none".to_string()
                 } else {
@@ -5747,7 +5759,7 @@ impl PyroApp {
                 self.modal = Some(ModalDialog::new(
                     "Plugin Installed",
                     format!(
-                        "Installed '{}' v{} (channel: {}).\nPermissions: {perms}{high_risk}\n\n{reload_hint}",
+                        "Installed '{}' v{} (channel: {}).{deps_line}\nPermissions: {perms}{high_risk}\n\n{reload_hint}",
                         m.name, m.version, pkg.channel
                     ),
                 ));
@@ -14833,6 +14845,7 @@ mod g04_px {
             permissions: Vec::new(),
             tags: Vec::new(),
             channel: "official".to_string(),
+            dependencies: std::collections::BTreeMap::new(),
         };
         let packages = vec![
             pkg("alpha", "1.0.0"),

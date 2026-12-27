@@ -2,6 +2,15 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-28] — v0.8.11
+
+### Added
+- **Plugin dependencies (`package_mgr.rs`, `main.rs`)**:
+  - Added `dependencies: BTreeMap<String, String>` to `IndexPackage` (parsed from and serialized to `index.json`).
+  - Added `version_satisfies(version, req)` supporting `>=`, `>`, `<=`, `<`, `=`, `^` (0.x-aware), `~`, bare semver, `*`, and space/comma-separated AND constraints.
+  - Added `install_with_dependencies(...)` with lock-version skip, recursive transitive installation (depth limit 8, cycle guard), and clear missing-dependency errors.
+  - Updated `install_package_from_cache` in `src/main.rs` to install dependencies first and report them in the install modal.
+
 ## [2026-12-27] — v0.8.10
 
 ### Added
