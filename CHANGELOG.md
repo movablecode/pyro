@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-27] — v0.8.10
+
+### Added
+- **Lazy audio engine & `pyro.sound.*` API (`b61eacd`, `603d8d2`)**:
+  - Added `src/audio.rs` with a built-in PCM 16-bit WAV decoder (mono/stereo, 22050/44100/48000 Hz), 4-channel mixer (`music`: 1, `ambient`: 1, `sfx`: 8 concurrent, `voice`: 1), linear resampling, fade-in/out envelopes, sandboxed plugin-relative path resolution (with `assets/sfx/<id>.wav` auto-probe), lazy `cpal` output backend (`default = ["audio"]`), fail-open `Ok(false)` when no device is available or `audio` is disabled, and `release_plugin` cleanup on plugin deactivation.
+  - Added Lua bindings `pyro.sound.{available,load,unload,play,music,ambient,stop,volume}` in `src/lua_vm.rs`, docs in `docs/plugins/api/sound.md` (linked from `docs/index.md`), and Lua-level + Rust unit tests with 6 generated WAV fixtures (`tools/gen_test_wav.py`, `tests/fixtures/audio/`).
+  - Updated Linux build requirements in `README.md` (`libasound2-dev` / `alsa-lib-devel`) and CI workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml` manylinux2014 `yum install -y alsa-lib-devel`).
+
 ## [2026-12-27] — v0.8.9
 
 ### Added
