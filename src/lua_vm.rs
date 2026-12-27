@@ -98,6 +98,18 @@ struct WorkareaTuiCallbacks {
     on_mouse: Option<RegistryKey>,
     /// tui-mouse: first `on_mouse` error already surfaced to the user.
     mouse_err_reported: bool,
+    /// Owning plugin id captured from `pyro._current_plugin` when this Workarea
+    /// TUI tab was created. When the last tab owned by `owner_plugin` closes
+    /// (and `keep_alive` is false), the engine deactivates that plugin so the
+    /// next command launch starts with fresh module state.
+    owner_plugin: Option<String>,
+    /// Whether Ctrl+W / tab-close asks the engine's default confirmation modal
+    /// when the plugin did not register `on_close_request` (or it returned false).
+    /// Defaults to `true`; plugins may opt out with `confirm_close = false`.
+    confirm_close: bool,
+    /// When `true`, closing the last Workarea TUI tab owned by this plugin does
+    /// NOT deactivate the plugin. Defaults to `false`.
+    keep_alive: bool,
 }
 
 /// g-01: parse one Popup TUI `fg`/`bg` color argument. Backward compat lives
@@ -481,6 +493,7 @@ fn open_workarea_tui(
     let mut title = "Terminal".to_string();
     let mut cols = 80usize;
     let mut rows = 24usize;
+    let owner = current_plugin_id(lua);
     let mut cb = WorkareaTuiCallbacks {
         on_input: None,
         on_resize: None,
@@ -490,6 +503,9 @@ fn open_workarea_tui(
         context: None,
         on_mouse: None,
         mouse_err_reported: false,
+        owner_plugin: if owner.is_empty() { None } else { Some(owner) },
+        confirm_close: true,
+        keep_alive: false,
     };
     if let Some(t) = opts {
         // m2-07: this entry point IS the Workarea kind; a `kind` here must
@@ -538,6 +554,12 @@ fn open_workarea_tui(
         if let Ok(f) = t.get::<Function>("on_mouse") {
             cb.on_mouse = Some(lua.create_registry_value(f)?);
         }
+        if let Ok(Some(b)) = t.get::<Option<bool>>("confirm_close") {
+            cb.confirm_close = b;
+        }
+        if let Ok(Some(b)) = t.get::<Option<bool>>("keep_alive") {
+            cb.keep_alive = b;
+        }
     }
     let term_id = ws_c.borrow_mut().open_terminal_tab(title, cols, rows);
     tcb_c.borrow_mut().insert(term_id, cb);
@@ -574,6 +596,7 @@ pub struct LuaVm {
     bus_subs: Rc<RefCell<Vec<(u64, String, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
     workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
+    pending_deactivates: Rc<RefCell<Vec<String>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
     /// ssh-04b: one-shot on_result callbacks for pre-dial host key probes.
@@ -717,6 +740,7 @@ impl LuaVm {
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
         let workarea_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let pending_deactivates = Rc::new(RefCell::new(Vec::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_probe_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -756,6 +780,7 @@ impl LuaVm {
             bus_subs,
             next_sub_id,
             workarea_callbacks,
+            pending_deactivates,
             ssh_mgr,
             ssh_callbacks,
             ssh_probe_callbacks,
@@ -878,6 +903,7 @@ impl LuaVm {
                 }
             }
         }
+        self.drain_pending_deactivates();
     }
 
     pub fn emit_term_resize(&self, term_id: usize, cols: usize, rows: usize) {
@@ -901,6 +927,13 @@ impl LuaVm {
 
     pub fn emit_term_close(&self, term_id: usize) {
         let cb = self.workarea_callbacks.borrow_mut().remove(&term_id);
+        let deactivate_pid = cb.as_ref().and_then(|c| {
+            if c.keep_alive {
+                return None;
+            }
+            c.owner_plugin.clone()
+        });
+        // Call `on_close` BEFORE deactivating the owning plugin.
         if let Some(key) = cb.and_then(|c| c.on_close) {
             if let Ok(f) = self.lua.registry_value::<Function>(&key) {
                 if let Err(e) = f.call::<()>(term_id) {
@@ -908,6 +941,43 @@ impl LuaVm {
                 }
             }
         }
+        if let Some(pid) = deactivate_pid {
+            if !self.has_workarea_tabs_for(&pid) {
+                self.deactivate_plugin(&pid);
+            }
+        }
+        self.drain_pending_deactivates();
+    }
+
+    /// Returns true if any live Workarea TUI tab is still owned by `plugin_id`.
+    pub fn has_workarea_tabs_for(&self, plugin_id: &str) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .values()
+            .any(|c| c.owner_plugin.as_deref() == Some(plugin_id))
+    }
+
+    /// Deactivates plugins queued by `pyro.term.close` when their last Workarea
+    /// TUI tab closed. Re-checks live tab ownership so a plugin that reopened a
+    /// tab in the same turn is left active.
+    pub fn drain_pending_deactivates(&self) {
+        let pending: Vec<String> = self.pending_deactivates.borrow_mut().drain(..).collect();
+        for pid in pending {
+            if !self.has_workarea_tabs_for(&pid) {
+                self.deactivate_plugin(&pid);
+            }
+        }
+    }
+
+    /// Returns whether this Workarea TUI tab should show the engine's default
+    /// close-confirmation modal when the plugin did not handle `on_close_request`.
+    /// Defaults to `true` unless the plugin passed `confirm_close = false`.
+    pub fn term_requires_close_confirm(&self, term_id: usize) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .get(&term_id)
+            .map(|c| c.confirm_close)
+            .unwrap_or(true)
     }
 
     /// term-02b2: one split pane died while its tab lives. The tab's
@@ -938,7 +1008,7 @@ impl LuaVm {
             .get(&term_id)
             .and_then(|c| c.on_close_request.as_ref())
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
-        match cb_opt {
+        let handled = match cb_opt {
             Some(f) => match f.call::<bool>(term_id) {
                 Ok(handled) => handled,
                 Err(e) => {
@@ -947,7 +1017,9 @@ impl LuaVm {
                 }
             },
             None => false,
-        }
+        };
+        self.drain_pending_deactivates();
+        handled
     }
 
     /// term-02b2: does this Workarea TUI tab's plugin support split panes
@@ -2567,6 +2639,9 @@ impl LuaVm {
                     context: None,
                     on_mouse: None,
                     mouse_err_reported: false,
+                    owner_plugin: None,
+                    confirm_close: true,
+                    keep_alive: false,
                 });
                 entry.on_mouse = key;
                 entry.mouse_err_reported = false;
@@ -2603,11 +2678,28 @@ impl LuaVm {
         )?;
         let ws_c = workspace.clone();
         let tcb_c = self.workarea_callbacks.clone();
+        let pde_c = self.pending_deactivates.clone();
         term_tbl.set(
             "close",
             self.lua.create_function(move |_, term_id: usize| {
-                tcb_c.borrow_mut().remove(&term_id);
+                let removed = tcb_c.borrow_mut().remove(&term_id);
                 ws_c.borrow_mut().close_terminal_id(term_id);
+                if let Some(cb) = removed {
+                    if !cb.keep_alive {
+                        if let Some(pid) = cb.owner_plugin {
+                            let still_has = tcb_c
+                                .borrow()
+                                .values()
+                                .any(|c| c.owner_plugin.as_deref() == Some(pid.as_str()));
+                            if !still_has {
+                                let mut q = pde_c.borrow_mut();
+                                if !q.iter().any(|x| x == &pid) {
+                                    q.push(pid);
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(())
             })?,
         )?;
@@ -5446,6 +5538,7 @@ impl LuaVm {
             if let Some(prev) = prev_plugin {
                 let _ = pyro_tbl.set("_current_plugin", prev);
             }
+            self.drain_pending_deactivates();
             res?;
             return Ok(true);
         }
@@ -6426,6 +6519,165 @@ mod tests {
         // The normal close path (on_close) still dispatches afterwards.
         vm.emit_term_close(gated);
         assert_eq!(ws.borrow().terminals.len(), 3, "emit_term_close only notifies");
+    }
+
+    #[test]
+    fn test_workarea_last_tab_close_deactivates_and_reloads_fresh_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "pyro_test_workarea_close_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pdir = dir.join("stateful_game");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("pyro-plugin.moon"),
+            r#"{
+  name: "stateful_game"
+  version: "0.1.0"
+  entry: "init.lua"
+  vm: "main"
+  activation: { on_command: { "stateful_game:play" } }
+  commands: { { id: "stateful_game:play", desc: "Play" } }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("init.lua"),
+            r#"
+_G.__LOAD_COUNT = (_G.__LOAD_COUNT or 0) + 1
+_G.__ORDER = _G.__ORDER or {}
+local score = 0
+local tid = nil
+function on_deactivate()
+  table.insert(_G.__ORDER, "deactivate")
+end
+pyro.command("stateful_game:play", function()
+  score = score + 10
+  _G.__LAST_SCORE = score
+  tid = pyro.term.create({
+    title = "StatefulGame",
+    cols = 40,
+    rows = 12,
+    on_input = function(id, data)
+      if data == "quit" then
+        pyro.term.close(id)
+      else
+        score = score + 5
+        _G.__LAST_SCORE = score
+      end
+    end,
+    on_close = function(id)
+      table.insert(_G.__ORDER, "close")
+    end,
+  })
+  _G.__LAST_TID = tid
+end, "Play")
+"#,
+        )
+        .unwrap();
+
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new");
+        vm.load_plugins_dir(&dir);
+
+        // First launch: loads init.lua, score starts at 0 -> +10 = 10
+        assert!(vm.run_command("stateful_game:play").unwrap());
+        let tid1: usize = vm.lua.globals().get("__LAST_TID").unwrap();
+        assert_eq!(vm.lua.globals().get::<i64>("__LOAD_COUNT").unwrap(), 1);
+        assert_eq!(vm.lua.globals().get::<i64>("__LAST_SCORE").unwrap(), 10);
+        assert!(vm.term_requires_close_confirm(tid1), "workarea tabs default to confirm_close=true");
+        assert!(vm.has_workarea_tabs_for("stateful_game"));
+
+        // Mutate state inside the tab
+        vm.emit_term_input(tid1, b"step");
+        assert_eq!(vm.lua.globals().get::<i64>("__LAST_SCORE").unwrap(), 15);
+
+        // Close via emit_term_close (Ctrl+W confirm / tab X): on_close BEFORE on_deactivate
+        ws.borrow_mut().close_terminal_id(tid1);
+        vm.emit_term_close(tid1);
+        assert!(!vm.has_workarea_tabs_for("stateful_game"));
+        let order: String = vm.lua.load("return table.concat(_G.__ORDER, ',')").eval().unwrap();
+        assert_eq!(order, "close,deactivate", "on_close must run before on_deactivate");
+        assert!(
+            !vm.lazy_plugins.borrow().iter().find(|e| e.manifest.name == "stateful_game").unwrap().activated,
+            "plugin must be marked deactivated after last workarea tab closes"
+        );
+
+        // Second launch: init.lua MUST reload with fresh score (0 -> 10, NOT 25!)
+        assert!(vm.run_command("stateful_game:play").unwrap());
+        let tid2: usize = vm.lua.globals().get("__LAST_TID").unwrap();
+        assert_eq!(vm.lua.globals().get::<i64>("__LOAD_COUNT").unwrap(), 2, "init.lua must reload on reopen");
+        assert_eq!(vm.lua.globals().get::<i64>("__LAST_SCORE").unwrap(), 10, "module state must reset cleanly");
+
+        // Close via pyro.term.close inside on_input (in-game quit) -> queued deactivate drains
+        vm.emit_term_input(tid2, b"quit");
+        assert!(!vm.has_workarea_tabs_for("stateful_game"));
+        assert!(
+            !vm.lazy_plugins.borrow().iter().find(|e| e.manifest.name == "stateful_game").unwrap().activated,
+            "in-game pyro.term.close must also deactivate the plugin"
+        );
+
+        // Third launch after in-game quit: reloads again with score == 10
+        assert!(vm.run_command("stateful_game:play").unwrap());
+        assert_eq!(vm.lua.globals().get::<i64>("__LOAD_COUNT").unwrap(), 3);
+        assert_eq!(vm.lua.globals().get::<i64>("__LAST_SCORE").unwrap(), 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workarea_multi_tab_keep_alive_and_confirm_close_opt_out() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws.clone(), cfg, reload_flag, tui).expect("LuaVm::new");
+
+        // Register a fake plugin deactivate hook via main_deactivate_hooks
+        let hook1 = vm.lua.load("return function() _G.__DEACT = _G.__DEACT + 1 end").eval::<Function>().unwrap();
+        vm.main_deactivate_hooks.borrow_mut().insert("multi_plug".to_string(), vm.lua.create_registry_value(hook1).unwrap());
+        let hook2 = vm.lua.load("return function() _G.__KEEP_DEACT = (_G.__KEEP_DEACT or 0) + 1 end").eval::<Function>().unwrap();
+        vm.main_deactivate_hooks.borrow_mut().insert("keep_plug".to_string(), vm.lua.create_registry_value(hook2).unwrap());
+        vm.lua
+            .load(
+                r#"
+                _G.__DEACT = 0
+                pyro._current_plugin = "multi_plug"
+                t1 = pyro.term.create({ title = "m1", cols = 40, rows = 12 })
+                t2 = pyro.term.create({ title = "m2", cols = 40, rows = 12, confirm_close = false })
+                pyro._current_plugin = "keep_plug"
+                tk = pyro.term.create({ title = "keep", cols = 40, rows = 12, keep_alive = true })
+                pyro._current_plugin = nil
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let t1: usize = vm.lua.globals().get("t1").unwrap();
+        let t2: usize = vm.lua.globals().get("t2").unwrap();
+        let tk: usize = vm.lua.globals().get("tk").unwrap();
+
+        assert!(vm.term_requires_close_confirm(t1), "default confirm_close must be true");
+        assert!(!vm.term_requires_close_confirm(t2), "confirm_close=false opts out");
+
+        // Closing 1st of 2 tabs must NOT deactivate multi_plug
+        vm.emit_term_close(t1);
+        assert!(vm.has_workarea_tabs_for("multi_plug"));
+        assert_eq!(vm.lua.globals().get::<i64>("__DEACT").unwrap(), 0);
+
+        // Closing 2nd (last) tab DOES deactivate multi_plug
+        vm.emit_term_close(t2);
+        assert!(!vm.has_workarea_tabs_for("multi_plug"));
+        assert_eq!(vm.lua.globals().get::<i64>("__DEACT").unwrap(), 1);
+
+        // keep_alive = true prevents deactivation even on the last tab
+        vm.emit_term_close(tk);
+        let keep_deact: i64 = vm.lua.load("return _G.__KEEP_DEACT or 0").eval().unwrap();
+        assert_eq!(keep_deact, 0, "keep_alive=true must skip deactivate");
     }
 
     #[test]

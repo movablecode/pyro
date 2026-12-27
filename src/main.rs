@@ -2046,13 +2046,14 @@ impl GpuState {
             // ed-16b2: sidebar Delete reuses the two-button [Delete][Cancel]
             // layout of the other destructive confirms.
             let is_tree_delete_prompt = m_dlg.tree_delete_prompt.is_some();
+            let is_workarea_close_prompt = m_dlg.workarea_close_prompt.is_some();
             let update_progress = m_dlg.progress;
             if is_close_confirm {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 270.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.35, 0.62, 1.0] });
                 orects.push(Rect { x: bx + box_w - 190.0, y: btn_y, w: 96.0, h: 28.0, color: [0.42, 0.14, 0.16, 1.0] });
                 orects.push(Rect { x: bx + box_w - 86.0, y: btn_y, w: 70.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt || is_workarea_close_prompt {
                 let btn_y = by + box_h - 40.0;
                 orects.push(Rect { x: bx + box_w - 202.0, y: btn_y, w: 106.0, h: 28.0, color: [0.12, 0.42, 0.72, 1.0] });
                 orects.push(Rect { x: bx + box_w - 88.0, y: btn_y, w: 72.0, h: 28.0, color: [0.12, 0.15, 0.20, 1.0] });
@@ -2074,7 +2075,7 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && !is_replace_prompt && !is_tree_delete_prompt && update_progress.is_none() {
+            if !is_close_confirm && !is_update_prompt && !is_perm_prompt && !is_reload_prompt && !is_paste_prompt && !is_replace_prompt && !is_tree_delete_prompt && !is_workarea_close_prompt && update_progress.is_none() {
                 // Crisp pixel-art clipboard icon inside Copy button
                 let cbx = bx + box_w - 132.0;
                 let cby = by + box_h - 40.0;
@@ -2185,7 +2186,7 @@ impl GpuState {
                 overlay_draws.push((2, (bx + box_w - 252.0) * s, btn_y * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 270.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 198.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((3, (bx + box_w - 183.0) * s, btn_y * s, TextColor::rgb(248, 225, 225), ClipBounds { left: ((bx + box_w - 190.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 94.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
                 overlay_draws.push((4, (bx + box_w - 75.0) * s, btn_y * s, TextColor::rgb(225, 232, 242), ClipBounds { left: ((bx + box_w - 86.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
-            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt {
+            } else if is_update_prompt || is_perm_prompt || is_reload_prompt || is_paste_prompt || is_replace_prompt || is_tree_delete_prompt || is_workarea_close_prompt {
                 let (lbl_ok, lbl_cancel) = if is_perm_prompt {
                     ("Allow", "Deny")
                 } else if is_reload_prompt {
@@ -2196,6 +2197,8 @@ impl GpuState {
                     ("Replace", "Cancel")
                 } else if is_tree_delete_prompt {
                     ("Delete", "Cancel")
+                } else if is_workarea_close_prompt {
+                    ("Close", "Cancel")
                 } else {
                     ("Update Now", "Later")
                 };
@@ -3486,6 +3489,9 @@ struct ModalDialog {
     /// ed-16b2: a counted sidebar Delete awaiting its [y/N] answer — the
     /// plan (count + total size + target path) is what the body shows.
     tree_delete_prompt: Option<Box<editor::treeops::DeletePlan>>,
+    /// Default confirmation prompt when closing a Workarea TUI tab whose plugin
+    /// did not handle `on_close_request` (and did not opt out via `confirm_close = false`).
+    workarea_close_prompt: Option<(usize, String)>,
     progress: Option<f32>,
     /// m2-05: the F1 context help dialog. Unlike the prompts above it has no
     /// answer to deliver - and while it is open it owns the keyboard even
@@ -3509,6 +3515,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3554,6 +3561,18 @@ impl ModalDialog {
         Self { help_dialog: true, ..Self::new(title, body) }
     }
 
+    fn confirm_workarea_close(tab_idx: usize, title: &str) -> Self {
+        Self {
+            workarea_close_prompt: Some((tab_idx, title.to_string())),
+            ..Self::new(
+                "Close Tab",
+                format!(
+                    "Close '{title}'?\n\n[Y / Enter] Close   |   [N / Esc] Cancel"
+                ),
+            )
+        }
+    }
+
     fn confirm_close(
         title: impl Into<String>,
         body: impl Into<String>,
@@ -3573,6 +3592,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3598,6 +3618,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3621,6 +3642,7 @@ impl ModalDialog {
             paste_prompt: Some((term_id, text.to_string())),
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3660,6 +3682,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3682,6 +3705,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: None,
             help_dialog: false,
         }
@@ -3702,6 +3726,7 @@ impl ModalDialog {
             paste_prompt: None,
             replace_prompt: None,
             tree_delete_prompt: None,
+            workarea_close_prompt: None,
             progress: Some(0.0),
             help_dialog: false,
         }
@@ -5216,6 +5241,7 @@ impl PyroApp {
 
     fn flush_lua_effects(&mut self) {
         self.lua_vm.dispatch_pnt_events();
+        self.lua_vm.drain_pending_deactivates();
         if self.reload_syntax_flag.replace(false) {
             if let Some(gpu) = &mut self.gpu {
                 gpu.syntax_engine = SyntaxEngine::new(&syntax_dir_path());
@@ -5344,21 +5370,55 @@ impl PyroApp {
             // (on_close_request): an SSH tab with a live session asks first
             // and closes the tab itself on Yes. The plugin either calls
             // pyro.term.close or leaves the tab open, so nothing else runs.
-            let taken_over = {
-                let tid = self
-                    .workspace
-                    .borrow()
-                    .tabs
-                    .get(idx)
-                    .and_then(|t| t.terminal_id());
-                tid.is_some_and(|tid| self.lua_vm.emit_term_close_request(tid))
+            let term_info = {
+                let ws = self.workspace.borrow();
+                ws.tabs.get(idx).and_then(|t| {
+                    t.terminal_id().map(|tid| {
+                        let title = ws
+                            .terminals
+                            .iter()
+                            .find(|tm| tm.id == tid)
+                            .map(|tm| tm.title.clone())
+                            .unwrap_or_else(|| "Tab".to_string());
+                        (tid, title)
+                    })
+                })
             };
-            if !taken_over {
+            if let Some((tid, title)) = term_info {
+                let taken_over = self.lua_vm.emit_term_close_request(tid);
+                if !taken_over {
+                    if self.lua_vm.term_requires_close_confirm(tid) {
+                        self.workspace.borrow_mut().switch_tab(idx);
+                        self.modal = Some(ModalDialog::confirm_workarea_close(idx, &title));
+                    } else {
+                        self.close_tab_and_notify(idx);
+                        self.save_session();
+                    }
+                }
+            } else {
                 self.close_tab_and_notify(idx);
                 self.save_session();
             }
             self.preferred_visual_x = None;
         }
+        self.request_redraw();
+    }
+
+    fn resolve_workarea_close_modal(&mut self, accept: bool) {
+        let Some((tab_idx, _)) = self
+            .modal
+            .as_mut()
+            .and_then(|m| m.workarea_close_prompt.take())
+        else {
+            return;
+        };
+        self.modal = None;
+        self.modal_dragging = false;
+        if accept {
+            self.close_tab_and_notify(tab_idx);
+            self.save_session();
+        }
+        self.preferred_visual_x = None;
         self.request_redraw();
     }
 
@@ -9866,6 +9926,16 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             }
                             return;
                         }
+                        if self.modal.as_ref().is_some_and(|m| m.workarea_close_prompt.is_some()) {
+                            let yes_x = bx + box_w - 202.0;
+                            let cancel_x = bx + box_w - 88.0;
+                            if lx >= yes_x && lx <= yes_x + 106.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_workarea_close_modal(true);
+                            } else if lx >= cancel_x && lx <= cancel_x + 72.0 && ly >= btn_y && ly <= btn_y + 28.0 {
+                                self.resolve_workarea_close_modal(false);
+                            }
+                            return;
+                        }
                         if self.modal.as_ref().is_some_and(|m| m.paste_prompt.is_some()) {
                             // ssh-02: [Paste] [Cancel], same slots as Reload/Keep Mine.
                             let paste_x = bx + box_w - 202.0;
@@ -11078,6 +11148,20 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             Key::Character(c) => match c.to_ascii_lowercase().as_str() {
                                 "y" => self.resolve_tree_delete_modal(true),
                                 "n" => self.resolve_tree_delete_modal(false),
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if self.modal.as_ref().is_some_and(|m| m.workarea_close_prompt.is_some()) {
+                        // Default Workarea TUI tab close confirmation [Y/Enter = Close, N/Esc = Cancel].
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Enter) => self.resolve_workarea_close_modal(true),
+                            Key::Named(NamedKey::Escape) => self.resolve_workarea_close_modal(false),
+                            Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                                "y" => self.resolve_workarea_close_modal(true),
+                                "n" => self.resolve_workarea_close_modal(false),
                                 _ => {}
                             },
                             _ => {}
