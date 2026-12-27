@@ -9,10 +9,12 @@ homepage = "https://www.billycrew.com/"
 description = "Lightweight text editor with LuaJIT/MoonScript scripting and hybrid rendering"
 
 [features]
-default = []
+default = ["audio"]
+audio = ["dep:cpal"]
 shot = ["dep:gif", "dep:oxipng"]
 
 [dependencies]
+cpal = { version = "0.15", optional = true }
 gif = { version = "0.14", optional = true }
 oxipng = { version = "10", optional = true }
 winit = "0.30"

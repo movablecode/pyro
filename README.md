@@ -76,6 +76,10 @@ Pre-built binaries for **Windows (`x86_64`)**, **Linux (`x86_64`)**, and **macOS
 ### Prerequisites
 - [Rust toolchain](https://www.rust-lang.org/tools/install) (`cargo`, edition 2021)
 - A C compiler toolchain (MSVC on Windows, `gcc`/`clang` on Linux, Xcode CLT on macOS) for the vendored `LuaJIT` and `lpeg` build
+- **Linux audio development headers** (for the default `audio` Cargo feature):
+  - Debian / Ubuntu: `sudo apt install libasound2-dev`
+  - Fedora / RHEL / CentOS: `sudo dnf install alsa-lib-devel` (or `yum install -y alsa-lib-devel` on manylinux2014)
+  - Arch Linux: `sudo pacman -S alsa-lib`
 
 ### Compile from Source
 ```bash
@@ -83,6 +87,14 @@ git clone https://github.com/movablecode/pyro.git
 cd pyro
 cargo build --release
 ```
+
+### Audio Feature (`audio`)
+- Enabled by default via the `audio` Cargo feature (`cpal` + built-in PCM 16-bit WAV decoder for mono/stereo at 22050/44100/48000 Hz).
+- **Lazy & fail-open:** the output stream and mixer thread start only on the first `pyro.sound.play()` call; if no audio device is available or initialization fails, calls return `false` without panicking.
+- To build without audio support (and skip the `libasound2-dev` dependency on Linux):
+  ```bash
+  cargo build --release --no-default-features
+  ```
 
 ### Run
 - **Linux / macOS:**

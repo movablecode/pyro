@@ -84,6 +84,9 @@ jobs:
         with:
           key: ci-linux-glibc2.17-manylinux2014-x86_64
 
+      - name: Install system audio dependencies (Ubuntu)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
       - name: Run ABI guard fixture tests
         run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
 
@@ -96,6 +99,10 @@ jobs:
           CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
           CARGO_BIN_DIR="$(dirname "$(command -v cargo)")"
           mkdir -p "$CARGO_DIR"
+          docker build -t pyro-manylinux2014-alsa:local - <<EOF
+          FROM $MANYLINUX_IMAGE
+          RUN yum install -y alsa-lib-devel && yum clean all
+          EOF
           rc=0
           docker run --rm \
             --user "$(id -u):$(id -g)" \
@@ -110,7 +117,7 @@ jobs:
             -e HOME=/tmp \
             -e CARGO_TERM_COLOR="$CARGO_TERM_COLOR" \
             -e CARGO_INCREMENTAL="$CARGO_INCREMENTAL" \
-            "$MANYLINUX_IMAGE" \
+            pyro-manylinux2014-alsa:local \
             bash -lc 'set -euo pipefail; export PATH="/cargo-bin:/cargo/bin:$PATH"; cargo test --locked --bin pyro && cargo build --locked --bin pyro' \
             2>&1 | tee test-output.log || rc=$?
           if [ "$rc" -ne 0 ]; then

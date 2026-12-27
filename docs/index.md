@@ -47,6 +47,11 @@ features:
   - icon: 🔄
     title: In-App Auto-Updater
     details: Startup and manual GitHub Release checks with in-app download progress and self-relaunch.
+  - icon: 🔊
+    title: Lazy Audio Engine (pyro.sound)
+    details: Zero-startup-cost PCM WAV playback via cpal with music, ambient, sfx, and voice channels, fade in/out, and fail-open fallback.
+    link: /plugins/api/sound
+    linkText: Audio API Reference
 ---
 
 <div class="pyro-showcase">

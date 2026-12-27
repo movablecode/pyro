@@ -144,6 +144,10 @@ jobs:
           CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
           CARGO_BIN_DIR="$(dirname "$(command -v cargo)")"
           mkdir -p "$CARGO_DIR"
+          docker build -t pyro-manylinux2014-alsa:local - <<EOF
+          FROM $MANYLINUX_IMAGE
+          RUN yum install -y alsa-lib-devel && yum clean all
+          EOF
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/work" \
@@ -155,7 +159,7 @@ jobs:
             -e RUSTUP_TOOLCHAIN \
             -e CARGO_HOME=/cargo \
             -e HOME=/tmp \
-            "$MANYLINUX_IMAGE" \
+            pyro-manylinux2014-alsa:local \
             bash -lc 'set -euo pipefail; export PATH="/cargo-bin:/cargo/bin:$PATH"; cargo test --locked && cargo build --release --locked --target x86_64-unknown-linux-gnu'
 
       - name: Verify Linux ELF ABI baseline (glibc <= 2.17)

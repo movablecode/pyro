@@ -668,6 +668,81 @@ fn current_plugin_id(lua: &Lua) -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
+fn lookup_plugin_dir(lazy_plugins: &RefCell<Vec<LazyPluginEntry>>, plugin_id: &str) -> Option<PathBuf> {
+    lazy_plugins
+        .borrow()
+        .iter()
+        .find(|e| e.manifest.name == plugin_id)
+        .map(|e| e.dir.clone())
+}
+
+fn parse_sound_opts(
+    opts: Option<Table>,
+    default_channel: crate::audio::Channel,
+    default_loop: bool,
+) -> Result<crate::audio::PlayOpts, String> {
+    let mut out = crate::audio::PlayOpts {
+        volume: 1.0,
+        fade_sec: 0.0,
+        loop_play: default_loop,
+        channel: default_channel,
+    };
+    let Some(t) = opts else {
+        return Ok(out);
+    };
+    match t.get::<LuaValue>("volume") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Number(n)) if n.is_finite() => out.volume = (n as f32).clamp(0.0, 1.0),
+        Ok(LuaValue::Integer(i)) => out.volume = (i as f32).clamp(0.0, 1.0),
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.volume must be a finite number (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.volume error: {e}")),
+    }
+    match t.get::<LuaValue>("fade") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => out.fade_sec = n as f32,
+        Ok(LuaValue::Integer(i)) if i >= 0 => out.fade_sec = i as f32,
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.fade must be a non-negative number (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.fade error: {e}")),
+    }
+    match t.get::<LuaValue>("loop") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Boolean(b)) => out.loop_play = b,
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.loop must be a boolean (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.loop error: {e}")),
+    }
+    match t.get::<LuaValue>("channel") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::String(s)) => {
+            let name = s.to_string_lossy();
+            out.channel = crate::audio::Channel::parse(&name)
+                .ok_or_else(|| format!("unknown sound channel: {name}"))?;
+        }
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.channel must be a string (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.channel error: {e}")),
+    }
+    Ok(out)
+}
+
 fn invoke_lua_callback<A: mlua::IntoLuaMulti>(
     plugin_id: &str,
     context: &str,
@@ -1474,6 +1549,7 @@ impl LuaVm {
             }
         }
         self.lua.expire_registry_values();
+        crate::audio::release_plugin(plugin_id);
         self.pnt.borrow().release_plugin_sync(plugin_id);
     }
 
@@ -4191,6 +4267,101 @@ impl LuaVm {
             })?,
         )?;
         pyro_tbl.set("clipboard", clip_tbl)?;
+
+        // --- pyro.sound.* (Lazy cpal + WAV Audio Engine) ---
+        let sound_tbl = self.lua.create_table()?;
+        sound_tbl.set(
+            "available",
+            self.lua.create_function(|_, ()| Ok(crate::audio::available()))?,
+        )?;
+        let lp_sound_load = self.lazy_plugins.clone();
+        sound_tbl.set(
+            "load",
+            self.lua.create_function(move |lua, (id, rel_path): (String, String)| {
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_load, &plugin_id);
+                match crate::audio::load(&plugin_id, plugin_dir.as_deref(), &id, &rel_path) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        sound_tbl.set(
+            "unload",
+            self.lua.create_function(|lua, id: String| {
+                let plugin_id = current_plugin_id(lua);
+                Ok(crate::audio::unload(&plugin_id, &id))
+            })?,
+        )?;
+        let lp_sound_play = self.lazy_plugins.clone();
+        sound_tbl.set(
+            "play",
+            self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
+                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Sfx, false) {
+                    Ok(o) => o,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_play, &plugin_id);
+                match crate::audio::play(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let lp_sound_music = self.lazy_plugins.clone();
+        sound_tbl.set(
+            "music",
+            self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
+                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Music, true) {
+                    Ok(o) => o,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_music, &plugin_id);
+                match crate::audio::music(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let lp_sound_ambient = self.lazy_plugins.clone();
+        sound_tbl.set(
+            "ambient",
+            self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
+                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Ambient, true) {
+                    Ok(o) => o,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_ambient, &plugin_id);
+                match crate::audio::ambient(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        sound_tbl.set(
+            "stop",
+            self.lua.create_function(|lua, which: String| {
+                let plugin_id = current_plugin_id(lua);
+                crate::audio::stop(&plugin_id, &which);
+                Ok(())
+            })?,
+        )?;
+        sound_tbl.set(
+            "volume",
+            self.lua.create_function(|_, (which, vol): (String, f64)| {
+                if !vol.is_finite() {
+                    return Ok((false, Some("volume must be a finite number".to_string())));
+                }
+                match crate::audio::set_volume(&which, vol as f32) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        pyro_tbl.set("sound", sound_tbl)?;
 
         // --- pyro.ssh.* (PTY + OpenSSH Client Bridge) ---
         let ssh_tbl: Table = pyro_tbl.get("ssh")?;
