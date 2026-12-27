@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-27] — v0.8.7
+
+### Fixed
+- **Workarea TUI plugin cleanup on last tab close (`ddf38ee`)**: Closing the last Workarea TUI tab owned by a plugin (`emit_term_close`, `pyro.term.close`, `Ctrl+W`, tab `X`) now deactivates the owning plugin (`on_close` runs before `on_deactivate`, clears `_ENV`/timers/bus/`package.loaded`, marks lazy entry `activated = false`), so reopening `solitaire`, `rottk2`, or `rottk-1` starts cleanly instead of resuming stale state. Multi-tab plugins stay active until their last Workarea tab closes; plugins can opt out with `keep_alive = true`.
+
+### Added
+- **Default `Ctrl+W` / tab-close confirmation modal for Workarea TUI tabs (`ddf38ee`)**: Pressing `Ctrl+W` or closing a Workarea TUI tab now opens a confirmation modal (`Close` / `Cancel`; `Y`/`Enter` closes, `N`/`Esc` cancels, all keys consumed while open) unless the plugin handles `on_close_request` (e.g. `ssh_terminal`'s `ClosePrompt`) or explicitly opts out with `confirm_close = false`.
+
 ## [2026-12-26] — v0.8.6
 
 ### Fixed
