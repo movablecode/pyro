@@ -398,6 +398,19 @@ impl MixerState {
     }
 }
 
+/// Returns true when audio hardware probing/opening is disabled — always true
+/// under `cargo test` (`cfg!(test)`) or when `PYRO_AUDIO_DISABLE=1|true`.
+/// Prevents headless CI runners (WASAPI/ALSA) from crashing during device init.
+#[inline]
+pub fn audio_disabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::var("PYRO_AUDIO_DISABLE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 struct AudioBackend {
     #[cfg(feature = "audio")]
     stream: Option<cpal::Stream>,
@@ -420,6 +433,10 @@ impl AudioBackend {
     }
 
     fn ensure_started(&mut self, mixer: &Arc<Mutex<MixerState>>) -> bool {
+        if audio_disabled() {
+            self.available = false;
+            return false;
+        }
         if self.tried_init {
             return self.available;
         }
@@ -529,6 +546,9 @@ fn engine() -> &'static AudioEngine {
 /// Returns whether audio output is currently available (without forcing stream
 /// creation if not yet started, or probing cleanly when initialized).
 pub fn available() -> bool {
+    if audio_disabled() {
+        return false;
+    }
     let eng = engine();
     let Ok(backend) = eng.backend.lock() else {
         return false;

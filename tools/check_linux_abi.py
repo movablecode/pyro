@@ -28,6 +28,10 @@ DEFAULT_ALLOWED_NEEDED = (
     "libpthread.so.0",
     "libgcc_s.so.1",
     "ld-linux-x86-64.so.2",
+    # Linked dynamically by alsa-sys (cpal, default `audio` feature).
+    # Links cleanly on manylinux2014 (glibc 2.17); if no device/ALSA backend
+    # exists at runtime, pyro.sound fails open (available() == false).
+    "libasound.so.2",
 )
 
 
