@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-27] — v0.8.9
+
+### Added
+- **Pixel layer dynamic lighting (`cb41ac4`)**: Extended `pyro.tui.px.image(src, x, y [, w [, h [, alpha [, opts]]]])` with an optional 7th `opts` table supporting multiplicative `tint` (`"#rrggbb"` / `"#rrggbbaa"`, default white) and brightness `gain` (finite number `>= 0`, default `1.0`). Added `tint`/`gain` to `PxCommand::Image`/`PxPrim::Image`, a zero-overhead identity fast path, premultiplied-safe `apply_light_pixmap`, and a bounded 32-entry `LIT_CACHE` keyed by `Weak<PxImage>` pointer + quantized `(tint, gain)`.
+
 ## [2026-12-27] — v0.8.8
 
 ### Added
