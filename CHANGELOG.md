@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-27] — v0.8.8
+
+### Added
+- **Pixel layer WebP decoding (`3cdefac`)**: Enabled the `webp` feature on `image` `0.25` (`image-webp v0.2.5`), generalized `pixel_layer::decode_png` into `decode_image` (magic-byte detection restricted to PNG/WebP with existing dimension/allocation limits and alpha premultiplication; `decode_png` retained as a thin wrapper), allowed `.webp` case-insensitively in `resolve_image_path`, and switched `ImageCache::get` to `decode_image`. Non-PNG/WebP formats (`.gif`, `.jpg`, `.jpeg`) remain rejected.
+
 ## [2026-12-27] — v0.8.7
 
 ### Fixed
