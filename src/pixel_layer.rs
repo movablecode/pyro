@@ -1,4 +1,4 @@
-//! g-04: the pixel layer's CPU rasterizer (tiny-skia) + PNG image support.
+//! g-04: the pixel layer's CPU rasterizer (tiny-skia) + PNG/WebP image support.
 //!
 //! The command model and the pure DPI/clip layout live in `tui.rs`
 //! ([`crate::tui::layout_px_cmds`] -> [`PxPrim`]s in PHYSICAL px relative to
@@ -11,9 +11,9 @@
 //!   flushed to the frame before each text prim (through a caller callback),
 //!   so z-order between shapes and text is exactly the command order.
 //! * [`resolve_image_path`] is the sandbox policy for `pyro.tui.px.image`:
-//!   `.png` files whose canonical path lies under an allowed root.
-//! * [`ImageCache`] decodes each PNG once (bounded LRU, invalidated when the
-//!   file's mtime/size changes) into a premultiplied pixmap.
+//!   `.png` and `.webp` files whose canonical path lies under an allowed root.
+//! * [`ImageCache`] decodes each PNG/WebP once (bounded LRU, invalidated when
+//!   the file's mtime/size changes) into a premultiplied pixmap.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ use crate::tui::{PxPrim, PxShape};
 
 // ---------------------------------------------------------------- images ---
 
-/// Largest accepted PNG file (bytes) and edge length (px).
+/// Largest accepted image file (PNG/WebP bytes) and edge length (px).
 pub const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 4096;
 /// Decode cache bounds (entries / premultiplied pixel bytes).
@@ -70,19 +70,27 @@ impl std::fmt::Debug for PxImageRef {
     }
 }
 
-/// Decode PNG bytes into a premultiplied pixmap. Dimension/alloc limits are
+/// Decode PNG or WebP bytes into a premultiplied pixmap. Format is detected
+/// from magic bytes and restricted to PNG/WebP. Dimension/alloc limits are
 /// enforced by the decoder BEFORE it allocates the pixel buffer.
-pub fn decode_png(bytes: &[u8]) -> Result<PxImage, String> {
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+pub fn decode_image(bytes: &[u8]) -> Result<PxImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("image format detection failed: {e}"))?;
+    let fmt = reader.format();
+    match fmt {
+        Some(image::ImageFormat::Png) | Some(image::ImageFormat::WebP) => {}
+        _ => return Err("image decode failed: only PNG and WebP are supported".to_string()),
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     limits.max_alloc = Some(MAX_IMAGE_DIM as u64 * MAX_IMAGE_DIM as u64 * 4);
     reader.limits(limits);
+    let label = if fmt == Some(image::ImageFormat::WebP) { "WebP" } else { "PNG" };
     let rgba = reader
         .decode()
-        .map_err(|e| format!("PNG decode failed: {e}"))?
+        .map_err(|e| format!("{label} decode failed: {e}"))?
         .to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
@@ -102,6 +110,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<PxImage, String> {
     Ok(PxImage { w, h, pixmap })
 }
 
+/// Decode PNG (or WebP) bytes into a premultiplied pixmap.
+/// Kept as a thin wrapper around [`decode_image`] for caller/test compatibility.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn decode_png(bytes: &[u8]) -> Result<PxImage, String> {
+    decode_image(bytes)
+}
+
 #[inline]
 fn div255(x: u32) -> u32 {
     let t = x + 128;
@@ -109,21 +124,21 @@ fn div255(x: u32) -> u32 {
 }
 
 /// Sandbox policy for image paths: the path must name an existing regular
-/// `.png` file whose CANONICAL form (symlinks and `..` resolved) lies under
-/// one of `roots` (roots are canonicalized too; missing roots are skipped).
-/// Relative paths resolve against the process cwd, like `pyro.fs`.
+/// `.png` or `.webp` file whose CANONICAL form (symlinks and `..` resolved)
+/// lies under one of `roots` (roots are canonicalized too; missing roots are
+/// skipped). Relative paths resolve against the process cwd, like `pyro.fs`.
 pub fn resolve_image_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains('\0') {
         return Err("image path is empty or invalid".to_string());
     }
     let p = Path::new(raw);
-    let is_png = p
+    let supported = p
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if !is_png {
-        return Err("only .png images are supported".to_string());
+        .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp"));
+    if !supported {
+        return Err("only .png and .webp images are supported".to_string());
     }
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -201,7 +216,7 @@ impl ImageCache {
             self.bytes -= old.img.byte_len();
         }
         let bytes = std::fs::read(canon).map_err(|e| format!("image unreadable: {e}"))?;
-        let img = Arc::new(decode_png(&bytes)?);
+        let img = Arc::new(decode_image(&bytes)?);
         self.decodes += 1;
         self.bytes += img.byte_len();
         self.entries.insert(
@@ -560,6 +575,15 @@ mod tests {
         img.save_with_format(path, image::ImageFormat::Png).unwrap();
     }
 
+    /// Encode a lossless RGBA WebP for decode/cache/policy tests.
+    fn write_webp(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+        let mut img = image::RgbaImage::new(w, h);
+        for p in img.pixels_mut() {
+            *p = image::Rgba(rgba);
+        }
+        img.save_with_format(path, image::ImageFormat::WebP).unwrap();
+    }
+
     fn no_text() -> impl FnMut(&mut [u32], f32, f32, f32, &str, [u8; 4]) {
         |_, _, _, _, _, _| panic!("no text expected")
     }
@@ -582,6 +606,56 @@ mod tests {
         assert_eq!(p.green() as u32, div255(100 * 128));
         assert!(decode_png(b"not a png").is_err());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn g04_decode_webp_premultiplies_and_handles_target_sizes() {
+        let d = tmpdir("dec_webp");
+        for (name, w, h, rgba) in [
+            ("alpha_480x720.webp", 480u32, 720u32, [200u8, 100, 50, 128]),
+            ("sq_512.webp", 512, 512, [40, 180, 220, 200]),
+            ("hd_1920x1080.webp", 1920, 1080, [10, 20, 30, 255]),
+        ] {
+            let f = d.join(name);
+            write_webp(&f, w, h, rgba);
+            let img = decode_image(&std::fs::read(&f).unwrap()).unwrap();
+            assert_eq!((img.w, img.h), (w, h), "{name}");
+            let p = img.pixmap.pixel(0, 0).unwrap();
+            assert_eq!(p.alpha(), rgba[3], "{name} alpha");
+            assert_eq!(p.red() as u32, div255(rgba[0] as u32 * rgba[3] as u32), "{name} r");
+            assert_eq!(p.green() as u32, div255(rgba[1] as u32 * rgba[3] as u32), "{name} g");
+            assert_eq!(p.blue() as u32, div255(rgba[2] as u32 * rgba[3] as u32), "{name} b");
+        }
+        // Magic-byte rejection for non-PNG/non-WebP data
+        assert!(decode_image(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").is_err());
+        assert!(decode_image(b"\xFF\xD8\xFF\xE0not a jpeg").is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn g04_image_policy_allows_webp_and_rejects_gif_jpg() {
+        let root = tmpdir("pol_webp");
+        write_webp(&root.join("ok.webp"), 2, 2, [1, 2, 3, 255]);
+        write_webp(&root.join("UPPER.WEBP"), 2, 2, [1, 2, 3, 255]);
+        std::fs::write(root.join("anim.gif"), b"GIF89a").unwrap();
+        std::fs::write(root.join("photo.jpg"), b"\xFF\xD8\xFF").unwrap();
+        std::fs::write(root.join("photo.jpeg"), b"\xFF\xD8\xFF").unwrap();
+        let roots = vec![root.clone()];
+
+        assert!(resolve_image_path(root.join("ok.webp").to_str().unwrap(), &roots).is_ok());
+        assert!(resolve_image_path(root.join("UPPER.WEBP").to_str().unwrap(), &roots).is_ok());
+        for bad in ["anim.gif", "photo.jpg", "photo.jpeg"] {
+            let e = resolve_image_path(root.join(bad).to_str().unwrap(), &roots).unwrap_err();
+            assert!(e.contains(".png") && e.contains(".webp"), "{bad}: {e}");
+        }
+        // Cache roundtrip on WebP
+        let canon = root.join("ok.webp").canonicalize().unwrap();
+        let mut cache = ImageCache::with_limits(4, usize::MAX);
+        let a = cache.get(&canon).unwrap();
+        let b = cache.get(&canon).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(cache.decodes, 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
