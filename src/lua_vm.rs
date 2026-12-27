@@ -394,13 +394,21 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
             s.push(C::FillPoly { pts, color })
         })?,
     )?;
-    // image(src, x, y [, w [, h [, alpha]]]) -> true | false, err
+    // image(src, x, y [, w [, h [, alpha [, opts]]]]) -> true | false, err
     let s = sink.clone();
     px_tbl.set(
         "image",
         lua.create_function(
             move |_,
-                  (src, x, y, w, h, alpha): (LuaValue, f64, f64, Option<f64>, Option<f64>, Option<f64>)|
+                  (src, x, y, w, h, alpha, opts): (
+                LuaValue,
+                f64,
+                f64,
+                Option<f64>,
+                Option<f64>,
+                Option<f64>,
+                Option<Table>,
+            )|
                   -> LuaResult<(bool, Option<String>)> {
                 let img = match px_image_arg(&src)? {
                     Ok(i) => i,
@@ -419,6 +427,24 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                     ));
                 }
                 let alpha = alpha.unwrap_or(1.0);
+                let mut tint = [1.0_f32, 1.0_f32, 1.0_f32];
+                let mut gain = 1.0_f32;
+                if let Some(t) = opts {
+                    if let Ok(Some(g)) = t.get::<Option<f64>>("gain") {
+                        if !g.is_finite() || g < 0.0 {
+                            return Err(mlua::Error::RuntimeError(
+                                "image opts.gain must be a finite number >= 0".to_string(),
+                            ));
+                        }
+                        gain = g as f32;
+                    }
+                    if let Ok(Some(hex)) = t.get::<Option<String>>("tint") {
+                        let c = crate::tui::TuiColor::parse_hex(&hex)
+                            .map_err(mlua::Error::RuntimeError)?;
+                        let [r, g, b] = c.rgb();
+                        tint = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+                    }
+                }
                 s.push(C::Image {
                     img: crate::pixel_layer::PxImageRef(img),
                     x: x as f32,
@@ -426,6 +452,8 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                     w: w as f32,
                     h: h as f32,
                     alpha: alpha.clamp(0.0, 1.0) as f32,
+                    tint,
+                    gain,
                 })?;
                 Ok((true, None))
             },

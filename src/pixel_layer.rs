@@ -278,9 +278,104 @@ impl ImageHandles {
     }
 }
 
+/// Returns true when `(tint, gain)` is the identity lighting transform.
+#[inline]
+pub fn is_identity_light(tint: [f32; 3], gain: f32) -> bool {
+    (tint[0] - 1.0).abs() < 1e-4
+        && (tint[1] - 1.0).abs() < 1e-4
+        && (tint[2] - 1.0).abs() < 1e-4
+        && (gain - 1.0).abs() < 1e-4
+}
+
+/// Apply multiplicative RGB `tint` (0.0-1.0) and brightness `gain` (>= 0.0) to a
+/// premultiplied RGBA8 pixmap. Output RGB stays clamped to each pixel's alpha
+/// so the returned pixmap remains valid premultiplied RGBA8 for tiny-skia.
+pub fn apply_light_pixmap(src: &Pixmap, tint: [f32; 3], gain: f32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(src.width(), src.height())?;
+    let mut data = src.data().to_vec();
+    let mr = tint[0].clamp(0.0, 1.0) * gain.max(0.0);
+    let mg = tint[1].clamp(0.0, 1.0) * gain.max(0.0);
+    let mb = tint[2].clamp(0.0, 1.0) * gain.max(0.0);
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as f32;
+        if a > 0.0 {
+            px[0] = ((px[0] as f32 * mr).round()).clamp(0.0, a) as u8;
+            px[1] = ((px[1] as f32 * mg).round()).clamp(0.0, a) as u8;
+            px[2] = ((px[2] as f32 * mb).round()).clamp(0.0, a) as u8;
+        }
+    }
+    Pixmap::from_vec(data, size)
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct LitCacheKey {
+    ptr: usize,
+    tr: u8,
+    tg: u8,
+    tb: u8,
+    gain_q: u16,
+}
+
+struct LitCacheEntry {
+    weak: std::sync::Weak<PxImage>,
+    pixmap: Arc<Pixmap>,
+    used: u64,
+}
+
+const LIT_CACHE_MAX_ENTRIES: usize = 32;
+
+struct LitCache {
+    entries: HashMap<LitCacheKey, LitCacheEntry>,
+    tick: u64,
+}
+
+impl LitCache {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), tick: 0 }
+    }
+
+    fn get_or_build(&mut self, img: &Arc<PxImage>, tint: [f32; 3], gain: f32) -> Option<Arc<Pixmap>> {
+        let key = LitCacheKey {
+            ptr: Arc::as_ptr(img) as usize,
+            tr: (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            tg: (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            tb: (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            gain_q: (gain.clamp(0.0, 255.0) * 256.0).round() as u16,
+        };
+        self.tick += 1;
+        if let Some(e) = self.entries.get_mut(&key) {
+            if let Some(alive) = e.weak.upgrade() {
+                if Arc::ptr_eq(&alive, img) {
+                    e.used = self.tick;
+                    return Some(e.pixmap.clone());
+                }
+            }
+            self.entries.remove(&key);
+        }
+        // Drop entries whose source image has been freed.
+        self.entries.retain(|_, e| e.weak.strong_count() > 0);
+        let pm = Arc::new(apply_light_pixmap(&img.pixmap, tint, gain)?);
+        if self.entries.len() >= LIT_CACHE_MAX_ENTRIES {
+            if let Some(victim) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(
+            key,
+            LitCacheEntry {
+                weak: Arc::downgrade(img),
+                pixmap: pm.clone(),
+                used: self.tick,
+            },
+        );
+        Some(pm)
+    }
+}
+
 thread_local! {
     static CACHE: RefCell<ImageCache> =
         RefCell::new(ImageCache::with_limits(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES));
+    static LIT_CACHE: RefCell<LitCache> = RefCell::new(LitCache::new());
     static HANDLES: RefCell<ImageHandles> = RefCell::new(ImageHandles::new());
     /// Reused pixmap backing store (see [`paint_prims`]).
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -405,12 +500,21 @@ pub fn draw_prim(pm: &mut Pixmap, prim: &PxPrim, tf: Transform) {
                 pm.stroke_path(&path, &paint_rgba(*color), &stroke_for(shape, *width), tf, None);
             }
         }
-        PxPrim::Image { img, x, y, w, h, alpha } => {
+        PxPrim::Image { img, x, y, w, h, alpha, tint, gain } => {
             let (iw, ih) = (img.0.w as f32, img.0.h as f32);
             let Some(rect) = SkRect::from_xywh(*x, *y, *w, *h) else { return };
             if !(*w > 0.0 && *h > 0.0) {
                 return;
             }
+            let lit_pm = if is_identity_light(*tint, *gain) {
+                None
+            } else {
+                LIT_CACHE.with(|c| c.borrow_mut().get_or_build(&img.0, *tint, *gain))
+            };
+            let pm_ref = match &lit_pm {
+                Some(p) => p.as_ref().as_ref(),
+                None => img.0.pixmap.as_ref(),
+            };
             let (sx, sy) = (*w / iw, *h / ih);
             let quality = if (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 {
                 FilterQuality::Nearest
@@ -421,7 +525,7 @@ pub fn draw_prim(pm: &mut Pixmap, prim: &PxPrim, tf: Transform) {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             paint.shader = Pattern::new(
-                img.0.pixmap.as_ref(),
+                pm_ref,
                 SpreadMode::Pad,
                 quality,
                 alpha.clamp(0.0, 1.0),
@@ -935,7 +1039,16 @@ mod tests {
         let img = PxImageRef(Arc::new(decode_png(&std::fs::read(&f).unwrap()).unwrap()));
         let (bw, bh) = (20u32, 20u32);
         let mut frame = vec![0u32; (bw * bh) as usize];
-        let prims = vec![PxPrim::Image { img: img.clone(), x: 4.0, y: 4.0, w: 8.0, h: 8.0, alpha: 1.0 }];
+        let prims = vec![PxPrim::Image {
+            img: img.clone(),
+            x: 4.0,
+            y: 4.0,
+            w: 8.0,
+            h: 8.0,
+            alpha: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            gain: 1.0,
+        }];
         paint_prims(&mut frame, bw, bh, (0, 0, 20, 20), 0.0, 0.0, &prims, &mut no_text());
         assert_eq!(px(&frame, bw, 4, 4), [255, 0, 0], "scaled 2x2 -> 8x8 covers the target");
         assert_eq!(px(&frame, bw, 11, 11), [255, 0, 0]);
@@ -943,10 +1056,70 @@ mod tests {
         assert_eq!(px(&frame, bw, 3, 4), [0, 0, 0]);
         // Half opacity.
         let mut f2 = vec![0u32; (bw * bh) as usize];
-        let half = vec![PxPrim::Image { img, x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 0.5 }];
+        let half = vec![PxPrim::Image {
+            img,
+            x: 0.0,
+            y: 0.0,
+            w: 4.0,
+            h: 4.0,
+            alpha: 0.5,
+            tint: [1.0, 1.0, 1.0],
+            gain: 1.0,
+        }];
         paint_prims(&mut f2, bw, bh, (0, 0, 20, 20), 0.0, 0.0, &half, &mut no_text());
         let r = px(&f2, bw, 1, 1)[0] as i32;
         assert!((r - 128).abs() <= 3, "50% image over black ~128, got {r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn g04_image_tint_and_gain_multiply_and_clamp() {
+        let d = tmpdir("imglight");
+        let f = d.join("mid.png");
+        // Base RGB = [100, 80, 60], alpha = 255
+        write_png(&f, 2, 2, [100, 80, 60, 255]);
+        let img = PxImageRef(Arc::new(decode_image(&std::fs::read(&f).unwrap()).unwrap()));
+        let (bw, bh) = (10u32, 10u32);
+
+        // 1. Default identity (tint=white, gain=1.0) matches base pixels exactly
+        let mut f_id = vec![0u32; (bw * bh) as usize];
+        let p_id = vec![PxPrim::Image {
+            img: img.clone(), x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 1.0,
+            tint: [1.0, 1.0, 1.0], gain: 1.0,
+        }];
+        paint_prims(&mut f_id, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &p_id, &mut no_text());
+        assert_eq!(px(&f_id, bw, 1, 1), [100, 80, 60]);
+
+        // 2. gain = 2.0 doubles brightness (clamped at 255)
+        let mut f_g2 = vec![0u32; (bw * bh) as usize];
+        let p_g2 = vec![PxPrim::Image {
+            img: img.clone(), x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 1.0,
+            tint: [1.0, 1.0, 1.0], gain: 2.0,
+        }];
+        paint_prims(&mut f_g2, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &p_g2, &mut no_text());
+        assert_eq!(px(&f_g2, bw, 1, 1), [200, 160, 120]);
+
+        // 3. tint = #808080 (~0.502) halves brightness
+        let mut f_t = vec![0u32; (bw * bh) as usize];
+        let p_t = vec![PxPrim::Image {
+            img: img.clone(), x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 1.0,
+            tint: [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0], gain: 1.0,
+        }];
+        paint_prims(&mut f_t, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &p_t, &mut no_text());
+        assert_eq!(px(&f_t, bw, 1, 1), [50, 40, 30]);
+
+        // 4. Combined tint + gain + alpha over black
+        let mut f_mix = vec![0u32; (bw * bh) as usize];
+        let p_mix = vec![PxPrim::Image {
+            img, x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 0.5,
+            tint: [1.0, 0.5, 0.0], gain: 2.0,
+        }];
+        paint_prims(&mut f_mix, bw, bh, (0, 0, 10, 10), 0.0, 0.0, &p_mix, &mut no_text());
+        let got = px(&f_mix, bw, 1, 1);
+        assert!((got[0] as i32 - 100).abs() <= 2, "r={}", got[0]);
+        assert!((got[1] as i32 - 40).abs() <= 2, "g={}", got[1]);
+        assert_eq!(got[2], 0, "b={}", got[2]);
+
         let _ = std::fs::remove_dir_all(d);
     }
 }

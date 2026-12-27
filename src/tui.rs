@@ -102,9 +102,19 @@ pub enum PxCommand {
     Poly { pts: Vec<(f32, f32)>, closed: bool, width: f32, color: TuiColor },
     /// g-04: filled polygon (implicitly closed, non-zero winding).
     FillPoly { pts: Vec<(f32, f32)>, color: TuiColor },
-    /// g-04: decoded PNG scaled into the logical rect `(x, y, w, h)`;
-    /// `alpha` 0.0-1.0.
-    Image { img: PxImageRef, x: f32, y: f32, w: f32, h: f32, alpha: f32 },
+    /// g-04: decoded PNG/WebP scaled into the logical rect `(x, y, w, h)`;
+    /// `alpha` 0.0-1.0; multiplicative `tint` RGB (0.0-1.0, default white) and
+    /// brightness `gain` (default 1.0).
+    Image {
+        img: PxImageRef,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+        tint: [f32; 3],
+        gain: f32,
+    },
 }
 
 /// Largest |coordinate| (logical px) a command may carry: tiny-skia's
@@ -154,8 +164,14 @@ impl PxCommand {
             Self::FillPoly { pts, .. } => {
                 pts.len() <= PX_MAX_POLY_POINTS && pts.iter().all(|p| ok(p.0) && ok(p.1))
             }
-            Self::Image { x, y, w, h, alpha, .. } => {
-                ok(*x) && ok(*y) && ok(*w) && ok(*h) && alpha.is_finite()
+            Self::Image { x, y, w, h, alpha, tint, gain, .. } => {
+                ok(*x)
+                    && ok(*y)
+                    && ok(*w)
+                    && ok(*h)
+                    && alpha.is_finite()
+                    && tint.iter().all(|c| c.is_finite())
+                    && gain.is_finite()
             }
         }
     }
@@ -348,8 +364,18 @@ pub enum PxPrim {
     Fill { shape: PxShape, color: [u8; 4] },
     /// Anti-aliased stroke, `width` in PHYSICAL px.
     Stroke { shape: PxShape, width: f32, color: [u8; 4] },
-    /// Decoded image drawn into the physical rect.
-    Image { img: PxImageRef, x: f32, y: f32, w: f32, h: f32, alpha: f32 },
+    /// Decoded image drawn into the physical rect with multiplicative
+    /// `tint` RGB (0.0-1.0) and brightness `gain`.
+    Image {
+        img: PxImageRef,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+        tint: [f32; 3],
+        gain: f32,
+    },
     /// Text whose top-left sits at (x, y); `size` is the PHYSICAL font px.
     /// (Text alpha is not applied by the glyph blitter; see tui.md.)
     Text { x: f32, y: f32, size: f32, text: String, color: [u8; 4] },
@@ -535,7 +561,7 @@ pub fn layout_px_cmds(
                 let pts: Vec<(f32, f32)> = pts.iter().map(|p| (p.0 * s, p.1 * s)).collect();
                 prims.push(PxPrim::Fill { shape: PxShape::Poly { pts, closed: true }, color: col });
             }
-            PxCommand::Image { img, x, y, w, h, alpha } => {
+            PxCommand::Image { img, x, y, w, h, alpha, tint, gain } => {
                 prims.push(PxPrim::Image {
                     img,
                     x: x * s,
@@ -543,6 +569,8 @@ pub fn layout_px_cmds(
                     w: w * s,
                     h: h * s,
                     alpha: alpha.clamp(0.0, 1.0),
+                    tint: [tint[0].clamp(0.0, 1.0), tint[1].clamp(0.0, 1.0), tint[2].clamp(0.0, 1.0)],
+                    gain: gain.max(0.0),
                 });
             }
             PxCommand::Text { x, y, ref text, size, .. } => {
@@ -1599,13 +1627,44 @@ mod tests {
         let f = d.join("i.png");
         image::RgbaImage::new(4, 2).save_with_format(&f, image::ImageFormat::Png).unwrap();
         let img = PxImageRef(std::sync::Arc::new(crate::pixel_layer::decode_png(&std::fs::read(&f).unwrap()).unwrap()));
-        let cmd = PxCommand::Image { img: img.clone(), x: 5.0, y: 6.0, w: 8.0, h: 4.0, alpha: 3.0 };
+        let cmd = PxCommand::Image {
+            img: img.clone(),
+            x: 5.0,
+            y: 6.0,
+            w: 8.0,
+            h: 4.0,
+            alpha: 3.0,
+            tint: [1.0, 1.0, 1.0],
+            gain: 1.0,
+        };
         let prims = layout_px_cmds(&[cmd], 100.0, 100.0, 2.0);
-        let PxPrim::Image { x, y, w, h, alpha, .. } = &prims[0] else { panic!() };
-        assert_eq!((*x, *y, *w, *h, *alpha), (10.0, 12.0, 16.0, 8.0, 1.0));
+        let PxPrim::Image { x, y, w, h, alpha, tint, gain, .. } = &prims[0] else { panic!() };
+        assert_eq!((*x, *y, *w, *h, *alpha, *tint, *gain), (10.0, 12.0, 16.0, 8.0, 1.0, [1.0, 1.0, 1.0], 1.0));
         // Invisible images drop out.
-        assert!(PxCommand::Image { img: img.clone(), x: 5.0, y: 6.0, w: 8.0, h: 4.0, alpha: 0.0 }.clipped(100.0, 100.0).is_none());
-        assert!(PxCommand::Image { img, x: 200.0, y: 6.0, w: 8.0, h: 4.0, alpha: 1.0 }.clipped(100.0, 100.0).is_none());
+        assert!(PxCommand::Image {
+            img: img.clone(),
+            x: 5.0,
+            y: 6.0,
+            w: 8.0,
+            h: 4.0,
+            alpha: 0.0,
+            tint: [1.0, 1.0, 1.0],
+            gain: 1.0,
+        }
+        .clipped(100.0, 100.0)
+        .is_none());
+        assert!(PxCommand::Image {
+            img,
+            x: 200.0,
+            y: 6.0,
+            w: 8.0,
+            h: 4.0,
+            alpha: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            gain: 1.0,
+        }
+        .clipped(100.0, 100.0)
+        .is_none());
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -145,7 +145,7 @@ New with tiny-skia (g-04):
 - `pyro.tui.px.fill_round_rect(x, y, w, h, radius[, color])` — filled rounded rectangle (badges, cards, panels).
 - `pyro.tui.px.polyline(points[, color[, width[, closed]]])` — stroked line through many points; `closed = true` also joins the last point back to the first (polygon outline). Round joins, round caps once `width >= 2` physical px. `points` is either a flat array `{x1, y1, x2, y2, ...}` (cheapest — use this for chart series) or an array of pairs `{ {x1, y1}, {x2, y2}, ... }`. Up to 100000 points; an odd flat count or a non-number raises.
 - `pyro.tui.px.fill_polygon(points[, color])` — filled polygon (same `points` spellings; implicitly closed, non-zero winding) — area charts, arrows.
-- `pyro.tui.px.image(src, x, y[, w[, h[, alpha]]])` — draws a PNG (see [Images](#images)); returns `true`, or `false, message` when the image can't be used.
+- `pyro.tui.px.image(src, x, y[, w[, h[, alpha[, opts]]]])` — draws a PNG or WebP (see [Images](#images)); returns `true`, or `false, message` when the image can't be used. `opts` is an optional table with multiplicative lighting fields `{ gain = 1.0, tint = "#rrggbb" }`.
 - `pyro.tui.px.load_image(path)` — loads/decodes a PNG once and returns `handle, width, height` (or `nil, message`).
 - `pyro.tui.px.free_image(handle)` — releases a handle (returns `true` if it was live).
 - `pyro.tui.px.clear()` — drops only the pixel list (cells stay); `pyro.tui.clear()` still drops both.
@@ -187,11 +187,16 @@ alpha-free color or draw a translucent shape behind it.
 
 ### Images
 
-`image(src, x, y[, w[, h[, alpha]]])` draws a PNG into the logical rect
+`image(src, x, y[, w[, h[, alpha[, opts]]]])` draws a PNG or WebP into the logical rect
 `(x, y, w, h)`. `src` is a path string or a `load_image` handle. With neither
 `w` nor `h` the image is drawn at its natural pixel size in logical px; with
 one of them the other follows the aspect ratio. Scaling is bilinear;
-transparency in the PNG blends over the layer below.
+transparency in the image blends over the layer below. The optional 7th
+argument `opts` supports multiplicative dynamic lighting: `opts.gain`
+(number `>= 0`, default `1.0`) scales RGB brightness, and `opts.tint`
+(`"#rrggbb"` / `"#rrggbbaa"`, default white) multiplies RGB color. Final
+pixel RGB is `clamp(sprite_rgb * tint_rgb * gain, 0, 255)` (cached per
+`(image, tint, gain)`); alpha is multiplied by `alpha`.
 
 - **Sandboxed paths.** Only `.png` files whose real path (symlinks and `..`
   resolved) lies under the plugins directory or the current working
