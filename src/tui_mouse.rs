@@ -210,6 +210,28 @@ impl MouseTracker {
         self.last_hover = None;
     }
 
+    /// Cancel any active hold/hover when an overlay takes input priority or the
+    /// target loses visibility. Drops any held button cleanly and, if a cell
+    /// was being hovered (with no button held), returns a synthetic `Leave`
+    /// event so the subscriber can clear its hover highlight.
+    pub fn cancel(&mut self, mods: Mods) -> Option<MouseEvent> {
+        if self.held.take().is_some() {
+            self.last_hover = None;
+            return None;
+        }
+        let (col, row) = self.last_hover.take()?;
+        Some(MouseEvent {
+            kind: MouseKind::Leave,
+            col,
+            row,
+            button: None,
+            px: None,
+            dx: 0.0,
+            dy: 0.0,
+            mods,
+        })
+    }
+
     /// Route one raw input to at most one event (no hover forwarding).
     pub fn route(
         &mut self,
@@ -581,5 +603,27 @@ mod tests {
         // After release, moving again emits Move
         let m = t.route_with_hover(RawMouse::Moved, (13.0, 23.0), &g, NO_MODS, true, true).unwrap();
         assert_eq!(m.kind, MouseKind::Move);
+    }
+
+    #[test]
+    fn cancel_drops_hold_or_emits_leave_once() {
+        let mut t = MouseTracker::default();
+        let g = grid();
+        // Hovering -> cancel emits Leave once, then None
+        assert_eq!(
+            t.route_with_hover(RawMouse::Moved, (12.0, 22.0), &g, NO_MODS, true, true)
+                .map(|e| e.kind),
+            Some(MouseKind::Move)
+        );
+        let lv = t.cancel(NO_MODS).expect("cancel should emit Leave when hovering");
+        assert_eq!((lv.kind, lv.col, lv.row), (MouseKind::Leave, 1, 1));
+        assert_eq!(t.cancel(NO_MODS), None);
+
+        // Held button -> cancel drops hold cleanly and emits no Leave
+        assert!(t.route_with_hover(press(MouseBtn::Left), (12.0, 22.0), &g, NO_MODS, true, true).is_some());
+        assert!(t.is_held());
+        assert_eq!(t.cancel(NO_MODS), None);
+        assert!(!t.is_held());
+        assert_eq!(t.route_with_hover(release(MouseBtn::Left), (12.0, 22.0), &g, NO_MODS, true, true), None);
     }
 }

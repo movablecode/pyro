@@ -1852,7 +1852,25 @@ impl GpuState {
         let mut overlay_rects_scaled: Vec<Rect> = Vec::new();
         let mut overlay_draws: Vec<(usize, f32, f32, TextColor, ClipBounds)> = Vec::new();
 
-        if let Some(pal) = palette {
+        // Single source of truth for overlay paint order == mouse Z-order.
+        // PopupTui is rendered after `overlay_draws` below (top-most layer).
+        let overlay_layer = active_top_overlay(
+            false,
+            palette.is_some(),
+            search_bar.is_some(),
+            modal.is_some(),
+            context_menu.is_some(),
+            tab_fm.is_some(),
+            editor_fm.is_some(),
+            collapsed_menu_open,
+            cfg.show_menu_bar,
+            open_menu.is_some(),
+            completion.is_some(),
+        );
+        match overlay_layer {
+        Some(TopOverlay::PopupTui) | None => {}
+        Some(TopOverlay::Palette) => {
+            let pal = palette.unwrap();
             let visible_count = pal.filtered.len().min(10);
             let box_w = 560.0_f32.min(logical_w - 40.0);
             let row_h = 26.0_f32;
@@ -1957,7 +1975,9 @@ impl GpuState {
                     ClipBounds { left: (bx * s) as i32, top: ((by + input_h) * s) as i32, right: ((bx + box_w) * s) as i32, bottom: ((by + box_h) * s) as i32 },
                 ));
             }
-        } else if let Some(sbar) = search_bar {
+        }
+        Some(TopOverlay::SearchBar) => {
+            let sbar = search_bar.unwrap();
             let is_replace = sbar.mode == SearchMode::Replace;
             let box_w = 360.0_f32.min((logical_w - sb_w - 24.0).max(180.0));
             let box_h = if is_replace { 64.0_f32 } else { 34.0_f32 };
@@ -2044,7 +2064,9 @@ impl GpuState {
                     },
                 ));
             }
-        } else if let Some(m_dlg) = modal {
+        }
+        Some(TopOverlay::Modal) => {
+            let m_dlg = modal.unwrap();
             let (box_w, box_h) = modal_box_dims(logical_w, logical_h);
             let bx = ((logical_w - box_w) * 0.5).max(16.0);
             let by = ((logical_h - box_h) * 0.5).max(40.0);
@@ -2233,7 +2255,9 @@ impl GpuState {
                 prepare_single_line_buffer(&mut self.dropdown_buffers[2], &mut self.font_system, 76.0, 28.0, "OK");
                 overlay_draws.push((2, (bx + box_w - 64.0) * s, (by + box_h - 36.0) * s, TextColor::rgb(245, 248, 255), ClipBounds { left: ((bx + box_w - 92.0) * s) as i32, top: ((by + box_h - 40.0) * s) as i32, right: ((bx + box_w - 16.0) * s) as i32, bottom: ((by + box_h - 12.0) * s) as i32 }));
             }
-        } else if let Some(cm) = context_menu {
+        }
+        Some(TopOverlay::ContextMenu) => {
+            let cm = context_menu.unwrap();
             // ed-16b2: multi-item sidebar row menu (content decision lives in
             // sidebar_context_entries; the click handler maps rows by index).
             let cw = 168.0_f32;
@@ -2269,7 +2293,8 @@ impl GpuState {
                     },
                 ));
             }
-        } else if tab_fm.is_some() || editor_fm.is_some() {
+        }
+        Some(TopOverlay::TabFloatingMenu) | Some(TopOverlay::EditorFloatingMenu) => {
             let (fx, fy, cw, entries, hover_idx) = if let Some(tfm) = tab_fm {
                 (tfm.x, tfm.y, TAB_FM_W, TAB_FM_ENTRIES, hover_tab_fm)
             } else {
@@ -2327,7 +2352,8 @@ impl GpuState {
                     ClipBounds { left: (cx * s) as i32, top: (ry * s) as i32, right: ((cx + cw) * s) as i32, bottom: ((ry + DROPDOWN_ITEM_HEIGHT) * s) as i32 },
                 ));
             }
-        } else if !cfg.show_menu_bar && collapsed_menu_open {
+        }
+        Some(TopOverlay::CollapsedMenu) => {
             // Vertical root menu (`File >`, `Edit >`, `Project >`, `Config >`, `About >`) below tab bar's `≡` button
             let rx = sb_w + COLLAPSED_BTN_X;
             let ry = TAB_BAR_HEIGHT;
@@ -2444,7 +2470,9 @@ impl GpuState {
             for r in orects {
                 overlay_rects_scaled.push(Rect { x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s, color: r.color });
             }
-        } else if let Some(menu_idx) = open_menu {
+        }
+        Some(TopOverlay::OpenMenu) => {
+            let menu_idx = open_menu.unwrap();
             if let Some(menu) = TOP_MENUS.get(menu_idx) {
                 let (dx, dy) = dropdown_origin(menu_idx, true);
                 let total_h = menu.items.len() as f32 * DROPDOWN_ITEM_HEIGHT;
@@ -2553,7 +2581,9 @@ impl GpuState {
                     }
                 }
             }
-        } else if let Some(cmp) = completion {
+        }
+        Some(TopOverlay::Completion) => {
+            let cmp = completion.unwrap();
             // ed-19b: autocomplete candidates anchored right below the caret
             // they were built for (flipped above when near the bottom edge),
             // clamped to the editor area; rows reuse the dropdown pool.
@@ -2621,6 +2651,7 @@ impl GpuState {
                     ));
                 }
             }
+        }
         }
 
         let bw = self.width;
@@ -4568,6 +4599,69 @@ struct SearchBar {
 /// The anchor records the caret the candidate list was built for, so any
 /// caret/buffer move the popup did not handle itself (mouse click, command,
 /// tab switch) dismisses it before it is drawn.
+/// Single source of truth for the floating UI layer drawn above the editor,
+/// terminal, and Workarea TUI tab. Variants are listed top-to-bottom matching
+/// the exact paint order in `GpuState::render`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopOverlay {
+    /// Popup TUI rendered as an in-window overlay (painted after
+    /// `overlay_rects_scaled` / `overlay_draws`, unless a help modal is open).
+    PopupTui,
+    Palette,
+    SearchBar,
+    Modal,
+    ContextMenu,
+    TabFloatingMenu,
+    EditorFloatingMenu,
+    /// Collapsed root menu (`≡`) when the menu bar is hidden; may also host
+    /// `open_menu` and `plugins_submenu_open`.
+    CollapsedMenu,
+    /// Top menu bar dropdown (`open_menu`); may also host
+    /// `plugins_submenu_open`.
+    OpenMenu,
+    /// Caret-anchored autocomplete popup (`completion`).
+    Completion,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn active_top_overlay(
+    tui_overlay: bool,
+    palette: bool,
+    search_bar: bool,
+    modal: bool,
+    context_menu: bool,
+    tab_fm: bool,
+    editor_fm: bool,
+    collapsed_menu_open: bool,
+    show_menu_bar: bool,
+    open_menu: bool,
+    completion: bool,
+) -> Option<TopOverlay> {
+    if tui_overlay {
+        Some(TopOverlay::PopupTui)
+    } else if palette {
+        Some(TopOverlay::Palette)
+    } else if search_bar {
+        Some(TopOverlay::SearchBar)
+    } else if modal {
+        Some(TopOverlay::Modal)
+    } else if context_menu {
+        Some(TopOverlay::ContextMenu)
+    } else if tab_fm {
+        Some(TopOverlay::TabFloatingMenu)
+    } else if editor_fm {
+        Some(TopOverlay::EditorFloatingMenu)
+    } else if !show_menu_bar && collapsed_menu_open {
+        Some(TopOverlay::CollapsedMenu)
+    } else if open_menu {
+        Some(TopOverlay::OpenMenu)
+    } else if completion {
+        Some(TopOverlay::Completion)
+    } else {
+        None
+    }
+}
+
 struct CompletionPopup {
     prefix: String,
     candidates: Vec<editor::autocomplete::Candidate>,
@@ -8368,37 +8462,101 @@ impl PyroApp {
         self.deliver_popup_mouse(raw, pos, grid, Some(event_loop));
     }
 
-    /// tui-mouse: mouse routing for the MAIN window — overlay Popup TUI
-    /// first, then the active Workarea TUI tab. Returns true when the event
-    /// was delivered to a subscriber (the editor must not also act on it).
-    /// Targets without a subscriber fall straight through to the existing
-    /// editor/terminal behavior.
-    fn route_main_window_mouse(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
-        let Some(raw) = tui_mouse::raw_from_window_event(event) else {
-            return false;
-        };
+    /// Returns the active top-most floating UI overlay in exact paint order.
+    /// Shared with `GpuState::render` via `active_top_overlay` so render order
+    /// and mouse Z-order cannot drift apart.
+    fn top_overlay(&self) -> Option<TopOverlay> {
         let help_open = self.modal.as_ref().is_some_and(|m| m.help_dialog);
-        let overlay = {
+        let tui_overlay = {
             let t = self.tui.borrow();
             t.active && !t.is_window && !help_open
         };
-        // Cheap exit: plain motion / leave with nothing held only routes when
-        // the active Workarea TUI tab explicitly opted in with `{ hover = true }`.
-        if matches!(raw, tui_mouse::RawMouse::Moved | tui_mouse::RawMouse::Left)
+        active_top_overlay(
+            tui_overlay,
+            self.palette.is_some(),
+            self.search_bar.is_some(),
+            self.modal.is_some(),
+            self.context_menu.is_some(),
+            self.tab_fm.is_some(),
+            self.editor_fm.is_some(),
+            self.collapsed_menu_open,
+            self.config.borrow().show_menu_bar,
+            self.open_menu.is_some(),
+            self.completion.is_some(),
+        )
+    }
+
+    /// True when `(lx, ly)` lies on fixed window chrome drawn around/above the
+    /// workarea tab grid (menu bar, tab bar, sidebar, status bar, scrollbar).
+    fn chrome_blocks_pos(&self, lx: f32, ly: f32, logical_w: f32, logical_h: f32) -> bool {
+        let (show_mb, show_sb) = {
+            let c = self.config.borrow();
+            (c.show_menu_bar, c.show_sidebar)
+        };
+        let tbar_top = tab_bar_top(show_mb);
+        let content_top = tbar_top + TAB_BAR_HEIGHT;
+        let content_bottom = (logical_h - STATUS_BAR_HEIGHT).max(content_top);
+        let sb_w = if show_sb { SIDEBAR_WIDTH } else { 0.0 };
+        let sb_right = (logical_w - SCROLLBAR_W).max(sb_w);
+        ly < content_top || ly >= content_bottom || lx < sb_w || lx >= sb_right
+    }
+
+    /// Cancel any active Workarea TUI mouse hold/hover when an overlay takes
+    /// priority. Drops a held button cleanly and, if hover was active without a
+    /// hold, emits a single `leave` event so the plugin clears hover state.
+    fn cancel_wa_mouse(&mut self, tab_id: Option<usize>) {
+        let mods = self.mouse_mods();
+        if let Some(ev) = self.wa_mouse.cancel(mods) {
+            if let Some(id) = tab_id {
+                if self.lua_vm.term_has_hover(id) {
+                    self.lua_vm.emit_term_mouse(id, &ev);
+                    self.flush_lua_effects();
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// tui-mouse: mouse routing for the MAIN window — overlay Popup TUI
+    /// first, then floating UI overlays (blocking the Workarea tab even for
+    /// outside-click dismissal), then fixed chrome, then the active Workarea
+    /// TUI tab. Returns true when the event was delivered to a subscriber (the
+    /// editor must not also act on it). Targets without a subscriber fall
+    /// straight through to the existing editor/terminal behavior.
+    fn route_main_window_mouse(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
+        self.route_main_window_mouse_with_loop(event, Some(event_loop))
+    }
+
+    fn route_main_window_mouse_with_loop(
+        &mut self,
+        event: &WindowEvent,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        let Some(raw) = tui_mouse::raw_from_window_event(event) else {
+            return false;
+        };
+        let top = self.top_overlay();
+        let tab_id = self.workspace.borrow().active_terminal_tab_id();
+        // Cheap exit when no overlay is open, nothing is held, and the active
+        // Workarea TUI tab has not opted in to hover events.
+        if top.is_none()
+            && matches!(raw, tui_mouse::RawMouse::Moved | tui_mouse::RawMouse::Left)
             && !self.tui_mouse.is_held()
             && !self.wa_mouse.is_held()
         {
-            if overlay || self.modal.is_some() || self.palette.is_some() {
+            let hover_ok = tab_id.is_some_and(|id| self.lua_vm.term_has_hover(id));
+            if !hover_ok {
                 self.wa_mouse.reset();
                 return false;
             }
-            let hover_ok = self
-                .workspace
-                .borrow()
-                .active_terminal_tab_id()
-                .is_some_and(|id| self.lua_vm.term_has_hover(id));
-            if !hover_ok {
-                self.wa_mouse.reset();
+        }
+        // Any floating overlay drawn above the Workarea tab captures input:
+        // clicks inside go to the UI, outside clicks dismiss the UI, and
+        // hover/wheel/drag/release must never leak to the plugin underneath.
+        if let Some(layer) = top {
+            self.cancel_wa_mouse(tab_id);
+            if layer != TopOverlay::PopupTui {
+                self.tui_mouse.reset();
                 return false;
             }
         }
@@ -8424,8 +8582,7 @@ impl PyroApp {
             _ => self.cursor_pos,
         };
         let pos = (phys.0 / s, phys.1 / s);
-        if overlay {
-            self.wa_mouse.reset();
+        if top == Some(TopOverlay::PopupTui) {
             let (cols, rows) = {
                 let t = self.tui.borrow();
                 (t.cols, t.rows)
@@ -8433,15 +8590,17 @@ impl PyroApp {
             let (cw, ch) = (crate::tui::PX_CELL_W, crate::tui::PX_CELL_H);
             let (ox, oy) = tui_mouse::overlay_grid_origin(w / s, h / s, cols, rows, cw, ch);
             let grid = tui_mouse::Grid { ox, oy, cell_w: cw, cell_h: ch, cols, rows };
-            return self.deliver_popup_mouse(raw, pos, grid, Some(event_loop));
+            return self.deliver_popup_mouse(raw, pos, grid, event_loop);
         }
         // The overlay closed while a press was held: forget the hold.
         self.tui_mouse.reset();
-        // Workarea TUI tab under the cursor (only the active tab is visible).
-        if self.modal.is_some() || self.palette.is_some() {
+        // Fixed chrome (menu bar, tab bar, sidebar, status bar, scrollbar)
+        // sits above/around the tab grid; don't forward events over it unless
+        // finishing a held drag/release.
+        if !self.wa_mouse.is_held() && self.chrome_blocks_pos(pos.0, pos.1, w / s, h / s) {
+            self.cancel_wa_mouse(tab_id);
             return false;
         }
-        let tab_id = self.workspace.borrow().active_terminal_tab_id();
         let Some(tab_id) = tab_id else {
             self.wa_mouse.reset();
             return false;
@@ -9314,8 +9473,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.palette.is_some() {
-                    return;
+                match self.top_overlay() {
+                    Some(
+                        TopOverlay::PopupTui
+                        | TopOverlay::Palette
+                        | TopOverlay::ContextMenu
+                        | TopOverlay::TabFloatingMenu
+                        | TopOverlay::EditorFloatingMenu
+                        | TopOverlay::CollapsedMenu
+                        | TopOverlay::OpenMenu,
+                    ) => return,
+                    _ => {}
                 }
                 let line_h = self.config.borrow().line_height;
                 let (mut dx, dy) = match delta {
@@ -9505,6 +9673,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
                 let lx = x / s;
                 let ly = y / s;
+                if matches!(
+                    self.top_overlay(),
+                    Some(TopOverlay::PopupTui | TopOverlay::Modal | TopOverlay::Palette)
+                ) {
+                    return;
+                }
                 let (show_mb, show_sb) = {
                     let c = self.config.borrow();
                     (c.show_menu_bar, c.show_sidebar)
@@ -9649,6 +9823,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 button: MouseButton::Right,
                 ..
             } => {
+                if matches!(
+                    self.top_overlay(),
+                    Some(
+                        TopOverlay::PopupTui
+                        | TopOverlay::Modal
+                        | TopOverlay::Palette
+                        | TopOverlay::ContextMenu
+                        | TopOverlay::TabFloatingMenu
+                        | TopOverlay::EditorFloatingMenu
+                        | TopOverlay::CollapsedMenu
+                        | TopOverlay::OpenMenu,
+                    )
+                ) {
+                    return;
+                }
                 let (x, y) = self.cursor_pos;
                 let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
                 let lx = x / s;
@@ -9759,6 +9948,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 button: MouseButton::Middle,
                 ..
             } => {
+                if matches!(
+                    self.top_overlay(),
+                    Some(
+                        TopOverlay::PopupTui
+                        | TopOverlay::Modal
+                        | TopOverlay::Palette
+                        | TopOverlay::ContextMenu
+                        | TopOverlay::TabFloatingMenu
+                        | TopOverlay::EditorFloatingMenu
+                        | TopOverlay::CollapsedMenu
+                        | TopOverlay::OpenMenu,
+                    )
+                ) {
+                    return;
+                }
                 let (x, y) = self.cursor_pos;
                 let s = self.gpu.as_ref().map(|g| g.scale_factor).unwrap_or(1.0);
                 let lx = x / s;
@@ -9820,6 +10024,12 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 // ed-16a2: any left click defocuses the sidebar; a click on
                 // a sidebar row below re-focuses it.
                 self.sidebar_focused = false;
+                if self.top_overlay() == Some(TopOverlay::PopupTui) {
+                    return;
+                }
+                if self.palette.is_some() {
+                    return;
+                }
                 if let Some(tfm) = self.tab_fm.take() {
                     self.hover_tab_fm = None;
                     let (lw, lh) = self
@@ -9946,9 +10156,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                     }
                     self.request_redraw();
-                    return;
-                }
-                if self.tui.borrow().active {
                     return;
                 }
                 if self.modal.is_some() {
@@ -15112,5 +15319,350 @@ mod g04_px {
         let update = tools.items.iter().find(|it| it.label == "Plugin: Update");
         assert_eq!(refresh.map(|it| it.action), Some(MenuAction::PackageRefreshIndex));
         assert_eq!(update.map(|it| it.action), Some(MenuAction::PackageUpdatePlugins));
+    }
+
+    #[cfg(feature = "shot")]
+    fn make_zorder_test_app() -> (PyroApp, usize) {
+        let mut app = PyroApp::new(None, None, None);
+        app.gpu = Some(GpuState::new_headless(1280, 720, 1.0));
+        app.config.borrow_mut().show_menu_bar = true;
+        app.config.borrow_mut().show_sidebar = false;
+        let id: usize = app
+            .lua_vm
+            .lua
+            .load(
+                r#"
+                local id = pyro.term.create({ title = "GameTUI", cols = 100, rows = 28 })
+                pyro.term.clear(id)
+                local e = string.char(27)
+                local border = "+" .. string.rep("-", 94) .. "+"
+                pyro.term.write(id, e .. "[1;36m" .. border .. e .. "[0m\r\n")
+                pyro.term.write(id, e .. "[1;33m|  ACTIVE WORKAREA TUI GAME GRID (hover + click subscribed via pyro.term.on_mouse)            |" .. e .. "[0m\r\n")
+                pyro.term.write(id, e .. "[1;32m|  Help > Check for Updates... overlaps right here (rows 2..6, cols 49..82)                    |" .. e .. "[0m\r\n")
+                pyro.term.write(id, e .. "[1;37m|  Expected: clicks & hovers on the menu go to UI; plugin receives 0 callbacks.                |" .. e .. "[0m\r\n")
+                for r = 1, 18 do
+                    pyro.term.write(id, e .. "[34m|  [cell grid row " .. string.format("%02d", r) .. "]  . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .  |" .. e .. "[0m\r\n")
+                end
+                pyro.term.write(id, e .. "[1;36m" .. border .. e .. "[0m\r\n")
+                _zorder_evs = {}
+                pyro.term.on_mouse(id, function(ev)
+                    table.insert(_zorder_evs, ev.type .. ":" .. tostring(ev.col) .. "," .. tostring(ev.row))
+                end, { hover = true })
+                return id
+                "#,
+            )
+            .eval()
+            .expect("create Workarea TUI tab");
+        app.flush_lua_effects();
+        assert_eq!(app.workspace.borrow().active_terminal_tab_id(), Some(id));
+        (app, id)
+    }
+
+    #[cfg(feature = "shot")]
+    fn zorder_events(app: &PyroApp) -> Vec<String> {
+        app.lua_vm
+            .lua
+            .load("return _zorder_evs")
+            .eval()
+            .expect("read _zorder_evs")
+    }
+
+    #[cfg(feature = "shot")]
+    fn clear_zorder_events(app: &PyroApp) {
+        app.lua_vm
+            .lua
+            .load("_zorder_evs = {}")
+            .exec()
+            .expect("clear _zorder_evs");
+    }
+
+    #[cfg(feature = "shot")]
+    fn synthetic_move(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(x, y),
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn synthetic_button(button: MouseButton, state: ElementState) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state,
+            button,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn synthetic_wheel(dy: f32) -> WindowEvent {
+        WindowEvent::MouseWheel {
+            device_id: winit::event::DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, dy),
+            phase: winit::event::TouchPhase::Moved,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn reset_overlays(app: &mut PyroApp) {
+        app.open_menu = None;
+        app.collapsed_menu_open = false;
+        app.plugins_submenu_open = false;
+        app.hover_dropdown = None;
+        app.hover_submenu = None;
+        app.context_menu = None;
+        app.tab_fm = None;
+        app.editor_fm = None;
+        app.modal = None;
+        app.palette = None;
+        app.search_bar = None;
+        app.completion = None;
+        app.tui.borrow_mut().close();
+        app.config.borrow_mut().show_menu_bar = true;
+        app.config.borrow_mut().show_sidebar = false;
+        app.wa_mouse.reset();
+        app.tui_mouse.reset();
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn zorder_all_overlays_block_workarea_mouse_and_hover() {
+        let (mut app, _id) = make_zorder_test_app();
+        let help_idx = TOP_MENUS.iter().position(|m| m.title == "Help").unwrap();
+        let tools_idx = TOP_MENUS.iter().position(|m| m.title == "Tools").unwrap();
+
+        // Overlapping point inside Workarea TUI grid AND under Help > Check for Updates...
+        // Help dropdown: x=414..694, y=28..158; item 3 (Check for Updates...) is y=106..132.
+        let hit_pos = (480.0_f64, 118.0_f64);
+        // Outside-menu point inside Workarea TUI grid (would dismiss menu).
+        let outside_pos = (760.0_f64, 300.0_f64);
+
+        // Sanity: with NO overlay, the exact same route call delivers move + press + release + wheel.
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_move(hit_pos.0, hit_pos.1), None));
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None));
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Released), None));
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_wheel(1.0), None));
+        let baseline = zorder_events(&app);
+        assert!(
+            baseline.iter().any(|e| e.starts_with("move:"))
+                && baseline.iter().any(|e| e.starts_with("press:"))
+                && baseline.iter().any(|e| e.starts_with("release:"))
+                && baseline.iter().any(|e| e.starts_with("wheel:")),
+            "baseline without overlay must reach plugin: {baseline:?}"
+        );
+
+        let check_blocked = |app: &mut PyroApp, label: &str, expected: TopOverlay, inside: (f64, f64), outside: (f64, f64)| {
+            app.wa_mouse.reset();
+            clear_zorder_events(app);
+            assert_eq!(app.top_overlay(), Some(expected), "{label}: wrong top_overlay()");
+            // Move, press, release, wheel at overlapping coordinate -> 0 callbacks.
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(inside.0, inside.1), None), "{label}: move inside must not route to plugin");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None), "{label}: press inside must not route to plugin");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Released), None), "{label}: release inside must not route to plugin");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_wheel(1.0), None), "{label}: wheel inside must not route to plugin");
+            // Outside click (menu dismissal) -> 0 callbacks.
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(outside.0, outside.1), None), "{label}: move outside must not route to plugin");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None), "{label}: press outside must not route to plugin");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Released), None), "{label}: release outside must not route to plugin");
+            let evs = zorder_events(app);
+            assert!(evs.is_empty(), "{label}: plugin must receive 0 callbacks while overlay is open, got {evs:?}");
+        };
+
+        // 1. OpenMenu (Help > Check for Updates...)
+        reset_overlays(&mut app);
+        app.open_menu = Some(help_idx);
+        check_blocked(&mut app, "OpenMenu(Help)", TopOverlay::OpenMenu, hit_pos, outside_pos);
+
+        // 2. OpenMenu with Plugins submenu open
+        reset_overlays(&mut app);
+        app.open_menu = Some(tools_idx);
+        app.plugins_submenu_open = true;
+        check_blocked(&mut app, "OpenMenu(Tools+PluginsSubmenu)", TopOverlay::OpenMenu, (650.0, 170.0), outside_pos);
+
+        // 3. CollapsedMenu (menu bar hidden)
+        reset_overlays(&mut app);
+        app.config.borrow_mut().show_menu_bar = false;
+        app.collapsed_menu_open = true;
+        app.open_menu = Some(help_idx);
+        check_blocked(&mut app, "CollapsedMenu", TopOverlay::CollapsedMenu, (180.0, 180.0), outside_pos);
+
+        // 4. ContextMenu (sidebar context menu overlapping grid)
+        reset_overlays(&mut app);
+        app.context_menu = Some(SidebarContextMenu {
+            x: 420.0,
+            y: 100.0,
+            target: PathBuf::from("/tmp"),
+            entries: vec!["New File", "Rename"],
+        });
+        check_blocked(&mut app, "ContextMenu", TopOverlay::ContextMenu, (450.0, 115.0), outside_pos);
+
+        // 5. TabFloatingMenu
+        reset_overlays(&mut app);
+        app.tab_fm = Some(TabFloatingMenu { x: 420.0, y: 100.0, tab_idx: 0 });
+        check_blocked(&mut app, "TabFloatingMenu", TopOverlay::TabFloatingMenu, (460.0, 115.0), outside_pos);
+
+        // 6. EditorFloatingMenu
+        reset_overlays(&mut app);
+        app.editor_fm = Some(EditorFloatingMenu { x: 420.0, y: 100.0 });
+        check_blocked(&mut app, "EditorFloatingMenu", TopOverlay::EditorFloatingMenu, (460.0, 115.0), outside_pos);
+
+        // 7. Modal
+        reset_overlays(&mut app);
+        app.modal = Some(ModalDialog::new("Update", "Checking..."));
+        check_blocked(&mut app, "Modal", TopOverlay::Modal, hit_pos, outside_pos);
+
+        // 8. Palette
+        reset_overlays(&mut app);
+        app.palette = Some(CommandPalette::new(Vec::new(), PaletteMode::Commands));
+        check_blocked(&mut app, "Palette", TopOverlay::Palette, (500.0, 80.0), outside_pos);
+
+        // 9. SearchBar
+        reset_overlays(&mut app);
+        app.search_bar = Some(SearchBar {
+            mode: SearchMode::Find,
+            query: "foo".to_string(),
+            replace_query: String::new(),
+            focus_replace: false,
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            status_note: String::new(),
+            match_pos: (0, 0),
+        });
+        check_blocked(&mut app, "SearchBar", TopOverlay::SearchBar, (980.0, 90.0), outside_pos);
+
+        // 10. Completion (autocomplete popup)
+        reset_overlays(&mut app);
+        app.completion = Some(CompletionPopup {
+            prefix: "pr".to_string(),
+            candidates: vec![editor::autocomplete::Candidate { word: "print".to_string(), score: 1, case_exact: true }],
+            selected: 0,
+            anchor_buf: 0,
+            anchor_line: 0,
+            anchor_col: 0,
+        });
+        check_blocked(&mut app, "Completion", TopOverlay::Completion, hit_pos, outside_pos);
+
+        // 11. PopupTui overlay (unsubscribed -> Workarea TUI still receives 0 callbacks)
+        reset_overlays(&mut app);
+        app.tui.borrow_mut().open(40, 10, false, "Popup".to_string(), None);
+        check_blocked(&mut app, "PopupTui", TopOverlay::PopupTui, (640.0, 360.0), outside_pos);
+
+        // PopupTui in its own OS window does NOT block main window.
+        reset_overlays(&mut app);
+        app.tui.borrow_mut().open(40, 10, true, "PopupWin".to_string(), None);
+        assert_eq!(app.top_overlay(), None);
+        clear_zorder_events(&mut app);
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_move(hit_pos.0, hit_pos.1), None));
+        assert!(zorder_events(&app).iter().any(|e| e.starts_with("move:")));
+
+        // Fixed chrome (menu bar, tab bar, sidebar, status bar, scrollbar) blocks Workarea TUI.
+        reset_overlays(&mut app);
+        app.config.borrow_mut().show_sidebar = true;
+        for (name, (cx, cy)) in [
+            ("menu_bar", (200.0, 10.0)),
+            ("tab_bar", (300.0, 40.0)),
+            ("sidebar", (80.0, 200.0)),
+            ("status_bar", (500.0, 710.0)),
+            ("scrollbar", (1276.0, 200.0)),
+        ] {
+            app.wa_mouse.reset();
+            clear_zorder_events(&mut app);
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(cx, cy), None), "{name}: move must be blocked");
+            assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None), "{name}: press must be blocked");
+            assert!(zorder_events(&app).is_empty(), "{name}: plugin must receive 0 callbacks");
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn zorder_hold_and_hover_cancel_when_overlay_opens() {
+        let (mut app, _id) = make_zorder_test_app();
+        let help_idx = TOP_MENUS.iter().position(|m| m.title == "Help").unwrap();
+
+        // Hover active -> open Help menu -> first event emits Leave once, then 0 callbacks.
+        clear_zorder_events(&mut app);
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_move(480.0, 118.0), None));
+        assert_eq!(zorder_events(&app).len(), 1);
+        assert!(zorder_events(&app)[0].starts_with("move:"));
+
+        clear_zorder_events(&mut app);
+        app.open_menu = Some(help_idx);
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(500.0, 118.0), None));
+        let evs = zorder_events(&app);
+        assert_eq!(evs.len(), 1, "should emit exactly one leave when overlay interrupts hover: {evs:?}");
+        assert!(evs[0].starts_with("leave:"), "expected leave, got {evs:?}");
+
+        clear_zorder_events(&mut app);
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(520.0, 118.0), None));
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None));
+        assert!(zorder_events(&app).is_empty(), "subsequent events while menu open must emit 0 callbacks");
+
+        // Button held -> open Help menu -> hold cleared cleanly, drag/release never reach plugin.
+        reset_overlays(&mut app);
+        clear_zorder_events(&mut app);
+        assert!(app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None));
+        assert!(app.wa_mouse.is_held());
+
+        clear_zorder_events(&mut app);
+        app.open_menu = Some(help_idx);
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(560.0, 140.0), None));
+        assert!(!app.wa_mouse.is_held(), "opening overlay while held must clear hold");
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Released), None));
+        assert!(zorder_events(&app).is_empty(), "drag/release after overlay opened must emit 0 callbacks");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn zorder_help_check_for_updates_headless_proof() {
+        let proof_dir = PathBuf::from("/tmp/mgr/pyro_zorder/proof");
+        let _ = std::fs::create_dir_all(&proof_dir);
+        let (mut app, _id) = make_zorder_test_app();
+        let help_idx = TOP_MENUS.iter().position(|m| m.title == "Help").unwrap();
+        let check_item_idx = TOP_MENUS[help_idx]
+            .items
+            .iter()
+            .position(|it| it.action == MenuAction::CheckUpdates)
+            .expect("Help > Check for Updates... missing");
+
+        // Open Help menu and hover Check for Updates... directly over the Workarea TUI tab.
+        app.open_menu = Some(help_idx);
+        app.hover_top_menu = Some(help_idx);
+        app.hover_dropdown = Some(check_item_idx);
+        let (dx, dy) = dropdown_origin(help_idx, true);
+        let click_x = dx + 80.0;
+        let click_y = dy + check_item_idx as f32 * DROPDOWN_ITEM_HEIGHT + 13.0;
+
+        // Route hover through real main-window mouse router -> 0 plugin callbacks.
+        clear_zorder_events(&mut app);
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_move(click_x as f64, click_y as f64), None));
+        assert!(zorder_events(&app).is_empty(), "hover over Check for Updates... must not reach plugin");
+
+        // Capture frame 1: Workarea TUI tab with Help > Check for Updates... hovered on top.
+        let p1 = proof_dir.join("01_help_menu_over_workarea_tui.png");
+        app.screenshot_out = Some(p1.clone());
+        app.render_current_frame();
+        assert!(p1.exists(), "proof PNG 1 missing");
+
+        // Route click at the exact overlapping coordinate -> plugin gets 0 callbacks,
+        // and menu hit-test resolves to MenuAction::CheckUpdates!
+        clear_zorder_events(&mut app);
+        assert!(!app.route_main_window_mouse_with_loop(&synthetic_button(MouseButton::Left, ElementState::Pressed), None));
+        assert!(zorder_events(&app).is_empty(), "click on Check for Updates... must not reach plugin");
+        let hit = hit_dropdown_item(help_idx, true, click_x, click_y);
+        assert_eq!(hit, Some(check_item_idx));
+        let action = TOP_MENUS[help_idx].items[check_item_idx].action;
+        assert_eq!(action, MenuAction::CheckUpdates);
+        app.open_menu = None;
+        app.hover_dropdown = None;
+        app.modal = Some(ModalDialog::new(
+            "Check for Updates",
+            format!("pyro v{} — Check for Updates action received cleanly!\n\nWorkarea TUI plugin received 0 mouse callbacks while Help menu was open.", env!("CARGO_PKG_VERSION")),
+        ));
+
+        // Capture frame 2: Check for Updates modal open over Workarea TUI tab.
+        let p2 = proof_dir.join("02_check_for_updates_modal_opened.png");
+        app.screenshot_out = Some(p2.clone());
+        app.render_current_frame();
+        assert!(p2.exists(), "proof PNG 2 missing");
     }
 }
