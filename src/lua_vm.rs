@@ -5338,7 +5338,12 @@ impl LuaVm {
             return;
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
+        // Sort directories before files so development folders always take precedence over .pak files.
+        paths.sort_by(|a, b| {
+            let a_dir = a.is_dir();
+            let b_dir = b.is_dir();
+            b_dir.cmp(&a_dir).then_with(|| a.cmp(b))
+        });
 
         for path in paths {
             if path.is_dir() {
@@ -5453,6 +5458,78 @@ impl LuaVm {
                 }
                 let _ = self.set_current_plugin(None);
             } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("pak") {
+                    let archive = match crate::pak::PakArchive::open(&path) {
+                        Ok(a) => std::sync::Arc::new(a),
+                        Err(e) => {
+                            eprintln!("[pyro-pak] WARN: skipping invalid pak '{}': {e}", path.display());
+                            errors.push((path.display().to_string(), e));
+                            continue;
+                        }
+                    };
+                    let manifest_src = match archive.read_string("pyro-plugin.moon") {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("[pyro-pak] WARN: '{}' missing pyro-plugin.moon: {e}", path.display());
+                            errors.push((path.display().to_string(), e));
+                            continue;
+                        }
+                    };
+                    let manifest = match crate::plugin_manifest::parse_plugin_manifest_str(&self.lua, &manifest_src) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("[pyro-pak] WARN: invalid manifest in '{}': {e}", path.display());
+                            errors.push((path.display().to_string(), e));
+                            continue;
+                        }
+                    };
+                    if let Some(filter) = name_filter {
+                        if !filter.contains(&manifest.name) {
+                            continue;
+                        }
+                    }
+                    // Directory-precedence: if seen_names already contains this plugin name, folder wins.
+                    if !seen_names.insert(manifest.name.clone()) {
+                        continue;
+                    }
+                    crate::pak::register(archive.clone());
+                    self.plugin_bus_specs
+                        .borrow_mut()
+                        .insert(manifest.name.clone(), manifest.bus.clone());
+                    self.register_manifest_stubs(&manifest);
+                    let mut entry_rel = manifest.entry.replace('\\', "/");
+                    if !archive.contains(&entry_rel)
+                        && entry_rel == "init.moon"
+                        && archive.contains("init.lua")
+                    {
+                        entry_rel = "init.lua".to_string();
+                    }
+                    let entry_path = path.join(&entry_rel);
+                    let is_moon = entry_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("moon"))
+                        .unwrap_or(true);
+                    let eager = manifest.activation.on_event.iter().any(|e| e == "startup");
+                    let idx = {
+                        let mut lp = self.lazy_plugins.borrow_mut();
+                        lp.push(LazyPluginEntry {
+                            manifest,
+                            dir: path.clone(),
+                            entry_path,
+                            is_moon,
+                            origin,
+                            activated: false,
+                        });
+                        lp.len() - 1
+                    };
+                    if eager {
+                        if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
+                            errors.push((path.display().to_string(), e));
+                        }
+                    }
+                    continue;
+                }
                 if !ext.eq_ignore_ascii_case("moon") && !ext.eq_ignore_ascii_case("lua") {
                     continue;
                 }
@@ -5561,14 +5638,108 @@ impl LuaVm {
         if let Some(parent) = path.parent() {
             crate::pnt::install_scoped_require(&self.lua, plugin_id, parent, &env, allow_ffi)
                 .map_err(|e| e.to_string())?;
+            if crate::pak::is_pak_path(parent) && parent.is_file() {
+                self.install_pak_scoped_require(plugin_id, parent, &env)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         crate::pnt::apply_plugin_permissions(&self.lua, plugin_id, &env, origin, &perms)
             .map_err(|e| e.to_string())?;
         Ok(env)
     }
 
+    fn read_plugin_source(path: &Path) -> Result<String, String> {
+        let raw = path.to_string_lossy();
+        if let Some((pak_path, inner_rel)) = crate::pak::split_pak_path(&raw) {
+            let archive = crate::pak::get_registered(&pak_path)
+                .ok_or_else(|| format!("pak archive not registered: {}", pak_path.display()))?;
+            return archive.read_string(&inner_rel);
+        }
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+
+    fn install_pak_scoped_require(
+        &self,
+        plugin_id: &str,
+        pak_path: &Path,
+        env: &Table,
+    ) -> LuaResult<()> {
+        let Some(archive) = crate::pak::get_registered(pak_path) else {
+            return Ok(());
+        };
+        let fallback_req: Function = env
+            .get::<Function>("require")
+            .or_else(|_| self.lua.globals().get::<Function>("require"))?;
+        let env_clone = env.clone();
+        let pid = plugin_id.to_string();
+        let pkg_loaded_key = format!("__pyro_pak_loaded:{pid}");
+        let loaded_tbl: Table = match env.get::<Table>(pkg_loaded_key.as_str()) {
+            Ok(t) => t,
+            Err(_) => {
+                let t = self.lua.create_table()?;
+                env.set(pkg_loaded_key.as_str(), t.clone())?;
+                t
+            }
+        };
+        let pak_req = self.lua.create_function(move |lua, modname: String| {
+            if let Ok(cached) = loaded_tbl.get::<LuaValue>(modname.as_str()) {
+                if !matches!(cached, LuaValue::Nil) {
+                    return Ok(cached);
+                }
+            }
+            let rel_base = modname.replace('.', "/");
+            let candidates = [
+                (format!("{rel_base}.lua"), false),
+                (format!("{rel_base}/init.lua"), false),
+                (format!("code/{rel_base}.lua"), false),
+                (format!("code/{rel_base}/init.lua"), false),
+                (format!("{rel_base}.moon"), true),
+                (format!("{rel_base}/init.moon"), true),
+                (format!("code/{rel_base}.moon"), true),
+                (format!("code/{rel_base}/init.moon"), true),
+            ];
+            for (rel, is_moon) in &candidates {
+                if archive.contains(rel) {
+                    let src = archive
+                        .read_string(rel)
+                        .map_err(mlua::Error::RuntimeError)?;
+                    let chunk_name = format!("@{}/{rel}", archive.path.display());
+                    let ret: LuaValue = if *is_moon {
+                        let req_g: Function = lua.globals().get("require")?;
+                        let ms: Table = req_g.call("moonscript.base")?;
+                        let ls: Function = ms.get("loadstring")?;
+                        let (fn_opt, err_opt): (Option<Function>, Option<String>) =
+                            ls.call((src, chunk_name))?;
+                        let func = fn_opt.ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                err_opt.unwrap_or_else(|| "MoonScript compile error".into()),
+                            )
+                        })?;
+                        func.set_environment(env_clone.clone())?;
+                        func.call(())?
+                    } else {
+                        lua.load(&src)
+                            .set_name(&chunk_name)
+                            .set_environment(env_clone.clone())
+                            .eval()?
+                    };
+                    let val = if matches!(ret, LuaValue::Nil) {
+                        LuaValue::Boolean(true)
+                    } else {
+                        ret
+                    };
+                    loaded_tbl.set(modname.as_str(), val.clone())?;
+                    return Ok(val);
+                }
+            }
+            fallback_req.call::<LuaValue>(modname)
+        })?;
+        env.set("require", pak_req)?;
+        Ok(())
+    }
+
     pub fn exec_moon_file_for_plugin(&self, plugin_id: &str, path: &Path) -> Result<(), String> {
-        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let src = Self::read_plugin_source(path)?;
         let chunk_name = format!("@{}", path.display());
         let env = self.prepare_plugin_env(plugin_id, path)?;
         let ms = self.moonscript_table().map_err(|e| e.to_string())?;
@@ -5588,7 +5759,7 @@ impl LuaVm {
     }
 
     pub fn exec_lua_file_for_plugin(&self, plugin_id: &str, path: &Path) -> Result<(), String> {
-        let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let src = Self::read_plugin_source(path)?;
         let chunk_name = format!("@{}", path.display());
         let env = self.prepare_plugin_env(plugin_id, path)?;
         let ret: LuaValue = self
