@@ -16,6 +16,7 @@ mod lua_vm;
 mod menu;
 mod package_mgr;
 mod pixel_layer;
+mod cursor_api;
 mod plugin_manifest;
 mod pnt;
 mod portforward;
@@ -4790,6 +4791,10 @@ struct PyroApp {
     wa_mouse: tui_mouse::MouseTracker,
     /// tui-mouse: last cursor position (physical px) inside the Popup TUI window.
     tui_cursor_pos: (f32, f32),
+    /// Cached winit OS CustomCursor handles keyed by decoded cursor cache key.
+    custom_cursor_handles: HashMap<cursor_api::CursorCacheKey, winit::window::CustomCursor>,
+    /// Tracks last applied cursor state so unchanged moves do zero OS calls.
+    applied_cursor_key: Option<String>,
     quit_in_progress: bool,
     pending_quit: bool,
 }
@@ -5082,6 +5087,8 @@ impl PyroApp {
             tui_mouse: tui_mouse::MouseTracker::default(),
             wa_mouse: tui_mouse::MouseTracker::default(),
             tui_cursor_pos: (0.0, 0.0),
+            custom_cursor_handles: HashMap::new(),
+            applied_cursor_key: None,
         }
     }
 
@@ -8523,6 +8530,104 @@ impl PyroApp {
     /// TUI tab. Returns true when the event was delivered to a subscriber (the
     /// editor must not also act on it). Targets without a subscriber fall
     /// straight through to the existing editor/terminal behavior.
+    /// Sync the OS hardware cursor with the active Workarea TUI tab's requested
+    /// cursor spec when the pointer is strictly inside its content rectangle
+    /// (and not covered by chrome, menus, tab bar, or floating overlays).
+    fn sync_plugin_cursor(&mut self, event_loop: &ActiveEventLoop, phys_x: f32, phys_y: f32) {
+        let Some((s, w, h)) = self
+            .gpu
+            .as_ref()
+            .map(|g| (g.scale_factor, g.width as f32, g.height as f32))
+        else {
+            return;
+        };
+        let top = self.top_overlay();
+        let tab_id = self.workspace.borrow().active_terminal_tab_id();
+        let log_x = phys_x / s;
+        let log_y = phys_y / s;
+        let inside = !self.chrome_blocks_pos(log_x, log_y, w / s, h / s);
+        let spec = if top == Some(TopOverlay::PopupTui) {
+            self.lua_vm.popup_cursor_spec(0)
+        } else {
+            tab_id.and_then(|id| self.lua_vm.term_cursor_spec(id))
+        };
+        let blocking = top.is_some() && top != Some(TopOverlay::PopupTui);
+        if !cursor_api::should_apply_custom_cursor(
+            inside || top == Some(TopOverlay::PopupTui),
+            blocking,
+            spec.as_ref(),
+        ) {
+            if self.applied_cursor_key.as_deref() != Some("__default__") {
+                if let Some(win) = self.window.as_ref() {
+                    win.set_cursor_visible(true);
+                    win.set_cursor(winit::window::CursorIcon::Default);
+                }
+                self.applied_cursor_key = Some("__default__".to_string());
+            }
+            return;
+        }
+        match spec {
+            Some(cursor_api::CursorSpec::Hidden) => {
+                if self.applied_cursor_key.as_deref() != Some("__hidden__") {
+                    if let Some(win) = self.window.as_ref() {
+                        win.set_cursor_visible(false);
+                    }
+                    self.applied_cursor_key = Some("__hidden__".to_string());
+                }
+            }
+            Some(cursor_api::CursorSpec::Image { path, hot_x, hot_y, size, owner_plugin }) => {
+                let target_px = cursor_api::scaled_cursor_px(size, s as f64);
+                let cache_key = cursor_api::CursorCacheKey {
+                    path: path.clone(),
+                    target_px,
+                    hot_x,
+                    hot_y,
+                };
+                let state_tag = format!("img:{}:{}:{}:{}", path.display(), target_px, hot_x, hot_y);
+                if self.applied_cursor_key.as_deref() == Some(state_tag.as_str()) {
+                    return;
+                }
+                if !self.custom_cursor_handles.contains_key(&cache_key) {
+                    if let Ok(dec) = self.lua_vm.load_cursor_rgba(
+                        &path,
+                        hot_x,
+                        hot_y,
+                        size,
+                        s as f64,
+                        owner_plugin.as_deref(),
+                    ) {
+                        if let Ok(src) = winit::window::CustomCursor::from_rgba(
+                            dec.rgba,
+                            dec.width,
+                            dec.height,
+                            dec.hot_x,
+                            dec.hot_y,
+                        ) {
+                            let handle = event_loop.create_custom_cursor(src);
+                            self.custom_cursor_handles.insert(cache_key.clone(), handle);
+                        }
+                    }
+                }
+                if let (Some(handle), Some(win)) =
+                    (self.custom_cursor_handles.get(&cache_key), self.window.as_ref())
+                {
+                    win.set_cursor_visible(true);
+                    win.set_cursor(winit::window::Cursor::Custom(handle.clone()));
+                    self.applied_cursor_key = Some(state_tag);
+                }
+            }
+            _ => {
+                if self.applied_cursor_key.as_deref() != Some("__default__") {
+                    if let Some(win) = self.window.as_ref() {
+                        win.set_cursor_visible(true);
+                        win.set_cursor(winit::window::CursorIcon::Default);
+                    }
+                    self.applied_cursor_key = Some("__default__".to_string());
+                }
+            }
+        }
+    }
+
     fn route_main_window_mouse(&mut self, event: &WindowEvent, event_loop: &ActiveEventLoop) -> bool {
         self.route_main_window_mouse_with_loop(event, Some(event_loop))
     }
@@ -9437,6 +9542,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 _ => {}
             }
             return;
+        }
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.sync_plugin_cursor(event_loop, position.x as f32, position.y as f32);
         }
         // tui-mouse: subscribed TUIs (overlay popup / Workarea tab) get the
         // mouse first; everything else keeps the existing behavior.

@@ -630,6 +630,9 @@ pub struct LuaVm {
     bus_subs: Rc<RefCell<Vec<(u64, String, String, RegistryKey)>>>,
     next_sub_id: Rc<Cell<u64>>,
     workarea_callbacks: Rc<RefCell<std::collections::HashMap<usize, WorkareaTuiCallbacks>>>,
+    term_cursors: Rc<RefCell<std::collections::HashMap<usize, crate::cursor_api::CursorSpec>>>,
+    popup_cursors: Rc<RefCell<std::collections::HashMap<usize, crate::cursor_api::CursorSpec>>>,
+    cursor_cache: Rc<RefCell<crate::cursor_api::CursorCache>>,
     pending_deactivates: Rc<RefCell<Vec<String>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
@@ -849,6 +852,9 @@ impl LuaVm {
         let bus_subs = Rc::new(RefCell::new(Vec::new()));
         let next_sub_id = Rc::new(Cell::new(1));
         let workarea_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let term_cursors = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let popup_cursors = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let cursor_cache = Rc::new(RefCell::new(crate::cursor_api::CursorCache::new()));
         let pending_deactivates = Rc::new(RefCell::new(Vec::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -889,6 +895,9 @@ impl LuaVm {
             bus_subs,
             next_sub_id,
             workarea_callbacks,
+            term_cursors,
+            popup_cursors,
+            cursor_cache,
             pending_deactivates,
             ssh_mgr,
             ssh_callbacks,
@@ -1573,6 +1582,19 @@ impl LuaVm {
             crate::pixel_layer::release_plugin_root(&canon);
         }
         self.pnt.borrow().release_plugin_sync(plugin_id);
+        self.cursor_cache.borrow_mut().evict_plugin(plugin_id);
+        self.term_cursors.borrow_mut().retain(|_, spec| match spec {
+            crate::cursor_api::CursorSpec::Image { owner_plugin, .. } => {
+                owner_plugin.as_deref() != Some(plugin_id)
+            }
+            _ => true,
+        });
+        self.popup_cursors.borrow_mut().retain(|_, spec| match spec {
+            crate::cursor_api::CursorSpec::Image { owner_plugin, .. } => {
+                owner_plugin.as_deref() != Some(plugin_id)
+            }
+            _ => true,
+        });
     }
 
     #[allow(dead_code)]
@@ -2741,6 +2763,52 @@ impl LuaVm {
         )?;
         // Capability flag so plugins can feature-test hover support cleanly.
         term_tbl.set("has_hover", true)?;
+        // Capability flag so plugins can feature-test OS custom cursor support cleanly.
+        term_tbl.set("has_cursor", true)?;
+        let ws_cur = workspace.clone();
+        let tc_c = self.term_cursors.clone();
+        let lp_c = self.lazy_plugins.clone();
+        term_tbl.set(
+            "set_cursor",
+            self.lua.create_function(
+                move |lua, (term_id, spec, opts): (usize, String, Option<Table>)| {
+                    if ws_cur.borrow().terminals.iter().all(|t| t.id != term_id) {
+                        return Ok((false, Some(format!("unknown Workarea TUI id {term_id}"))));
+                    }
+                    let plugin_id = current_plugin_id(lua);
+                    let mut roots = Vec::new();
+                    if let Some(dir) = lookup_plugin_dir(&lp_c, &plugin_id) {
+                        roots.push(dir);
+                    }
+                    let (hot_x, hot_y, size) = match &opts {
+                        Some(t) => (
+                            t.get::<Option<u16>>("hot_x")?.unwrap_or(0),
+                            t.get::<Option<u16>>("hot_y")?.unwrap_or(0),
+                            t.get::<Option<u32>>("size")?,
+                        ),
+                        None => (0, 0, None),
+                    };
+                    match crate::cursor_api::parse_cursor_spec(
+                        &spec,
+                        Some(hot_x),
+                        Some(hot_y),
+                        size,
+                        &roots,
+                        if plugin_id.is_empty() { None } else { Some(plugin_id) },
+                    ) {
+                        Ok(crate::cursor_api::CursorSpec::Default) => {
+                            tc_c.borrow_mut().remove(&term_id);
+                            Ok((true, None))
+                        }
+                        Ok(parsed) => {
+                            tc_c.borrow_mut().insert(term_id, parsed);
+                            Ok((true, None))
+                        }
+                        Err(e) => Ok((false, Some(e))),
+                    }
+                },
+            )?,
+        )?;
         // tui-mouse: pyro.term.on_mouse(id, fn|nil[, opts]) -> true. Register/replace
         // or (nil) unsubscribe the mouse callback of one Workarea TUI tab.
         // opts.hover = true opts in to unpressed `move` and `leave` events.
@@ -3091,6 +3159,47 @@ impl LuaVm {
         let px_tbl = build_px_table(&self.lua, PxSink::Popup(tui.clone()))?;
         let tui_c = tui.clone();
         tui_tbl.set("px", px_tbl)?;
+        tui_tbl.set("has_cursor", true)?;
+        let pc_c = self.popup_cursors.clone();
+        let lp_pc = self.lazy_plugins.clone();
+        tui_tbl.set(
+            "set_cursor",
+            self.lua.create_function(
+                move |lua, (popup_id, spec, opts): (usize, String, Option<Table>)| {
+                    let plugin_id = current_plugin_id(lua);
+                    let mut roots = Vec::new();
+                    if let Some(dir) = lookup_plugin_dir(&lp_pc, &plugin_id) {
+                        roots.push(dir);
+                    }
+                    let (hot_x, hot_y, size) = match &opts {
+                        Some(t) => (
+                            t.get::<Option<u16>>("hot_x")?.unwrap_or(0),
+                            t.get::<Option<u16>>("hot_y")?.unwrap_or(0),
+                            t.get::<Option<u32>>("size")?,
+                        ),
+                        None => (0, 0, None),
+                    };
+                    match crate::cursor_api::parse_cursor_spec(
+                        &spec,
+                        Some(hot_x),
+                        Some(hot_y),
+                        size,
+                        &roots,
+                        if plugin_id.is_empty() { None } else { Some(plugin_id) },
+                    ) {
+                        Ok(crate::cursor_api::CursorSpec::Default) => {
+                            pc_c.borrow_mut().remove(&popup_id);
+                            Ok((true, None))
+                        }
+                        Ok(parsed) => {
+                            pc_c.borrow_mut().insert(popup_id, parsed);
+                            Ok((true, None))
+                        }
+                        Err(e) => Ok((false, Some(e))),
+                    }
+                },
+            )?,
+        )?;
         tui_tbl.set(
             "clear",
             self.lua.create_function(move |_, (fg, bg): (LuaValue, LuaValue)| {
@@ -6181,6 +6290,41 @@ impl LuaVm {
             .borrow()
             .get(&tab_id)
             .is_some_and(|c| c.on_mouse.is_some() && c.mouse_hover)
+    }
+
+    #[allow(dead_code)]
+    pub fn term_cursor_spec(&self, tab_id: usize) -> Option<crate::cursor_api::CursorSpec> {
+        self.term_cursors.borrow().get(&tab_id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn popup_cursor_spec(&self, popup_id: usize) -> Option<crate::cursor_api::CursorSpec> {
+        self.popup_cursors.borrow().get(&popup_id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_term_cursor(&self, tab_id: usize) {
+        self.term_cursors.borrow_mut().remove(&tab_id);
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_popup_cursor(&self, popup_id: usize) {
+        self.popup_cursors.borrow_mut().remove(&popup_id);
+    }
+
+    #[allow(dead_code)]
+    pub fn load_cursor_rgba(
+        &self,
+        path: &std::path::Path,
+        hot_x: u16,
+        hot_y: u16,
+        size: Option<u32>,
+        dpi_scale: f64,
+        owner_plugin: Option<&str>,
+    ) -> Result<crate::cursor_api::DecodedCursor, String> {
+        self.cursor_cache
+            .borrow_mut()
+            .get_or_load(path, hot_x, hot_y, size, dpi_scale, owner_plugin)
     }
 
     /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
