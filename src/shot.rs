@@ -631,6 +631,51 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
         )?;
     }
 
+    // shot.close_modal()
+    {
+        let st = Rc::clone(state);
+        shot_tbl.set(
+            "close_modal",
+            lua.create_function(move |_, ()| {
+                let mut guard = st.borrow_mut();
+                let app = guard
+                    .app
+                    .as_mut()
+                    .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
+                app.modal = None;
+                app.render_current_frame();
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // shot.open_menu(title_or_idx)
+    {
+        let st = Rc::clone(state);
+        shot_tbl.set(
+            "open_menu",
+            lua.create_function(move |_, target: mlua::Value| {
+                let mut guard = st.borrow_mut();
+                let app = guard
+                    .app
+                    .as_mut()
+                    .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
+                let idx = match target {
+                    mlua::Value::Integer(i) => Some(i as usize),
+                    mlua::Value::String(s) => {
+                        let name = s.to_str()?;
+                        crate::menu::TOP_MENUS.iter().position(|m| m.title.eq_ignore_ascii_case(&name))
+                    }
+                    _ => None,
+                };
+                app.open_menu = idx;
+                app.hover_dropdown = None;
+                app.render_current_frame();
+                Ok(())
+            })?,
+        )?;
+    }
+
     // shot.lua_eval(code) - helper for setting up mock hosts or plugin state in shot workspace
     {
         let st = Rc::clone(state);

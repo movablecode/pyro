@@ -3,7 +3,7 @@ pub const TAB_BAR_HEIGHT: f32 = 36.0;
 pub const COLLAPSED_BTN_X: f32 = 6.0;
 pub const COLLAPSED_BTN_W: f32 = 32.0;
 pub const COLLAPSED_ROOT_W: f32 = 132.0;
-pub const DROPDOWN_WIDTH: f32 = 232.0;
+pub const DROPDOWN_WIDTH: f32 = 280.0;
 pub const DROPDOWN_ITEM_HEIGHT: f32 = 26.0;
 
 #[inline]
@@ -70,6 +70,8 @@ pub enum MenuAction {
     SshQuickConnect,
     FtpSftp,
     PluginsSubmenu,
+    PackageRefreshIndex,
+    PackageUpdatePlugins,
     CheckUpdates,
     About,
 }
@@ -163,6 +165,8 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuItem { label: "SSH Quick Conn...", action: MenuAction::SshQuickConnect },
             MenuItem { label: "FTP / SFTP...", action: MenuAction::FtpSftp },
             MenuItem { label: "Plugins          ▸", action: MenuAction::PluginsSubmenu },
+            MenuItem { label: "Plugin: Refresh Index", action: MenuAction::PackageRefreshIndex },
+            MenuItem { label: "Plugin: Update", action: MenuAction::PackageUpdatePlugins },
         ],
     },
     TopMenu {
