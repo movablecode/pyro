@@ -752,7 +752,7 @@ fn invoke_lua_callback<A: mlua::IntoLuaMulti>(
     match f.call::<()>(args) {
         Ok(()) => true,
         Err(err) => {
-            eprintln!("[pyro-plugin:{plugin_id}] {context} error:\n{err}");
+            crate::console::log_stderr(format!("[pyro-plugin:{plugin_id}] {context} error:\n{err}"));
             false
         }
     }
@@ -5708,7 +5708,7 @@ impl LuaVm {
         };
         for idx in indices {
             if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
-                eprintln!("[pyro-plugin] lazy activation error on '{event}': {e}");
+                crate::console::log_stderr(format!("[pyro-plugin] lazy activation error on '{event}': {e}"));
             }
         }
     }
@@ -6110,7 +6110,7 @@ impl LuaVm {
             return;
         };
         if let Err(e) = func.call::<()>(tbl) {
-            eprintln!("[pyro.tui] on_mouse error: {e}");
+            crate::console::log_stderr(format!("[pyro.tui] on_mouse error: {e}"));
             let first = {
                 let mut t = tui.borrow_mut();
                 let first = !t.mouse_err_reported;
@@ -6151,7 +6151,7 @@ impl LuaVm {
             return;
         };
         if let Err(e) = func.call::<()>(tbl) {
-            eprintln!("[pyro.term] on_mouse error: {e}");
+            crate::console::log_stderr(format!("[pyro.term] on_mouse error: {e}"));
             let first = {
                 let mut map = self.workarea_callbacks.borrow_mut();
                 match map.get_mut(&tab_id) {
@@ -6256,7 +6256,7 @@ impl LuaVm {
                 Ok(f) => {
                     fired += 1;
                     if let Err(e) = f.call::<()>(()) {
-                        eprintln!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id);
+                        crate::console::log_stderr(format!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id));
                         if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
                             if let Ok(alert) = pyro.get::<Function>("alert") {
                                 let _ = alert.call::<()>((

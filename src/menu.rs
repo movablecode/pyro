@@ -66,6 +66,7 @@ pub enum MenuAction {
     DocumentStats,
     ToggleMenuBar,
     OpenFileTui,
+    OpenConsole,
     SshTerminals,
     SshQuickConnect,
     FtpSftp,
@@ -159,6 +160,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
         w: 56.0,
         items: &[
             MenuItem { label: "Open File TUI   Ctrl+Shift+O", action: MenuAction::OpenFileTui },
+            MenuItem { label: "Console         Ctrl+Shift+C", action: MenuAction::OpenConsole },
             MenuItem { label: "SSH Terminals   Ctrl+Alt+T", action: MenuAction::SshTerminals },
             MenuItem { label: "SSH Quick Conn...", action: MenuAction::SshQuickConnect },
             MenuItem { label: "FTP / SFTP...", action: MenuAction::FtpSftp },

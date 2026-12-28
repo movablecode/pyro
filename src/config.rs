@@ -308,6 +308,7 @@ pub const DEFAULT_KEYBINDING_PAIRS: &[(&str, &str)] = &[
         ("ctrl+r", "goto_symbol"),
         ("ctrl+f", "find"),
         ("ctrl+shift+f", "find_in_files"),
+        ("ctrl+shift+c", "console:open"),
         ("ctrl+h", "replace"),
         ("ctrl+g", "goto_line"),
         ("ctrl+d", "select_word"),
