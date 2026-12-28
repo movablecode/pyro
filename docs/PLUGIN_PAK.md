@@ -50,3 +50,29 @@ python3 tools/pyro_pak.py verify <plugin.pak>
 python3 tools/pyro_pak.py list <plugin.pak>
 python3 tools/pyro_pak.py hash <plugin_dir>
 ```
+
+## 6. Index Distribution & Installation (`pak_url` / `pak_sha256`)
+
+In `index.json`, a package can advertise a `.pak` release alongside or instead of `tarball_url`:
+
+```json
+{
+  "name": "bequest",
+  "version": "1.0.17",
+  "description": "The Colonel's Bequest",
+  "pak_url": "https://example.com/releases/bequest-v1.0.17.pak",
+  "pak_sha256": "<64-hex-sha256>"
+}
+```
+
+- **Backward compatibility:** Existing `tarball_url` entries continue to extract normally. If `tarball_url` itself ends in `.pak`, Pyro also installs it directly as a `.pak`.
+- **Direct install (no extraction):** `package_mgr::install_from_index_package` verifies SHA-256 first, validates `pyro-plugin.moon` inside the staging `.pak`, and writes `plugins/installed/<name>.pak`. Mismatched hashes or invalid manifests leave `plugins/installed/` untouched.
+- **Atomic update & rollback:** Updating replaces `<name>.pak` atomically and keeps **one** rollback copy at `plugins/installed/<name>.pak.bak`.
+- **Uninstall:** `remove_installed_plugin` deletes `<name>/` (if any), `<name>.pak`, `<name>.pak.bak`, and updates `plugins.lock.moon`.
+- **Packing a game directory (e.g., Bequest):**
+  ```bash
+  python3 tools/pyro_pak.py pack /path/to/bequest dist/bequest-v1.0.17.pak
+  python3 tools/pyro_pak.py verify dist/bequest-v1.0.17.pak
+  sha256sum dist/bequest-v1.0.17.pak
+  ```
+

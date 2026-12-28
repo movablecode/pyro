@@ -35,6 +35,8 @@ pub struct IndexPackage {
     pub tag: String,
     pub tarball_url: String,
     pub sha256: String,
+    pub pak_url: Option<String>,
+    pub pak_sha256: Option<String>,
     pub min_pyro: Option<String>,
     pub max_pyro: Option<String>,
     pub vm: String,
@@ -404,9 +406,26 @@ pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<Plugi
             .unwrap_or("")
             .trim()
             .to_string();
-        if name.is_empty() || version.is_empty() || tarball_url.is_empty() || sha256.is_empty() {
+        let pak_url = item
+            .get("pak_url")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let pak_sha256 = item
+            .get("pak_sha256")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let has_tarball = !tarball_url.is_empty() && !sha256.is_empty();
+        let has_pak = pak_url.is_some() && (pak_sha256.is_some() || !sha256.is_empty());
+        if name.is_empty() || version.is_empty() || (!has_tarball && !has_pak) {
             continue;
         }
+        let eff_sha = if !sha256.is_empty() {
+            sha256
+        } else {
+            pak_sha256.clone().unwrap_or_default()
+        };
         let str_list = |key: &str| -> Vec<String> {
             item.get(key)
                 .and_then(|x| x.as_array())
@@ -447,7 +466,9 @@ pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<Plugi
                 .unwrap_or("")
                 .to_string(),
             tarball_url,
-            sha256,
+            sha256: eff_sha,
+            pak_url,
+            pak_sha256,
             min_pyro: item
                 .get("min_pyro")
                 .and_then(|x| x.as_str())
@@ -496,6 +517,8 @@ fn serialize_plugin_index_json(idx: &PluginIndex) -> String {
                 "tag": p.tag,
                 "tarball_url": p.tarball_url,
                 "sha256": p.sha256,
+                "pak_url": p.pak_url,
+                "pak_sha256": p.pak_sha256,
                 "min_pyro": p.min_pyro,
                 "max_pyro": p.max_pyro,
                 "vm": p.vm,
@@ -1170,6 +1193,100 @@ pub fn install_from_archive(
     Ok(manifest)
 }
 
+impl IndexPackage {
+    /// Returns `Some((url, expected_sha256))` when this package should be installed directly
+    /// as a single `.pak` file without extracting to disk.
+    pub fn effective_pak_target(&self) -> Option<(&str, &str)> {
+        if let Some(ref url) = self.pak_url {
+            if !url.is_empty() {
+                let sha = self.pak_sha256.as_deref().unwrap_or(self.sha256.as_str());
+                return Some((url.as_str(), sha));
+            }
+        }
+        if self.tarball_url.to_ascii_lowercase().ends_with(".pak") {
+            return Some((self.tarball_url.as_str(), self.sha256.as_str()));
+        }
+        None
+    }
+}
+
+/// Install a verified `.pak` archive directly into `plugins/installed/<name>.pak` (no extraction).
+/// Keeps a single rollback backup at `plugins/installed/<name>.pak.bak` on version updates.
+pub fn install_pak_from_bytes(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    bytes: &[u8],
+    expected_sha256: &str,
+    channel: &str,
+    repo: &str,
+    tag: &str,
+    expected_name: Option<&str>,
+    current_pyro: &str,
+) -> Result<PluginManifest, String> {
+    verify_sha256(bytes, expected_sha256)?;
+    let installed_dir = plugins_dir.join("installed");
+    std::fs::create_dir_all(&installed_dir).map_err(|e| e.to_string())?;
+
+    let stage_name = expected_name.unwrap_or("plugin");
+    let stage_pak = installed_dir.join(format!(".staging_{stage_name}_{}.pak", std::process::id()));
+    std::fs::write(&stage_pak, bytes).map_err(|e| e.to_string())?;
+
+    let manifest = (|| -> Result<PluginManifest, String> {
+        let archive = crate::pak::PakArchive::open(&stage_pak)?;
+        let manifest_src = archive.read_string("pyro-plugin.moon")?;
+        let m = crate::plugin_manifest::parse_plugin_manifest_str(compiler_lua, &manifest_src)?;
+        if let Some(exp) = expected_name {
+            if m.name != exp {
+                return Err(format!(
+                    "pak manifest name mismatch: expected '{exp}', got '{}'",
+                    m.name
+                ));
+            }
+        }
+        check_pyro_compat(m.min_pyro.as_deref(), m.max_pyro.as_deref(), current_pyro)?;
+        Ok(m)
+    })();
+
+    let manifest = match manifest {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = std::fs::remove_file(&stage_pak);
+            return Err(e);
+        }
+    };
+
+    let dest_pak = installed_dir.join(format!("{}.pak", manifest.name));
+    let bak_pak = installed_dir.join(format!("{}.pak.bak", manifest.name));
+    let had_old = dest_pak.is_file();
+    if had_old {
+        let _ = std::fs::remove_file(&bak_pak);
+        std::fs::rename(&dest_pak, &bak_pak).map_err(|e| {
+            let _ = std::fs::remove_file(&stage_pak);
+            format!("failed creating rollback backup: {e}")
+        })?;
+    }
+    if let Err(e) = std::fs::rename(&stage_pak, &dest_pak) {
+        if had_old {
+            let _ = std::fs::rename(&bak_pak, &dest_pak);
+        }
+        let _ = std::fs::remove_file(&stage_pak);
+        return Err(format!("failed installing pak: {e}"));
+    }
+
+    let mut lock = load_plugins_lock(compiler_lua, plugins_dir);
+    lock.retain(|e| e.name != manifest.name);
+    lock.push(LockEntry {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        repo: repo.to_string(),
+        tag: tag.to_string(),
+        sha256: expected_sha256.to_ascii_lowercase(),
+        source: channel.to_string(),
+    });
+    save_plugins_lock(plugins_dir, &lock)?;
+    Ok(manifest)
+}
+
 pub fn install_from_index_package(
     compiler_lua: &Lua,
     plugins_dir: &Path,
@@ -1182,6 +1299,20 @@ pub fn install_from_index_package(
         pkg.max_pyro.as_deref(),
         current_pyro,
     )?;
+    if let Some((pak_url, pak_sha)) = pkg.effective_pak_target() {
+        let bytes = client.download_bytes(pak_url)?;
+        return install_pak_from_bytes(
+            compiler_lua,
+            plugins_dir,
+            &bytes,
+            pak_sha,
+            &pkg.channel,
+            &pkg.repo,
+            &pkg.tag,
+            Some(&pkg.name),
+            current_pyro,
+        );
+    }
     let bytes = client.download_bytes(&pkg.tarball_url)?;
     verify_sha256(&bytes, &pkg.sha256)?;
 
@@ -1363,10 +1494,23 @@ pub fn remove_installed_plugin(
     plugins_dir: &Path,
     name: &str,
 ) -> Result<bool, String> {
-    let target = plugins_dir.join("installed").join(name);
-    let existed = target.exists();
-    if existed {
-        std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    let installed_dir = plugins_dir.join("installed");
+    let target_dir = installed_dir.join(name);
+    let target_pak = installed_dir.join(format!("{name}.pak"));
+    let target_bak = installed_dir.join(format!("{name}.pak.bak"));
+    let mut existed = false;
+    if target_dir.exists() {
+        std::fs::remove_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        existed = true;
+    }
+    if target_pak.is_file() {
+        crate::pak::unregister(&target_pak);
+        std::fs::remove_file(&target_pak).map_err(|e| e.to_string())?;
+        existed = true;
+    }
+    if target_bak.is_file() {
+        std::fs::remove_file(&target_bak).map_err(|e| e.to_string())?;
+        existed = true;
     }
     let mut lock = load_plugins_lock(compiler_lua, plugins_dir);
     let before = lock.len();
@@ -1676,6 +1820,8 @@ mod tests {
             tag: "v1.0.0".into(),
             tarball_url: "https://mock/gamma.tar.gz".into(),
             sha256: "deadbeef".repeat(8),
+            pak_url: None,
+            pak_sha256: None,
             min_pyro: None,
             max_pyro: None,
             vm: "main".into(),
@@ -1742,6 +1888,8 @@ mod tests {
                 tag: "v0.2.0".into(),
                 tarball_url: "https://mock/demo-0.2.0.tar.gz".into(),
                 sha256: hotfix_sha,
+                pak_url: None,
+                pak_sha256: None,
                 min_pyro: Some("0.5.0".into()),
                 max_pyro: None,
                 vm: "main".into(),
@@ -2242,6 +2390,8 @@ mod tests {
             tag: format!("v{version}"),
             tarball_url: url.to_string(),
             sha256,
+            pak_url: None,
+            pak_sha256: None,
             min_pyro: Some("0.5.0".to_string()),
             max_pyro: None,
             vm: "main".to_string(),
@@ -2527,6 +2677,102 @@ mod tests {
         assert!(cerr.contains("circular dependency"), "got: {cerr}");
 
         dep_pkg.dependencies.clear();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pak_install_verify_update_rollback_and_remove() {
+        let compiler = make_compiler_lua();
+        let tmp = std::env::temp_dir().join(format!("pyro_pak_inst_flow_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_v1 = tmp.join("src_v1");
+        let src_v2 = tmp.join("src_v2");
+        std::fs::create_dir_all(&src_v1).unwrap();
+        std::fs::create_dir_all(&src_v2).unwrap();
+        std::fs::write(
+            src_v1.join("pyro-plugin.moon"),
+            "{ name: 'pakgame', version: '1.0.0', entry: 'init.lua' }\n",
+        )
+        .unwrap();
+        std::fs::write(src_v1.join("init.lua"), "_G.__PKG_VER = '1.0.0'\n").unwrap();
+        std::fs::write(
+            src_v2.join("pyro-plugin.moon"),
+            "{ name: 'pakgame', version: '2.0.0', entry: 'init.lua' }\n",
+        )
+        .unwrap();
+        std::fs::write(src_v2.join("init.lua"), "_G.__PKG_VER = '2.0.0'\n").unwrap();
+
+        let p1 = tmp.join("pakgame-1.0.0.pak");
+        let p2 = tmp.join("pakgame-2.0.0.pak");
+        crate::pak::pack_dir(&src_v1, &p1).unwrap();
+        crate::pak::pack_dir(&src_v2, &p2).unwrap();
+        let b1 = std::fs::read(&p1).unwrap();
+        let b2 = std::fs::read(&p2).unwrap();
+        let sha1 = to_hex(&Sha256::digest(&b1));
+        let sha2 = to_hex(&Sha256::digest(&b2));
+
+        let client = MockHttpClient::new();
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("https://mock/pakgame-1.0.0.pak".into(), Ok(b1.clone()));
+        client
+            .blobs
+            .lock()
+            .unwrap()
+            .insert("https://mock/pakgame-2.0.0.pak".into(), Ok(b2.clone()));
+
+        // 1) Parse index.json with pak_url + pak_sha256 (no tarball_url required)
+        let idx_json = format!(
+            r#"{{"schema_version":1,"updated_at":"2026-12-29T00:00:00Z","packages":[{{"name":"pakgame","version":"1.0.0","description":"Pak Game","pak_url":"https://mock/pakgame-1.0.0.pak","pak_sha256":"{sha1}"}}]}}"#
+        );
+        let idx = parse_plugin_index_json(&idx_json, "official").unwrap();
+        assert_eq!(idx.packages.len(), 1);
+        assert_eq!(
+            idx.packages[0].effective_pak_target(),
+            Some(("https://mock/pakgame-1.0.0.pak", sha1.as_str()))
+        );
+
+        // 2) Bad sha256 fails cleanly without installing
+        let mut bad = idx.packages[0].clone();
+        bad.pak_sha256 = Some("0".repeat(64));
+        bad.sha256 = "0".repeat(64);
+        assert!(install_from_index_package(&compiler, &tmp, &bad, &client, "0.9.3")
+            .unwrap_err()
+            .contains("SHA-256 mismatch"));
+        assert!(!tmp.join("installed/pakgame.pak").exists());
+        assert!(!tmp.join("installed/pakgame").exists());
+
+        // 3) Valid v1 install writes ONLY <name>.pak (no extracted folder) + updates lock
+        let m1 = install_from_index_package(&compiler, &tmp, &idx.packages[0], &client, "0.9.3").unwrap();
+        assert_eq!(m1.version, "1.0.0");
+        assert!(tmp.join("installed/pakgame.pak").is_file());
+        assert!(!tmp.join("installed/pakgame").exists());
+        let lock = load_plugins_lock(&compiler, &tmp);
+        assert_eq!(lock.iter().find(|e| e.name == "pakgame").map(|e| e.version.as_str()), Some("1.0.0"));
+
+        // 4) Update detection & install v2 -> keeps v1 rollback at pakgame.pak.bak
+        let idx2_json = format!(
+            r#"{{"schema_version":1,"updated_at":"2026-12-29T01:00:00Z","packages":[{{"name":"pakgame","version":"2.0.0","description":"Pak Game 2","tarball_url":"https://mock/pakgame-2.0.0.pak","sha256":"{sha2}"}}]}}"#
+        );
+        let idx2 = parse_plugin_index_json(&idx2_json, "official").unwrap();
+        let updates = find_updatable_packages(&compiler, &tmp, &idx2, "0.9.3");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].current_version, "1.0.0");
+        let m2 = install_from_index_package(&compiler, &tmp, &idx2.packages[0], &client, "0.9.3").unwrap();
+        assert_eq!(m2.version, "2.0.0");
+        assert!(tmp.join("installed/pakgame.pak").is_file());
+        assert!(tmp.join("installed/pakgame.pak.bak").is_file());
+        assert_eq!(std::fs::read(tmp.join("installed/pakgame.pak.bak")).unwrap(), b1);
+
+        // 5) Uninstall removes .pak, .pak.bak, and lock entry
+        assert!(remove_installed_plugin(&compiler, &tmp, "pakgame").unwrap());
+        assert!(!tmp.join("installed/pakgame.pak").exists());
+        assert!(!tmp.join("installed/pakgame.pak.bak").exists());
+        assert!(load_plugins_lock(&compiler, &tmp).iter().all(|e| e.name != "pakgame"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

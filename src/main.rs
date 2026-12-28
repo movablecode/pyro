@@ -15293,6 +15293,8 @@ mod g04_px {
             tag: format!("v{ver}"),
             tarball_url: "https://example.com/a.tar.gz".to_string(),
             sha256: "0".repeat(64),
+            pak_url: None,
+            pak_sha256: None,
             min_pyro: None,
             max_pyro: None,
             vm: "lua".to_string(),
