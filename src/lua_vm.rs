@@ -758,7 +758,7 @@ fn invoke_lua_callback<A: mlua::IntoLuaMulti>(
     match f.call::<()>(args) {
         Ok(()) => true,
         Err(err) => {
-            eprintln!("[pyro-plugin:{plugin_id}] {context} error:\n{err}");
+            crate::console::log_stderr(format!("[pyro-plugin:{plugin_id}] {context} error:\n{err}"));
             false
         }
     }
@@ -923,6 +923,18 @@ impl LuaVm {
             game_on_mouse,
         };
         register_moonscript_on(&vm.lua)?;
+        // Mirror Lua's global print() to both real stdout and the in-app Console ring buffer.
+        let console_print = vm.lua.create_function(|lua, args: mlua::MultiValue| {
+            let tostring: Function = lua.globals().get("tostring")?;
+            let mut parts = Vec::with_capacity(args.len());
+            for v in args {
+                let s: String = tostring.call(v)?;
+                parts.push(s);
+            }
+            crate::console::log_stdout(parts.join("\t"));
+            Ok(())
+        })?;
+        vm.lua.globals().set("print", console_print)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
         vm.lua.load(crate::pnt::SHARED_GLOBALS_RO_LUA).exec()?;
         Ok(vm)
@@ -5727,7 +5739,7 @@ impl LuaVm {
         };
         for idx in indices {
             if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
-                eprintln!("[pyro-plugin] lazy activation error on '{event}': {e}");
+                crate::console::log_stderr(format!("[pyro-plugin] lazy activation error on '{event}': {e}"));
             }
         }
     }
@@ -6133,7 +6145,7 @@ impl LuaVm {
             return;
         };
         if let Err(e) = func.call::<()>(tbl) {
-            eprintln!("[pyro.tui] on_mouse error: {e}");
+            crate::console::log_stderr(format!("[pyro.tui] on_mouse error: {e}"));
             let first = {
                 let mut t = tui.borrow_mut();
                 let first = !t.mouse_err_reported;
@@ -6182,7 +6194,7 @@ impl LuaVm {
             return;
         };
         if let Err(e) = func.call::<()>(tbl) {
-            eprintln!("[pyro.term] on_mouse error: {e}");
+            crate::console::log_stderr(format!("[pyro.term] on_mouse error: {e}"));
             let first = {
                 let mut map = self.workarea_callbacks.borrow_mut();
                 match map.get_mut(&tab_id) {
@@ -6253,7 +6265,7 @@ impl LuaVm {
     ///   callbacks is safe.
     pub fn dispatch_tui_timers(&self, tui: &Rc<RefCell<PopupTui>>) -> usize {
         let now = Instant::now();
-        let tui_active = tui.borrow().active;
+        let any_tui_active = tui.borrow().active || !self.workarea_callbacks.borrow().is_empty();
         let due: Vec<TuiTimer> = {
             let mut timers = self.tui_timers.borrow_mut();
             if timers.is_empty() {
@@ -6262,7 +6274,11 @@ impl LuaVm {
             let mut due = Vec::new();
             let mut keep = Vec::new();
             for t in timers.drain(..) {
-                if t.tui_scoped && !tui_active {
+                if t.tui_scoped && !any_tui_active {
+                    crate::console::log_stderr(format!(
+                        "[pyro-plugin:{}] dropped tui_scoped timer (id={}): no active popup or workarea TUI",
+                        t.plugin_id, t.id
+                    ));
                     let _ = self.lua.remove_registry_value(t.cb);
                 } else if t.due <= now {
                     due.push(t);
@@ -6278,8 +6294,12 @@ impl LuaVm {
         }
         let mut fired = 0usize;
         for mut t in due {
-            // The TUI may have closed inside an earlier callback this round.
-            if t.tui_scoped && !tui.borrow().active {
+            // The TUI (popup or workarea) may have closed inside an earlier callback this round.
+            if t.tui_scoped && !(tui.borrow().active || !self.workarea_callbacks.borrow().is_empty()) {
+                crate::console::log_stderr(format!(
+                    "[pyro-plugin:{}] dropped tui_scoped timer (id={}): no active popup or workarea TUI",
+                    t.plugin_id, t.id
+                ));
                 let _ = self.lua.remove_registry_value(t.cb);
                 continue;
             }
@@ -6287,7 +6307,7 @@ impl LuaVm {
                 Ok(f) => {
                     fired += 1;
                     if let Err(e) = f.call::<()>(()) {
-                        eprintln!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id);
+                        crate::console::log_stderr(format!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id));
                         if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
                             if let Ok(alert) = pyro.get::<Function>("alert") {
                                 let _ = alert.call::<()>((
@@ -12211,6 +12231,61 @@ pyro.bus.publish "live.ready", "PNT_UP"
         assert_eq!(vm.dispatch_tui_timers(&tui), 0);
         assert_eq!(vm.tui_timer_count(), 0);
         assert!(vm.next_tui_timer_due().is_none());
+    }
+
+    #[test]
+    fn test_tui_timer_workarea_keeps_alive_and_warns_on_drop() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
+
+        assert!(!tui.borrow().active);
+        // Simulate an open workarea TUI tab without an active popup TUI.
+        vm.workarea_callbacks.borrow_mut().insert(
+            42,
+            WorkareaTuiCallbacks {
+                on_input: None,
+                on_resize: None,
+                on_close: None,
+                on_close_request: None,
+                on_pane_open: None,
+                context: None,
+                on_mouse: None,
+                mouse_err_reported: false,
+                owner_plugin: None,
+                confirm_close: false,
+                keep_alive: false,
+            },
+        );
+        vm.lua
+            .load(
+                r#"
+                wa_ticks = 0
+                wa_tid = pyro.tui.set_interval(16, function() wa_ticks = wa_ticks + 1 end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(
+            vm.dispatch_tui_timers(&tui),
+            1,
+            "tui_scoped timer must fire while a workarea TUI tab is active"
+        );
+        vm.lua.load("assert(wa_ticks == 1)").exec().unwrap();
+
+        // Removing the workarea tab leaves neither popup nor workarea active:
+        // timer must be dropped and a warning logged to the in-app Console.
+        vm.workarea_callbacks.borrow_mut().remove(&42);
+        assert_eq!(vm.dispatch_tui_timers(&tui), 0);
+        assert_eq!(vm.tui_timer_count(), 0);
+        let log = crate::console::format_all();
+        assert!(
+            log.contains("dropped tui_scoped timer"),
+            "expected drop warning in console log, got:\n{log}"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ No context binds the same key twice.
 
 ## Contexts
 
-- [Editor and global commands](#editor) - Editor, 96 keys
+- [Editor and global commands](#editor) - Editor, 97 keys
 - [FTP/SFTP Site Manager (list)](#popup.ftp_sftp.sites) - Popup TUI, 12 keys
 - [FTP/SFTP Site Manager (quick connect)](#popup.ftp_sftp.quick) - Popup TUI, 4 keys
 - [FTP/SFTP Site Manager (site form)](#popup.ftp_sftp.form) - Popup TUI, 6 keys
@@ -112,6 +112,7 @@ No context binds the same key twice.
 | Ctrl+PageUp | prev_tab |
 | Ctrl+R | goto_symbol |
 | Ctrl+S | save |
+| Ctrl+Shift+C | console:open |
 | Ctrl+Shift+D | duplicate_line |
 | Ctrl+Shift+Down | move_line_down |
 | Ctrl+Shift+End | doc_end_select |

@@ -3,6 +3,7 @@
 mod audio;
 mod canvas;
 mod clipboard;
+mod console;
 mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
@@ -6377,6 +6378,9 @@ impl PyroApp {
             PaletteItem { id: "open_settings".into(), label: "Config: Settings...".into() },
             PaletteItem { id: "open_keybindings".into(), label: "Config: Key Bindings...".into() },
             PaletteItem { id: "help:context".into(), label: "Help: Keys for This Context (F1)".into() },
+            PaletteItem { id: "console:open".into(), label: "Tools: Open Console (Ctrl+Shift+C)".into() },
+            PaletteItem { id: "console:clear".into(), label: "Tools: Clear Console Log".into() },
+            PaletteItem { id: "console:save".into(), label: "Tools: Save Console Log...".into() },
             PaletteItem { id: "select_color_scheme".into(), label: "UI: Select Color Scheme...".into() },
             PaletteItem { id: "select_ui_theme".into(), label: "UI: Select UI Theme...".into() },
             PaletteItem { id: "next_tab".into(), label: "Tab: Next Tab (Ctrl+PgDn)".into() },
@@ -7125,6 +7129,32 @@ impl PyroApp {
             // m2-05: F1 anywhere the editor keymap (or a terminal tab's
             // global-nav subset) sees it, opens the focused context's keys.
             "help:context" => self.open_context_help(),
+            "console:open" => self.open_console_tab(),
+            "console:clear" => {
+                crate::console::clear();
+                crate::console::log_info("Console log cleared");
+                self.request_redraw();
+            }
+            "console:save" => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("pyro-console.log")
+                    .save_file()
+                {
+                    match crate::console::save_to_file(&path) {
+                        Ok(n) => {
+                            crate::console::log_info(format!(
+                                "Saved {} console lines to {}",
+                                n,
+                                path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            crate::console::log_stderr(format!("[console] save failed: {e}"));
+                        }
+                    }
+                    self.request_redraw();
+                }
+            }
             "goto_anything" => self.open_goto_anything(),
             "goto_symbol" => self.open_goto_symbol(),
             "jump_back" => self.jump_back(),
@@ -8477,6 +8507,20 @@ impl PyroApp {
         }
     }
 
+    fn open_console_tab(&mut self) {
+        let text = crate::console::format_all();
+        let mut ws = self.workspace.borrow_mut();
+        ws.new_tab();
+        if let Some(buf) = ws.active_buffer_mut() {
+            buf.set_text(&text);
+            buf.read_only = true;
+            buf.dirty = false;
+            buf.move_doc_end(false);
+        }
+        drop(ws);
+        self.request_redraw();
+    }
+
     fn execute_action(&mut self, action: MenuAction, event_loop: Option<&ActiveEventLoop>) {
         match action {
             MenuAction::NewTab => {
@@ -8749,6 +8793,9 @@ impl PyroApp {
             }
             MenuAction::OpenFileTui => {
                 self.execute_command("term_file_selector:open", event_loop);
+            }
+            MenuAction::OpenConsole => {
+                self.open_console_tab();
             }
             MenuAction::SshTerminals => {
                 self.execute_command("ssh_terminal:open", event_loop);
@@ -11510,6 +11557,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "ftp_sftp:open"
                                     | "term_file_selector:open"
                                     | "help:context"
+                                    | "console:open"
                             ) || cmd.starts_with("switch_tab_");
                             if is_global_nav && self.execute_command(&cmd, Some(event_loop)) {
                                 return;
@@ -12530,6 +12578,7 @@ pub fn tui_key_event_fields<'a>(
 }
 
 fn main() {
+    console::log_info(format!("pyro v{} started", env!("CARGO_PKG_VERSION")));
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[pyro panic] {info}\n{bt}\n");
