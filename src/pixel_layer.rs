@@ -227,6 +227,23 @@ impl ImageCache {
         Ok(img)
     }
 
+    /// Evict all cached images whose canonical path starts with `prefix`.
+    /// Leaves entries belonging to other plugins/tabs intact.
+    pub fn evict_prefix(&mut self, prefix: &Path) -> usize {
+        let before = self.entries.len();
+        let mut freed = 0usize;
+        self.entries.retain(|k, e| {
+            if k.starts_with(prefix) {
+                freed += e.img.byte_len();
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        before - self.entries.len()
+    }
+
     fn evict(&mut self) {
         while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             // never evict the entry just inserted (highest tick): a single
@@ -370,6 +387,12 @@ impl LitCache {
         );
         Some(pm)
     }
+    /// Immediately drop cached lit pixmaps whose source image has been freed.
+    fn purge_dead(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.weak.strong_count() > 0);
+        before - self.entries.len()
+    }
 }
 
 thread_local! {
@@ -395,6 +418,25 @@ pub fn handle_get(id: u32) -> Option<Arc<PxImage>> {
 }
 pub fn handle_free(id: u32) -> bool {
     HANDLES.with(|h| h.borrow_mut().free(id))
+}
+
+/// Release cached decoded images and lit pixmaps under `root` when a plugin
+/// deactivates (e.g. its last tab closes). Entries belonging to other plugins
+/// or open tabs are left intact. Returns `(evicted_images, purged_lit)`.
+pub fn release_plugin_root(root: &Path) -> (usize, usize) {
+    let evicted = CACHE.with(|c| c.borrow_mut().evict_prefix(root));
+    let purged = LIT_CACHE.with(|c| c.borrow_mut().purge_dead());
+    (evicted, purged)
+}
+
+#[cfg(test)]
+pub(crate) fn cache_stats_for_test() -> (usize, usize, usize) {
+    let (n, b) = CACHE.with(|c| {
+        let g = c.borrow();
+        (g.entries.len(), g.bytes)
+    });
+    let lit = LIT_CACHE.with(|c| c.borrow().entries.len());
+    (n, b, lit)
 }
 
 // ------------------------------------------------------------ rasterizer ---
@@ -1121,5 +1163,50 @@ mod tests {
         assert_eq!(got[2], 0, "b={}", got[2]);
 
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn release_plugin_root_evicts_only_matching_plugin() {
+        let base = std::env::temp_dir().join(format!("pyro_memclose_test_{}", std::process::id()));
+        let dir_a = base.join("plugin_a");
+        let dir_b = base.join("plugin_b");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_b);
+        let path_a = dir_a.join("a.png");
+        let path_b = dir_b.join("b.png");
+        write_png(&path_a, 4, 4, [200, 100, 50, 255]);
+        write_png(&path_b, 4, 4, [200, 100, 50, 255]);
+        let canon_a = std::fs::canonicalize(&dir_a).unwrap();
+        let canon_b = std::fs::canonicalize(&dir_b).unwrap();
+
+        let img_a = load_image(path_a.to_str().unwrap(), &[canon_a.clone()]).unwrap();
+        let img_b = load_image(path_b.to_str().unwrap(), &[canon_b.clone()]).unwrap();
+        // Populate LIT_CACHE for both images.
+        let mut frame = vec![0u32; 16];
+        paint_prims(
+            &mut frame, 4, 4, (0, 0, 4, 4), 0.0, 0.0,
+            &[
+                PxPrim::Image { img: PxImageRef(img_a.clone()), x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 1.0, tint: [0.8, 0.8, 0.8], gain: 1.2 },
+                PxPrim::Image { img: PxImageRef(img_b.clone()), x: 0.0, y: 0.0, w: 4.0, h: 4.0, alpha: 1.0, tint: [0.8, 0.8, 0.8], gain: 1.2 },
+            ],
+            &mut no_text(),
+        );
+        drop(img_a);
+        drop(img_b);
+        let (n_before, b_before, lit_before) = cache_stats_for_test();
+        assert!(n_before >= 2 && b_before > 0 && lit_before >= 2);
+
+        let (evicted, purged) = release_plugin_root(&canon_a);
+        assert_eq!(evicted, 1, "should evict only plugin_a image");
+        assert_eq!(purged, 1, "should purge only plugin_a lit pixmap");
+
+        let (n_after, _, _) = cache_stats_for_test();
+        assert_eq!(n_after, n_before - 1);
+        // plugin_b must still be cached (release_plugin_root(&canon_b) evicts 1).
+        let (evicted_b, purged_b) = release_plugin_root(&canon_b);
+        assert_eq!(evicted_b, 1, "plugin_b should still have been cached");
+        assert_eq!(purged_b, 1, "plugin_b lit pixmap should still have been cached");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

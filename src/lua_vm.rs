@@ -1568,6 +1568,10 @@ impl LuaVm {
         }
         self.lua.expire_registry_values();
         crate::audio::release_plugin(plugin_id);
+        if let Some(dir) = lookup_plugin_dir(&self.lazy_plugins, plugin_id) {
+            let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+            crate::pixel_layer::release_plugin_root(&canon);
+        }
         self.pnt.borrow().release_plugin_sync(plugin_id);
     }
 
