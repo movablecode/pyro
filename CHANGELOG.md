@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.3
+
+### Added
+- **PAK plugin packaging (`src/pak.rs`, `tools/pyro_pak.py`, `docs/PLUGIN_PAK.md`)**: a plugin can ship as a single `.pak` (zip container) — `plugins/installed/<name>.pak`. No disk extraction: Lua `require`, images (`.png`/`.webp`) and audio (`.wav`) are read straight from the archive in memory. A directory of the same name always takes precedence (live dev editing). Path traversal / absolute paths / drive prefixes rejected; corrupt `.pak` fails open. `pyro_pak.py pack|verify|list|hash` builds packs and prints code/art/audio SHA-256 buckets for split-pack incremental downloads.
+
 ## [2026-12-28] — v0.9.2
 
 ### Added
