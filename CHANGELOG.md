@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.4 (RC)
+
+### Added
+- **Package manager `.pak` install/update/rollback (`feat/pak-install`)**: supports `pak_url` and `pak_sha256` index fields, atomic `.pak.bak` rollback on update failure, and `remove_installed_plugin` support for `.pak` plugins.
+
 ## [2026-12-29] — v0.9.3
 
 ### Added
