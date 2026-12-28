@@ -8513,6 +8513,7 @@ impl PyroApp {
         ws.new_tab();
         if let Some(buf) = ws.active_buffer_mut() {
             buf.set_text(&text);
+            buf.title_override = Some("Console".to_string());
             buf.read_only = true;
             buf.dirty = false;
             buf.move_doc_end(false);
@@ -11557,7 +11558,6 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                     | "ftp_sftp:open"
                                     | "term_file_selector:open"
                                     | "help:context"
-                                    | "console:open"
                             ) || cmd.starts_with("switch_tab_");
                             if is_global_nav && self.execute_command(&cmd, Some(event_loop)) {
                                 return;
@@ -13965,6 +13965,7 @@ mod tests {
             MenuAction::DocumentStats,
             MenuAction::ToggleMenuBar,
             MenuAction::OpenFileTui,
+            MenuAction::OpenConsole,
             MenuAction::SshTerminals,
             MenuAction::SshQuickConnect,
             MenuAction::FtpSftp,
@@ -13993,7 +13994,13 @@ mod tests {
         for cmd_id in palette_ids {
             if matches!(
                 cmd_id.as_str(),
-                "open" | "save" | "save_as" | "add_folder" | "open_project" | "save_project"
+                "open"
+                    | "save"
+                    | "save_as"
+                    | "add_folder"
+                    | "open_project"
+                    | "save_project"
+                    | "console:save"
             ) {
                 continue;
             }

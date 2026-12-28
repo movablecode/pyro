@@ -12235,6 +12235,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
 
     #[test]
     fn test_tui_timer_workarea_keeps_alive_and_warns_on_drop() {
+        let _console_guard = crate::console::test_lock();
         let ws = Rc::new(RefCell::new(Workspace::new(None)));
         let cfg = Rc::new(RefCell::new(PyroConfig::default()));
         let reload_flag = Rc::new(Cell::new(false));
@@ -12253,6 +12254,7 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 on_pane_open: None,
                 context: None,
                 on_mouse: None,
+                mouse_hover: false,
                 mouse_err_reported: false,
                 owner_plugin: None,
                 confirm_close: false,

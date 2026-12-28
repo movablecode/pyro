@@ -5,6 +5,7 @@
 //! logs captured from application startup onward.
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -115,6 +116,7 @@ impl ConsoleLog {
         out
     }
 
+    #[cfg(test)]
     pub fn save_to_file(&self, path: &Path) -> Result<usize, String> {
         let content = self.format_all();
         std::fs::write(path, content.as_bytes()).map_err(|e| e.to_string())?;
@@ -142,7 +144,7 @@ fn global_log() -> &'static Mutex<ConsoleLog> {
 /// Mirror a stdout message to the real stdout stream AND the in-app ring buffer.
 pub fn log_stdout(msg: impl AsRef<str>) {
     let s = msg.as_ref();
-    println!("{s}");
+    let _ = writeln!(std::io::stdout(), "{s}");
     if let Ok(mut guard) = global_log().lock() {
         guard.push(LogStream::Stdout, s);
     }
@@ -151,7 +153,7 @@ pub fn log_stdout(msg: impl AsRef<str>) {
 /// Mirror a stderr message to the real stderr stream AND the in-app ring buffer.
 pub fn log_stderr(msg: impl AsRef<str>) {
     let s = msg.as_ref();
-    eprintln!("{s}");
+    let _ = writeln!(std::io::stderr(), "{s}");
     if let Ok(mut guard) = global_log().lock() {
         guard.push(LogStream::Stderr, s);
     }
@@ -187,10 +189,23 @@ pub fn snapshot() -> Vec<ConsoleEntry> {
 }
 
 pub fn save_to_file(path: &Path) -> Result<usize, String> {
-    let g = global_log()
+    let (content, count) = {
+        let g = global_log()
+            .lock()
+            .map_err(|_| "console lock poisoned".to_string())?;
+        (g.format_all(), g.entries.len())
+    };
+    std::fs::write(path, content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
         .lock()
-        .map_err(|_| "console lock poisoned".to_string())?;
-    g.save_to_file(path)
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -229,6 +244,7 @@ mod tests {
 
     #[test]
     fn global_log_captures_stderr_and_stdout() {
+        let _guard = test_lock();
         clear();
         log_stdout("hello_out");
         log_stderr("hello_err");

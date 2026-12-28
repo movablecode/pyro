@@ -2,6 +2,25 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-28] — vX.Y.Z
+
+### Added
+- **In-app Console log (`src/console.rs`, `src/menu.rs`, `src/lua_vm.rs`, `src/main.rs`)**:
+  - Added bounded 2000-line `ConsoleLog` ring buffer (`STDOUT` / `STDERR` / `INFO`) mirroring Lua `print()`, plugin/timer/mouse errors, and startup diagnostics without swallowing real stdout/stderr.
+  - Added `Tools > Console` menu item, Command Palette entries (`console:open`, `console:clear`, `console:save`), and `Ctrl+Shift+C` outside terminal/SSH tabs (terminal/SSH tabs retain `Ctrl+Shift+C` selection copy).
+  - Console opens in a read-only tab titled `"Console"`.
+  - `save_to_file()` drops the console mutex before disk I/O, and `log_stdout`/`log_stderr` use fallible `writeln!` to avoid broken-pipe panics.
+- **Opt-in Workarea TUI hover events (`src/tui_mouse.rs`, `src/lua_vm.rs`, `src/terminal.rs`, `src/main.rs`)**:
+  - Extended `pyro.term.on_mouse(id, fn[, { hover = true }])` with opt-in `"move"` (cell + grid-relative `px_x`/`px_y`, same-cell coalesced) and `"leave"` events, plus `pyro.term.has_hover` capability flag.
+  - Added `dirty_gen` tracking so hover callbacks that make no visual changes skip redraws.
+- **Timer liveness for Workarea TUIs (`src/lua_vm.rs`)**:
+  - Kept `tui_scoped` timers alive while either a popup TUI or a Workarea TUI tab is active, and logged a warning to Console when dropped.
+
+### Fixed
+- **Menu dropdown rendering & Plugin menu items (`src/main.rs`, `src/menu.rs`, `src/shot.rs`)**:
+  - Reset `dropdown_buffers` font size/wrap state on menu dropdowns and added Plugin menu items.
+  - Added `shot.close_modal()` and `shot.open_menu()` helpers for automated menu screenshots.
+
 ## [2026-12-28] — v0.8.11
 
 ### Added

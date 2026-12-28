@@ -238,6 +238,8 @@ pub struct Buffer {
     /// (save never silently transcodes). The rope holds decoded text without
     /// a BOM; the BOM/UTF-16 framing lives here and is restored on save.
     pub encoding: Encoding,
+    /// Optional display title override for synthetic tabs (e.g. "Console").
+    pub title_override: Option<String>,
     /// ed-09: true while the buffer is a truncated preview of a file too
     /// large to load fully. The original file is never written back.
     pub read_only: bool,
@@ -287,6 +289,7 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            title_override: None,
             read_only: false,
             preview_total_bytes: None,
             disk_stamp: None,
@@ -359,6 +362,7 @@ impl Buffer {
             next_group_id: 1,
             last_edit_kind: LastEditKind::None,
             clean_undo_len: Some(0),
+            title_override: None,
             read_only,
             preview_total_bytes: preview_total,
         })
@@ -436,6 +440,9 @@ impl Buffer {
     }
 
     pub fn title(&self) -> String {
+        if let Some(ref ov) = self.title_override {
+            return ov.clone();
+        }
         let name = self
             .path
             .as_ref()
