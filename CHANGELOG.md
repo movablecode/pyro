@@ -2,6 +2,22 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-28] — v0.9.2
+
+### Added
+- **OS Custom Cursor API (`src/cursor_api.rs`, `src/lua_vm.rs`, `src/main.rs`, `docs/CUSTOM_CURSOR.md`)**:
+  - Added `pyro.term.set_cursor(id, spec[, opts])` and `pyro.tui.set_cursor(id, spec[, opts])` plus `has_cursor` capability flags using `winit` 0.30 `CustomCursor` (hardware OS pointer, zero redraw lag, zero double pointer).
+  - DPI-keyed RGBA bitmap & handle cache, strict plugin-root path guard, content-area scope guard, and owner cleanup / handle eviction on `release_plugin()`.
+
+### Fixed
+- **Overlay Z-order & mouse capture (`src/main.rs`, `src/tui_mouse.rs`)**:
+  - Unified overlay Z-order with render order so menus, modals, and floating overlays capture mouse input first without leaking clicks to underlying workarea TUIs/games.
+- **Plugin close memory leak (`src/pixel_layer.rs`, `src/lua_vm.rs`)**:
+  - Evicted closed plugin's `ImageCache` prefix entries and purged dead `LitCache` entries inside `release_plugin()`.
+
+### Notes
+- `feat-opus` (Opus audio decoder) is intentionally deferred to the next release.
+
 ## [2026-12-28] — v0.9.1
 
 ### Added
