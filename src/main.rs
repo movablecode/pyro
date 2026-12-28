@@ -15,6 +15,7 @@ mod keymap;
 mod lua_vm;
 mod menu;
 mod package_mgr;
+mod pak;
 mod pixel_layer;
 mod cursor_api;
 mod plugin_manifest;

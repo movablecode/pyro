@@ -405,7 +405,21 @@ thread_local! {
 }
 
 /// Sandboxed + cached image lookup used by the Lua bindings.
+/// Supports both filesystem paths and virtual `<plugin>.pak/<inner>` paths.
 pub fn load_image(raw: &str, roots: &[PathBuf]) -> Result<Arc<PxImage>, String> {
+    if let Some((pak_path, inner_rel)) = crate::pak::split_pak_path(raw) {
+        let supported = Path::new(&inner_rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp"));
+        if !supported {
+            return Err("only .png and .webp images are supported".to_string());
+        }
+        let archive = crate::pak::open_or_get_under_roots(&pak_path, roots)?;
+        let bytes = archive.read_bytes(&inner_rel)?;
+        let img = Arc::new(decode_image(&bytes)?);
+        return Ok(img);
+    }
     let canon = resolve_image_path(raw, roots)?;
     CACHE.with(|c| c.borrow_mut().get(&canon))
 }

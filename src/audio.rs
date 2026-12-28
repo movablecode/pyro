@@ -578,8 +578,19 @@ pub fn load(
         return Err("sound id is empty".to_string());
     }
     let dir = plugin_dir.ok_or("plugin directory unavailable")?;
-    let canon = resolve_sound_path(dir, rel_path)?;
-    let bytes = std::fs::read(&canon).map_err(|e| format!("sound read failed: {e}"))?;
+    let bytes = if crate::pak::is_pak_path(dir) && dir.is_file() {
+        let archive = crate::pak::get_registered(dir)
+            .ok_or_else(|| format!("pak archive not registered: {}", dir.display()))?;
+        let norm = crate::pak::normalize_entry_path(rel_path)?;
+        let lower = norm.to_ascii_lowercase();
+        if !lower.ends_with(".wav") {
+            return Err("only .wav audio files are supported".to_string());
+        }
+        archive.read_bytes(&norm)?
+    } else {
+        let canon = resolve_sound_path(dir, rel_path)?;
+        std::fs::read(&canon).map_err(|e| format!("sound read failed: {e}"))?
+    };
     let clip = Arc::new(decode_wav(&bytes)?);
     let eng = engine();
     let mut st = eng.mixer.lock().map_err(|_| "audio mixer poisoned".to_string())?;
