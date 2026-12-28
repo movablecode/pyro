@@ -8321,15 +8321,31 @@ impl PyroApp {
         let Some(raw) = tui_mouse::raw_from_window_event(event) else {
             return false;
         };
-        // Cheap exit: plain motion with nothing held never routes.
-        if raw == tui_mouse::RawMouse::Moved && !self.tui_mouse.is_held() && !self.wa_mouse.is_held() {
-            return false;
-        }
         let help_open = self.modal.as_ref().is_some_and(|m| m.help_dialog);
         let overlay = {
             let t = self.tui.borrow();
             t.active && !t.is_window && !help_open
         };
+        // Cheap exit: plain motion / leave with nothing held only routes when
+        // the active Workarea TUI tab explicitly opted in with `{ hover = true }`.
+        if matches!(raw, tui_mouse::RawMouse::Moved | tui_mouse::RawMouse::Left)
+            && !self.tui_mouse.is_held()
+            && !self.wa_mouse.is_held()
+        {
+            if overlay || self.modal.is_some() || self.palette.is_some() {
+                self.wa_mouse.reset();
+                return false;
+            }
+            let hover_ok = self
+                .workspace
+                .borrow()
+                .active_terminal_tab_id()
+                .is_some_and(|id| self.lua_vm.term_has_hover(id));
+            if !hover_ok {
+                self.wa_mouse.reset();
+                return false;
+            }
+        }
         let Some((s, w, h)) = self
             .gpu
             .as_ref()
@@ -8378,6 +8394,7 @@ impl PyroApp {
             self.wa_mouse.reset();
             return false;
         }
+        let hover = self.lua_vm.term_has_hover(tab_id);
         let (show_mb, show_sb) = {
             let c = self.config.borrow();
             (c.show_menu_bar, c.show_sidebar)
@@ -8397,13 +8414,20 @@ impl PyroApp {
             rows,
         };
         let mods = self.mouse_mods();
-        let Some(ev) = self.wa_mouse.route(raw, pos, &grid, mods, true) else {
+        let Some(ev) = self.wa_mouse.route_with_hover(raw, pos, &grid, mods, true, hover) else {
             return false;
         };
+        let is_hover = matches!(ev.kind, tui_mouse::MouseKind::Move | tui_mouse::MouseKind::Leave);
+        let dirty_before = self.workspace.borrow().active_terminal().map(|t| t.dirty_gen);
+        let had_modal = self.modal.is_some();
         self.lua_vm.emit_term_mouse(tab_id, &ev);
         self.flush_lua_effects();
-        self.request_redraw();
-        true
+        let dirty_after = self.workspace.borrow().active_terminal().map(|t| t.dirty_gen);
+        if !is_hover || dirty_after != dirty_before || self.modal.is_some() != had_modal {
+            self.request_redraw();
+        }
+        // Let cursor motion leaving the grid still update chrome hover state.
+        !(raw == tui_mouse::RawMouse::Moved && ev.kind == tui_mouse::MouseKind::Leave)
     }
 
     fn request_redraw(&self) {

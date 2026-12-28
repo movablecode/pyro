@@ -16,6 +16,8 @@ pub enum MouseKind {
     Release,
     Drag,
     Wheel,
+    Move,
+    Leave,
 }
 
 impl MouseKind {
@@ -25,6 +27,8 @@ impl MouseKind {
             MouseKind::Release => "release",
             MouseKind::Drag => "drag",
             MouseKind::Wheel => "wheel",
+            MouseKind::Move => "move",
+            MouseKind::Leave => "leave",
         }
     }
 }
@@ -64,8 +68,11 @@ pub struct MouseEvent {
     pub col: usize,
     /// 1-based cell row inside the grid (clamped to `1..=rows`).
     pub row: usize,
-    /// `None` for wheel events.
+    /// `None` for wheel/hover events.
     pub button: Option<MouseBtn>,
+    /// Logical px offset relative to the grid origin for `Move` events.
+    /// `None` for press/release/drag/wheel/leave events.
+    pub px: Option<(f64, f64)>,
     /// Wheel deltas in lines (0.0 for non-wheel events). Same sign as winit:
     /// positive `dy` = wheel rolled up / away from the user.
     pub dx: f64,
@@ -156,10 +163,12 @@ pub enum RawMouse {
     Button { button: MouseBtn, pressed: bool },
     Moved,
     Wheel { dx: f32, dy: f32, pixel: bool },
+    Left,
 }
 
 /// Adapter: winit window event -> [`RawMouse`] (None for anything that is
-/// not a left/right/middle button edge, a cursor move or a wheel scroll).
+/// not a left/right/middle button edge, a cursor move, a cursor leave, or a
+/// wheel scroll).
 pub fn raw_from_window_event(event: &winit::event::WindowEvent) -> Option<RawMouse> {
     use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     match event {
@@ -173,6 +182,7 @@ pub fn raw_from_window_event(event: &winit::event::WindowEvent) -> Option<RawMou
             Some(RawMouse::Button { button, pressed: *state == ElementState::Pressed })
         }
         WindowEvent::CursorMoved { .. } => Some(RawMouse::Moved),
+        WindowEvent::CursorLeft { .. } => Some(RawMouse::Left),
         WindowEvent::MouseWheel { delta, .. } => Some(match delta {
             MouseScrollDelta::LineDelta(x, y) => RawMouse::Wheel { dx: *x, dy: *y, pixel: false },
             MouseScrollDelta::PixelDelta(p) => RawMouse::Wheel { dx: p.x as f32, dy: p.y as f32, pixel: true },
@@ -181,10 +191,11 @@ pub fn raw_from_window_event(event: &winit::event::WindowEvent) -> Option<RawMou
     }
 }
 
-/// Press..release window state of one subscriber target.
+/// Press..release and hover state of one subscriber target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MouseTracker {
     held: Option<MouseBtn>,
+    last_hover: Option<(usize, usize)>,
 }
 
 impl MouseTracker {
@@ -196,19 +207,10 @@ impl MouseTracker {
 
     pub fn reset(&mut self) {
         self.held = None;
+        self.last_hover = None;
     }
 
-    /// Route one raw input to at most one event.
-    ///
-    /// - Not `subscribed` -> `None` (and any stale hold is dropped).
-    /// - `Press`: only inside the grid; starts the press..release window.
-    ///   A second button pressed while one is held is ignored (v1 tracks one
-    ///   button at a time).
-    /// - `Release`: delivered for the held button regardless of where the
-    ///   cursor is (cell clamped into the grid) so a drag never loses its end.
-    /// - `Moved`: `Drag` only while a button is held AND the cursor is inside
-    ///   the grid. No hover events.
-    /// - `Wheel`: only inside the grid; `cell_h` converts pixel deltas.
+    /// Route one raw input to at most one event (no hover forwarding).
     pub fn route(
         &mut self,
         raw: RawMouse,
@@ -217,8 +219,36 @@ impl MouseTracker {
         mods: Mods,
         subscribed: bool,
     ) -> Option<MouseEvent> {
+        self.route_with_hover(raw, pos, grid, mods, subscribed, false)
+    }
+
+    /// Route one raw input to at most one event.
+    ///
+    /// - Not `subscribed` -> `None` (and any stale hold/hover is dropped).
+    /// - `Press`: only inside the grid; starts the press..release window.
+    ///   A second button pressed while one is held is ignored (v1 tracks one
+    ///   button at a time).
+    /// - `Release`: delivered for the held button regardless of where the
+    ///   cursor is (cell clamped into the grid) so a drag never loses its end.
+    /// - `Moved`: `Drag` while a button is held AND the cursor is inside the
+    ///   grid; when no button is held and `hover` is true, emits `Move` (with
+    ///   same-cell coalescing) inside the grid, or `Leave` when moving out of
+    ///   the grid after hovering.
+    /// - `Left`: when no button is held and `hover` is true and the cursor was
+    ///   hovering a cell, emits `Leave` and clears hover state.
+    /// - `Wheel`: only inside the grid; `cell_h` converts pixel deltas.
+    pub fn route_with_hover(
+        &mut self,
+        raw: RawMouse,
+        pos: (f32, f32),
+        grid: &Grid,
+        mods: Mods,
+        subscribed: bool,
+        hover: bool,
+    ) -> Option<MouseEvent> {
         if !subscribed {
             self.held = None;
+            self.last_hover = None;
             return None;
         }
         let (x, y) = pos;
@@ -228,8 +258,9 @@ impl MouseTracker {
                     return None;
                 }
                 self.held = Some(button);
+                self.last_hover = None;
                 let (col, row) = grid.cell(x, y);
-                Some(MouseEvent { kind: MouseKind::Press, col, row, button: Some(button), dx: 0.0, dy: 0.0, mods })
+                Some(MouseEvent { kind: MouseKind::Press, col, row, button: Some(button), px: None, dx: 0.0, dy: 0.0, mods })
             }
             RawMouse::Button { button, pressed: false } => {
                 if self.held != Some(button) {
@@ -237,15 +268,46 @@ impl MouseTracker {
                 }
                 self.held = None;
                 let (col, row) = grid.cell(x, y);
-                Some(MouseEvent { kind: MouseKind::Release, col, row, button: Some(button), dx: 0.0, dy: 0.0, mods })
+                Some(MouseEvent { kind: MouseKind::Release, col, row, button: Some(button), px: None, dx: 0.0, dy: 0.0, mods })
             }
             RawMouse::Moved => {
-                let button = self.held?;
-                if !grid.contains(x, y) {
+                if let Some(button) = self.held {
+                    if !grid.contains(x, y) {
+                        return None;
+                    }
+                    let (col, row) = grid.cell(x, y);
+                    return Some(MouseEvent { kind: MouseKind::Drag, col, row, button: Some(button), px: None, dx: 0.0, dy: 0.0, mods });
+                }
+                if !hover {
+                    self.last_hover = None;
                     return None;
                 }
+                if !grid.contains(x, y) {
+                    let (col, row) = self.last_hover.take()?;
+                    return Some(MouseEvent { kind: MouseKind::Leave, col, row, button: None, px: None, dx: 0.0, dy: 0.0, mods });
+                }
                 let (col, row) = grid.cell(x, y);
-                Some(MouseEvent { kind: MouseKind::Drag, col, row, button: Some(button), dx: 0.0, dy: 0.0, mods })
+                if self.last_hover == Some((col, row)) {
+                    return None;
+                }
+                self.last_hover = Some((col, row));
+                Some(MouseEvent {
+                    kind: MouseKind::Move,
+                    col,
+                    row,
+                    button: None,
+                    px: Some(((x - grid.ox) as f64, (y - grid.oy) as f64)),
+                    dx: 0.0,
+                    dy: 0.0,
+                    mods,
+                })
+            }
+            RawMouse::Left => {
+                let (col, row) = self.last_hover.take()?;
+                if self.held.is_some() || !hover {
+                    return None;
+                }
+                Some(MouseEvent { kind: MouseKind::Leave, col, row, button: None, px: None, dx: 0.0, dy: 0.0, mods })
             }
             RawMouse::Wheel { dx, dy, pixel } => {
                 if !grid.contains(x, y) {
@@ -253,7 +315,7 @@ impl MouseTracker {
                 }
                 let (ldx, ldy) = wheel_lines(dx, dy, pixel, grid.cell_h);
                 let (col, row) = grid.cell(x, y);
-                Some(MouseEvent { kind: MouseKind::Wheel, col, row, button: None, dx: ldx, dy: ldy, mods })
+                Some(MouseEvent { kind: MouseKind::Wheel, col, row, button: None, px: None, dx: ldx, dy: ldy, mods })
             }
         }
     }
@@ -460,5 +522,64 @@ mod tests {
         let g = Grid { ox: 0.0, oy: 0.0, cell_w: 8.0, cell_h: 16.0, cols: 0, rows: 0 };
         let mut t = MouseTracker::default();
         assert_eq!(t.route(press(MouseBtn::Left), (1.0, 1.0), &g, NO_MODS, true), None);
+    }
+
+    #[test]
+    fn hover_opt_in_emits_move_coalesces_same_cell_and_emits_leave() {
+        let mut t = MouseTracker::default();
+        let g = grid(); // ox=10, oy=20, cw=8, ch=16
+        // default route() never emits hover
+        assert_eq!(t.route(RawMouse::Moved, (12.0, 22.0), &g, NO_MODS, true), None);
+        // hover=false explicitly never emits hover
+        assert_eq!(t.route_with_hover(RawMouse::Moved, (12.0, 22.0), &g, NO_MODS, true, false), None);
+
+        // hover=true emits Move with cell + grid-relative px coords
+        let e1 = t.route_with_hover(RawMouse::Moved, (12.0, 24.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((e1.kind, e1.col, e1.row, e1.button), (MouseKind::Move, 1, 1, None));
+        assert_eq!(e1.px, Some((2.0, 4.0)));
+        assert_eq!(e1.kind.as_str(), "move");
+
+        // sub-cell jitter in same cell (1,1) is coalesced
+        assert_eq!(t.route_with_hover(RawMouse::Moved, (17.5, 35.5), &g, NO_MODS, true, true), None);
+
+        // moving to a new cell (2,2) emits Move
+        let e2 = t.route_with_hover(RawMouse::Moved, (18.0, 36.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((e2.kind, e2.col, e2.row, e2.px), (MouseKind::Move, 2, 2, Some((8.0, 16.0))));
+
+        // moving outside the grid emits Leave with the last hovered cell
+        let lv = t.route_with_hover(RawMouse::Moved, (5.0, 36.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((lv.kind, lv.col, lv.row, lv.px, lv.button), (MouseKind::Leave, 2, 2, None, None));
+        assert_eq!(lv.kind.as_str(), "leave");
+
+        // staying outside does not spam Leave
+        assert_eq!(t.route_with_hover(RawMouse::Moved, (2.0, 36.0), &g, NO_MODS, true, true), None);
+
+        // re-entering same cell (2,2) emits Move again
+        let e3 = t.route_with_hover(RawMouse::Moved, (18.5, 36.5), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((e3.kind, e3.col, e3.row), (MouseKind::Move, 2, 2));
+
+        // CursorLeft emits Leave and clears hover state
+        let lv2 = t.route_with_hover(RawMouse::Left, (18.5, 36.5), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((lv2.kind, lv2.col, lv2.row), (MouseKind::Leave, 2, 2));
+        assert_eq!(t.route_with_hover(RawMouse::Left, (18.5, 36.5), &g, NO_MODS, true, true), None);
+    }
+
+    #[test]
+    fn hover_drag_takes_precedence_and_press_resets_hover() {
+        let mut t = MouseTracker::default();
+        let g = grid();
+        assert!(t.route_with_hover(RawMouse::Moved, (12.0, 22.0), &g, NO_MODS, true, true).is_some());
+        let p = t.route_with_hover(press(MouseBtn::Left), (12.0, 22.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!(p.kind, MouseKind::Press);
+        let d = t.route_with_hover(RawMouse::Moved, (13.0, 23.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!((d.kind, d.button, d.px), (MouseKind::Drag, Some(MouseBtn::Left), None));
+        // CursorLeft while dragging must NOT drop hold or emit Leave
+        assert_eq!(t.route_with_hover(RawMouse::Left, (13.0, 23.0), &g, NO_MODS, true, true), None);
+        assert!(t.is_held());
+        let r = t.route_with_hover(release(MouseBtn::Left), (13.0, 23.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!(r.kind, MouseKind::Release);
+        // After release, moving again emits Move
+        let m = t.route_with_hover(RawMouse::Moved, (13.0, 23.0), &g, NO_MODS, true, true).unwrap();
+        assert_eq!(m.kind, MouseKind::Move);
     }
 }
