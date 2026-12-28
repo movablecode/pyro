@@ -917,6 +917,18 @@ impl LuaVm {
             game_on_mouse,
         };
         register_moonscript_on(&vm.lua)?;
+        // Mirror Lua's global print() to both real stdout and the in-app Console ring buffer.
+        let console_print = vm.lua.create_function(|lua, args: mlua::MultiValue| {
+            let tostring: Function = lua.globals().get("tostring")?;
+            let mut parts = Vec::with_capacity(args.len());
+            for v in args {
+                let s: String = tostring.call(v)?;
+                parts.push(s);
+            }
+            crate::console::log_stdout(parts.join("\t"));
+            Ok(())
+        })?;
+        vm.lua.globals().set("print", console_print)?;
         vm.register_pyro_api(workspace, config, reload_syntax_flag, tui)?;
         vm.lua.load(crate::pnt::SHARED_GLOBALS_RO_LUA).exec()?;
         Ok(vm)
