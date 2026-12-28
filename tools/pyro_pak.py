@@ -11,11 +11,13 @@ Usage:
 import hashlib
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
 
 SKIP_DIRS = {".git", "saves", "save", "target", "__pycache__"}
+# Root-relative paths excluded from packing (never basename-matched so e.g. engine/settings.lua is kept).
 SKIP_FILES = {"settings.lua"}
 STORE_EXTS = {".webp", ".png", ".jpg", ".jpeg", ".ogg", ".opus", ".mp3", ".flac"}
 AUDIO_EXTS = {".wav", ".ogg", ".opus", ".mp3", ".flac"}
@@ -48,13 +50,36 @@ def collect_files(src_dir: Path):
     for root, dirs, files in os.walk(src_dir):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for fn in sorted(files):
-            if fn in SKIP_FILES or fn.lower().endswith(".pak"):
-                continue
             full = Path(root) / fn
             rel = normalize_rel(str(full.relative_to(src_dir)))
+            if rel in SKIP_FILES or rel.lower().endswith(".pak"):
+                continue
             items.append((rel, full))
     items.sort(key=lambda x: x[0])
     return items
+
+
+_REQ_RE = re.compile(r'\brequire\s*\(\s*["\']([A-Za-z0-9_.\-]+)["\']\s*\)')
+
+
+def check_init_requires(zf: zipfile.ZipFile, name_set: set):
+    """Return list of missing Lua modules directly required by init.lua (ignoring comments)."""
+    if "init.lua" not in name_set:
+        return []
+    src = zf.read("init.lua").decode("utf-8", errors="replace")
+    # Remove single-line Lua comments while preserving line structure
+    cleaned = "\n".join(line.split("--", 1)[0] for line in src.splitlines())
+    missing = []
+    seen = set()
+    for m in _REQ_RE.finditer(cleaned):
+        mod = m.group(1)
+        if mod in seen:
+            continue
+        seen.add(mod)
+        mod_path = mod.replace(".", "/")
+        if (mod_path + ".lua") not in name_set and (mod_path + "/init.lua") not in name_set:
+            missing.append(mod)
+    return missing
 
 
 def cmd_pack(src: str, out: str) -> int:
@@ -103,6 +128,10 @@ def cmd_verify(pak: str) -> int:
                 return 1
             if "pyro-plugin.moon" not in names:
                 print("error: missing pyro-plugin.moon in archive", file=sys.stderr)
+                return 1
+            missing = check_init_requires(zf, set(names))
+            if missing:
+                print(f"error: init.lua missing required module(s) in archive: {', '.join(missing)}", file=sys.stderr)
                 return 1
             print(f"OK verified {len(names)} files in {pak_path} (manifest=present)")
             return 0

@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.5
+
+### Fixed
+- **`tools/pyro_pak.py` `SKIP_FILES` path matching bug**: changed `fn in SKIP_FILES` (basename-only, which accidentally dropped nested modules like `engine/settings.lua` in `bequest` v1.0.20/v1.0.21 `.pak` archives) to root-relative `rel in SKIP_FILES` so only root `./settings.lua` is skipped.
+- **`tools/pyro_pak.py verify` required-module check**: parses direct `require(...)` calls in `init.lua` (ignoring comments and `pcall(require, ...)`) and fails verification if any required module is missing from the archive. Added `tools/test_pyro_pak.py`.
+
 ## [2026-12-29] — v0.9.4 (RC)
 
 ### Added
