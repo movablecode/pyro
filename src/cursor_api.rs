@@ -20,7 +20,10 @@ pub enum CursorSpec {
     /// Restore Pyro / OS default cursor.
     Default,
     /// Hide the OS cursor while over this target's content area.
-    Hidden,
+    Hidden {
+        /// Owning plugin id for cleanup on unload/reload.
+        owner_plugin: Option<String>,
+    },
     /// Display a custom PNG/WebP image as the OS cursor.
     Image {
         /// Canonicalized path verified inside the plugin's allowed root(s).
@@ -36,6 +39,17 @@ pub enum CursorSpec {
     },
 }
 
+impl CursorSpec {
+    /// Owning plugin id, if set (for cleanup on unload/reload).
+    pub fn owner_plugin(&self) -> Option<&str> {
+        match self {
+            CursorSpec::Default => None,
+            CursorSpec::Hidden { owner_plugin } => owner_plugin.as_deref(),
+            CursorSpec::Image { owner_plugin, .. } => owner_plugin.as_deref(),
+        }
+    }
+}
+
 /// Cache key identifying a DPI-scaled, decoded custom cursor bitmap.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CursorCacheKey {
@@ -43,6 +57,24 @@ pub struct CursorCacheKey {
     pub target_px: u32,
     pub hot_x: u16,
     pub hot_y: u16,
+}
+
+impl CursorCacheKey {
+    /// Build a canonical DPI-scaled cache key shared by `CursorCache` and OS handle cache.
+    pub fn from_spec(
+        path: &Path,
+        hot_x: u16,
+        hot_y: u16,
+        size: Option<u32>,
+        dpi_scale: f64,
+    ) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            target_px: scaled_cursor_px(size, dpi_scale),
+            hot_x: scale_hotspot(hot_x, dpi_scale),
+            hot_y: scale_hotspot(hot_y, dpi_scale),
+        }
+    }
 }
 
 /// Decoded RGBA8 cursor ready to hand to `winit::window::CustomCursor::from_rgba`.
@@ -59,11 +91,20 @@ pub struct DecodedCursor {
 #[derive(Default)]
 pub struct CursorCache {
     entries: HashMap<CursorCacheKey, (Option<String>, DecodedCursor)>,
+    generation: u64,
 }
 
 impl CursorCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {
@@ -84,19 +125,11 @@ impl CursorCache {
         dpi_scale: f64,
         owner_plugin: Option<&str>,
     ) -> Result<DecodedCursor, String> {
-        let target_px = scaled_cursor_px(size, dpi_scale);
-        let scaled_hx = scale_hotspot(hot_x, dpi_scale);
-        let scaled_hy = scale_hotspot(hot_y, dpi_scale);
-        let key = CursorCacheKey {
-            path: path.to_path_buf(),
-            target_px,
-            hot_x: scaled_hx,
-            hot_y: scaled_hy,
-        };
+        let key = CursorCacheKey::from_spec(path, hot_x, hot_y, size, dpi_scale);
         if let Some((_, cached)) = self.entries.get(&key) {
             return Ok(cached.clone());
         }
-        let decoded = decode_cursor_file(path, target_px, scaled_hx, scaled_hy)?;
+        let decoded = decode_cursor_file(path, key.target_px, key.hot_x, key.hot_y)?;
         self.entries.insert(
             key,
             (owner_plugin.map(|s| s.to_string()), decoded.clone()),
@@ -109,19 +142,30 @@ impl CursorCache {
         let before = self.entries.len();
         self.entries
             .retain(|_, (owner, _)| owner.as_deref() != Some(plugin_id));
-        before - self.entries.len()
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.bump_generation();
+        }
+        removed
     }
 
     /// Evict all cached cursors for a specific canonical file path.
     pub fn evict_path(&mut self, path: &Path) -> usize {
         let before = self.entries.len();
         self.entries.retain(|k, _| k.path != path);
-        before - self.entries.len()
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.bump_generation();
+        }
+        removed
     }
 
     /// Clear all cached cursor bitmaps.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.bump_generation();
+        }
     }
 }
 
@@ -139,7 +183,7 @@ pub fn parse_cursor_spec(
         return Ok(CursorSpec::Default);
     }
     if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("hidden") {
-        return Ok(CursorSpec::Hidden);
+        return Ok(CursorSpec::Hidden { owner_plugin });
     }
     // Enforce PNG/WebP extension allowlist before hitting disk.
     let lower = trimmed.to_ascii_lowercase();
@@ -196,7 +240,7 @@ pub fn scaled_cursor_px(requested_logical: Option<u32>, dpi_scale: f64) -> u32 {
     ((base as f64) * scale).round().clamp(1.0, MAX_CURSOR_SIZE as f64) as u32
 }
 
-fn scale_hotspot(h: u16, dpi_scale: f64) -> u16 {
+pub fn scale_hotspot(h: u16, dpi_scale: f64) -> u16 {
     let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
         dpi_scale
     } else {
@@ -273,8 +317,10 @@ mod tests {
             CursorSpec::Default
         );
         assert_eq!(
-            parse_cursor_spec("none", None, None, None, &[], None).unwrap(),
-            CursorSpec::Hidden
+            parse_cursor_spec("none", None, None, None, &[], Some("p1".to_string())).unwrap(),
+            CursorSpec::Hidden {
+                owner_plugin: Some("p1".to_string())
+            }
         );
     }
 
@@ -328,9 +374,11 @@ mod tests {
         assert_eq!(cache.evict_plugin("other"), 0);
         assert_eq!(cache.len(), 1);
 
-        // Owning plugin eviction clears it cleanly.
+        // Owning plugin eviction clears it cleanly and bumps generation.
+        let gen_before = cache.generation();
         assert_eq!(cache.evict_plugin("bequest"), 1);
         assert!(cache.is_empty());
+        assert_eq!(cache.generation(), gen_before + 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -344,10 +392,43 @@ mod tests {
 
     #[test]
     fn scope_predicate_blocks_chrome_and_overlays() {
-        let h = CursorSpec::Hidden;
+        let h = CursorSpec::Hidden { owner_plugin: None };
         assert!(should_apply_custom_cursor(true, false, Some(&h)));
         assert!(!should_apply_custom_cursor(false, false, Some(&h)));
         assert!(!should_apply_custom_cursor(true, true, Some(&h)));
         assert!(!should_apply_custom_cursor(true, false, None));
+    }
+
+    #[test]
+    fn cache_key_uses_dpi_scaled_hotspot() {
+        let p = Path::new("/tmp/cur.png");
+        let k1 = CursorCacheKey::from_spec(p, 8, 10, Some(32), 1.0);
+        let k2 = CursorCacheKey::from_spec(p, 8, 10, Some(32), 2.0);
+        assert_eq!((k1.target_px, k1.hot_x, k1.hot_y), (32, 8, 10));
+        assert_eq!((k2.target_px, k2.hot_x, k2.hot_y), (64, 16, 20));
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn hidden_cursor_tracks_owner_plugin() {
+        let spec = parse_cursor_spec("hidden", None, None, None, &[], Some("myplug".to_string())).unwrap();
+        assert_eq!(spec.owner_plugin(), Some("myplug"));
+        assert_eq!(CursorSpec::Default.owner_plugin(), None);
+    }
+
+    #[test]
+    fn cache_evict_bumps_generation_only_when_removed() {
+        let root = make_temp_dir("gen");
+        let p = root.join("cur.png");
+        write_tiny_png(&p, 16, 16);
+        let canon = std::fs::canonicalize(&p).unwrap();
+        let mut cache = CursorCache::new();
+        assert_eq!(cache.generation(), 0);
+        cache.get_or_load(&canon, 0, 0, Some(16), 1.0, Some("plug_a")).unwrap();
+        assert_eq!(cache.evict_plugin("plug_b"), 0);
+        assert_eq!(cache.generation(), 0);
+        assert_eq!(cache.evict_plugin("plug_a"), 1);
+        assert_eq!(cache.generation(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

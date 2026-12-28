@@ -4791,8 +4791,10 @@ struct PyroApp {
     wa_mouse: tui_mouse::MouseTracker,
     /// tui-mouse: last cursor position (physical px) inside the Popup TUI window.
     tui_cursor_pos: (f32, f32),
-    /// Cached winit OS CustomCursor handles keyed by decoded cursor cache key.
+    /// Cached winit OS CustomCursor handles keyed by DPI-scaled decoded cursor cache key.
     custom_cursor_handles: HashMap<cursor_api::CursorCacheKey, winit::window::CustomCursor>,
+    /// Tracks last seen `CursorCache::generation()` to evict OS handles on plugin reload/unload.
+    cursor_cache_gen: u64,
     /// Tracks last applied cursor state so unchanged moves do zero OS calls.
     applied_cursor_key: Option<String>,
     quit_in_progress: bool,
@@ -5088,6 +5090,7 @@ impl PyroApp {
             wa_mouse: tui_mouse::MouseTracker::default(),
             tui_cursor_pos: (0.0, 0.0),
             custom_cursor_handles: HashMap::new(),
+            cursor_cache_gen: 0,
             applied_cursor_key: None,
         }
     }
@@ -8534,6 +8537,12 @@ impl PyroApp {
     /// cursor spec when the pointer is strictly inside its content rectangle
     /// (and not covered by chrome, menus, tab bar, or floating overlays).
     fn sync_plugin_cursor(&mut self, event_loop: &ActiveEventLoop, phys_x: f32, phys_y: f32) {
+        let gen = self.lua_vm.cursor_cache_generation();
+        if self.cursor_cache_gen != gen {
+            self.custom_cursor_handles.clear();
+            self.applied_cursor_key = None;
+            self.cursor_cache_gen = gen;
+        }
         let Some((s, w, h)) = self
             .gpu
             .as_ref()
@@ -8545,18 +8554,24 @@ impl PyroApp {
         let tab_id = self.workspace.borrow().active_terminal_tab_id();
         let log_x = phys_x / s;
         let log_y = phys_y / s;
-        let inside = !self.chrome_blocks_pos(log_x, log_y, w / s, h / s);
-        let spec = if top == Some(TopOverlay::PopupTui) {
-            self.lua_vm.popup_cursor_spec(0)
+        let (inside, spec) = if top == Some(TopOverlay::PopupTui) {
+            let (cols, rows) = {
+                let t = self.tui.borrow();
+                (t.cols, t.rows)
+            };
+            let (cw, ch) = (crate::tui::PX_CELL_W, crate::tui::PX_CELL_H);
+            let (ox, oy) = tui_mouse::overlay_grid_origin(w / s, h / s, cols, rows, cw, ch);
+            let in_popup = log_x >= ox
+                && log_x < ox + (cols as f32) * cw
+                && log_y >= oy
+                && log_y < oy + (rows as f32) * ch;
+            (in_popup, self.lua_vm.active_popup_cursor_spec())
         } else {
-            tab_id.and_then(|id| self.lua_vm.term_cursor_spec(id))
+            let in_term = !self.chrome_blocks_pos(log_x, log_y, w / s, h / s);
+            (in_term, tab_id.and_then(|id| self.lua_vm.term_cursor_spec(id)))
         };
         let blocking = top.is_some() && top != Some(TopOverlay::PopupTui);
-        if !cursor_api::should_apply_custom_cursor(
-            inside || top == Some(TopOverlay::PopupTui),
-            blocking,
-            spec.as_ref(),
-        ) {
+        if !cursor_api::should_apply_custom_cursor(inside, blocking, spec.as_ref()) {
             if self.applied_cursor_key.as_deref() != Some("__default__") {
                 if let Some(win) = self.window.as_ref() {
                     win.set_cursor_visible(true);
@@ -8567,7 +8582,7 @@ impl PyroApp {
             return;
         }
         match spec {
-            Some(cursor_api::CursorSpec::Hidden) => {
+            Some(cursor_api::CursorSpec::Hidden { .. }) => {
                 if self.applied_cursor_key.as_deref() != Some("__hidden__") {
                     if let Some(win) = self.window.as_ref() {
                         win.set_cursor_visible(false);
@@ -8576,14 +8591,20 @@ impl PyroApp {
                 }
             }
             Some(cursor_api::CursorSpec::Image { path, hot_x, hot_y, size, owner_plugin }) => {
-                let target_px = cursor_api::scaled_cursor_px(size, s as f64);
-                let cache_key = cursor_api::CursorCacheKey {
-                    path: path.clone(),
-                    target_px,
+                let cache_key = cursor_api::CursorCacheKey::from_spec(
+                    &path,
                     hot_x,
                     hot_y,
-                };
-                let state_tag = format!("img:{}:{}:{}:{}", path.display(), target_px, hot_x, hot_y);
+                    size,
+                    s as f64,
+                );
+                let state_tag = format!(
+                    "img:{}:{}:{}:{}",
+                    cache_key.path.display(),
+                    cache_key.target_px,
+                    cache_key.hot_x,
+                    cache_key.hot_y
+                );
                 if self.applied_cursor_key.as_deref() == Some(state_tag.as_str()) {
                     return;
                 }
@@ -9254,6 +9275,11 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             self.sync_tui_window(Some(event_loop));
             self.request_redraw();
         }
+        // Re-sync OS cursor immediately after any event batch (tab switch/close,
+        // overlay open/close, plugin release, or Lua set_cursor call) without
+        // waiting for the next CursorMoved event.
+        self.sync_plugin_cursor(event_loop, self.cursor_pos.0, self.cursor_pos.1);
+
         // Always re-arm: callbacks may have added/cancelled timers or closed
         // the TUI, and a stale past deadline would turn the loop busy.
         self.arm_tui_timer_wakeup(event_loop);

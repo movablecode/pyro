@@ -1583,18 +1583,19 @@ impl LuaVm {
         }
         self.pnt.borrow().release_plugin_sync(plugin_id);
         self.cursor_cache.borrow_mut().evict_plugin(plugin_id);
-        self.term_cursors.borrow_mut().retain(|_, spec| match spec {
-            crate::cursor_api::CursorSpec::Image { owner_plugin, .. } => {
-                owner_plugin.as_deref() != Some(plugin_id)
-            }
-            _ => true,
-        });
-        self.popup_cursors.borrow_mut().retain(|_, spec| match spec {
-            crate::cursor_api::CursorSpec::Image { owner_plugin, .. } => {
-                owner_plugin.as_deref() != Some(plugin_id)
-            }
-            _ => true,
-        });
+        let tc_before = self.term_cursors.borrow().len();
+        self.term_cursors
+            .borrow_mut()
+            .retain(|_, spec| spec.owner_plugin() != Some(plugin_id));
+        let pc_before = self.popup_cursors.borrow().len();
+        self.popup_cursors
+            .borrow_mut()
+            .retain(|_, spec| spec.owner_plugin() != Some(plugin_id));
+        if self.term_cursors.borrow().len() != tc_before
+            || self.popup_cursors.borrow().len() != pc_before
+        {
+            self.cursor_cache.borrow_mut().bump_generation();
+        }
     }
 
     #[allow(dead_code)]
@@ -2885,11 +2886,16 @@ impl LuaVm {
         )?;
         let ws_c = workspace.clone();
         let tcb_c = self.workarea_callbacks.clone();
+        let tc_close_c = self.term_cursors.clone();
+        let cc_close_c = self.cursor_cache.clone();
         let pde_c = self.pending_deactivates.clone();
         term_tbl.set(
             "close",
             self.lua.create_function(move |_, term_id: usize| {
                 let removed = tcb_c.borrow_mut().remove(&term_id);
+                if tc_close_c.borrow_mut().remove(&term_id).is_some() {
+                    cc_close_c.borrow_mut().bump_generation();
+                }
                 ws_c.borrow_mut().close_terminal_id(term_id);
                 if let Some(cb) = removed {
                     if !cb.keep_alive {
@@ -6302,14 +6308,34 @@ impl LuaVm {
         self.popup_cursors.borrow().get(&popup_id).cloned()
     }
 
+    /// Resolve cursor spec for the active singleton Popup TUI regardless of
+    /// whether the plugin passed popup_id 0, 1, or another id.
+    #[allow(dead_code)]
+    pub fn active_popup_cursor_spec(&self) -> Option<crate::cursor_api::CursorSpec> {
+        let map = self.popup_cursors.borrow();
+        if let Some(spec) = map.get(&0) {
+            return Some(spec.clone());
+        }
+        map.iter().min_by_key(|(id, _)| **id).map(|(_, spec)| spec.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn cursor_cache_generation(&self) -> u64 {
+        self.cursor_cache.borrow().generation()
+    }
+
     #[allow(dead_code)]
     pub fn clear_term_cursor(&self, tab_id: usize) {
-        self.term_cursors.borrow_mut().remove(&tab_id);
+        if self.term_cursors.borrow_mut().remove(&tab_id).is_some() {
+            self.cursor_cache.borrow_mut().bump_generation();
+        }
     }
 
     #[allow(dead_code)]
     pub fn clear_popup_cursor(&self, popup_id: usize) {
-        self.popup_cursors.borrow_mut().remove(&popup_id);
+        if self.popup_cursors.borrow_mut().remove(&popup_id).is_some() {
+            self.cursor_cache.borrow_mut().bump_generation();
+        }
     }
 
     #[allow(dead_code)]
@@ -13858,5 +13884,39 @@ mod sound_api_tests {
             .unwrap();
         assert!(!ok, "load without a plugin directory must fail closed");
         assert!(err.unwrap_or_default().contains("plugin directory"));
+    }
+    #[test]
+    fn cursor_release_clears_hidden_and_bumps_gen_and_popup_id() {
+        let vm = make_vm();
+        vm.term_cursors.borrow_mut().insert(
+            1,
+            crate::cursor_api::CursorSpec::Hidden {
+                owner_plugin: Some("plug_a".to_string()),
+            },
+        );
+        vm.term_cursors.borrow_mut().insert(
+            2,
+            crate::cursor_api::CursorSpec::Hidden {
+                owner_plugin: Some("plug_b".to_string()),
+            },
+        );
+        vm.popup_cursors.borrow_mut().insert(
+            7,
+            crate::cursor_api::CursorSpec::Hidden {
+                owner_plugin: Some("plug_a".to_string()),
+            },
+        );
+        assert_eq!(
+            vm.active_popup_cursor_spec().and_then(|s| s.owner_plugin().map(str::to_string)),
+            Some("plug_a".to_string())
+        );
+
+        let gen_before = vm.cursor_cache_generation();
+        vm.release_plugin("plug_a");
+        assert!(vm.term_cursor_spec(1).is_none());
+        assert!(vm.term_cursor_spec(2).is_some());
+        assert!(vm.popup_cursor_spec(7).is_none());
+        assert!(vm.active_popup_cursor_spec().is_none());
+        assert!(vm.cursor_cache_generation() > gen_before);
     }
 }
