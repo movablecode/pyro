@@ -2,7 +2,7 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
-## [2026-12-28] — vX.Y.Z
+## [2026-12-28] — v0.9.1
 
 ### Added
 - **In-app Console log (`src/console.rs`, `src/menu.rs`, `src/lua_vm.rs`, `src/main.rs`)**:
@@ -707,7 +707,7 @@ Interim release: integrates the first batch of the SFTP and editor hardening wor
   - Added a zero-dependency pure-Rust VT100/ANSI/xterm-256color/TrueColor terminal screen buffer (`TerminalSession`) with 2,000-line scrollback, alternate screen (`?1049h` / `?1049l`), OSC title updates, and resize reflow.
   - Extended `Workspace` tabs with `TabKind::Editor(buffer_id) | TabKind::Terminal(term_id)` and exposed `pyro.term.{create, write, set_title, close, list}` with `on_input`, `on_resize`, and `on_close` callbacks.
 - **Clickable Status Bar Update Indicator (`v0.5.3`, `src/main.rs`):**
-  - Clicking the bottom status bar when `Update: vX.Y.Z` is shown now directly opens the `[Update Now]` / `[Later]` self-update modal.
+  - Clicking the bottom status bar when `Update: v0.9.1` is shown now directly opens the `[Update Now]` / `[Later]` self-update modal.
 - **In-App Self-Updater with Progress Bar & Auto-Relaunch (`v0.5.2`, `src/main.rs`):**
   - Replaced the manual release-link prompt with an RPCS3-style `[Update Now]` / `[Later]` modal, live progress bar download, atomic binary replacement, and automatic relaunch.
 - **Modern Dark TUI Palette (`v0.5.1`, `src/tui.rs`, `plugins/term_file_selector.moon`):**
@@ -775,7 +775,7 @@ Interim release: integrates the first batch of the SFTP and editor hardening wor
 - **Help Pulldown Menu (`v0.4.3`):**
   - Replaced the top-level `About` menu with a `Help` menu grouping utility and informational actions (`Command Palette...`, `Document Statistics`, `Toggle Menu Bar`, `Check for Updates...`, and `About pyro` at the bottom).
 - **Check Update on Startup (`v0.4.2`):**
-  - Silently checks GitHub Releases (`https://github.com/movablecode/pyro/releases/latest`) in a background thread on startup (`check_update_on_startup: true` in `pyro_settings.moon`), displaying `[Update: vX.Y.Z]` in the status bar and a clickable download modal when a newer release exists. Also available via `Help -> Check for Updates...` and the Command Palette (`Help: Check for Updates...`).
+  - Silently checks GitHub Releases (`https://github.com/movablecode/pyro/releases/latest`) in a background thread on startup (`check_update_on_startup: true` in `pyro_settings.moon`), displaying `[Update: v0.9.1]` in the status bar and a clickable download modal when a newer release exists. Also available via `Help -> Check for Updates...` and the Command Palette (`Help: Check for Updates...`).
 - **Unsaved Changes Confirmation Modal (`v0.4.1`):**
   - Closing a modified (`dirty`) tab (`Ctrl+W`, middle-click, Tab Floating Menu `Close`, `Close Other Tabs`) or quitting the application (`Quit` / window close button) with unsaved buffers now prompts with a dark-themed 3-button modal (`Save` / `Don't Save` / `Cancel`, shortcuts `Y/S/Enter`, `N/D`, `Esc/C`).
 - **On-Demand Lazy PNT (Pyro Network Thread) & In-Process Pub/Sub (`v0.4.0`):**
