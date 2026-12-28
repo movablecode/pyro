@@ -263,10 +263,15 @@ keep selection / paste exactly as before.
 | Kind | Subscribe | Unsubscribe |
 | :--- | :--- | :--- |
 | Popup TUI | `pyro.tui.open { ..., on_mouse = fn }` | close / reopen the popup without `on_mouse` |
-| Workarea TUI | `pyro.term.on_mouse(id, fn)` (or `on_mouse = fn` in the `pyro.term.create` / `pyro.tui.open { kind = "workarea" }` options) | `pyro.term.on_mouse(id, nil)` |
+| Workarea TUI | `pyro.term.on_mouse(id, fn[, { hover = true }])` (or `on_mouse = fn` in the `pyro.term.create` / `pyro.tui.open { kind = "workarea" }` options) | `pyro.term.on_mouse(id, nil)` |
 
-`pyro.term.on_mouse(id, fn)` registers or **replaces** the callback and returns
-`true`; it raises on an unknown tab id (like `pyro.term.px`). The callback
+`pyro.term.on_mouse(id, fn[, opts])` registers or **replaces** the callback and
+returns `true`; it raises on an unknown tab id (like `pyro.term.px`). Passing
+`{ hover = true }` as the optional third argument opts the Workarea TUI tab
+in to unpressed cursor motion (`"move"`) and exit (`"leave"`) events; omitting
+it (or passing `{ hover = false }`) keeps the default behavior with no hover
+events. Plugins can feature-test hover support with `pyro.term.has_hover`
+(`true` when supported, `nil` on older pyro builds). The callback
 receives exactly one argument, the event table, and runs in the same VM and
 event-loop context as `on_key`. If it raises, the error goes to stderr and a
 `TUI Plugin Error` alert is shown **once** per subscription; the session keeps
@@ -275,10 +280,12 @@ running and later errors are only logged.
 ### The event table
 
 ```
-ev.type    "press" | "release" | "drag" | "wheel"
+ev.type    "press" | "release" | "drag" | "wheel" | "move" | "leave"
 ev.col     integer, 1-based cell column inside the grid (clamped to 1..cols)
 ev.row     integer, 1-based cell row (clamped to 1..rows)
-ev.button  "left" | "right" | "middle"      (nil for "wheel")
+ev.button  "left" | "right" | "middle"      (nil for "wheel" / "move" / "leave")
+ev.px_x    number, logical px from grid origin ("move" only; absent otherwise)
+ev.px_y    number, logical px from grid origin ("move" only; absent otherwise)
 ev.dx      wheel horizontal delta in lines  ("wheel" only; absent otherwise)
 ev.dy      wheel vertical delta in lines    ("wheel" only; positive = wheel up)
 ev.shift   boolean
@@ -294,8 +301,16 @@ multiply by the cell size from `pyro.tui.size_px()` (`8.4 x 20` logical px).
 
 - **press** — a button goes down while the pointer is inside the grid.
 - **drag** — the pointer moves to a new position inside the grid **while a
-  button is held** (between a delivered `press` and its `release`). There are
-  **no hover events** in v1. Motion outside the grid is not delivered.
+  button is held** (between a delivered `press` and its `release`). Motion
+  outside the grid is not delivered.
+- **move** — *(opt-in Workarea TUI via `{ hover = true }`)* the pointer moves
+  inside the grid while no button is held. Repeated moves within the same cell
+  are coalesced. Includes grid-relative logical coordinates `px_x` and `px_y`.
+  If the callback does not modify the terminal screen (bytes, pixel layer, or
+  title), no redraw is triggered.
+- **leave** — *(opt-in Workarea TUI via `{ hover = true }`)* the pointer leaves
+  the grid or OS window after hovering a cell (`col`/`row` hold the last hovered
+  cell).
 - **release** — the held button comes up. It is always delivered, wherever the
   pointer is; `col`/`row` are clamped into the grid so a drag never loses its end.
 - **wheel** — scrolling while the pointer is inside the grid. `LineDelta`

@@ -93,9 +93,11 @@ struct WorkareaTuiCallbacks {
     /// m2-05: audit-table context id this Workarea TUI tab declared at
     /// creation time; F1 shows exactly this context's keys.
     context: Option<String>,
-    /// tui-mouse: `pyro.term.on_mouse(id, fn)` subscriber. `None` = this tab
-    /// receives no mouse events and the app routes nothing for it.
+    /// tui-mouse: `pyro.term.on_mouse(id, fn[, { hover = true }])` subscriber.
+    /// `None` = this tab receives no mouse events and the app routes nothing for it.
     on_mouse: Option<RegistryKey>,
+    /// tui-mouse: opt-in unpressed cursor motion (`move`) and exit (`leave`).
+    mouse_hover: bool,
     /// tui-mouse: first `on_mouse` error already surfaced to the user.
     mouse_err_reported: bool,
     /// Owning plugin id captured from `pyro._current_plugin` when this Workarea
@@ -157,7 +159,10 @@ impl PxSink {
         match self {
             PxSink::Popup(t) => Ok(f(&mut t.borrow_mut().px_cmds)),
             PxSink::Term(ws, id) => match ws.borrow_mut().terminal_by_id_mut(*id) {
-                Some(t) => Ok(f(&mut t.px_cmds)),
+                Some(t) => {
+                    t.dirty_gen = t.dirty_gen.wrapping_add(1);
+                    Ok(f(&mut t.px_cmds))
+                }
                 None => Err(mlua::Error::RuntimeError(format!("unknown Workarea TUI id {id}"))),
             },
         }
@@ -530,6 +535,7 @@ fn open_workarea_tui(
         on_pane_open: None,
         context: None,
         on_mouse: None,
+        mouse_hover: false,
         mouse_err_reported: false,
         owner_plugin: if owner.is_empty() { None } else { Some(owner) },
         confirm_close: true,
@@ -2717,40 +2723,52 @@ impl LuaVm {
                 build_px_table(lua, PxSink::Term(ws_c.clone(), term_id))
             })?,
         )?;
-        // tui-mouse: pyro.term.on_mouse(id, fn|nil) -> true. Register/replace
+        // Capability flag so plugins can feature-test hover support cleanly.
+        term_tbl.set("has_hover", true)?;
+        // tui-mouse: pyro.term.on_mouse(id, fn|nil[, opts]) -> true. Register/replace
         // or (nil) unsubscribe the mouse callback of one Workarea TUI tab.
+        // opts.hover = true opts in to unpressed `move` and `leave` events.
         let ws_c = workspace.clone();
         let tcb_c = self.workarea_callbacks.clone();
         term_tbl.set(
             "on_mouse",
-            self.lua.create_function(move |lua, (term_id, f): (usize, Option<Function>)| {
-                if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "pyro.term.on_mouse: unknown Workarea TUI id {term_id}"
-                    )));
-                }
-                let key = match f {
-                    Some(f) => Some(lua.create_registry_value(f)?),
-                    None => None,
-                };
-                let mut map = tcb_c.borrow_mut();
-                let entry = map.entry(term_id).or_insert_with(|| WorkareaTuiCallbacks {
-                    on_input: None,
-                    on_resize: None,
-                    on_close: None,
-                    on_close_request: None,
-                    on_pane_open: None,
-                    context: None,
-                    on_mouse: None,
-                    mouse_err_reported: false,
-                    owner_plugin: None,
-                    confirm_close: true,
-                    keep_alive: false,
-                });
-                entry.on_mouse = key;
-                entry.mouse_err_reported = false;
-                Ok(true)
-            })?,
+            self.lua.create_function(
+                move |lua, (term_id, f, opts): (usize, Option<Function>, Option<Table>)| {
+                    if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "pyro.term.on_mouse: unknown Workarea TUI id {term_id}"
+                        )));
+                    }
+                    let hover = match &opts {
+                        Some(t) => t.get::<Option<bool>>("hover")?.unwrap_or(false),
+                        None => false,
+                    };
+                    let key = match f {
+                        Some(f) => Some(lua.create_registry_value(f)?),
+                        None => None,
+                    };
+                    let has_key = key.is_some();
+                    let mut map = tcb_c.borrow_mut();
+                    let entry = map.entry(term_id).or_insert_with(|| WorkareaTuiCallbacks {
+                        on_input: None,
+                        on_resize: None,
+                        on_close: None,
+                        on_close_request: None,
+                        on_pane_open: None,
+                        context: None,
+                        on_mouse: None,
+                        mouse_hover: false,
+                        mouse_err_reported: false,
+                        owner_plugin: None,
+                        confirm_close: true,
+                        keep_alive: false,
+                    });
+                    entry.on_mouse = key;
+                    entry.mouse_hover = has_key && hover;
+                    entry.mouse_err_reported = false;
+                    Ok(true)
+                },
+            )?,
         )?;
         let ws_c = workspace.clone();
         term_tbl.set(
@@ -2758,6 +2776,7 @@ impl LuaVm {
             self.lua.create_function(move |_, (term_id, title): (usize, String)| {
                 if let Some(term) = ws_c.borrow_mut().terminal_by_id_mut(term_id) {
                     term.title = title;
+                    term.dirty_gen = term.dirty_gen.wrapping_add(1);
                 }
                 Ok(())
             })?,
@@ -6078,6 +6097,10 @@ impl LuaVm {
         if let Some(b) = ev.button {
             t.set("button", b.as_str())?;
         }
+        if let Some((px_x, px_y)) = ev.px {
+            t.set("px_x", px_x)?;
+            t.set("px_y", px_y)?;
+        }
         if ev.kind == crate::tui_mouse::MouseKind::Wheel {
             t.set("dx", ev.dx)?;
             t.set("dy", ev.dy)?;
@@ -6134,6 +6157,14 @@ impl LuaVm {
             .borrow()
             .get(&tab_id)
             .is_some_and(|c| c.on_mouse.is_some())
+    }
+
+    /// tui-mouse: did this Workarea TUI tab opt into hover (`move`/`leave`)?
+    pub fn term_has_hover(&self, tab_id: usize) -> bool {
+        self.workarea_callbacks
+            .borrow()
+            .get(&tab_id)
+            .is_some_and(|c| c.on_mouse.is_some() && c.mouse_hover)
     }
 
     /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
@@ -12839,10 +12870,99 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 col,
                 row,
                 button,
+                px: None,
                 dx: if kind == MouseKind::Wheel { 0.5 } else { 0.0 },
                 dy: if kind == MouseKind::Wheel { -2.0 } else { 0.0 },
                 mods: Mods { shift: true, ctrl: false, alt: true },
             }
+        }
+
+        #[test]
+        fn term_has_hover_capability_and_opt_in() {
+            let (vm, _) = vm();
+            let has_hover: bool = vm.lua.load("return pyro.term.has_hover").eval().unwrap();
+            assert!(has_hover);
+
+            let id: usize = vm
+                .lua
+                .load("return pyro.term.create({ cols = 20, rows = 5 })")
+                .eval()
+                .unwrap();
+            assert!(!vm.term_has_hover(id), "hover off by default");
+
+            // Subscribing without opts keeps hover off
+            vm.lua
+                .load(format!(
+                    "_evs = {{}}; pyro.term.on_mouse({id}, function(ev) table.insert(_evs, ev) end)"
+                ))
+                .exec()
+                .unwrap();
+            assert!(vm.term_has_mouse(id));
+            assert!(!vm.term_has_hover(id));
+
+            // Opting in with { hover = true } enables hover
+            vm.lua
+                .load(format!(
+                    "_evs = {{}}; pyro.term.on_mouse({id}, function(ev) table.insert(_evs, ev) end, {{ hover = true }})"
+                ))
+                .exec()
+                .unwrap();
+            assert!(vm.term_has_hover(id));
+
+            let move_ev = MouseEvent {
+                kind: MouseKind::Move,
+                col: 4,
+                row: 2,
+                button: None,
+                px: Some((25.5, 21.0)),
+                dx: 0.0,
+                dy: 0.0,
+                mods: Mods::default(),
+            };
+            let leave_ev = MouseEvent {
+                kind: MouseKind::Leave,
+                col: 4,
+                row: 2,
+                button: None,
+                px: None,
+                dx: 0.0,
+                dy: 0.0,
+                mods: Mods::default(),
+            };
+            vm.emit_term_mouse(id, &move_ev);
+            vm.emit_term_mouse(id, &leave_ev);
+
+            let ok: bool = vm
+                .lua
+                .load(
+                    r#"
+                    local m, l = _evs[1], _evs[2]
+                    return #_evs == 2
+                      and m.type == "move" and m.col == 4 and m.row == 2
+                      and m.px_x == 25.5 and m.px_y == 21.0 and m.button == nil
+                      and l.type == "leave" and l.col == 4 and l.row == 2
+                      and l.px_x == nil and l.px_y == nil
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert!(ok);
+
+            // Replacing without { hover = true } turns hover back off
+            vm.lua
+                .load(format!("pyro.term.on_mouse({id}, function() end)"))
+                .exec()
+                .unwrap();
+            assert!(vm.term_has_mouse(id));
+            assert!(!vm.term_has_hover(id));
+
+            // Unsubscribing clears hover too
+            vm.lua
+                .load(format!("pyro.term.on_mouse({id}, nil, {{ hover = true }})"))
+                .exec()
+                .unwrap();
+            assert!(!vm.term_has_mouse(id));
+            assert!(!vm.term_has_hover(id));
         }
 
         #[test]

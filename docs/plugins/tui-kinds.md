@@ -142,10 +142,12 @@ pyro.term.write tab, "type to echo\r\n"  -- the id is returned by the open call
 
 Both kinds can opt in to mouse events (new in 0.7): a Popup TUI with the
 `on_mouse = fn` option of `pyro.tui.open`, a Workarea TUI with
-`pyro.term.on_mouse(id, fn)`. The callback gets one table
-`{ type = "press"|"release"|"drag"|"wheel", col, row, button, dx, dy, shift, ctrl, alt }`
-with 1-based cell coordinates of that TUI's grid. TUIs without a subscriber are
-untouched. Full reference and examples: [Mouse Input](/plugins/api/tui#mouse-input).
+`pyro.term.on_mouse(id, fn[, { hover = true }])`. The callback gets one table
+`{ type = "press"|"release"|"drag"|"wheel"|"move"|"leave", col, row, button, px_x, px_y, dx, dy, shift, ctrl, alt }`
+with 1-based cell coordinates of that TUI's grid (`"move"`/`"leave"` are opt-in
+on Workarea TUIs via `{ hover = true }`; feature-test `pyro.term.has_hover`). TUIs
+without a subscriber are untouched. Full reference and examples:
+[Mouse Input](/plugins/api/tui#mouse-input).
 
 ## Choosing a kind
 

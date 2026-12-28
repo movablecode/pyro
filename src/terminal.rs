@@ -152,6 +152,9 @@ pub struct TerminalSession {
     /// g-04: pixel-layer command list of this Workarea TUI (logical px
     /// relative to the tab's grid origin), drawn over the cells.
     pub px_cmds: Vec<crate::tui::PxCommand>,
+    /// Monotonic counter bumped whenever visual screen state (bytes, px layer,
+    /// title) is mutated so hover callbacks that change nothing skip redraw.
+    pub dirty_gen: u64,
     pub scrollback: VecDeque<Vec<TermCell>>,
     alt_grid: Option<Vec<Vec<TermCell>>>,
     alt_cursor: (usize, usize),
@@ -241,6 +244,7 @@ impl TerminalSession {
             search_current: 0,
             grid: vec![vec![TermCell::default(); cols]; rows],
             px_cmds: Vec::new(),
+            dirty_gen: 0,
             scrollback: VecDeque::new(),
             alt_grid: None,
             alt_cursor: (0, 0),
@@ -451,6 +455,9 @@ impl TerminalSession {
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        }
         self.scroll_offset = 0;
         for &b in bytes {
             match self.parse_state {
