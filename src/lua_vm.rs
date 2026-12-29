@@ -4881,6 +4881,16 @@ impl LuaVm {
                 Ok(t)
             })?,
         )?;
+        sound_tbl.set(
+            "seek",
+            self.lua.create_function(|lua, (which, sec): (String, f64)| {
+                let plugin_id = current_plugin_id(lua);
+                match crate::audio::seek(&plugin_id, &which, sec) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
         pyro_tbl.set("sound", sound_tbl)?;
 
         // --- pyro.music.* (High-level track library & music deck built on pyro.sound.*) ---
@@ -4895,6 +4905,7 @@ do
   local cur_volume = 1.0
   local cur_loop = "one"
   local cur_paused = false
+  local paused_pos = 0.0
   local suppress_pause_stop = false
   local next_queued = nil
   local end_cb = nil
@@ -5040,6 +5051,7 @@ do
   function music.pause()
     if not cur_id then return false, "no active track" end
     if cur_paused then return true, nil end
+    paused_pos = sound.position("music") or paused_pos or 0.0
     cur_paused = true
     if sound.is_playing("music") then
       suppress_pause_stop = true
@@ -5050,11 +5062,23 @@ do
 
   function music.resume(fade_sec)
     if not cur_id or not cur_paused then return false, "music is not paused" end
-    return music.play(cur_id, { volume = cur_volume, fade_in = fade_sec or 0.0, loop = cur_loop, restart = true })
+    local target = paused_pos or 0.0
+    local ok, err = music.play(cur_id, { volume = cur_volume, fade_in = fade_sec or 0.0, loop = cur_loop, restart = true })
+    if ok and target > 0 then
+      sound.seek("music", target)
+    end
+    return ok, err
   end
 
-  function music.seek(_sec)
-    return false, "seek is not yet supported on the active audio backend"
+  function music.seek(sec)
+    if type(sec) ~= "number" or sec ~= sec or sec < 0 then
+      return false, "seek position must be a non-negative finite number"
+    end
+    if cur_paused then
+      paused_pos = sec
+      return true, nil
+    end
+    return sound.seek("music", sec)
   end
 
   function music.volume(vol)
@@ -14780,7 +14804,7 @@ mod sound_api_tests {
     #[test]
     fn pyro_music_api_and_game_on_close() {
         let vm = make_vm();
-        let (has_funcs, close_fired, seek_ok): (bool, bool, bool) = vm
+        let (has_funcs, close_fired, seek_ok, seek_err): (bool, bool, bool, String) = vm
             .lua
             .load(
                 r#"
@@ -14803,10 +14827,10 @@ mod sound_api_tests {
                 local pl_ok = m.set_playlist({ "t1", "t2" })
                 local q_ok = m.queue_next("t2", { loop = "one" })
                 local dk_ok = m.set_duck({ enabled = false, level = 0.35 })
-                local s_ok = m.seek(1.0)
+                local s_ok, s_err = m.seek(1.0)
                 _G.__closed_flag = false
                 pyro.game.on_close(function() _G.__closed_flag = true end)
-                return ok and pl_ok and q_ok and dk_ok, _G.__closed_flag, s_ok
+                return ok and pl_ok and q_ok and dk_ok, _G.__closed_flag, s_ok, tostring(s_err)
                 "#,
             )
             .eval()
@@ -14814,6 +14838,7 @@ mod sound_api_tests {
         assert!(has_funcs);
         assert!(!close_fired);
         assert!(!seek_ok);
+        assert!(seek_err.contains("no active voice"), "unexpected seek err: {seek_err}");
         assert!(vm.dispatch_game_close());
         let after: bool = vm.lua.load("return _G.__closed_flag").eval().unwrap();
         assert!(after);

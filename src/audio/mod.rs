@@ -19,7 +19,7 @@ pub use decoder::{
     decode_clip_bytes, decode_wav, detect_format, open_decoder_from_path,
     probe_duration_from_path, AudioClip, AudioDecoder, AudioFormat,
 };
-pub use stream::{StreamConfig, StreamHandle, MAX_STREAM_BYTES};
+pub use stream::{StreamConfig, StreamHandle, StreamSource, MAX_STREAM_BYTES};
 
 /// Backward-compatible alias for `AudioClip`.
 pub type WavClip = AudioClip;
@@ -381,6 +381,8 @@ struct MixerState {
     clips: HashMap<(String, String), CachedClip>,
     /// Registered file paths for streamed or lazy-reloaded assets.
     paths: HashMap<(String, String), PathBuf>,
+    /// Shared compressed bytes for streaming tracks loaded from `.pak` archives.
+    pak_streams: HashMap<(String, String), Arc<[u8]>>,
     events: Vec<AudioEvent>,
     duck: DuckConfig,
     duck_env: f32,
@@ -402,6 +404,7 @@ impl MixerState {
             channel_volumes,
             clips: HashMap::new(),
             paths: HashMap::new(),
+            pak_streams: HashMap::new(),
             events: Vec::new(),
             duck: DuckConfig::default(),
             duck_env: 1.0,
@@ -898,6 +901,15 @@ pub fn load_with_opts(
         }
         let bytes = archive.read_bytes(&norm)?;
         let key = (plugin_id.to_string(), id.to_string());
+        if inferred_stream {
+            // Keep compressed bytes in Arc<[u8]> and stream on a background thread (no full PCM decode).
+            let data: Arc<[u8]> = Arc::from(bytes);
+            let _dec = decoder::open_decoder_from_arc_bytes(Arc::clone(&data))?;
+            let eng = engine();
+            let mut st = eng.mixer.lock().map_err(|_| "audio mixer poisoned".to_string())?;
+            st.pak_streams.insert(key, data);
+            return Ok(());
+        }
         let is_voice = lower.contains("/voice/");
         let clip = Arc::new(decode_clip_bytes(&bytes)?);
         let eng = engine();
@@ -941,7 +953,7 @@ pub fn unload(plugin_id: &str, id: &str) -> bool {
     st.voices
         .retain(|v| !(v.plugin_id == plugin_id && v.sound_id == id));
     let key = (plugin_id.to_string(), id.to_string());
-    let removed_path = st.paths.remove(&key).is_some();
+    let removed_path = st.paths.remove(&key).is_some() || st.pak_streams.remove(&key).is_some();
     let removed_clip = if let Some(old) = st.clips.remove(&key) {
         if old.is_voice {
             st.voice_cache_bytes = st.voice_cache_bytes.saturating_sub(old.bytes);
@@ -1022,15 +1034,31 @@ fn start_playback_with_seq(
     opts: PlayOpts,
 ) -> Result<Option<u64>, String> {
     let is_pak = plugin_dir.is_some_and(|d| crate::pak::is_pak_path(d) && d.is_file());
-    let use_stream = if is_pak {
-        false
+    let use_stream = opts.stream.unwrap_or_else(|| opts.channel.default_stream());
+    let pak_stream_data = if is_pak {
+        let eng = engine();
+        eng.mixer
+            .lock()
+            .ok()
+            .and_then(|st| st.pak_streams.get(&(plugin_id.to_string(), id.to_string())).cloned())
     } else {
-        opts.stream.unwrap_or_else(|| opts.channel.default_stream())
+        None
     };
-    let source = if use_stream {
+    let source = if let Some(data) = pak_stream_data {
+        let handle = StreamHandle::spawn(StreamConfig {
+            source: StreamSource::Bytes {
+                label: format!("pak:{id}"),
+                data,
+            },
+            loop_play: opts.loop_play,
+            loop_start_sec: opts.loop_start_sec,
+            loop_end_sec: opts.loop_end_sec,
+        })?;
+        VoiceSource::Stream(Box::new(handle))
+    } else if use_stream && !is_pak {
         let path = resolve_or_discover_path(plugin_id, plugin_dir, id, opts.channel)?;
         let handle = StreamHandle::spawn(StreamConfig {
-            path,
+            source: StreamSource::Path(path),
             loop_play: opts.loop_play,
             loop_start_sec: opts.loop_start_sec,
             loop_end_sec: opts.loop_end_sec,
@@ -1288,6 +1316,37 @@ pub fn is_playing(plugin_id: &str, channel_or_id: &str) -> bool {
     })
 }
 
+/// Seek an active voice (by channel name or sound id) to `sec` seconds.
+pub fn seek(plugin_id: &str, channel_or_id: &str, sec: f64) -> Result<(), String> {
+    if !sec.is_finite() || sec < 0.0 {
+        return Err("seek position must be a non-negative finite number".to_string());
+    }
+    let ch = Channel::parse(channel_or_id);
+    let eng = engine();
+    let mut st = eng.mixer.lock().map_err(|_| "audio mixer poisoned".to_string())?;
+    let Some(v) = st.voices.iter_mut().rev().find(|v| {
+        v.plugin_id == plugin_id
+            && match ch {
+                Some(c) => v.channel == c,
+                None => v.sound_id == channel_or_id,
+            }
+    }) else {
+        return Err(format!("no active voice for seek: {channel_or_id}"));
+    };
+    match &mut v.source {
+        VoiceSource::Stream(h) => h.seek_sec(sec),
+        VoiceSource::Clip {
+            clip,
+            frame_pos,
+            ..
+        } => {
+            let max_frame = clip.frames().saturating_sub(1) as f64;
+            *frame_pos = (sec * clip.sample_rate as f64).clamp(0.0, max_frame);
+            Ok(())
+        }
+    }
+}
+
 /// Stop voices by channel name (`"sfx" | "music" | "ambient" | "voice"`) or sound id.
 pub fn stop(plugin_id: &str, which: &str) {
     let eng = engine();
@@ -1341,7 +1400,8 @@ pub fn release_plugin(plugin_id: &str) {
         st.voice_cache_bytes = st.voice_cache_bytes.saturating_sub(removed_voice_bytes);
         st.clips.retain(|(pid, _), _| pid != plugin_id);
         st.paths.retain(|(pid, _), _| pid != plugin_id);
-        st.voices.is_empty() && st.clips.is_empty() && st.paths.is_empty()
+        st.pak_streams.retain(|(pid, _), _| pid != plugin_id);
+        st.voices.is_empty() && st.clips.is_empty() && st.paths.is_empty() && st.pak_streams.is_empty()
     };
     if should_shutdown {
         if let Ok(mut backend) = eng.backend.lock() {
@@ -1522,7 +1582,7 @@ mod tests {
             return;
         }
         let mut handle = StreamHandle::spawn(StreamConfig {
-            path: p.to_path_buf(),
+            source: StreamSource::Path(p.to_path_buf()),
             loop_play: true,
             loop_start_sec: Some(2.0),
             loop_end_sec: Some(2.5),
@@ -1763,5 +1823,67 @@ mod tests {
             assert_eq!(clip.channels, ch, "{name}");
             assert!(clip.frames() > 0, "{name}");
         }
+    }
+
+    #[test]
+    fn test_stream_seek_wav_and_arc_bytes() {
+        let wav_bytes = make_pcm16_wav(48_000, 2, 48_000 * 3); // 3.0s stereo
+        let data: Arc<[u8]> = Arc::from(wav_bytes);
+        let mut handle = StreamHandle::spawn(StreamConfig {
+            source: StreamSource::Bytes {
+                label: "pak:test_music.wav".to_string(),
+                data,
+            },
+            loop_play: true,
+            loop_start_sec: None,
+            loop_end_sec: None,
+        })
+        .expect("spawn Arc<[u8]> wav stream");
+        handle.wait_prebuffer(2_048, std::time::Duration::from_secs(3));
+        handle.seek_sec(1.5).expect("seek_sec");
+        handle.wait_prebuffer(1_024, std::time::Duration::from_secs(3));
+        assert!(
+            (handle.position_sec() - 1.5).abs() < 0.1,
+            "unexpected position after seek: {}",
+            handle.position_sec()
+        );
+        for _ in 0..256 {
+            let (l, r) = handle.next_frame(1.0).expect("stream after seek");
+            assert!(l.is_finite() && r.is_finite());
+        }
+        assert!(!handle.errored());
+    }
+
+    #[cfg(feature = "audio-opus")]
+    #[test]
+    fn test_stream_seek_and_pak_arc_bytes_opus() {
+        let p = Path::new("/models/work/pyro/samples-opus/music_24k_24k_mono.opus");
+        if !p.exists() {
+            return;
+        }
+        let data: Arc<[u8]> = Arc::from(std::fs::read(p).expect("read opus sample"));
+        let mut handle = StreamHandle::spawn(StreamConfig {
+            source: StreamSource::Bytes {
+                label: "pak:test_music.opus".to_string(),
+                data,
+            },
+            loop_play: true,
+            loop_start_sec: None,
+            loop_end_sec: None,
+        })
+        .expect("spawn Arc<[u8]> opus stream");
+        handle.wait_prebuffer(2_048, std::time::Duration::from_secs(3));
+        handle.seek_sec(2.0).expect("seek_sec");
+        handle.wait_prebuffer(1_024, std::time::Duration::from_secs(3));
+        assert!(
+            (handle.position_sec() - 2.0).abs() < 0.25,
+            "unexpected opus position after seek: {}",
+            handle.position_sec()
+        );
+        for _ in 0..512 {
+            let (l, r) = handle.next_frame(1.0).expect("opus stream after seek");
+            assert!(l.is_finite() && r.is_finite());
+        }
+        assert!(!handle.errored());
     }
 }

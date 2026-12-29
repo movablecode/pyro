@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.9
+
+### Added
+- **Lock-free SPSC ring buffer (`src/audio/stream.rs`)**: replaced `Mutex<RingBuf>` + `try_lock` with a zero-lock atomic single-producer/single-consumer `SpscRing` (`Acquire`/`Release` indices, `drain_all`, concurrent stress unit test) so the `cpal` audio callback never locks or blocks while pulling streamed samples.
+- **Real `pyro.sound.seek` & `pyro.music.seek(sec)` (`src/audio/stream.rs`, `src/audio/mod.rs`, `src/lua_vm.rs`)**: wired non-blocking Ogg granule-based seek (`StreamHandle::seek_sec`) and cached clip seek; `pyro.music.pause()`/`resume()` now preserves and restores playback position across resume.
+- **`.pak` Opus streaming (`src/audio/decoder.rs`, `src/audio/stream.rs`, `src/audio/mod.rs`)**: added `ArcCursor` + `open_decoder_from_arc_bytes` + `StreamSource::Bytes` so streamed music/ambient tracks inside `.pak` archives stream directly from compressed `Arc<[u8]>` bytes without full PCM RAM decode.
+
 ## [2026-12-29] — v0.9.8
 
 ### Added

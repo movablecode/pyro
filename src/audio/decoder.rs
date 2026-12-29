@@ -722,6 +722,72 @@ pub fn open_decoder_from_path(path: &Path) -> Result<Box<dyn AudioDecoder>, Stri
     }
 }
 
+/// Zero-copy `Read + Seek` cursor over a shared `Arc<[u8]>` buffer (for `.pak` streaming).
+pub struct ArcCursor {
+    data: std::sync::Arc<[u8]>,
+    pos: usize,
+}
+
+impl ArcCursor {
+    pub fn new(data: std::sync::Arc<[u8]>) -> Self {
+        Self { data, pos: 0 }
+    }
+}
+
+impl Read for ArcCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = self.data.len().saturating_sub(self.pos);
+        let n = buf.len().min(avail);
+        if n > 0 {
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for ArcCursor {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let len = self.data.len() as i64;
+        let next = match style {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(n) => len.saturating_add(n),
+            SeekFrom::Current(n) => (self.pos as i64).saturating_add(n),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = (next as usize).min(self.data.len());
+        Ok(self.pos as u64)
+    }
+}
+
+/// Open a streaming decoder directly over shared compressed bytes (`Arc<[u8]>`, e.g. from `.pak`).
+pub fn open_decoder_from_arc_bytes(
+    bytes: std::sync::Arc<[u8]>,
+) -> Result<Box<dyn AudioDecoder>, String> {
+    let hdr_len = bytes.len().min(256);
+    let fmt = detect_format(&bytes[..hdr_len]);
+    match fmt {
+        AudioFormat::Wav => Ok(Box::new(WavDecoder::from_bytes(bytes.to_vec())?)),
+        AudioFormat::Opus => {
+            #[cfg(feature = "audio-opus")]
+            {
+                let dec = opus_impl::OpusOggDecoder::new(ArcCursor::new(bytes))?;
+                Ok(Box::new(dec))
+            }
+            #[cfg(not(feature = "audio-opus"))]
+            {
+                Err("opus decoder feature disabled".to_string())
+            }
+        }
+        AudioFormat::Unknown => Err("unsupported audio format".to_string()),
+    }
+}
+
 /// Open a decoder from an in-memory byte buffer.
 pub fn open_decoder_from_bytes(bytes: Vec<u8>) -> Result<Box<dyn AudioDecoder>, String> {
     let fmt = detect_format(&bytes[..bytes.len().min(256)]);
