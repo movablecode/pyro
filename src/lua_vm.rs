@@ -656,6 +656,7 @@ pub struct LuaVm {
     tui_timer_next_id: Rc<Cell<u32>>,
     clipboard: Rc<RefCell<Rc<crate::clipboard::AppClipboard>>>,
     pub game_surface: Rc<RefCell<Option<crate::game::GameSurface>>>,
+    pub game_backend_info: Rc<RefCell<crate::game::GameBackendInfo>>,
     pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
@@ -939,6 +940,7 @@ impl LuaVm {
         let tui_timer_next_id = Rc::new(Cell::new(1));
         let clipboard = Rc::new(RefCell::new(Rc::new(crate::clipboard::AppClipboard::new())));
         let game_surface = Rc::new(RefCell::new(None));
+        let game_backend_info = Rc::new(RefCell::new(crate::game::GameBackendInfo::default()));
         let game_pending_open = Rc::new(RefCell::new(None));
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
@@ -984,6 +986,7 @@ impl LuaVm {
             tui_timer_next_id,
             clipboard,
             game_surface,
+            game_backend_info,
             game_pending_open,
             game_pending_close,
             game_pending_present,
@@ -3505,6 +3508,7 @@ impl LuaVm {
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
             let gpres = self.game_pending_present.clone();
+            let gbinfo = self.game_backend_info.clone();
             game_tbl.set(
                 "open",
                 self.lua.create_function(move |_, opts: Option<Table>| {
@@ -3513,6 +3517,7 @@ impl LuaVm {
                     let mut scale = 1u32;
                     let mut fps = 30u32;
                     let mut title = "pyro game".to_string();
+                    let mut explicit_backend: Option<String> = None;
                     if let Some(t) = opts {
                         if let Ok(Some(v)) = t.get::<Option<i64>>("w") {
                             w = v.clamp(1, 4096) as u32;
@@ -3529,7 +3534,24 @@ impl LuaVm {
                         if let Ok(Some(v)) = t.get::<Option<String>>("title") {
                             title = v;
                         }
+                        if let Ok(Some(v)) = t.get::<Option<String>>("backend") {
+                            explicit_backend = Some(v);
+                        }
                     }
+                    let backend = crate::game::resolve_backend_mode(explicit_backend.as_deref())
+                        .map_err(mlua::Error::RuntimeError)?;
+                    *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
+                        requested: backend,
+                        active: crate::game::GameBackendMode::Cpu,
+                        gpu_compiled: cfg!(feature = "gpu"),
+                        fallback_reason: if backend == crate::game::GameBackendMode::Gpu
+                            && !cfg!(feature = "gpu")
+                        {
+                            Some("binary built without gpu feature".to_string())
+                        } else {
+                            None
+                        },
+                    };
                     let mut surf = crate::game::GameSurface::new(w, h);
                     surf.scale = scale;
                     surf.fps = fps;
@@ -3541,6 +3563,7 @@ impl LuaVm {
                         scale,
                         title,
                         fps,
+                        backend,
                     });
                     gclose.set(false);
                     gpres.set(true);
@@ -4013,12 +4036,14 @@ impl LuaVm {
             let gok = self.game_on_key.clone();
             let gom = self.game_on_mouse.clone();
             let gocl = self.game_on_close.clone();
+            let gbinfo = self.game_backend_info.clone();
             let start_fn = self.lua.create_function(move |lua, opts: Option<Table>| {
                 let mut w = crate::game::DEFAULT_W;
                 let mut h = crate::game::DEFAULT_H;
                 let mut scale = 1u32;
                 let mut title = "pyro game".to_string();
                 let mut fps = crate::game::loop_state::DEFAULT_FPS;
+                let mut explicit_backend: Option<String> = None;
                 let mut should_open = gs.borrow().is_none();
                 if let Some(t) = opts {
                     if let Ok(v) = t.get::<u32>("w") {
@@ -4037,6 +4062,10 @@ impl LuaVm {
                     }
                     if let Ok(v) = t.get::<u32>("fps") {
                         fps = v.clamp(1, 120);
+                    }
+                    if let Ok(Some(v)) = t.get::<Option<String>>("backend") {
+                        explicit_backend = Some(v);
+                        should_open = true;
                     }
                     if let Ok(f) = t.get::<Function>("on_frame") {
                         let mut slot = gof.borrow_mut();
@@ -4067,7 +4096,21 @@ impl LuaVm {
                         *slot = Some(lua.create_registry_value(f)?);
                     }
                 }
+                let backend = crate::game::resolve_backend_mode(explicit_backend.as_deref())
+                    .map_err(mlua::Error::RuntimeError)?;
                 if should_open {
+                    *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
+                        requested: backend,
+                        active: crate::game::GameBackendMode::Cpu,
+                        gpu_compiled: cfg!(feature = "gpu"),
+                        fallback_reason: if backend == crate::game::GameBackendMode::Gpu
+                            && !cfg!(feature = "gpu")
+                        {
+                            Some("binary built without gpu feature".to_string())
+                        } else {
+                            None
+                        },
+                    };
                     let mut surf = crate::game::GameSurface::new(w, h);
                     surf.title = title.clone();
                     surf.scale = scale;
@@ -4079,6 +4122,7 @@ impl LuaVm {
                         scale,
                         title,
                         fps,
+                        backend,
                     });
                 }
                 let mut lp = gloop.borrow_mut();
@@ -4087,6 +4131,28 @@ impl LuaVm {
                 Ok((w, h))
             })?;
             game_tbl.set("start", start_fn.clone())?;
+
+            let gbinfo = self.game_backend_info.clone();
+            game_tbl.set(
+                "backend",
+                self.lua.create_function(move |_, ()| Ok(gbinfo.borrow().active.as_str()))?,
+            )?;
+            let gbinfo = self.game_backend_info.clone();
+            game_tbl.set(
+                "backend_info",
+                self.lua.create_function(move |lua, ()| {
+                    let info = gbinfo.borrow();
+                    let t = lua.create_table()?;
+                    t.set("requested", info.requested.as_str())?;
+                    t.set("active", info.active.as_str())?;
+                    t.set("gpu_compiled", info.gpu_compiled)?;
+                    match &info.fallback_reason {
+                        Some(r) => t.set("fallback_reason", r.as_str())?,
+                        None => t.set("fallback_reason", LuaValue::Nil)?,
+                    }
+                    Ok(t)
+                })?,
+            )?;
             // Non-blocking inside pyro's event loop so editor UI never blocks.
             game_tbl.set("run", start_fn)?;
 
@@ -14751,5 +14817,41 @@ mod sound_api_tests {
         assert!(vm.dispatch_game_close());
         let after: bool = vm.lua.load("return _G.__closed_flag").eval().unwrap();
         assert!(after);
+    }
+
+    #[test]
+    fn test_pyro_game_backend_option_and_info() {
+        let vm = make_vm();
+        // Default request is "gpu"
+        let (req, active, bad_ok): (String, String, bool) = vm
+            .lua
+            .load(
+                r#"
+                pyro.game.start({ w = 320, h = 200 })
+                local info = pyro.game.backend_info()
+                local ok = pcall(pyro.game.start, { backend = "vulkan" })
+                return info.requested, pyro.game.backend(), ok
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(req, "gpu");
+        assert!(active == "cpu" || active == "gpu");
+        assert!(!bad_ok);
+
+        // Explicit CPU selection
+        let (req2, act2): (String, String) = vm
+            .lua
+            .load(
+                r#"
+                pyro.game.open({ w = 320, h = 200, backend = "cpu" })
+                local info = pyro.game.backend_info()
+                return info.requested, info.active
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(req2, "cpu");
+        assert_eq!(act2, "cpu");
     }
 }

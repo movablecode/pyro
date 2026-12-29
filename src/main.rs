@@ -8,6 +8,7 @@ mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
 mod glyph_cache;
+mod gpu_backend;
 mod harness;
 #[cfg_attr(not(test), allow(dead_code))] // ssh-04b wires the dialer to this
 mod hostkey;
@@ -8368,11 +8369,19 @@ impl PyroApp {
         if let Some(req) = self.lua_vm.game_pending_open.borrow_mut().take() {
             self.game_window = None;
             if let Some(el) = event_loop {
-                match game::window::GameWindow::new(el, req.w, req.h, req.scale, &req.title) {
+                match game::window::GameWindow::new_with_backend(
+                    el,
+                    req.w,
+                    req.h,
+                    req.scale,
+                    &req.title,
+                    req.backend,
+                ) {
                     Ok(mut gw) => {
                         if let Some(surf) = self.lua_vm.game_surface.borrow().as_ref() {
                             let _ = gw.present(surf);
                         }
+                        *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
                         gw.request_redraw();
                         self.game_window = Some(gw);
                     }
@@ -8386,6 +8395,7 @@ impl PyroApp {
                 self.lua_vm.game_surface.borrow().as_ref(),
             ) {
                 let _ = gw.present(surf);
+                *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
             }
         }
     }

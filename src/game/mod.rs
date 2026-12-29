@@ -36,6 +36,72 @@ pub struct ClipRect {
     pub h: u32,
 }
 
+/// Rendering backend selection for `pyro.game` (`gpu` default with fail-open CPU fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GameBackendMode {
+    #[default]
+    Gpu,
+    Cpu,
+}
+
+impl GameBackendMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Some(Self::Gpu),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+/// Resolve backend mode using precedence: explicit Lua opt > `PYRO_GAME_BACKEND` env > default `gpu`.
+pub fn resolve_backend_mode(explicit: Option<&str>) -> Result<GameBackendMode, String> {
+    if let Some(raw) = explicit {
+        return GameBackendMode::parse(raw)
+            .ok_or_else(|| format!("invalid game backend {raw:?} (expected \"gpu\" or \"cpu\")"));
+    }
+    if let Ok(env_val) = std::env::var("PYRO_GAME_BACKEND") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return GameBackendMode::parse(trimmed).ok_or_else(|| {
+                format!("invalid PYRO_GAME_BACKEND={trimmed:?} (expected \"gpu\" or \"cpu\")")
+            });
+        }
+    }
+    Ok(GameBackendMode::Gpu)
+}
+
+/// Runtime status returned by `pyro.game.backend_info()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameBackendInfo {
+    pub requested: GameBackendMode,
+    pub active: GameBackendMode,
+    pub gpu_compiled: bool,
+    pub fallback_reason: Option<String>,
+}
+
+impl Default for GameBackendInfo {
+    fn default() -> Self {
+        Self {
+            requested: GameBackendMode::Gpu,
+            active: GameBackendMode::Cpu,
+            gpu_compiled: cfg!(feature = "gpu"),
+            fallback_reason: if cfg!(feature = "gpu") {
+                None
+            } else {
+                Some("binary built without gpu feature".to_string())
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameOpenRequest {
     pub w: u32,
@@ -43,6 +109,7 @@ pub struct GameOpenRequest {
     pub scale: u32,
     pub title: String,
     pub fps: u32,
+    pub backend: GameBackendMode,
 }
 
 /// CPU-side logical framebuffer (`w x h`, `0x00RRGGBB`).

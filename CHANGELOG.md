@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.8
+
+### Added
+- **`pyro.game` `wgpu` GPU backend (enabled by default via `gpu` feature, `src/gpu_backend.rs`, `src/game/window.rs`, `src/shaders/sprite_lit.wgsl`)**: `GameWindow` now presents frames via `wgpu 24` textured quads (WGSL aspect-ratio-preserving letterbox blit) when `backend = "gpu"` (the new default) and gracefully fails open to CPU `softbuffer` whenever no adapter/driver is available or under headless CI/unit tests.
+- **Backend selection & query API (`src/game/mod.rs`, `src/lua_vm.rs`)**: `pyro.game.start({ backend = "gpu" | "cpu" })` and `pyro.game.open({ backend = "gpu" | "cpu" })` (precedence: explicit option > `PYRO_GAME_BACKEND` env > default `"gpu"`), plus `pyro.game.backend()` and `pyro.game.backend_info()` (`{ requested, active, gpu_compiled, fallback_reason }`).
+- **Docs**: updated `docs/GPU_BACKEND.md` for default `gpu` feature, `pyro.game` runtime option, and fail-open fallback semantics.
+
 ## [2026-12-29] — v0.9.7
 
 ### Added

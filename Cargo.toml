@@ -1,6 +1,6 @@
 [package]
 name = "pyro"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2021"
 authors = ["movablecode / BillyCrew Inc."]
 license = "Apache-2.0"
@@ -9,15 +9,18 @@ homepage = "https://www.billycrew.com/"
 description = "Lightweight text editor with LuaJIT/MoonScript scripting and hybrid rendering"
 
 [features]
-default = ["audio", "audio-opus"]
+default = ["audio", "audio-opus", "gpu"]
 audio = ["dep:cpal"]
 audio-opus = ["audio", "dep:ogg", "dep:rusty-opus"]
+gpu = ["dep:wgpu", "dep:pollster"]
 shot = ["dep:gif", "dep:oxipng"]
 
 [dependencies]
 cpal = { version = "0.15", optional = true }
 ogg = { version = "0.9", optional = true }
 rusty-opus = { version = "1.2", optional = true }
+wgpu = { version = "24", optional = true }
+pollster = { version = "1", optional = true }
 gif = { version = "0.14", optional = true }
 oxipng = { version = "10", optional = true }
 winit = "0.30"

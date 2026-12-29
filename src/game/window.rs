@@ -9,7 +9,7 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
-use super::GameSurface;
+use super::{GameBackendInfo, GameBackendMode, GameSurface};
 
 /// Compute exact integer-scaled OS window logical dimensions (`Ctrl+0`/`Ctrl+2`/`Ctrl+3`).
 ///
@@ -146,20 +146,233 @@ pub fn blit_scaled(src: &[u32], sw: u32, sh: u32, dst: &mut [u32], dw: u32, dh: 
     }
 }
 
+#[cfg(feature = "gpu")]
+struct GpuPresenter {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    ctx: crate::gpu_backend::GpuContext,
+    fb_tex: Option<wgpu::Texture>,
+    fb_bind_group: Option<wgpu::BindGroup>,
+    fb_w: u32,
+    fb_h: u32,
+    rgba_scratch: Vec<u8>,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuPresenter {
+    fn try_new(window: Arc<Window>, logical_w: u32, logical_h: u32) -> Result<Self, String> {
+        if cfg!(test) {
+            return Err("gpu disabled under unit tests".to_string());
+        }
+        let instance = wgpu::Instance::default();
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("wgpu create_surface failed: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| "no suitable wgpu adapter found".to_string())?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("pyro-game-wgpu-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .map_err(|e| format!("wgpu request_device failed: {e}"))?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "wgpu surface reports no supported formats".to_string())?;
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let ctx = crate::gpu_backend::GpuContext::from_device_queue(device, queue, format);
+        let mut presenter = Self {
+            surface,
+            config,
+            ctx,
+            fb_tex: None,
+            fb_bind_group: None,
+            fb_w: 0,
+            fb_h: 0,
+            rgba_scratch: Vec::new(),
+        };
+        presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1));
+        Ok(presenter)
+    }
+
+    fn ensure_fb_texture(&mut self, w: u32, h: u32) {
+        if self.fb_tex.is_some() && self.fb_w == w && self.fb_h == h {
+            return;
+        }
+        let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pyro-game-fb"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pyro-game-fb-bg"),
+            layout: &self.ctx.texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.ctx.sampler),
+                },
+            ],
+        });
+        self.fb_tex = Some(tex);
+        self.fb_bind_group = Some(bg);
+        self.fb_w = w;
+        self.fb_h = h;
+    }
+
+    fn present(&mut self, surf: &GameSurface, win_w: u32, win_h: u32) -> Result<(), String> {
+        if win_w == 0 || win_h == 0 || surf.w == 0 || surf.h == 0 {
+            return Ok(());
+        }
+        if self.config.width != win_w || self.config.height != win_h {
+            self.config.width = win_w;
+            self.config.height = win_h;
+            self.surface.configure(&self.ctx.device, &self.config);
+        }
+        self.ensure_fb_texture(surf.w, surf.h);
+        let needed = (surf.w as usize) * (surf.h as usize) * 4;
+        if self.rgba_scratch.len() != needed {
+            self.rgba_scratch.resize(needed, 255);
+        }
+        for (dst, &px) in self.rgba_scratch.chunks_exact_mut(4).zip(surf.fb.iter()) {
+            dst[0] = ((px >> 16) & 0xFF) as u8;
+            dst[1] = ((px >> 8) & 0xFF) as u8;
+            dst[2] = (px & 0xFF) as u8;
+            dst[3] = 255;
+        }
+        if let Some(tex) = &self.fb_tex {
+            self.ctx.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.rgba_scratch,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(surf.w * 4),
+                    rows_per_image: Some(surf.h),
+                },
+                wgpu::Extent3d {
+                    width: surf.w,
+                    height: surf.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.ctx.device, &self.config);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("wgpu acquire failed: {e}")),
+        };
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let (vx, vy, vw, vh, _) = compute_viewport(win_w, win_h, surf.w, surf.h);
+        let x0 = (vx as f32 / win_w as f32) * 2.0 - 1.0;
+        let x1 = ((vx + vw) as f32 / win_w as f32) * 2.0 - 1.0;
+        let y0 = 1.0 - (vy as f32 / win_h as f32) * 2.0;
+        let y1 = 1.0 - ((vy + vh) as f32 / win_h as f32) * 2.0;
+        let uniforms = crate::gpu_backend::SpriteUniforms {
+            dst_rect: [x0, y0, x1, y1],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            light_tint: [1.0, 1.0, 1.0, 1.0],
+            light_params: [1.0, 0.0, 0.0, 0.0],
+        };
+        if let Some(bg) = &self.fb_bind_group {
+            self.ctx.encode_quad(&view, bg, &uniforms);
+        }
+        output.present();
+        Ok(())
+    }
+}
+
 pub struct GameWindow {
     window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    cpu_surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    #[cfg(feature = "gpu")]
+    gpu: Option<GpuPresenter>,
+    pub backend_info: GameBackendInfo,
     pub logical_w: u32,
     pub logical_h: u32,
 }
 
 impl GameWindow {
+    #[allow(dead_code)]
     pub fn new(
         event_loop: &ActiveEventLoop,
         logical_w: u32,
         logical_h: u32,
         scale: u32,
         title: &str,
+    ) -> Result<Self, String> {
+        Self::new_with_backend(
+            event_loop,
+            logical_w,
+            logical_h,
+            scale,
+            title,
+            GameBackendMode::Gpu,
+        )
+    }
+
+    pub fn new_with_backend(
+        event_loop: &ActiveEventLoop,
+        logical_w: u32,
+        logical_h: u32,
+        scale: u32,
+        title: &str,
+        requested: GameBackendMode,
     ) -> Result<Self, String> {
         let scale = scale.max(1);
         let logical_w = logical_w.max(1);
@@ -176,13 +389,57 @@ impl GameWindow {
                 .create_window(attrs)
                 .map_err(|e| format!("failed to create game window: {e}"))?,
         );
-        let context = softbuffer::Context::new(window.clone())
-            .map_err(|e| format!("failed to create game softbuffer context: {e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone())
-            .map_err(|e| format!("failed to create game softbuffer surface: {e}"))?;
+
+        let mut fallback_reason: Option<String> = None;
+        #[cfg(feature = "gpu")]
+        let gpu = if requested == GameBackendMode::Gpu {
+            match GpuPresenter::try_new(window.clone(), logical_w, logical_h) {
+                Ok(p) => Some(p),
+                Err(reason) => {
+                    eprintln!("[pyro.game] GPU init failed, falling back to CPU: {reason}");
+                    fallback_reason = Some(reason);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gpu"))]
+        if requested == GameBackendMode::Gpu {
+            fallback_reason = Some("binary built without gpu feature".to_string());
+        }
+
+        #[cfg(feature = "gpu")]
+        let active = if gpu.is_some() {
+            GameBackendMode::Gpu
+        } else {
+            GameBackendMode::Cpu
+        };
+        #[cfg(not(feature = "gpu"))]
+        let active = GameBackendMode::Cpu;
+
+        let cpu_surface = if active == GameBackendMode::Cpu {
+            let context = softbuffer::Context::new(window.clone())
+                .map_err(|e| format!("failed to create game softbuffer context: {e}"))?;
+            Some(
+                softbuffer::Surface::new(&context, window.clone())
+                    .map_err(|e| format!("failed to create game softbuffer surface: {e}"))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             window,
-            surface,
+            cpu_surface,
+            #[cfg(feature = "gpu")]
+            gpu,
+            backend_info: GameBackendInfo {
+                requested,
+                active,
+                gpu_compiled: cfg!(feature = "gpu"),
+                fallback_reason,
+            },
             logical_w,
             logical_h,
         })
@@ -225,15 +482,36 @@ impl GameWindow {
         }
         self.logical_w = surf.w;
         self.logical_h = surf.h;
+
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            if let Err(e) = gpu.present(surf, size.width, size.height) {
+                eprintln!("[pyro.game] GPU present error, falling back to CPU: {e}");
+                self.gpu = None;
+                self.backend_info.active = GameBackendMode::Cpu;
+                self.backend_info.fallback_reason = Some(e);
+                let context = softbuffer::Context::new(self.window.clone())
+                    .map_err(|err| format!("failed to create game softbuffer context: {err}"))?;
+                self.cpu_surface = Some(
+                    softbuffer::Surface::new(&context, self.window.clone())
+                        .map_err(|err| format!("failed to create game softbuffer surface: {err}"))?,
+                );
+            } else {
+                return Ok(());
+            }
+        }
+
+        let Some(cpu_surface) = self.cpu_surface.as_mut() else {
+            return Ok(());
+        };
         let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         else {
             return Ok(());
         };
-        self.surface
+        cpu_surface
             .resize(nw, nh)
             .map_err(|e| format!("game surface resize failed: {e}"))?;
-        let mut buffer = self
-            .surface
+        let mut buffer = cpu_surface
             .buffer_mut()
             .map_err(|e| format!("game surface buffer_mut failed: {e}"))?;
         blit_scaled(&surf.fb, surf.w, surf.h, &mut buffer, size.width, size.height);
