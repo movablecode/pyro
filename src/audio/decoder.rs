@@ -592,8 +592,12 @@ mod opus_impl {
             self.pending_pos = 0;
             self.eof = false;
 
-            // Read first packet to inspect the page granule we actually landed on.
+            // Buffer decoded packets for each Ogg page so multi-packet pages
+            // derive exact per-packet granule positions from the page's ending absgp
+            // (RFC 3533 / RFC 7845: absgp_page applies to the LAST packet completing on a page).
             let mut cur_gp: Option<u64> = None;
+            let mut page_packets: Vec<(Vec<f32>, usize)> = Vec::new();
+            let mut page_frames_total: u64 = 0;
             loop {
                 let Some(pkt) = self
                     .reader
@@ -611,6 +615,7 @@ mod opus_impl {
                     continue;
                 }
                 let page_gp = pkt.absgp_page();
+                let is_last_in_page = pkt.last_in_page();
                 let ch = self.head.channels as usize;
                 let n = self
                     .decoder
@@ -619,34 +624,61 @@ mod opus_impl {
                 if n == 0 {
                     continue;
                 }
-                if cur_gp.is_none() && page_gp > 0 && page_gp != u64::MAX {
-                    // Best estimate: this packet ends around page_gp.
-                    cur_gp = Some(page_gp);
-                } else if let Some(gp) = cur_gp.as_mut() {
-                    *gp = gp.saturating_add(n as u64);
+                let gain = self.head.gain_linear;
+                let mut pkt_pcm = Vec::with_capacity(n * 2);
+                for f in 0..n {
+                    let (l, r) = if ch == 2 {
+                        (self.pcm_buf[f * 2] * gain, self.pcm_buf[f * 2 + 1] * gain)
+                    } else {
+                        let s = self.pcm_buf[f] * gain;
+                        (s, s)
+                    };
+                    pkt_pcm.push(l);
+                    pkt_pcm.push(r);
                 }
-                let end_gp = cur_gp.unwrap_or(0);
-                if end_gp >= target_gp {
-                    let overshoot = (end_gp - target_gp).min(n as u64) as usize;
-                    let start = n.saturating_sub(overshoot);
-                    let gain = self.head.gain_linear;
-                    self.pending.clear();
-                    self.pending_pos = 0;
-                    for f in start..n {
-                        let (l, r) = if ch == 2 {
-                            (self.pcm_buf[f * 2] * gain, self.pcm_buf[f * 2 + 1] * gain)
-                        } else {
-                            let s = self.pcm_buf[f] * gain;
-                            (s, s)
-                        };
-                        self.pending.push(l);
-                        self.pending.push(r);
+
+                if let Some(gp) = cur_gp.as_mut() {
+                    let end_gp = gp.saturating_add(n as u64);
+                    *gp = end_gp;
+                    if end_gp >= target_gp {
+                        let overshoot = (end_gp - target_gp).min(n as u64) as usize;
+                        let start = n.saturating_sub(overshoot);
+                        self.pending.clear();
+                        self.pending_pos = 0;
+                        self.pending.extend_from_slice(&pkt_pcm[start * 2..]);
+                        self.skip_remaining = 0;
+                        self.logical_frame = clamped;
+                        return Ok(());
                     }
-                    self.skip_remaining = 0;
-                    self.logical_frame = clamped;
-                    return Ok(());
+                } else {
+                    page_frames_total = page_frames_total.saturating_add(n as u64);
+                    page_packets.push((pkt_pcm, n));
+                    if is_last_in_page && page_gp > 0 && page_gp != u64::MAX {
+                        let mut base_gp = page_gp.saturating_sub(page_frames_total);
+                        cur_gp = Some(page_gp);
+                        self.pending.clear();
+                        self.pending_pos = 0;
+                        for (pcm, frames) in page_packets.drain(..) {
+                            let pkt_end = base_gp.saturating_add(frames as u64);
+                            base_gp = pkt_end;
+                            if pkt_end >= target_gp {
+                                let overshoot = (pkt_end - target_gp).min(frames as u64) as usize;
+                                let start = frames.saturating_sub(overshoot);
+                                if self.pending.is_empty() {
+                                    self.pending.extend_from_slice(&pcm[start * 2..]);
+                                } else {
+                                    self.pending.extend_from_slice(&pcm);
+                                }
+                            }
+                        }
+                        if !self.pending.is_empty() {
+                            self.skip_remaining = 0;
+                            self.logical_frame = clamped;
+                            return Ok(());
+                        }
+                        page_frames_total = 0;
+                    }
                 }
-                // Otherwise keep discarding pre-roll packets.
             }
         }
     }

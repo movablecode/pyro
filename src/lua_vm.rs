@@ -728,6 +728,18 @@ fn parse_sound_opts(
         }
         Err(e) => return Err(format!("sound opts.fade error: {e}")),
     }
+    match t.get::<LuaValue>("crossfade") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => out.crossfade_sec = n as f32,
+        Ok(LuaValue::Integer(i)) if i >= 0 => out.crossfade_sec = i as f32,
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.crossfade must be a non-negative number (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.crossfade error: {e}")),
+    }
     match t.get::<LuaValue>("loop") {
         Ok(LuaValue::Nil) => {}
         Ok(LuaValue::Boolean(b)) => out.loop_play = b,
@@ -4817,6 +4829,7 @@ do
   local cur_volume = 1.0
   local cur_loop = "one"
   local cur_paused = false
+  local suppress_pause_stop = false
   local next_queued = nil
   local end_cb = nil
 
@@ -4884,17 +4897,24 @@ do
     end
     local vol = opts.volume
     if vol == nil then vol = cur_volume end
-    local fade = opts.fade_in or opts.fade or opts.crossfade or 0.0
+    local fade = opts.fade_in or opts.fade or 0.0
+    local crossfade = opts.crossfade or 0.0
     local user_on_end = opts.on_end
     local sound_opts = {
       volume = vol,
       fade = fade,
+      crossfade = crossfade,
       loop = (loop_mode == "one"),
       loop_start = opts.loop_start,
       loop_end = opts.loop_end,
       stream = opts.stream,
       on_end = function(ev)
         local reason = ev and ev.reason or "ended"
+        -- Suppress internal stop event emitted while pausing so cur_id/cur_paused survive.
+        if reason == "stopped" and suppress_pause_stop then
+          suppress_pause_stop = false
+          return
+        end
         if type(user_on_end) == "function" then pcall(user_on_end, ev) end
         if reason == "ended" then
           if next_queued then
@@ -4940,17 +4960,25 @@ do
 
   function music.stop(_fade_sec)
     local prev = cur_id
+    local was_playing = sound.is_playing("music")
     next_queued = nil
     cur_id = nil
     cur_paused = false
+    suppress_pause_stop = false
     sound.stop("music")
-    if prev then fire_end(prev, "stopped") end
+    -- If a voice was active, sound.stop emits EndReason::Stopped which fires on_end once.
+    -- Only synthesize on_end when no active voice existed (e.g., paused or fail-open).
+    if prev and not was_playing then fire_end(prev, "stopped") end
   end
 
   function music.pause()
     if not cur_id then return false, "no active track" end
+    if cur_paused then return true, nil end
     cur_paused = true
-    sound.stop("music")
+    if sound.is_playing("music") then
+      suppress_pause_stop = true
+      sound.stop("music")
+    end
     return true, nil
   end
 

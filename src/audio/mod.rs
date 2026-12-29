@@ -100,6 +100,7 @@ impl Channel {
 pub struct PlayOpts {
     pub volume: f32,
     pub fade_sec: f32,
+    pub crossfade_sec: f32,
     pub loop_play: bool,
     pub loop_start_sec: Option<f64>,
     pub loop_end_sec: Option<f64>,
@@ -112,6 +113,7 @@ impl Default for PlayOpts {
         Self {
             volume: 1.0,
             fade_sec: 0.0,
+            crossfade_sec: 0.0,
             loop_play: false,
             loop_start_sec: None,
             loop_end_sec: None,
@@ -509,16 +511,39 @@ impl MixerState {
         }
     }
 
-    fn push_voice(&mut self, mut v: Voice) -> u64 {
+    fn push_voice(&mut self, v: Voice) -> u64 {
+        self.push_voice_with_crossfade(v, 0)
+    }
+
+    fn push_voice_with_crossfade(&mut self, mut v: Voice, crossfade_frames: usize) -> u64 {
         let cap = v.channel.max_voices();
         if cap == 1 {
-            let mut idx = 0;
-            while idx < self.voices.len() {
-                if self.voices[idx].channel == v.channel {
-                    let old = self.voices.swap_remove(idx);
-                    self.events.push(old.end_event(EndReason::Replaced));
-                } else {
+            if v.channel == Channel::Music && crossfade_frames > 0 {
+                // Keep at most one outgoing Music deck fading out during a 2-deck crossfade.
+                let mut idx = 0;
+                while idx < self.voices.len() {
+                    if self.voices[idx].channel == Channel::Music {
+                        if self.voices[idx].fading_out {
+                            let old = self.voices.swap_remove(idx);
+                            self.events.push(old.end_event(EndReason::Replaced));
+                            continue;
+                        } else {
+                            self.voices[idx].fading_out = true;
+                            self.voices[idx].fade_out_elapsed = 0;
+                            self.voices[idx].fade_out_total = crossfade_frames;
+                        }
+                    }
                     idx += 1;
+                }
+            } else {
+                let mut idx = 0;
+                while idx < self.voices.len() {
+                    if self.voices[idx].channel == v.channel {
+                        let old = self.voices.swap_remove(idx);
+                        self.events.push(old.end_event(EndReason::Replaced));
+                    } else {
+                        idx += 1;
+                    }
                 }
             }
         } else {
@@ -1045,21 +1070,29 @@ fn start_playback_with_seq(
     }
     let mut st = eng.mixer.lock().map_err(|_| "audio mixer poisoned".to_string())?;
     let fade_frames = (opts.fade_sec.max(0.0) * st.output_rate as f32).round() as usize;
-    let seq = st.push_voice(Voice {
-        plugin_id: plugin_id.to_string(),
-        sound_id: id.to_string(),
-        channel: opts.channel,
-        source,
-        step: 1.0,
-        volume: opts.volume.clamp(0.0, 1.0),
-        loop_play: opts.loop_play,
-        fade_in_elapsed: 0,
-        fade_in_total: fade_frames,
-        fade_out_elapsed: 0,
-        fade_out_total: 0,
-        fading_out: false,
-        seq: 0,
-    });
+    let crossfade_frames = if opts.channel == Channel::Music {
+        (opts.crossfade_sec.max(0.0) * st.output_rate as f32).round() as usize
+    } else {
+        0
+    };
+    let seq = st.push_voice_with_crossfade(
+        Voice {
+            plugin_id: plugin_id.to_string(),
+            sound_id: id.to_string(),
+            channel: opts.channel,
+            source,
+            step: 1.0,
+            volume: opts.volume.clamp(0.0, 1.0),
+            loop_play: opts.loop_play,
+            fade_in_elapsed: 0,
+            fade_in_total: fade_frames.max(crossfade_frames),
+            fade_out_elapsed: 0,
+            fade_out_total: 0,
+            fading_out: false,
+            seq: 0,
+        },
+        crossfade_frames,
+    );
     Ok(Some(seq))
 }
 

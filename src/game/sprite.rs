@@ -725,6 +725,13 @@ mod tests {
             .unwrap();
         assert_eq!((s_disk.w, s_disk.h), (4, 3));
 
+        // Negative magic-byte check: fake .png/.webp extension with garbage bytes rejected
+        let fake_png = tmp.join("fake.png");
+        std::fs::write(&fake_png, b"not really a png").unwrap();
+        assert!(cache
+            .load_png_sandboxed(fake_png.to_str().unwrap(), &roots)
+            .is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

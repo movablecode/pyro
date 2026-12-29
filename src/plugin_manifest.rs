@@ -81,77 +81,8 @@ pub struct PluginManifest {
     pub standalone: bool,
 }
 
-/// Simple `MAJOR.MINOR.PATCH` semver tuple (ignores pre-release/build suffix after `-`/`+`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-}
-
-impl SemVer {
-    pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().trim_start_matches('v').trim_start_matches('V');
-        let core = s.split(&['-', '+'][..]).next()?.trim();
-        let mut it = core.split('.');
-        let major = it.next()?.parse::<u64>().ok()?;
-        let minor = it.next().map(|x| x.parse::<u64>().ok()).unwrap_or(Some(0))?;
-        let patch = it.next().map(|x| x.parse::<u64>().ok()).unwrap_or(Some(0))?;
-        if it.next().is_some() {
-            return None;
-        }
-        Some(Self { major, minor, patch })
-    }
-}
-
-/// Evaluate whether `actual` satisfies a semver constraint string (`*`, `>=`, `>`, `<=`, `<`, `=`, `^`, `~`, bare version, or comma-separated AND clauses).
-pub fn version_satisfies(actual: &str, requirement: &str) -> Result<bool, String> {
-    let req = requirement.trim();
-    if req.is_empty() || req == "*" {
-        return Ok(true);
-    }
-    let ver = SemVer::parse(actual)
-        .ok_or_else(|| format!("invalid actual version: {actual:?}"))?;
-    for part in req.split(',') {
-        let clause = part.trim();
-        if clause.is_empty() || clause == "*" {
-            continue;
-        }
-        let ok = if let Some(rest) = clause.strip_prefix(">=") {
-            ver >= SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        } else if let Some(rest) = clause.strip_prefix("<=") {
-            ver <= SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        } else if let Some(rest) = clause.strip_prefix('>') {
-            ver > SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        } else if let Some(rest) = clause.strip_prefix('<') {
-            ver < SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        } else if let Some(rest) = clause.strip_prefix('=') {
-            ver == SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        } else if let Some(rest) = clause.strip_prefix('^') {
-            let min = SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?;
-            let upper = if min.major > 0 {
-                SemVer { major: min.major + 1, minor: 0, patch: 0 }
-            } else if min.minor > 0 {
-                SemVer { major: 0, minor: min.minor + 1, patch: 0 }
-            } else {
-                SemVer { major: 0, minor: 0, patch: min.patch + 1 }
-            };
-            ver >= min && ver < upper
-        } else if let Some(rest) = clause.strip_prefix('~') {
-            let min = SemVer::parse(rest).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?;
-            let upper = SemVer { major: min.major, minor: min.minor + 1, patch: 0 };
-            ver >= min && ver < upper
-        } else {
-            ver == SemVer::parse(clause).ok_or_else(|| format!("invalid semver clause: {clause:?}"))?
-        };
-        if !ok {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Check all `manifest.dependencies` against `installed` (`name -> version`).
+/// Reuses `crate::package_mgr::version_satisfies` as the single source of truth.
 /// Returns human-readable mismatch warnings (empty vec = all satisfied).
 pub fn check_dependencies(
     manifest: &PluginManifest,
@@ -167,17 +98,14 @@ pub fn check_dependencies(
                 "plugin '{}' missing dependency '{}' ({})",
                 manifest.name, dep, req
             )),
-            Some(actual) => match version_satisfies(actual, req) {
-                Ok(true) => {}
-                Ok(false) => warnings.push(format!(
-                    "plugin '{}' requires '{}' {} (found {})",
-                    manifest.name, dep, req, actual
-                )),
-                Err(e) => warnings.push(format!(
-                    "plugin '{}' invalid dependency spec for '{}': {}",
-                    manifest.name, dep, e
-                )),
-            },
+            Some(actual) => {
+                if !crate::package_mgr::version_satisfies(actual, req) {
+                    warnings.push(format!(
+                        "plugin '{}' requires '{}' {} (found {})",
+                        manifest.name, dep, req, actual
+                    ));
+                }
+            }
         }
     }
     warnings
@@ -651,25 +579,11 @@ mod tests {
     }
 
     #[test]
-    fn test_semver_version_satisfies_and_check_dependencies() {
-        assert!(version_satisfies("0.9.7", "*").unwrap());
-        assert!(version_satisfies("0.9.7", ">=0.9.6").unwrap());
-        assert!(!version_satisfies("0.9.5", ">=0.9.6").unwrap());
-        assert!(version_satisfies("0.9.7", "^0.9.0").unwrap());
-        assert!(!version_satisfies("0.10.0", "^0.9.0").unwrap());
-        assert!(version_satisfies("1.4.2", "^1.2.0").unwrap());
-        assert!(!version_satisfies("2.0.0", "^1.2.0").unwrap());
-        assert!(version_satisfies("0.9.9", "~0.9.1").unwrap());
-        assert!(!version_satisfies("0.10.0", "~0.9.1").unwrap());
-        assert!(version_satisfies("0.9.7", ">=0.9.0, <1.0.0").unwrap());
-        assert!(!version_satisfies("1.0.0", ">=0.9.0, <1.0.0").unwrap());
-        assert!(version_satisfies("v0.9.7-rc1", "=0.9.7").unwrap());
-        assert!(version_satisfies("0.9.7", "bad").is_err());
-
+    fn test_check_dependencies_reuses_package_mgr_semver() {
         let mut m = PluginManifest::default();
         m.name = "adm".into();
-        m.dependencies.insert("core_ui".into(), ">=1.0.0".into());
-        m.dependencies.insert("missing_pkg".into(), "^0.2.0".into());
+        m.dependencies.insert("core_ui".into(), ">=1.0.0 <2.0.0".into());
+        m.dependencies.insert("missing_pkg".into(), "0.2.0".into());
         let mut installed = HashMap::new();
         installed.insert("core_ui".into(), "0.9.0".into());
         let warns = check_dependencies(&m, &installed);
@@ -677,8 +591,9 @@ mod tests {
         assert!(warns.iter().any(|w| w.contains("core_ui")));
         assert!(warns.iter().any(|w| w.contains("missing_pkg")));
 
+        // package_mgr::version_satisfies treats bare "0.2.0" as >=0.2.0
         installed.insert("core_ui".into(), "1.2.0".into());
-        installed.insert("missing_pkg".into(), "0.2.5".into());
+        installed.insert("missing_pkg".into(), "0.3.0".into());
         assert!(check_dependencies(&m, &installed).is_empty());
     }
 }

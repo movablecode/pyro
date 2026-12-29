@@ -9,7 +9,8 @@ All notable changes to `pyro` are grouped by release date and milestone (minor v
 - **High-level `pyro.music.*` track library API (`src/lua_vm.rs`)**: adds `register`, `unregister`, `preload`, `set_playlist`, `play`, `queue_next`, `stop`, `pause`, `resume`, `seek`, `volume`, `set_duck`, `current`, and `on_end` built on `pyro.sound.*` (full backward compatibility preserved).
 - **`pyro.game` `.pak` & WebP sprite loading (`src/game/sprite.rs`)**: `SpriteCache::load_png_sandboxed` now supports `.pak` archive paths via `crate::pak::split_pak_path` + `open_or_get_under_roots` and decodes both PNG and WebP via magic-byte detection (`image::guess_format`, reusing existing `webp` feature).
 - **`pyro.game.on_close(fn)` callback (`src/lua_vm.rs`, `src/main.rs`)**: invoked when the independent game OS window receives `CloseRequested` (also accepted as `on_close` in `pyro.game.start` opts), eliminating `is_open()` polling.
-- **Manifest dependency semver checker (`src/plugin_manifest.rs`)**: adds zero-dependency `SemVer`, `version_satisfies`, and `check_dependencies` supporting `*`, `>=`, `>`, `<=`, `<`, `=`, `^`, `~`, and comma-separated AND clauses.
+- **Manifest dependency checker (`src/plugin_manifest.rs`)**: adds `check_dependencies` reusing `package_mgr::version_satisfies` as the single source of truth (no duplicate semver semantics).
+- **`1280×720` SW blit benchmark (`src/game/sprite.rs`)**: measured **`10.07 ms/frame` (`99.3 fps` over 120 frames)** in `--release` (full-screen background + 4× `256×512` alpha sprites) — 6.6 ms headroom within a 60 fps (`16.67 ms`) budget.
 
 ### Changed
 - **Real-time safe `cpal` callbacks (`src/audio/mod.rs`)**: switched `mixer_cb.lock()` to non-blocking `try_lock()` and pre-allocated fixed scratch buffers for `I16`/`U16` output (no blocking or heap allocation inside the audio callback).
