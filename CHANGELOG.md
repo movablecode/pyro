@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.6
+
+### Fixed
+- **Empty/data directories no longer shadow `.pak` plugins (`src/lua_vm.rs`, `fix/pak-dir-shadow`)**: directories without `pyro-plugin.moon` (such as `installed/bequest/settings.lua` created at runtime) are skipped instead of being recorded in `seen_names`, so `installed/bequest.pak` remains discoverable on restart. Logs a warning when a real plugin directory shadows a `.pak` of the same name.
+- **Regression test**: added `test_restart_pak_and_empty_dir_shadow_standalone` covering `bequest/settings.lua` alongside `bequest.pak`.
+
 ## [2026-12-29] — v0.9.5
 
 ### Fixed
