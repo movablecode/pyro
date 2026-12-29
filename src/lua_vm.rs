@@ -5417,6 +5417,13 @@ impl LuaVm {
                     continue;
                 }
 
+                let init_moon = path.join("init.moon");
+                let init_lua = path.join("init.lua");
+                if !init_moon.exists() && !init_lua.exists() {
+                    // Empty/non-plugin directory (e.g. leftover cache or staging dir):
+                    // do not claim `seen_names` or shadow a valid `.pak` archive.
+                    continue;
+                }
                 if let Some(filter) = name_filter {
                     if !filter.contains(&dir_name) {
                         continue;
@@ -5442,8 +5449,6 @@ impl LuaVm {
                 );
                 let _ = self.lua.load(&add_sub).exec();
 
-                let init_moon = path.join("init.moon");
-                let init_lua = path.join("init.lua");
                 let _ = self.set_current_plugin(Some(&dir_name));
                 if init_moon.exists() {
                     self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
@@ -5490,6 +5495,11 @@ impl LuaVm {
                     }
                     // Directory-precedence: if seen_names already contains this plugin name, folder wins.
                     if !seen_names.insert(manifest.name.clone()) {
+                        eprintln!(
+                            "[pyro-pak] WARN: directory shadows pak '{}' ({}) — directory wins",
+                            manifest.name,
+                            path.display()
+                        );
                         continue;
                     }
                     crate::pak::register(archive.clone());
@@ -13723,6 +13733,50 @@ pyro.bus.publish "live.ready", "PNT_UP"
                     ("ascii-drawer".to_string(), "drawer:open".to_string()),
                     ("Z-Tetris".to_string(), "tetris:open".to_string()),
                 ]
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_restart_pak_and_empty_dir_shadow_standalone() {
+            let tmp = std::env::temp_dir().join(format!("pyro_pak_restart_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let installed = tmp.join("installed");
+            std::fs::create_dir_all(installed.join("bequest")).unwrap();
+            // Empty/partial folder without manifest or init.* must NOT swallow bequest.pak!
+            let pak_path = installed.join("bequest.pak");
+            {
+                use std::io::Write;
+                let file = std::fs::File::create(&pak_path).unwrap();
+                let mut zip = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default();
+                zip.start_file("pyro-plugin.moon", opts).unwrap();
+                zip.write_all(
+                    br#"{
+  name: "bequest"
+  version: "1.0.26"
+  entry: "init.lua"
+  vm: "main"
+  standalone: true
+  commands: {
+    { id: "bequest:play", desc: "Bequest: Play" }
+  }
+}
+"#,
+                )
+                .unwrap();
+                zip.start_file("init.lua", opts).unwrap();
+                zip.write_all(b"return { ok = true }\n").unwrap();
+                zip.finish().unwrap();
+            }
+
+            // Simulate fresh Pyro restart with a brand-new LuaVm
+            let vm = make_vm();
+            let errs = vm.load_plugins_dir(&tmp);
+            assert!(errs.is_empty(), "unexpected load errors on restart: {errs:?}");
+            assert_eq!(
+                vm.list_standalone_plugins(),
+                vec![("bequest".to_string(), "bequest:play".to_string())]
             );
             let _ = std::fs::remove_dir_all(&tmp);
         }
