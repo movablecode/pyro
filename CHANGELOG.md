@@ -5,7 +5,7 @@ All notable changes to `pyro` are grouped by release date and milestone (minor v
 ## [2026-12-30] — v0.9.10
 
 ### Changed
-- **`wgpu` feature flags (`Cargo.toml`)**: re-enabled `dx12` alongside `wgsl`, `vulkan-portability` (`vulkan`), `metal`, `angle` (`gles`), and `webgpu` (`default-features = false`). *(Note: `wgpu 24` exposes `vulkan`/`gles` via `vulkan-portability` and `angle` feature names.)*
+- **`wgpu` feature flags (`Cargo.toml`)**: explicitly keep `wgsl`, `vulkan-portability` (`vulkan`), `metal`, `angle` (`gles`), and `webgpu` (`default-features = false`); `dx12` remains disabled on `wgpu 24` due to upstream `gpu-allocator 0.27` (`windows 0.54`) vs `wgpu-hal 24.0.4` (`windows 0.58`) mismatch.
 - **Diagnostic note (`docs/GPU_BACKEND.md`)**: documented `backend = "cpu"` fallback option to isolate `wgpu` / `GpuPresenter` issues on real hardware.
 
 ## [2026-12-29] — v0.9.9

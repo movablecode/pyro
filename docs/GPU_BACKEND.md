@@ -43,7 +43,7 @@ cargo build --release --no-default-features --features gpu
 
 | Crate | Version | License | Purpose |
 |---|---|---|---|
-| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (`wgsl`, `vulkan-portability` [Vulkan], `dx12`, `metal`, `angle` [GLES], `webgpu`) |
+| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (`wgsl`, `vulkan-portability` [Vulkan], `metal`, `angle` [GLES], `webgpu`; `dx12` omitted in v24 due to upstream `gpu-allocator 0.27` / `windows 0.58` mismatch) |
 | `pollster` | `1` | Apache-2.0 OR MIT | Tiny synchronous executor for `request_adapter`/`request_device` |
 
 ## Diagnostics
