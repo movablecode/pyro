@@ -43,7 +43,7 @@ cargo build --release --no-default-features --features gpu
 
 | Crate | Version | License | Purpose |
 |---|---|---|---|
-| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (Vulkan / DX12 / Metal / GL) |
+| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (Vulkan / Metal / GLES; `dx12` omitted in v24 due to upstream `gpu-allocator 0.27` / `windows 0.58` mismatch) |
 | `pollster` | `1` | Apache-2.0 OR MIT | Tiny synchronous executor for `request_adapter`/`request_device` |
 
 ## 5. Binary Size Delta (Linux release, LTO + strip, v0.9.8)
