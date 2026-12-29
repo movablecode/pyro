@@ -13743,7 +13743,12 @@ pyro.bus.publish "live.ready", "PNT_UP"
             let _ = std::fs::remove_dir_all(&tmp);
             let installed = tmp.join("installed");
             std::fs::create_dir_all(installed.join("bequest")).unwrap();
-            // Empty/partial folder without manifest or init.* must NOT swallow bequest.pak!
+            // Exact user reproduction: bequest/settings.lua exists without manifest or init.*
+            std::fs::write(
+                installed.join("bequest").join("settings.lua"),
+                "return { music_vol = 80, sound_vol = 80, show_hints = true }\n",
+            )
+            .unwrap();
             let pak_path = installed.join("bequest.pak");
             {
                 use std::io::Write;
