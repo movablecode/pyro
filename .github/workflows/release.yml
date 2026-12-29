@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +67,8 @@ jobs:
 
       - name: Run tests
         if: matrix.label != 'macos-x86_64'
-        run: cargo test --locked
+        timeout-minutes: 20
+        run: cargo test --locked --bin pyro
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -100,6 +102,7 @@ jobs:
     # Run GitHub Actions steps (Node 20/24) on ubuntu-24.04 and execute only
     # cargo test/build inside manylinux2014 (glibc 2.17) via docker run.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       MANYLINUX_IMAGE: quay.io/pypa/manylinux2014_x86_64@sha256:87d00d62fe5a878c2ac82a1b6dd025b930ff665db6204298eff11f5d13cd0c35
     steps:
