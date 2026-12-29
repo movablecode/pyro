@@ -55,7 +55,11 @@ jobs:
         run: |
           set -o pipefail
           rc=0
-          cargo test --locked --bin pyro 2>&1 | tee test-output.log || rc=$?
+          if [ "${{ matrix.label }}" = "macos-arm64" ]; then
+            cargo test --locked --release --bin pyro 2>&1 | tee test-output.log || rc=$?
+          else
+            cargo test --locked --bin pyro 2>&1 | tee test-output.log || rc=$?
+          fi
           if [ "$rc" -ne 0 ]; then
             # Surface the failure summary as annotations (job logs need admin
             # rights to download via the REST API; annotations are public).

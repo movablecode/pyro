@@ -68,7 +68,7 @@ jobs:
       - name: Run tests
         if: matrix.label != 'macos-x86_64'
         timeout-minutes: 35
-        run: cargo test --locked --bin pyro
+        run: cargo test --locked --bin pyro --release --target ${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
