@@ -43,8 +43,12 @@ cargo build --release --no-default-features --features gpu
 
 | Crate | Version | License | Purpose |
 |---|---|---|---|
-| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (Vulkan / Metal / GLES; `dx12` omitted in v24 due to upstream `gpu-allocator 0.27` / `windows 0.58` mismatch) |
+| `wgpu` | `24` | MIT OR Apache-2.0 | Cross-platform safe GPU API (`wgsl`, `vulkan-portability` [Vulkan], `dx12`, `metal`, `angle` [GLES], `webgpu`) |
 | `pollster` | `1` | Apache-2.0 OR MIT | Tiny synchronous executor for `request_adapter`/`request_device` |
+
+## Diagnostics
+
+If a `pyro.game` window appears blank on a specific GPU/driver, pass `backend = "cpu"` to `pyro.game.start({ ..., backend = "cpu" })` to force the CPU `softbuffer` path and confirm whether the issue is `wgpu` / `GpuPresenter` related. Check `pyro.game.backend_info()` and stderr `[pyro.game]` logs for adapter/fallback details.
 
 ## 5. Binary Size Delta (Linux release, LTO + strip, v0.9.8)
 
