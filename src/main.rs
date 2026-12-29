@@ -5374,6 +5374,7 @@ impl PyroApp {
 
     fn flush_lua_effects(&mut self) {
         self.lua_vm.dispatch_pnt_events();
+        self.lua_vm.drain_audio_events();
         self.lua_vm.drain_pending_deactivates();
         if self.reload_syntax_flag.replace(false) {
             if let Some(gpu) = &mut self.gpu {
@@ -9426,6 +9427,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     self.game_window = None;
                     self.game_cursor_pos = None;
                     *self.lua_vm.game_surface.borrow_mut() = None;
+                    self.lua_vm.dispatch_game_close();
                 }
                 WindowEvent::ModifiersChanged(mods) => {
                     self.modifiers = mods.state();

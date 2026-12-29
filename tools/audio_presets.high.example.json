@@ -1,0 +1,38 @@
+{
+  "voice": {
+    "format": "OGG",
+    "subtype": "OPUS",
+    "ext": ".opus",
+    "sample_rate": 24000,
+    "channels": 1,
+    "compression_level": 0.95,
+    "normalize_peak_db": -1.0
+  },
+  "music": {
+    "format": "OGG",
+    "subtype": "OPUS",
+    "ext": ".opus",
+    "sample_rate": 48000,
+    "channels": 2,
+    "compression_level": 0.84,
+    "normalize_peak_db": null
+  },
+  "ambient": {
+    "format": "OGG",
+    "subtype": "OPUS",
+    "ext": ".opus",
+    "sample_rate": 24000,
+    "channels": 1,
+    "compression_level": 0.93,
+    "normalize_peak_db": null
+  },
+  "sfx": {
+    "format": "WAV",
+    "subtype": "PCM_16",
+    "ext": ".wav",
+    "sample_rate": 0,
+    "channels": 1,
+    "compression_level": null,
+    "normalize_peak_db": null
+  }
+}

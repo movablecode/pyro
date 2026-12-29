@@ -2,6 +2,19 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-29] — v0.9.7
+
+### Added
+- **Pure-Rust Ogg Opus audio & streaming engine (`src/audio/`, `audio-opus` default feature, `ogg 0.9` + `rusty-opus 1.2`)**: zero C/CMake dependency (preserves `manylinux2014` glibc 2.17 ABI). Hybrid decode: short SFX/voice cached (16 MiB LRU for voice), `music`/`ambient` streamed via dedicated background decode thread + bounded 48 kHz stereo `f32` ring buffer. Magic-byte format detection (`RIFF/WAVE`, `OggS`+`OpusHead`), `OpusHead.pre_skip` parsing (no hardcoded 312), seamless looping with 80 ms pre-roll on seek, `.pak` audio support (`.wav`/`.opus`/`.ogg`), and `pyro.sound.*` extensions (`duration`, `position`, `is_playing`, `voice`, `duck`, `cache_stats`, `on_end`). Includes `tools/encode_audio.py`, `docs/AUDIO_OPUS.md`, and `tests/opus_poc.rs`.
+- **High-level `pyro.music.*` track library API (`src/lua_vm.rs`)**: adds `register`, `unregister`, `preload`, `set_playlist`, `play`, `queue_next`, `stop`, `pause`, `resume`, `seek`, `volume`, `set_duck`, `current`, and `on_end` built on `pyro.sound.*` (full backward compatibility preserved).
+- **`pyro.game` `.pak` & WebP sprite loading (`src/game/sprite.rs`)**: `SpriteCache::load_png_sandboxed` now supports `.pak` archive paths via `crate::pak::split_pak_path` + `open_or_get_under_roots` and decodes both PNG and WebP via magic-byte detection (`image::guess_format`, reusing existing `webp` feature).
+- **`pyro.game.on_close(fn)` callback (`src/lua_vm.rs`, `src/main.rs`)**: invoked when the independent game OS window receives `CloseRequested` (also accepted as `on_close` in `pyro.game.start` opts), eliminating `is_open()` polling.
+- **Manifest dependency semver checker (`src/plugin_manifest.rs`)**: adds zero-dependency `SemVer`, `version_satisfies`, and `check_dependencies` supporting `*`, `>=`, `>`, `<=`, `<`, `=`, `^`, `~`, and comma-separated AND clauses.
+
+### Changed
+- **Real-time safe `cpal` callbacks (`src/audio/mod.rs`)**: switched `mixer_cb.lock()` to non-blocking `try_lock()` and pre-allocated fixed scratch buffers for `I16`/`U16` output (no blocking or heap allocation inside the audio callback).
+- **Synced root `VERSION` file**: updated stale `0.8.6` to `0.9.7` to match `Cargo.toml`.
+
 ## [2026-12-29] — v0.9.6
 
 ### Fixed

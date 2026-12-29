@@ -40,11 +40,11 @@ impl Default for SpriteOpts {
     }
 }
 
-/// Bounded LRU cache of decoded sprites keyed by canonical PNG path.
+/// Bounded LRU cache of decoded sprites keyed by canonical path or `.pak` entry key.
 pub struct SpriteCache {
     cap: usize,
-    entries: HashMap<PathBuf, Arc<Sprite>>,
-    order: VecDeque<PathBuf>,
+    entries: HashMap<String, Arc<Sprite>>,
+    order: VecDeque<String>,
 }
 
 impl SpriteCache {
@@ -61,21 +61,48 @@ impl SpriteCache {
         raw: &str,
         roots: &[PathBuf],
     ) -> Result<Arc<Sprite>, String> {
+        if let Some((pak_path, inner_rel)) = crate::pak::split_pak_path(raw) {
+            let norm = crate::pak::normalize_entry_path(&inner_rel)?;
+            let supported = Path::new(&norm)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp"));
+            if !supported {
+                return Err("only .png and .webp sprites are supported".to_string());
+            }
+            let archive = crate::pak::open_or_get_under_roots(&pak_path, roots)?;
+            let key = format!("{}::{}", archive.canonical_path.display(), norm);
+            if let Some(existing) = self.entries.get(&key) {
+                let hit = Arc::clone(existing);
+                self.touch(&key);
+                return Ok(hit);
+            }
+            let bytes = archive.read_bytes(&norm)?;
+            let sprite = Arc::new(Sprite::load_from_bytes(&bytes, raw)?);
+            self.insert_lru(key, Arc::clone(&sprite));
+            return Ok(sprite);
+        }
+
         let canon = crate::pixel_layer::resolve_image_path(raw, roots)?;
-        if let Some(existing) = self.entries.get(&canon) {
+        let key = canon.to_string_lossy().into_owned();
+        if let Some(existing) = self.entries.get(&key) {
             let hit = Arc::clone(existing);
-            self.touch(&canon);
+            self.touch(&key);
             return Ok(hit);
         }
         let sprite = Arc::new(Sprite::load_png(&canon)?);
+        self.insert_lru(key, Arc::clone(&sprite));
+        Ok(sprite)
+    }
+
+    fn insert_lru(&mut self, key: String, sprite: Arc<Sprite>) {
         if self.entries.len() >= self.cap {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             }
         }
-        self.order.push_back(canon.clone());
-        self.entries.insert(canon, Arc::clone(&sprite));
-        Ok(sprite)
+        self.order.push_back(key.clone());
+        self.entries.insert(key, sprite);
     }
 
     pub fn len(&self) -> usize {
@@ -91,10 +118,11 @@ impl SpriteCache {
         self.order.clear();
     }
 
-    fn touch(&mut self, key: &PathBuf) {
+    fn touch(&mut self, key: &str) {
         if let Some(pos) = self.order.iter().position(|p| p == key) {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
         }
     }
 }
@@ -123,13 +151,28 @@ impl Sprite {
         Ok(Self { w, h, px })
     }
 
-    /// Decode a PNG file from disk into straight ARGB (`0xAARRGGBB`).
-    pub fn load_png(path: &Path) -> Result<Self, String> {
-        let img = image::open(path)
-            .map_err(|e| format!("failed to decode png {}: {e}", path.display()))?
+    /// Decode a PNG or WebP image from encoded bytes (magic-byte detected) into straight ARGB (`0xAARRGGBB`).
+    pub fn load_from_bytes(bytes: &[u8], label: &str) -> Result<Self, String> {
+        let format = image::guess_format(bytes)
+            .map_err(|e| format!("failed to detect image format for {label}: {e}"))?;
+        if !matches!(format, image::ImageFormat::Png | image::ImageFormat::WebP) {
+            return Err(format!(
+                "unsupported sprite format {format:?} for {label} (only PNG/WebP supported)"
+            ));
+        }
+        let img = image::load_from_memory_with_format(bytes, format)
+            .map_err(|e| format!("failed to decode sprite {label}: {e}"))?
             .to_rgba8();
         let (w, h) = img.dimensions();
         Self::from_rgba(w, h, img.as_raw())
+    }
+
+    /// Decode a PNG or WebP file from disk into straight ARGB (`0xAARRGGBB`).
+    /// Keeps the historical `load_png` name for internal callers; detects format by magic bytes.
+    pub fn load_png(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read sprite {}: {e}", path.display()))?;
+        Self::load_from_bytes(&bytes, &path.display().to_string())
     }
 }
 
@@ -600,10 +643,124 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.load_png_sandboxed(p3.to_str().unwrap(), &roots).unwrap();
         assert_eq!(cache.len(), 2);
-        assert!(cache.entries.contains_key(&std::fs::canonicalize(&p1).unwrap()));
-        assert!(!cache.entries.contains_key(&std::fs::canonicalize(&p2).unwrap()));
-        assert!(cache.entries.contains_key(&std::fs::canonicalize(&p3).unwrap()));
+        assert!(cache.entries.contains_key(std::fs::canonicalize(&p1).unwrap().to_string_lossy().as_ref()));
+        assert!(!cache.entries.contains_key(std::fs::canonicalize(&p2).unwrap().to_string_lossy().as_ref()));
+        assert!(cache.entries.contains_key(std::fs::canonicalize(&p3).unwrap().to_string_lossy().as_ref()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sprite_cache_loads_png_and_webp_from_pak() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!(
+            "pyro_sprite_pak_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_encoded = |fmt: image::ImageFormat, rgba: [u8; 4]| -> Vec<u8> {
+            let img = image::RgbaImage::from_pixel(4, 3, image::Rgba(rgba));
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, fmt).unwrap();
+            buf.into_inner()
+        };
+        let png_bytes = make_encoded(image::ImageFormat::Png, [20, 120, 220, 255]);
+        let webp_bytes = make_encoded(image::ImageFormat::WebP, [200, 60, 40, 255]);
+
+        let pak_path = tmp.join("game.pak");
+        {
+            let file = std::fs::File::create(&pak_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("assets/hero.png", opts).unwrap();
+            zip.write_all(&png_bytes).unwrap();
+            zip.start_file("assets/bg.webp", opts).unwrap();
+            zip.write_all(&webp_bytes).unwrap();
+            zip.start_file("assets/bad.txt", opts).unwrap();
+            zip.write_all(b"not an image").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let roots = vec![tmp.clone()];
+        let mut cache = SpriteCache::new(4);
+        let s_png = cache
+            .load_png_sandboxed(&format!("{}/assets/hero.png", pak_path.display()), &roots)
+            .unwrap();
+        assert_eq!((s_png.w, s_png.h), (4, 3));
+        assert_eq!(s_png.px[0], 0xFF14_78DC);
+
+        let s_webp = cache
+            .load_png_sandboxed(&format!("{}/assets/bg.webp", pak_path.display()), &roots)
+            .unwrap();
+        assert_eq!((s_webp.w, s_webp.h), (4, 3));
+        assert_eq!((s_webp.px[0] >> 24) & 0xFF, 255);
+
+        // Cache hit on second load
+        assert_eq!(cache.len(), 2);
+        let s_webp2 = cache
+            .load_png_sandboxed(&format!("{}/assets/bg.webp", pak_path.display()), &roots)
+            .unwrap();
+        assert!(Arc::ptr_eq(&s_webp, &s_webp2));
+
+        // Reject unsupported extension and traversal
+        assert!(cache
+            .load_png_sandboxed(&format!("{}/assets/bad.txt", pak_path.display()), &roots)
+            .is_err());
+        assert!(cache
+            .load_png_sandboxed(&format!("{}/../escape.png", pak_path.display()), &roots)
+            .is_err());
+
+        // Disk WebP direct load
+        let disk_webp = tmp.join("direct.webp");
+        std::fs::write(&disk_webp, &webp_bytes).unwrap();
+        let s_disk = cache
+            .load_png_sandboxed(disk_webp.to_str().unwrap(), &roots)
+            .unwrap();
+        assert_eq!((s_disk.w, s_disk.h), (4, 3));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_1280x720_software_blit() {
+        let mut surf = GameSurface::new(1280, 720);
+        let bg = Sprite {
+            w: 1280,
+            h: 720,
+            px: vec![0xFF20_3040; 1280 * 720],
+        };
+        let char_spr = Sprite {
+            w: 256,
+            h: 512,
+            px: vec![0xC0D0_8040; 256 * 512],
+        };
+        let frames = 120usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..frames {
+            surf.blend = BlendMode::None;
+            surf.global_alpha = 1.0;
+            blit(&mut surf, &bg, 0, 0, SpriteOpts::default());
+            surf.blend = BlendMode::Alpha;
+            for j in 0..4 {
+                let x = ((i * 3 + j * 220) % 1000) as i32;
+                let y = 160 + (j * 12) as i32;
+                blit(&mut surf, &char_spr, x, y, SpriteOpts::default());
+            }
+        }
+        let elapsed = t0.elapsed();
+        let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / frames as f64;
+        let fps = 1000.0 / ms_per_frame;
+        println!(
+            "BENCH 1280x720 (bg + 4x 256x512 alpha): {:.2} ms/frame ({:.1} fps over {} frames)",
+            ms_per_frame, fps, frames
+        );
     }
 }

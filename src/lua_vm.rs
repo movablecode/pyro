@@ -636,6 +636,8 @@ pub struct LuaVm {
     pending_deactivates: Rc<RefCell<Vec<String>>>,
     ssh_mgr: Rc<RefCell<SshManager>>,
     ssh_callbacks: Rc<RefCell<std::collections::HashMap<usize, SshCallbacks>>>,
+    /// One-shot on_end callbacks for `pyro.sound.*` voices, keyed by voice seq.
+    sound_callbacks: Rc<RefCell<std::collections::HashMap<u64, (String, RegistryKey)>>>,
     /// ssh-04b: one-shot on_result callbacks for pre-dial host key probes.
     ssh_probe_callbacks: Rc<RefCell<std::collections::HashMap<usize, RegistryKey>>>,
     xfer_mgr: Rc<RefCell<TransferManager>>,
@@ -666,6 +668,7 @@ pub struct LuaVm {
     game_on_frame: Rc<RefCell<Option<RegistryKey>>>,
     game_on_key: Rc<RefCell<Option<RegistryKey>>>,
     game_on_mouse: Rc<RefCell<Option<RegistryKey>>>,
+    game_on_close: Rc<RefCell<Option<RegistryKey>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -689,15 +692,17 @@ fn parse_sound_opts(
     opts: Option<Table>,
     default_channel: crate::audio::Channel,
     default_loop: bool,
-) -> Result<crate::audio::PlayOpts, String> {
+) -> Result<(crate::audio::PlayOpts, Option<Function>), String> {
     let mut out = crate::audio::PlayOpts {
         volume: 1.0,
         fade_sec: 0.0,
         loop_play: default_loop,
         channel: default_channel,
+        ..Default::default()
     };
+    let mut on_end: Option<Function> = None;
     let Some(t) = opts else {
-        return Ok(out);
+        return Ok((out, on_end));
     };
     match t.get::<LuaValue>("volume") {
         Ok(LuaValue::Nil) => {}
@@ -734,6 +739,52 @@ fn parse_sound_opts(
         }
         Err(e) => return Err(format!("sound opts.loop error: {e}")),
     }
+    match t.get::<LuaValue>("loop_start") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => out.loop_start_sec = Some(n),
+        Ok(LuaValue::Integer(i)) if i >= 0 => out.loop_start_sec = Some(i as f64),
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.loop_start must be a non-negative number (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.loop_start error: {e}")),
+    }
+    match t.get::<LuaValue>("loop_end") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => out.loop_end_sec = Some(n),
+        Ok(LuaValue::Integer(i)) if i >= 0 => out.loop_end_sec = Some(i as f64),
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.loop_end must be a non-negative number (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.loop_end error: {e}")),
+    }
+    match t.get::<LuaValue>("stream") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Boolean(b)) => out.stream = Some(b),
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.stream must be a boolean (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.stream error: {e}")),
+    }
+    match t.get::<LuaValue>("on_end") {
+        Ok(LuaValue::Nil) => {}
+        Ok(LuaValue::Function(f)) => on_end = Some(f),
+        Ok(other) => {
+            return Err(format!(
+                "sound opts.on_end must be a function (got {})",
+                other.type_name()
+            ));
+        }
+        Err(e) => return Err(format!("sound opts.on_end error: {e}")),
+    }
     match t.get::<LuaValue>("channel") {
         Ok(LuaValue::Nil) => {}
         Ok(LuaValue::String(s)) => {
@@ -749,7 +800,7 @@ fn parse_sound_opts(
         }
         Err(e) => return Err(format!("sound opts.channel error: {e}")),
     }
-    Ok(out)
+    Ok((out, on_end))
 }
 
 fn invoke_lua_callback<A: mlua::IntoLuaMulti>(
@@ -858,6 +909,7 @@ impl LuaVm {
         let pending_deactivates = Rc::new(RefCell::new(Vec::new()));
         let ssh_mgr = Rc::new(RefCell::new(SshManager::new()));
         let ssh_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let sound_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let ssh_probe_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let xfer_mgr = Rc::new(RefCell::new(TransferManager::new()));
         let xfer_callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
@@ -889,6 +941,7 @@ impl LuaVm {
         let game_on_frame = Rc::new(RefCell::new(None));
         let game_on_key = Rc::new(RefCell::new(None));
         let game_on_mouse = Rc::new(RefCell::new(None));
+        let game_on_close = Rc::new(RefCell::new(None));
         let vm = Self {
             lua,
             pnt,
@@ -901,6 +954,7 @@ impl LuaVm {
             pending_deactivates,
             ssh_mgr,
             ssh_callbacks,
+            sound_callbacks,
             ssh_probe_callbacks,
             xfer_mgr,
             xfer_callbacks,
@@ -930,6 +984,7 @@ impl LuaVm {
             game_on_frame,
             game_on_key,
             game_on_mouse,
+            game_on_close,
         };
         register_moonscript_on(&vm.lua)?;
         // Mirror Lua's global print() to both real stdout and the in-app Console ring buffer.
@@ -1000,6 +1055,18 @@ impl LuaVm {
             return false;
         };
         invoke_lua_callback("game", "on_mouse", &f, (x, y, button.to_string(), pressed))
+    }
+
+    pub fn dispatch_game_close(&self) -> bool {
+        let cb: Option<Function> = self
+            .game_on_close
+            .borrow()
+            .as_ref()
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let Some(f) = cb else {
+            return false;
+        };
+        invoke_lua_callback("game", "on_close", &f, ())
     }
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
@@ -1632,6 +1699,31 @@ impl LuaVm {
 
     pub fn drain_pnt_alerts(&self) -> Vec<crate::pnt::PntAlert> {
         self.pnt.borrow().drain_alerts()
+    }
+
+    pub fn drain_audio_events(&self) {
+        let events = crate::audio::drain_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            let cb_opt = self.sound_callbacks.borrow_mut().remove(&ev.seq);
+            let Some((plugin_id, key)) = cb_opt else {
+                continue;
+            };
+            if let Ok(func) = self.lua.registry_value::<Function>(&key) {
+                if let Ok(tbl) = self.lua.create_table() {
+                    let _ = tbl.set("id", ev.sound_id);
+                    let _ = tbl.set("channel", ev.channel.as_str());
+                    let _ = tbl.set("reason", ev.reason.as_str());
+                    if let Some(err) = ev.error {
+                        let _ = tbl.set("error", err);
+                    }
+                    invoke_lua_callback(&plugin_id, "sound.on_end", &func, tbl);
+                }
+            }
+            let _ = self.lua.remove_registry_value(key);
+        }
     }
 
     pub fn set_pnt_budget(&self, budget: crate::config::PntBudgetConfig) {
@@ -3863,6 +3955,21 @@ impl LuaVm {
                 })?,
             )?;
 
+            let gocl = self.game_on_close.clone();
+            game_tbl.set(
+                "on_close",
+                self.lua.create_function(move |lua, cb: Option<Function>| {
+                    let mut slot = gocl.borrow_mut();
+                    if let Some(old) = slot.take() {
+                        let _ = lua.remove_registry_value(old);
+                    }
+                    if let Some(f) = cb {
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
             let gs = self.game_surface.clone();
             game_tbl.set(
                 "key_mode",
@@ -3893,6 +4000,7 @@ impl LuaVm {
             let gof = self.game_on_frame.clone();
             let gok = self.game_on_key.clone();
             let gom = self.game_on_mouse.clone();
+            let gocl = self.game_on_close.clone();
             let start_fn = self.lua.create_function(move |lua, opts: Option<Table>| {
                 let mut w = crate::game::DEFAULT_W;
                 let mut h = crate::game::DEFAULT_H;
@@ -3934,6 +4042,13 @@ impl LuaVm {
                     }
                     if let Ok(f) = t.get::<Function>("on_mouse") {
                         let mut slot = gom.borrow_mut();
+                        if let Some(old) = slot.take() {
+                            let _ = lua.remove_registry_value(old);
+                        }
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    if let Ok(f) = t.get::<Function>("on_close") {
+                        let mut slot = gocl.borrow_mut();
                         if let Some(old) = slot.take() {
                             let _ = lua.remove_registry_value(old);
                         }
@@ -4418,7 +4533,7 @@ impl LuaVm {
         )?;
         pyro_tbl.set("clipboard", clip_tbl)?;
 
-        // --- pyro.sound.* (Lazy cpal + WAV Audio Engine) ---
+        // --- pyro.sound.* (Lazy cpal + WAV/Opus Audio Engine) ---
         let sound_tbl = self.lua.create_table()?;
         sound_tbl.set(
             "available",
@@ -4427,14 +4542,39 @@ impl LuaVm {
         let lp_sound_load = self.lazy_plugins.clone();
         sound_tbl.set(
             "load",
-            self.lua.create_function(move |lua, (id, rel_path): (String, String)| {
-                let plugin_id = current_plugin_id(lua);
-                let plugin_dir = lookup_plugin_dir(&lp_sound_load, &plugin_id);
-                match crate::audio::load(&plugin_id, plugin_dir.as_deref(), &id, &rel_path) {
-                    Ok(()) => Ok((true, Option::<String>::None)),
-                    Err(e) => Ok((false, Some(e))),
-                }
-            })?,
+            self.lua.create_function(
+                move |lua, (id, rel_path, opts): (String, String, Option<Table>)| {
+                    let stream_override = match opts {
+                        Some(t) => match t.get::<LuaValue>("stream") {
+                            Ok(LuaValue::Nil) => None,
+                            Ok(LuaValue::Boolean(b)) => Some(b),
+                            Ok(other) => {
+                                return Ok((
+                                    false,
+                                    Some(format!(
+                                        "sound load opts.stream must be a boolean (got {})",
+                                        other.type_name()
+                                    )),
+                                ));
+                            }
+                            Err(e) => return Ok((false, Some(format!("sound load opts error: {e}")))),
+                        },
+                        None => None,
+                    };
+                    let plugin_id = current_plugin_id(lua);
+                    let plugin_dir = lookup_plugin_dir(&lp_sound_load, &plugin_id);
+                    match crate::audio::load_with_opts(
+                        &plugin_id,
+                        plugin_dir.as_deref(),
+                        &id,
+                        &rel_path,
+                        stream_override,
+                    ) {
+                        Ok(()) => Ok((true, Option::<String>::None)),
+                        Err(e) => Ok((false, Some(e))),
+                    }
+                },
+            )?,
         )?;
         sound_tbl.set(
             "unload",
@@ -4444,49 +4584,101 @@ impl LuaVm {
             })?,
         )?;
         let lp_sound_play = self.lazy_plugins.clone();
+        let cb_sound_play = self.sound_callbacks.clone();
         sound_tbl.set(
             "play",
             self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
-                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Sfx, false) {
+                let (parsed, on_end) = match parse_sound_opts(opts, crate::audio::Channel::Sfx, false) {
                     Ok(o) => o,
                     Err(e) => return Ok((false, Some(e))),
                 };
                 let plugin_id = current_plugin_id(lua);
                 let plugin_dir = lookup_plugin_dir(&lp_sound_play, &plugin_id);
-                match crate::audio::play(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
-                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                match crate::audio::play_with_seq(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(Some(seq)) => {
+                        if let Some(f) = on_end {
+                            if let Ok(key) = lua.create_registry_value(f) {
+                                cb_sound_play.borrow_mut().insert(seq, (plugin_id, key));
+                            }
+                        }
+                        Ok((true, Option::<String>::None))
+                    }
+                    Ok(None) => Ok((false, Option::<String>::None)),
                     Err(e) => Ok((false, Some(e))),
                 }
             })?,
         )?;
         let lp_sound_music = self.lazy_plugins.clone();
+        let cb_sound_music = self.sound_callbacks.clone();
         sound_tbl.set(
             "music",
             self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
-                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Music, true) {
+                let (parsed, on_end) = match parse_sound_opts(opts, crate::audio::Channel::Music, true) {
                     Ok(o) => o,
                     Err(e) => return Ok((false, Some(e))),
                 };
                 let plugin_id = current_plugin_id(lua);
                 let plugin_dir = lookup_plugin_dir(&lp_sound_music, &plugin_id);
-                match crate::audio::music(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
-                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                match crate::audio::music_with_seq(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(Some(seq)) => {
+                        if let Some(f) = on_end {
+                            if let Ok(key) = lua.create_registry_value(f) {
+                                cb_sound_music.borrow_mut().insert(seq, (plugin_id, key));
+                            }
+                        }
+                        Ok((true, Option::<String>::None))
+                    }
+                    Ok(None) => Ok((false, Option::<String>::None)),
                     Err(e) => Ok((false, Some(e))),
                 }
             })?,
         )?;
         let lp_sound_ambient = self.lazy_plugins.clone();
+        let cb_sound_ambient = self.sound_callbacks.clone();
         sound_tbl.set(
             "ambient",
             self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
-                let parsed = match parse_sound_opts(opts, crate::audio::Channel::Ambient, true) {
+                let (parsed, on_end) = match parse_sound_opts(opts, crate::audio::Channel::Ambient, true) {
                     Ok(o) => o,
                     Err(e) => return Ok((false, Some(e))),
                 };
                 let plugin_id = current_plugin_id(lua);
                 let plugin_dir = lookup_plugin_dir(&lp_sound_ambient, &plugin_id);
-                match crate::audio::ambient(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
-                    Ok(ok) => Ok((ok, Option::<String>::None)),
+                match crate::audio::ambient_with_seq(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(Some(seq)) => {
+                        if let Some(f) = on_end {
+                            if let Ok(key) = lua.create_registry_value(f) {
+                                cb_sound_ambient.borrow_mut().insert(seq, (plugin_id, key));
+                            }
+                        }
+                        Ok((true, Option::<String>::None))
+                    }
+                    Ok(None) => Ok((false, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        let lp_sound_voice = self.lazy_plugins.clone();
+        let cb_sound_voice = self.sound_callbacks.clone();
+        sound_tbl.set(
+            "voice",
+            self.lua.create_function(move |lua, (id, opts): (String, Option<Table>)| {
+                let (parsed, on_end) = match parse_sound_opts(opts, crate::audio::Channel::Voice, false) {
+                    Ok(o) => o,
+                    Err(e) => return Ok((false, Some(e))),
+                };
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_voice, &plugin_id);
+                match crate::audio::voice_with_seq(&plugin_id, plugin_dir.as_deref(), &id, parsed) {
+                    Ok(Some(seq)) => {
+                        if let Some(f) = on_end {
+                            if let Ok(key) = lua.create_registry_value(f) {
+                                cb_sound_voice.borrow_mut().insert(seq, (plugin_id, key));
+                            }
+                        }
+                        Ok((true, Option::<String>::None))
+                    }
+                    Ok(None) => Ok((false, Option::<String>::None)),
                     Err(e) => Ok((false, Some(e))),
                 }
             })?,
@@ -4511,7 +4703,311 @@ impl LuaVm {
                 }
             })?,
         )?;
+        let lp_sound_dur = self.lazy_plugins.clone();
+        sound_tbl.set(
+            "duration",
+            self.lua.create_function(move |lua, id_or_ch: String| {
+                let plugin_id = current_plugin_id(lua);
+                let plugin_dir = lookup_plugin_dir(&lp_sound_dur, &plugin_id);
+                Ok(crate::audio::duration(&plugin_id, plugin_dir.as_deref(), &id_or_ch))
+            })?,
+        )?;
+        sound_tbl.set(
+            "position",
+            self.lua.create_function(|lua, ch_or_id: String| {
+                let plugin_id = current_plugin_id(lua);
+                Ok(crate::audio::position(&plugin_id, &ch_or_id))
+            })?,
+        )?;
+        sound_tbl.set(
+            "is_playing",
+            self.lua.create_function(|lua, ch_or_id: String| {
+                let plugin_id = current_plugin_id(lua);
+                Ok(crate::audio::is_playing(&plugin_id, &ch_or_id))
+            })?,
+        )?;
+        sound_tbl.set(
+            "duck",
+            self.lua.create_function(|_, opts: Option<Table>| {
+                let mut cfg = crate::audio::get_duck();
+                if let Some(t) = opts {
+                    if let Ok(LuaValue::Boolean(b)) = t.get::<LuaValue>("enabled") {
+                        cfg.enabled = b;
+                    }
+                    match t.get::<LuaValue>("gain") {
+                        Ok(LuaValue::Nil) => {}
+                        Ok(LuaValue::Number(n)) if n.is_finite() => cfg.gain = n as f32,
+                        Ok(LuaValue::Integer(i)) => cfg.gain = i as f32,
+                        Ok(other) => {
+                            return Ok((
+                                false,
+                                Some(format!("duck.gain must be a finite number (got {})", other.type_name())),
+                            ));
+                        }
+                        Err(e) => return Ok((false, Some(format!("duck.gain error: {e}")))),
+                    }
+                    match t.get::<LuaValue>("attack") {
+                        Ok(LuaValue::Nil) => {}
+                        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => cfg.attack_sec = n as f32,
+                        Ok(LuaValue::Integer(i)) if i >= 0 => cfg.attack_sec = i as f32,
+                        Ok(other) => {
+                            return Ok((
+                                false,
+                                Some(format!("duck.attack must be non-negative (got {})", other.type_name())),
+                            ));
+                        }
+                        Err(e) => return Ok((false, Some(format!("duck.attack error: {e}")))),
+                    }
+                    match t.get::<LuaValue>("release") {
+                        Ok(LuaValue::Nil) => {}
+                        Ok(LuaValue::Number(n)) if n.is_finite() && n >= 0.0 => cfg.release_sec = n as f32,
+                        Ok(LuaValue::Integer(i)) if i >= 0 => cfg.release_sec = i as f32,
+                        Ok(other) => {
+                            return Ok((
+                                false,
+                                Some(format!("duck.release must be non-negative (got {})", other.type_name())),
+                            ));
+                        }
+                        Err(e) => return Ok((false, Some(format!("duck.release error: {e}")))),
+                    }
+                    if let Ok(LuaValue::Table(chs)) = t.get::<LuaValue>("channels") {
+                        let mut parsed = Vec::new();
+                        for v in chs.sequence_values::<String>() {
+                            if let Ok(name) = v {
+                                if let Some(ch) = crate::audio::Channel::parse(&name) {
+                                    parsed.push(ch);
+                                } else {
+                                    return Ok((false, Some(format!("unknown duck channel: {name}"))));
+                                }
+                            }
+                        }
+                        if !parsed.is_empty() {
+                            cfg.channels = parsed;
+                        }
+                    }
+                }
+                match crate::audio::set_duck(cfg) {
+                    Ok(()) => Ok((true, Option::<String>::None)),
+                    Err(e) => Ok((false, Some(e))),
+                }
+            })?,
+        )?;
+        sound_tbl.set(
+            "cache_stats",
+            self.lua.create_function(|lua, ()| {
+                let s = crate::audio::cache_stats();
+                let t = lua.create_table()?;
+                t.set("used_bytes", s.used_bytes)?;
+                t.set("limit_bytes", s.limit_bytes)?;
+                t.set("entries", s.entries)?;
+                Ok(t)
+            })?,
+        )?;
         pyro_tbl.set("sound", sound_tbl)?;
+
+        // --- pyro.music.* (High-level track library & music deck built on pyro.sound.*) ---
+        let music_init: Function = self.lua.load(r#"
+local pyro = ...
+do
+  local sound = pyro.sound
+  local tracks = {}
+  local playlist = {}
+  local playlist_idx = 0
+  local cur_id = nil
+  local cur_volume = 1.0
+  local cur_loop = "one"
+  local cur_paused = false
+  local next_queued = nil
+  local end_cb = nil
+
+  local function fire_end(id, reason)
+    if type(end_cb) == "function" then
+      pcall(end_cb, id, reason)
+    end
+  end
+
+  local function normalize_loop(v)
+    if v == nil then return "one" end
+    if v == true then return "one" end
+    if v == false then return "none" end
+    if v == "one" or v == "none" or v == "all" then return v end
+    return nil
+  end
+
+  local music = {}
+
+  function music.register(id, rel_path, meta)
+    if type(id) ~= "string" or id == "" then return false, "track id is empty" end
+    local ok, err = sound.load(id, rel_path, { stream = true })
+    if not ok then return false, err end
+    tracks[id] = { path = rel_path, meta = meta }
+    return true, nil
+  end
+
+  function music.unregister(id)
+    if cur_id == id then
+      sound.stop("music")
+      cur_id = nil
+    end
+    tracks[id] = nil
+    return sound.unload(id)
+  end
+
+  function music.preload(id)
+    local t = tracks[id]
+    if not t then return false, "unknown track id: " .. tostring(id) end
+    return sound.load(id, t.path, { stream = true })
+  end
+
+  function music.set_playlist(ids)
+    if type(ids) ~= "table" then return false, "playlist must be an array table" end
+    local out = {}
+    for i = 1, #ids do
+      local id = ids[i]
+      if type(id) ~= "string" or id == "" then
+        return false, "playlist entry must be a non-empty string"
+      end
+      out[i] = id
+    end
+    playlist = out
+    playlist_idx = 0
+    return true, nil
+  end
+
+  function music.play(id, opts)
+    opts = opts or {}
+    if type(id) ~= "string" or id == "" then return false, "track id is empty" end
+    local loop_mode = normalize_loop(opts.loop)
+    if not loop_mode then return false, "invalid loop mode (use none|one|all)" end
+    if cur_id == id and not opts.restart and sound.is_playing("music") and not cur_paused then
+      return true, nil
+    end
+    local vol = opts.volume
+    if vol == nil then vol = cur_volume end
+    local fade = opts.fade_in or opts.fade or opts.crossfade or 0.0
+    local user_on_end = opts.on_end
+    local sound_opts = {
+      volume = vol,
+      fade = fade,
+      loop = (loop_mode == "one"),
+      loop_start = opts.loop_start,
+      loop_end = opts.loop_end,
+      stream = opts.stream,
+      on_end = function(ev)
+        local reason = ev and ev.reason or "ended"
+        if type(user_on_end) == "function" then pcall(user_on_end, ev) end
+        if reason == "ended" then
+          if next_queued then
+            local q = next_queued
+            next_queued = nil
+            music.play(q.id, q.opts)
+            return
+          end
+          if cur_loop == "all" and #playlist > 0 then
+            playlist_idx = (playlist_idx % #playlist) + 1
+            music.play(playlist[playlist_idx], { loop = "all", volume = cur_volume })
+            return
+          end
+        end
+        if cur_id == id and reason ~= "replaced" then
+          cur_id = nil
+          cur_paused = false
+        end
+        fire_end(id, reason)
+      end,
+    }
+    local ok, err = sound.music(id, sound_opts)
+    if not ok then
+      if err then return false, err end
+      -- Fail-open (no audio device): track stays stopped without error.
+      return false, nil
+    end
+    cur_id = id
+    cur_volume = vol
+    cur_loop = loop_mode
+    cur_paused = false
+    for i = 1, #playlist do
+      if playlist[i] == id then playlist_idx = i break end
+    end
+    return true, nil
+  end
+
+  function music.queue_next(id, opts)
+    if type(id) ~= "string" or id == "" then return false, "track id is empty" end
+    next_queued = { id = id, opts = opts or {} }
+    return true, nil
+  end
+
+  function music.stop(_fade_sec)
+    local prev = cur_id
+    next_queued = nil
+    cur_id = nil
+    cur_paused = false
+    sound.stop("music")
+    if prev then fire_end(prev, "stopped") end
+  end
+
+  function music.pause()
+    if not cur_id then return false, "no active track" end
+    cur_paused = true
+    sound.stop("music")
+    return true, nil
+  end
+
+  function music.resume(fade_sec)
+    if not cur_id or not cur_paused then return false, "music is not paused" end
+    return music.play(cur_id, { volume = cur_volume, fade_in = fade_sec or 0.0, loop = cur_loop, restart = true })
+  end
+
+  function music.seek(_sec)
+    return false, "seek is not yet supported on the active audio backend"
+  end
+
+  function music.volume(vol)
+    local ok, err = sound.volume("music", vol)
+    if ok then cur_volume = vol end
+    return ok, err
+  end
+
+  function music.set_duck(opts)
+    opts = opts or {}
+    local gain = opts.level
+    if gain == nil then gain = opts.gain end
+    return sound.duck({
+      enabled = opts.enabled,
+      gain = gain,
+      attack = opts.attack,
+      release = opts.release,
+      channels = opts.channels or { "music" },
+    })
+  end
+
+  function music.current()
+    if not cur_id then return nil end
+    local state = cur_paused and "paused" or (sound.is_playing("music") and "playing" or "stopped")
+    return {
+      id = cur_id,
+      state = state,
+      position = sound.position("music"),
+      duration = sound.duration(cur_id),
+      volume = cur_volume,
+      loop = cur_loop,
+      paused = cur_paused,
+    }
+  end
+
+  function music.on_end(fn)
+    if fn ~= nil and type(fn) ~= "function" then
+      return false, "on_end callback must be a function or nil"
+    end
+    end_cb = fn
+    return true, nil
+  end
+
+  pyro.music = music
+end
+"#).into_function()?;
+        music_init.call::<()>(pyro_tbl.clone())?;
 
         // --- pyro.ssh.* (PTY + OpenSSH Client Bridge) ---
         let ssh_tbl: Table = pyro_tbl.get("ssh")?;
@@ -14148,5 +14644,84 @@ mod sound_api_tests {
         assert!(vm.popup_cursor_spec(7).is_none());
         assert!(vm.active_popup_cursor_spec().is_none());
         assert!(vm.cursor_cache_generation() > gen_before);
+    }
+
+    #[test]
+    fn pyro_sound_extended_api_and_duck_defaults() {
+        let vm = make_vm();
+        let (dur_nil, pos_nil, playing, duck_ok, bad_duck_ok, used, limit): (
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            usize,
+            usize,
+        ) = vm
+            .lua
+            .load(
+                r#"
+                local d = pyro.sound.duration("nope")
+                local p = pyro.sound.position("voice")
+                local pl = pyro.sound.is_playing("voice")
+                local dok = pyro.sound.duck({ enabled = true, gain = 0.35, attack = 0.15, release = 0.35, channels = { "music" } })
+                local bdok = pyro.sound.duck({ attack = -1 })
+                -- reset back to default OFF
+                pyro.sound.duck({ enabled = false })
+                local cs = pyro.sound.cache_stats()
+                return d == nil, p == nil, pl, dok, bdok, cs.used_bytes, cs.limit_bytes
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(dur_nil);
+        assert!(pos_nil);
+        assert!(!playing);
+        assert!(duck_ok);
+        assert!(!bad_duck_ok);
+        let _ = used;
+        assert!(limit > 0);
+    }
+
+    #[test]
+    fn pyro_music_api_and_game_on_close() {
+        let vm = make_vm();
+        let (has_funcs, close_fired, seek_ok): (bool, bool, bool) = vm
+            .lua
+            .load(
+                r#"
+                local m = pyro.music
+                local ok = type(m) == "table"
+                    and type(m.register) == "function"
+                    and type(m.unregister) == "function"
+                    and type(m.preload) == "function"
+                    and type(m.set_playlist) == "function"
+                    and type(m.play) == "function"
+                    and type(m.queue_next) == "function"
+                    and type(m.stop) == "function"
+                    and type(m.pause) == "function"
+                    and type(m.resume) == "function"
+                    and type(m.seek) == "function"
+                    and type(m.volume) == "function"
+                    and type(m.set_duck) == "function"
+                    and type(m.current) == "function"
+                    and type(m.on_end) == "function"
+                local pl_ok = m.set_playlist({ "t1", "t2" })
+                local q_ok = m.queue_next("t2", { loop = "one" })
+                local dk_ok = m.set_duck({ enabled = false, level = 0.35 })
+                local s_ok = m.seek(1.0)
+                _G.__closed_flag = false
+                pyro.game.on_close(function() _G.__closed_flag = true end)
+                return ok and pl_ok and q_ok and dk_ok, _G.__closed_flag, s_ok
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(has_funcs);
+        assert!(!close_fired);
+        assert!(!seek_ok);
+        assert!(vm.dispatch_game_close());
+        let after: bool = vm.lua.load("return _G.__closed_flag").eval().unwrap();
+        assert!(after);
     }
 }
