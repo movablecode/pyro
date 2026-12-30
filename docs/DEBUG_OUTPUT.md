@@ -16,4 +16,4 @@ When a game launches via `pyro.game.start(...)` (including `acm` / `adm` games),
   - `pyro.debug_output.log(level, msg)` → `true` (`level`: `"info"` | `"warn"` | `"error"` | `"print"`; mirrored into `ConsoleLog` and immediately reflected in open Debug Output tabs).
 
 ## See Also
-- [GPU Robustness & Fail-Open Architecture (`GPU_ROBUSTNESS.md`)](GPU_ROBUSTNESS.md)
+- [Robust Code Principles (`ROBUST_CODE.md`)](ROBUST_CODE.md)
