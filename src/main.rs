@@ -4,6 +4,7 @@ mod audio;
 mod canvas;
 mod clipboard;
 mod console;
+mod console_repl;
 mod config;
 mod editor;
 #[cfg_attr(not(test), allow(dead_code))] // m2-01b/m2-01c grow the runtime use of this
@@ -4781,6 +4782,8 @@ struct PyroApp {
     tui_window: Option<TuiWindow>,
     game_window: Option<game::window::GameWindow>,
     debug_output_tabs: Vec<DebugOutputTab>,
+    console_repls: RefCell<std::collections::HashMap<usize, console_repl::ConsoleRepl>>,
+    pending_repl_cmds: RefCell<Vec<(usize, String)>>,
     game_cursor_pos: Option<(f64, f64)>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
@@ -5082,6 +5085,8 @@ impl PyroApp {
             tui_window: None,
             game_window: None,
             debug_output_tabs: Vec::new(),
+            console_repls: RefCell::new(std::collections::HashMap::new()),
+            pending_repl_cmds: RefCell::new(Vec::new()),
             game_cursor_pos: None,
             screenshot_out,
             preferred_visual_x: None,
@@ -5391,6 +5396,10 @@ impl PyroApp {
             let title = custom_title.as_deref().unwrap_or("Debug Output");
             self.open_debug_output_tab(title, 0, true);
         }
+        if self.lua_vm.console_repl_pending_open.replace(false) {
+            self.open_console_repl_tab();
+        }
+        self.flush_pending_repl_cmds();
         self.sync_live_debug_output_tab();
         if self.reload_syntax_flag.replace(false) {
             if let Some(gpu) = &mut self.gpu {
@@ -5474,6 +5483,7 @@ impl PyroApp {
     /// every split pane PTY that died with the group (ids `close_tab_at`
     /// parked), then the tab's own session (drops the callback table).
     fn emit_term_close_tab(&mut self, tid: usize) {
+        self.console_repls.borrow_mut().remove(&tid);
         let panes = self.workspace.borrow_mut().drain_closed_group_panes(tid);
         for pane in panes {
             self.lua_vm.emit_term_pane_close(tid, pane);
@@ -5485,6 +5495,9 @@ impl PyroApp {
     /// under the tab id; the event carries the focused pane's session id so
     /// the plugin can route split panes to the right PTY.
     fn emit_term_input_focused(&self, pane_id: usize, data: &[u8]) {
+        if self.handle_console_repl_input(pane_id, data) {
+            return;
+        }
         let tab_tid = self
             .workspace
             .borrow()
@@ -6244,6 +6257,11 @@ impl PyroApp {
                 t.bracketed_paste
             })
             .unwrap_or(false);
+        let paste_bytes = terminal::paste_send_bytes(text, bracketed);
+        if self.handle_console_repl_input(tid, &paste_bytes) {
+            self.request_redraw();
+            return;
+        }
         self.lua_vm
             .emit_term_input_as(
                 self.workspace
@@ -6251,7 +6269,7 @@ impl PyroApp {
                     .active_terminal_tab_id()
                     .unwrap_or(tid),
                 tid,
-                &terminal::paste_send_bytes(text, bracketed),
+                &paste_bytes,
             );
         self.request_redraw();
     }
@@ -6501,6 +6519,7 @@ impl PyroApp {
             PaletteItem { id: "open_keybindings".into(), label: "Config: Key Bindings...".into() },
             PaletteItem { id: "help:context".into(), label: "Help: Keys for This Context (F1)".into() },
             PaletteItem { id: "console:open".into(), label: "Tools: Open Console (Ctrl+Shift+C)".into() },
+            PaletteItem { id: "console:repl".into(), label: "Console: REPL".into() },
             PaletteItem { id: "debug_output:open".into(), label: "Debug: Output".into() },
             PaletteItem { id: "console:clear".into(), label: "Tools: Clear Console Log".into() },
             PaletteItem { id: "console:save".into(), label: "Tools: Save Console Log...".into() },
@@ -7253,6 +7272,7 @@ impl PyroApp {
             // global-nav subset) sees it, opens the focused context's keys.
             "help:context" => self.open_context_help(),
             "console:open" => self.open_console_tab(),
+            "console:repl" => self.open_console_repl_tab(),
             "debug_output:open" => self.open_debug_output_tab("Debug Output", 0, true),
             "console:clear" => {
                 crate::console::clear();
@@ -8902,6 +8922,177 @@ impl PyroApp {
             });
         }
         self.request_redraw();
+    }
+
+    fn open_console_repl_tab(&mut self) {
+        let existing = {
+            let ws = self.workspace.borrow();
+            let repl_ids = self.console_repls.borrow();
+            ws.tabs.iter().enumerate().find_map(|(idx, t)| {
+                let tid = t.terminal_id()?;
+                if repl_ids.contains_key(&tid) {
+                    Some((idx, tid))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((tab_idx, _)) = existing {
+            self.workspace.borrow_mut().switch_tab(tab_idx);
+            self.request_redraw();
+            return;
+        }
+        let repl = console_repl::ConsoleRepl::new();
+        let prompt = repl.render_prompt_bytes();
+        let tid = self.workspace.borrow_mut().open_terminal_tab(
+            console_repl::TAB_TITLE,
+            console_repl::DEFAULT_COLS,
+            console_repl::DEFAULT_ROWS,
+        );
+        if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(tid) {
+            term.write_bytes(&console_repl::banner_bytes());
+            term.write_bytes(&prompt);
+        }
+        self.console_repls.borrow_mut().insert(tid, repl);
+        self.request_redraw();
+    }
+
+    fn handle_console_repl_input(&self, term_id: usize, data: &[u8]) -> bool {
+        let actions = {
+            let mut repls = self.console_repls.borrow_mut();
+            let Some(repl) = repls.get_mut(&term_id) else {
+                return false;
+            };
+            repl.feed_bytes(data)
+        };
+        for act in actions {
+            match act {
+                console_repl::ReplAction::Output(bytes) => {
+                    if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                        term.scroll_offset = 0;
+                        term.write_bytes(&bytes);
+                    }
+                }
+                console_repl::ReplAction::ClearScreen => {
+                    let prompt = self
+                        .console_repls
+                        .borrow()
+                        .get(&term_id)
+                        .map(|r| r.render_prompt_bytes())
+                        .unwrap_or_default();
+                    if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                        term.scroll_offset = 0;
+                        term.write_bytes(b"\x1b[2J\x1b[H");
+                        term.write_bytes(&console_repl::banner_bytes());
+                        term.write_bytes(&prompt);
+                    }
+                }
+                console_repl::ReplAction::RedrawLine => {
+                    let prompt = self
+                        .console_repls
+                        .borrow()
+                        .get(&term_id)
+                        .map(|r| r.render_prompt_bytes())
+                        .unwrap_or_default();
+                    if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                        term.scroll_offset = 0;
+                        term.write_bytes(&prompt);
+                    }
+                }
+                console_repl::ReplAction::Submit(cmd) => {
+                    let mut defer_prompt = false;
+                    match cmd {
+                        console_repl::ReplCommand::Help => {
+                            if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                                term.write_bytes(&console_repl::format_help_bytes());
+                            }
+                        }
+                        console_repl::ReplCommand::Clear => {
+                            if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                                term.scroll_offset = 0;
+                                term.write_bytes(b"\x1b[2J\x1b[H");
+                                term.write_bytes(&console_repl::banner_bytes());
+                            }
+                        }
+                        console_repl::ReplCommand::History => {
+                            let bytes = self
+                                .console_repls
+                                .borrow()
+                                .get(&term_id)
+                                .map(|r| console_repl::format_history_bytes(r.history()))
+                                .unwrap_or_default();
+                            if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                                term.write_bytes(&bytes);
+                            }
+                        }
+                        console_repl::ReplCommand::PaletteCmd(id) => {
+                            self.pending_repl_cmds.borrow_mut().push((term_id, id));
+                            defer_prompt = true;
+                        }
+                        console_repl::ReplCommand::Lua(code) => {
+                            let (prints, res) = self.lua_vm.eval_console_lua(&code);
+                            if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                                for line in prints {
+                                    term.write_bytes(&console_repl::format_stdout_bytes(&line));
+                                }
+                                match res {
+                                    Ok(Some(val)) => {
+                                        term.write_bytes(&console_repl::format_result_bytes(&val));
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        term.write_bytes(&console_repl::format_error_bytes(&err));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !defer_prompt {
+                        let prompt = self
+                            .console_repls
+                            .borrow()
+                            .get(&term_id)
+                            .map(|r| r.render_prompt_bytes())
+                            .unwrap_or_default();
+                        if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                            term.scroll_offset = 0;
+                            term.write_bytes(&prompt);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn flush_pending_repl_cmds(&mut self) {
+        let cmds: Vec<(usize, String)> = self.pending_repl_cmds.borrow_mut().drain(..).collect();
+        for (term_id, id) in cmds {
+            if id == "console:repl" {
+                if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                    term.write_bytes(&console_repl::format_result_bytes("already in Console REPL"));
+                }
+            } else {
+                let ok = self.execute_command(&id, None);
+                if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                    if ok {
+                        term.write_bytes(&console_repl::format_result_bytes(&format!("executed: {id}")));
+                    } else {
+                        term.write_bytes(&console_repl::format_error_bytes(&format!("unknown command: {id}")));
+                    }
+                }
+            }
+            let prompt = self
+                .console_repls
+                .borrow()
+                .get(&term_id)
+                .map(|r| r.render_prompt_bytes())
+                .unwrap_or_default();
+            if let Some(term) = self.workspace.borrow_mut().terminal_by_id_mut(term_id) {
+                term.scroll_offset = 0;
+                term.write_bytes(&prompt);
+            }
+        }
     }
 
     fn sync_live_debug_output_tab(&mut self) {

@@ -662,6 +662,7 @@ pub struct LuaVm {
     pub game_pending_present: Rc<Cell<bool>>,
     pub debug_output_pending_open: Rc<Cell<bool>>,
     pub debug_output_pending_title: Rc<RefCell<Option<String>>>,
+    pub console_repl_pending_open: Rc<Cell<bool>>,
     game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
     game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
     game_next_sprite: Rc<Cell<u32>>,
@@ -948,6 +949,7 @@ impl LuaVm {
         let game_pending_present = Rc::new(Cell::new(false));
         let debug_output_pending_open = Rc::new(Cell::new(false));
         let debug_output_pending_title = Rc::new(RefCell::new(None));
+        let console_repl_pending_open = Rc::new(Cell::new(false));
         let game_sprite_cache = Rc::new(RefCell::new(crate::game::sprite::SpriteCache::new(
             crate::game::sprite::DEFAULT_CACHE_CAP,
         )));
@@ -996,6 +998,7 @@ impl LuaVm {
             game_pending_present,
             debug_output_pending_open,
             debug_output_pending_title,
+            console_repl_pending_open,
             game_sprite_cache,
             game_sprites,
             game_next_sprite,
@@ -1165,6 +1168,83 @@ impl LuaVm {
             }
         }
         self.drain_pending_deactivates();
+    }
+
+    /// Evaluates a user-typed Console REPL line in the main Lua VM.
+    ///
+    /// Tries expression form (`return <code>`) first, then statement form.
+    /// Temporarily wraps `_G.print` to capture inline stdout (always restored).
+    /// Returns `(captured_print_lines, Ok(optional_formatted_result) | Err(msg))`.
+    pub fn eval_console_lua(&self, code: &str) -> (Vec<String>, Result<Option<String>, String>) {
+        let lua = &self.lua;
+        let globals = lua.globals();
+        let captured: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let orig_print: mlua::Value = globals.get("print").unwrap_or(mlua::Value::Nil);
+        let tostring_fn: Option<Function> = globals.get("tostring").ok();
+
+        let capture_installed = if let Ok(wrapper) = {
+            let cap = captured.clone();
+            let orig = orig_print.clone();
+            let ts = tostring_fn.clone();
+            lua.create_function(move |_, args: mlua::MultiValue| {
+                let mut parts = Vec::with_capacity(args.len());
+                for v in &args {
+                    let s = if let Some(ref f) = ts {
+                        f.call::<String>(v.clone()).unwrap_or_else(|_| format!("{v:?}"))
+                    } else {
+                        format!("{v:?}")
+                    };
+                    parts.push(s);
+                }
+                cap.borrow_mut().push(parts.join("\t"));
+                if let mlua::Value::Function(ref f) = orig {
+                    let _ = f.call::<()>(args);
+                }
+                Ok(())
+            })
+        } {
+            globals.set("print", wrapper).is_ok()
+        } else {
+            false
+        };
+
+        let expr_src = format!("return {code}");
+        let chunk_res = lua
+            .load(&expr_src)
+            .set_name("console_repl")
+            .into_function()
+            .or_else(|_| lua.load(code).set_name("console_repl").into_function());
+
+        let eval_res = match chunk_res {
+            Err(e) => Err(e.to_string()),
+            Ok(func) => match func.call::<mlua::MultiValue>(()) {
+                Err(e) => Err(e.to_string()),
+                Ok(values) => {
+                    if values.is_empty() {
+                        Ok(None)
+                    } else {
+                        let mut parts = Vec::with_capacity(values.len());
+                        for v in values {
+                            let s = if let Some(ref f) = tostring_fn {
+                                f.call::<String>(v.clone()).unwrap_or_else(|_| format!("{v:?}"))
+                            } else {
+                                format!("{v:?}")
+                            };
+                            parts.push(s);
+                        }
+                        Ok(Some(parts.join("\t")))
+                    }
+                }
+            },
+        };
+
+        if capture_installed {
+            let _ = globals.set("print", orig_print);
+        }
+
+        let lines = captured.borrow().clone();
+        (lines, eval_res)
     }
 
     /// Returns true if any live Workarea TUI tab is still owned by `plugin_id`.
@@ -4265,6 +4345,20 @@ impl LuaVm {
                 })?,
             )?;
             pyro_tbl.set("debug_output", dbg_tbl)?;
+        }
+
+        // --- pyro.console.* (built-in interactive Lua/command REPL tab) ---
+        {
+            let con_tbl = self.lua.create_table()?;
+            let flag = self.console_repl_pending_open.clone();
+            con_tbl.set(
+                "open",
+                self.lua.create_function(move |_, ()| {
+                    flag.set(true);
+                    Ok(true)
+                })?,
+            )?;
+            pyro_tbl.set("console", con_tbl)?;
         }
 
         // --- pyro.term_profiles.* (term-01: local terminal profiles) ---
@@ -14951,6 +15045,40 @@ mod sound_api_tests {
         assert!(entries.iter().any(|e| e.text == "[WARN] acm-warn-line" && e.stream == crate::console::LogStream::Stderr));
         assert!(entries.iter().any(|e| e.text == "acm-err-line" && e.stream == crate::console::LogStream::Stderr));
         assert!(entries.iter().any(|e| e.text == "acm-print-line" && e.stream == crate::console::LogStream::Stdout));
+    }
+
+    #[test]
+    fn pyro_console_open_sets_pending_flag() {
+        let vm = make_vm();
+        assert!(!vm.console_repl_pending_open.get());
+        let ok: bool = vm.lua.load("return pyro.console.open()").eval().unwrap();
+        assert!(ok);
+        assert!(vm.console_repl_pending_open.get());
+    }
+
+    #[test]
+    fn eval_console_lua_expr_stmt_print_and_error() {
+        let vm = make_vm();
+        let (out, res) = vm.eval_console_lua("1 + 2");
+        assert!(out.is_empty());
+        assert_eq!(res, Ok(Some("3".into())));
+
+        let (out, res) = vm.eval_console_lua("x = 42");
+        assert!(out.is_empty());
+        assert_eq!(res, Ok(None));
+        let (_, res2) = vm.eval_console_lua("x * 2");
+        assert_eq!(res2, Ok(Some("84".into())));
+
+        let (out, res) = vm.eval_console_lua(r#"print("hello", 7)"#);
+        assert_eq!(out, vec!["hello\t7".to_string()]);
+        assert_eq!(res, Ok(None));
+
+        // Runtime error does not panic and restores _G.print.
+        let (_, err) = vm.eval_console_lua(r#"error("boom")"#);
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("boom"));
+        let (out2, _) = vm.eval_console_lua(r#"print("still-ok")"#);
+        assert_eq!(out2, vec!["still-ok".to_string()]);
     }
 
     #[test]
