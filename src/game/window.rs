@@ -148,6 +148,35 @@ pub fn blit_scaled(src: &[u32], sw: u32, sh: u32, dst: &mut [u32], dw: u32, dh: 
 
 pub const MAX_TITLE_ADAPTER_CHARS: usize = 40;
 
+/// Clamp a requested physical surface size to `max_dim` while preserving aspect ratio.
+/// Returns `(clamped_w, clamped_h, was_clamped)`.
+pub fn clamp_surface_size(width: u32, height: u32, max_dim: u32) -> (u32, u32, bool) {
+    let limit = max_dim.max(1);
+    let w = width.max(1);
+    let h = height.max(1);
+    if w <= limit && h <= limit {
+        return (w, h, false);
+    }
+    let scale = (limit as f64) / (w.max(h) as f64);
+    let cw = ((w as f64 * scale).floor() as u32).clamp(1, limit);
+    let ch = ((h as f64 * scale).floor() as u32).clamp(1, limit);
+    (cw, ch, true)
+}
+
+#[cfg(feature = "gpu")]
+fn try_configure_surface(
+    device: &wgpu::Device,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(format!("wgpu Surface::configure validation error: {err}"));
+    }
+    Ok(())
+}
+
 pub fn truncate_adapter_name(name: &str, max_chars: usize) -> String {
     let trimmed = name.trim();
     if trimmed.chars().count() <= max_chars {
@@ -226,7 +255,7 @@ impl GpuPresenter {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pyro-game-wgpu-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
@@ -241,8 +270,14 @@ impl GpuPresenter {
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "wgpu surface reports no supported formats".to_string())?;
         let size = window.inner_size();
-        let width = size.width.max(1);
-        let height = size.height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let (width, height, clamped) = clamp_surface_size(size.width, size.height, max_dim);
+        if clamped {
+            crate::log_diag(&format!(
+                "[pyro.game] wgpu surface size {}x{} exceeded max_texture_dimension_2d={} -> clamped to {}x{}",
+                size.width, size.height, max_dim, width, height
+            ));
+        }
         let alpha_mode = caps
             .alpha_modes
             .first()
@@ -250,8 +285,8 @@ impl GpuPresenter {
             .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
         let present_mode = wgpu::PresentMode::AutoVsync;
         crate::log_diag(&format!(
-            "[pyro.game] wgpu surface caps: size={}x{} formats={:?} alpha_modes={:?} present_modes={:?} chosen=(format={:?}, alpha={:?}, present={:?})",
-            width, height, caps.formats, caps.alpha_modes, caps.present_modes, format, alpha_mode, present_mode
+            "[pyro.game] wgpu surface caps: size={}x{} (max_tex={}) formats={:?} alpha_modes={:?} present_modes={:?} chosen=(format={:?}, alpha={:?}, present={:?})",
+            width, height, max_dim, caps.formats, caps.alpha_modes, caps.present_modes, format, alpha_mode, present_mode
         ));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -263,7 +298,7 @@ impl GpuPresenter {
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
+        try_configure_surface(&device, &surface, &config)?;
         crate::log_diag("[pyro.game] wgpu surface configured OK");
         let ctx = crate::gpu_backend::GpuContext::from_device_queue(device, queue, format);
         let mut presenter = Self {
@@ -325,10 +360,18 @@ impl GpuPresenter {
         if win_w == 0 || win_h == 0 || surf.w == 0 || surf.h == 0 {
             return Ok(());
         }
-        if self.config.width != win_w || self.config.height != win_h {
-            self.config.width = win_w;
-            self.config.height = win_h;
-            self.surface.configure(&self.ctx.device, &self.config);
+        let max_dim = self.ctx.device.limits().max_texture_dimension_2d;
+        let (cw, ch, clamped) = clamp_surface_size(win_w, win_h, max_dim);
+        if self.config.width != cw || self.config.height != ch {
+            if clamped {
+                crate::log_diag(&format!(
+                    "[pyro.game] wgpu resize {}x{} exceeded max_texture_dimension_2d={} -> clamped to {}x{}",
+                    win_w, win_h, max_dim, cw, ch
+                ));
+            }
+            self.config.width = cw;
+            self.config.height = ch;
+            try_configure_surface(&self.ctx.device, &self.surface, &self.config)?;
         }
         self.ensure_fb_texture(surf.w, surf.h);
         let needed = (surf.w as usize) * (surf.h as usize) * 4;
@@ -370,7 +413,7 @@ impl GpuPresenter {
                     "[pyro.game] wgpu surface {:?} ({}x{}), reconfiguring",
                     err, self.config.width, self.config.height
                 ));
-                self.surface.configure(&self.ctx.device, &self.config);
+                try_configure_surface(&self.ctx.device, &self.surface, &self.config)?;
                 return Ok(());
             }
             Err(e) => return Err(format!("wgpu acquire failed: {e}")),
@@ -633,7 +676,15 @@ impl GameWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_title_cpu, format_title_gpu, format_title_probing, truncate_adapter_name};
+    use super::{clamp_surface_size, format_title_cpu, format_title_gpu, format_title_probing, truncate_adapter_name};
+
+    #[test]
+    fn clamp_surface_size_handles_hidpi_and_limits() {
+        assert_eq!(clamp_surface_size(2240, 1680, 2048), (2048, 1536, true));
+        assert_eq!(clamp_surface_size(2240, 1680, 16384), (2240, 1680, false));
+        assert_eq!(clamp_surface_size(1000, 4000, 2048), (512, 2048, true));
+        assert_eq!(clamp_surface_size(0, 0, 2048), (1, 1, false));
+    }
 
     #[test]
     fn backend_probe_title_formatting() {
