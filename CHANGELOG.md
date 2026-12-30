@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.13
+
+### Added
+- **`pyro.debug_output.log(level, msg)` and `open({ title })` (`src/lua_vm.rs`, `src/main.rs`, `docs/DEBUG_OUTPUT.md`)**: allows Lua plugins/games to emit structured log lines directly into the Debug Output tab/ring buffer and open a named per-game Debug Output tab.
+- **GPU backend probe stage in window title & step-by-step `log_diag` (`src/game/window.rs`)**: displays the current GPU initialization probe stage in the game window title and records each probe step in `pyro.log` / Debug Output for instant diagnostics if driver initialization stalls.
+
 ## [2026-12-30] — v0.9.12
 
 ### Added
