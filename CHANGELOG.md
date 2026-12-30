@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.20
+
+### Fixed
+- **Update All hardening (`src/main.rs`, `src/lua_vm.rs`)**: closes active game windows before updating, reports thread spawn errors, supports `Esc` cancellation, recovers cleanly on plugin reload, and throttles progress UI redraws.
+
 ## [2026-12-30] — v0.9.19
 
 ### Added
