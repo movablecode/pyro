@@ -13,6 +13,7 @@ mod gpu_backend;
 mod harness;
 #[cfg_attr(not(test), allow(dead_code))] // ssh-04b wires the dialer to this
 mod hostkey;
+mod instance_ipc;
 mod keymap;
 mod lua_vm;
 mod menu;
@@ -84,6 +85,7 @@ enum UserEvent {
         updated: Vec<(String, String, String)>,
         failed: Vec<(String, String)>,
     },
+    ExternalOpenFile(PathBuf),
 }
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
@@ -4816,6 +4818,8 @@ struct PyroApp {
     last_external_check: Option<std::time::Instant>,
     update_check_started: bool,
     index_refresh_started: bool,
+    ipc_registered: bool,
+    pending_initial_file: Option<PathBuf>,
     package_index_refreshing: bool,
     plugin_update_all_running: bool,
     plugin_update_all_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -4995,15 +4999,14 @@ impl PyroApp {
             }
         }
 
+        let mut pending_initial_file: Option<PathBuf> = None;
         if let Some(path) = initial_file {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     last_dir = parent.to_path_buf();
                 }
             }
-            if let Err(e) = workspace.borrow_mut().open_file(path) {
-                eprintln!("[pyro] Failed to open file: {e}");
-            }
+            pending_initial_file = Some(path);
         }
         let settings_moon = settings_file_path();
         let settings_lua = legacy_settings_lua_path();
@@ -5134,6 +5137,8 @@ impl PyroApp {
             last_external_check: None,
             update_check_started: false,
             index_refresh_started: false,
+            ipc_registered: false,
+            pending_initial_file,
             package_index_refreshing: false,
             plugin_update_all_running: false,
             plugin_update_all_cancel: None,
@@ -5265,15 +5270,45 @@ impl PyroApp {
             Nav::Open(i) => {
                 let path = self.workspace.borrow().sidebar_items.get(i).map(|it| it.path.clone());
                 if let Some(p) = path {
-                    let ps = p.to_string_lossy().into_owned();
-                    let _ = self.workspace.borrow_mut().open_file(p);
-                    self.lua_vm.emit_event("on_open", Some(&ps));
-                    self.flush_lua_effects();
+                    let _ = self.open_file_or_dispatch(p, false);
                     self.save_session();
                 }
             }
         }
         true
+    }
+
+    /// Open a file via any matching `on_filetype` plugin first (lazily
+    /// activating it and passing `(ext, path)`). When handled by a plugin,
+    /// UTF-8 text opening is skipped so binary/image files never emit a
+    /// "binary or undecodable file" error.
+    fn open_file_or_dispatch(&mut self, path: PathBuf, log_err: bool) -> bool {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.last_dir = parent.to_path_buf();
+            }
+        }
+        if self.lua_vm.emit_filetype_open(&path) {
+            self.flush_lua_effects();
+            self.sync_tui_window(None);
+            self.request_redraw();
+            return true;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let open_res = self.workspace.borrow_mut().open_file(path);
+        match open_res {
+            Ok(_) => {
+                self.lua_vm.emit_event("on_open", Some(&path_str));
+                self.flush_lua_effects();
+                true
+            }
+            Err(e) => {
+                if log_err {
+                    eprintln!("[pyro] Failed to open file: {e}");
+                }
+                false
+            }
+        }
     }
 
     fn save_session(&self) {
@@ -9284,13 +9319,7 @@ impl PyroApp {
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .unwrap_or_else(|| self.last_dir.clone());
                 if let Some(path) = rfd::FileDialog::new().set_directory(start_dir).pick_file() {
-                    if let Some(parent) = path.parent() {
-                        self.last_dir = parent.to_path_buf();
-                    }
-                    let path_str = path.to_string_lossy().into_owned();
-                    let _ = self.workspace.borrow_mut().open_file(path);
-                    self.lua_vm.emit_event("on_open", Some(&path_str));
-                    self.flush_lua_effects();
+                    let _ = self.open_file_or_dispatch(path, false);
                     self.save_session();
                 }
             }
@@ -9579,6 +9608,14 @@ impl PyroApp {
 impl ApplicationHandler<UserEvent> for PyroApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::ExternalOpenFile(path) => {
+                if let Some(w) = &self.window {
+                    w.focus_window();
+                }
+                let _ = self.open_file_or_dispatch(path, true);
+                self.save_session();
+                self.request_redraw();
+            }
             UserEvent::PntWake => {
                 let dispatched = self.lua_vm.dispatch_pnt_events();
                 let alerts = self.lua_vm.drain_pnt_alerts();
@@ -10036,6 +10073,24 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.spawn_index_refresh(false);
             }
         }
+        if !self.ipc_registered && self.screenshot_out.is_none() {
+            if let Some(proxy) = self.event_proxy.clone() {
+                self.ipc_registered = true;
+                if let Some(port) = instance_ipc::start_listener(move |path| {
+                    let _ = proxy.send_event(UserEvent::ExternalOpenFile(path));
+                }) {
+                    instance_ipc::register_instance(
+                        &instance_ipc::registry_path(),
+                        std::process::id(),
+                        port,
+                        instance_ipc::now_epoch_ms(),
+                    );
+                }
+            }
+        }
+        if let Some(path) = self.pending_initial_file.take() {
+            let _ = self.open_file_or_dispatch(path, true);
+        }
         if self.window.is_none() {
             let title = self
                 .workspace
@@ -10134,7 +10189,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
     ) {
         if self.game_window.as_ref().map_or(false, |gw| gw.window_id() == window_id) {
             match event {
-                WindowEvent::CloseRequested => {
+            WindowEvent::CloseRequested => {
                     self.close_game_window("window close");
                 }
                 WindowEvent::ModifiersChanged(mods) => {
@@ -10219,7 +10274,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         }
         if self.tui_window.as_ref().map_or(false, |tw| tw.window.id() == window_id) {
             match event {
-                WindowEvent::CloseRequested => {
+            WindowEvent::CloseRequested => {
                     self.tui.borrow_mut().close();
                     self.tui_window = None;
                 }
@@ -10298,6 +10353,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 self.save_session();
             }
             WindowEvent::Focused(true) => {
+                if self.ipc_registered {
+                    instance_ipc::touch_instance(
+                        &instance_ipc::registry_path(),
+                        std::process::id(),
+                        instance_ipc::now_epoch_ms(),
+                    );
+                }
                 // ed-12: gaining focus is the classic moment an external edit
                 // landed (git checkout, formatter, another editor): sweep now.
                 self.last_external_check = Some(std::time::Instant::now());
@@ -11289,11 +11351,8 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             if item.is_dir {
                                 self.workspace.borrow_mut().toggle_sidebar_dir(&item.path);
                             } else {
-                                let path_str = item.path.to_string_lossy().into_owned();
                                 if is_double {
-                                    let _ = self.workspace.borrow_mut().open_file(item.path);
-                                    self.lua_vm.emit_event("on_open", Some(&path_str));
-                                    self.flush_lua_effects();
+                                    let _ = self.open_file_or_dispatch(item.path, false);
                                 } else {
                                     let _ = self.workspace.borrow_mut().preview_file(item.path);
                                 }
@@ -11980,12 +12039,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 if let Some(cmd_id) = chosen {
                                     self.record_nav_origin();
                                     let p = PathBuf::from(&cmd_id);
-                                    if let Some(parent) = p.parent() {
-                                        self.last_dir = parent.to_path_buf();
-                                    }
-                                    if self.workspace.borrow_mut().open_file(p).is_ok() {
-                                        self.lua_vm.emit_event("on_open", Some(&cmd_id));
-                                        self.flush_lua_effects();
+                                    if self.open_file_or_dispatch(p, false) {
                                         if let Some(line_1) = line_opt {
                                             if let Some(buf) = self.workspace.borrow_mut().active_buffer_mut() {
                                                 buf.clear_extra_cursors();
@@ -12749,6 +12803,29 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             self.request_redraw();
                             return;
                         }
+                    }
+                    // Structured Workarea TUI key hook runs before terminal byte
+                    // encoding so Ctrl+0/-/+/9 etc. reach Lua; returning true
+                    // consumes the event and skips byte forwarding.
+                    let tab_tid = self
+                        .workspace
+                        .borrow()
+                        .active_terminal_tab_id()
+                        .unwrap_or(tid);
+                    let (key_name, text_opt) =
+                        tui_key_event_fields(&event.logical_key, event.text.as_deref(), ctrl, alt);
+                    if self.lua_vm.dispatch_term_key(
+                        tab_tid,
+                        key_name,
+                        text_opt,
+                        ctrl,
+                        shift,
+                        alt,
+                        true,
+                    ) {
+                        self.flush_lua_effects();
+                        self.request_redraw();
+                        return;
                     }
                     let bytes = encode_terminal_key_bytes(
                         &event.logical_key,
@@ -13741,6 +13818,20 @@ fn main() {
         None => (None, None),
     };
 
+    // If started with a file argument (e.g. explorer double-click), hand it off
+    // to the most-recently-active live Pyro instance if one answers.
+    if screenshot_out.is_none() {
+        if let Some(ref path) = initial_file {
+            if instance_ipc::forward_to_last_instance(
+                &instance_ipc::registry_path(),
+                path,
+                std::process::id(),
+            ) {
+                return;
+            }
+        }
+    }
+
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("Failed to create event loop");
@@ -13753,6 +13844,9 @@ fn main() {
         let _ = proxy.send_event(UserEvent::PntWake);
     }));
     event_loop.run_app(&mut app).expect("Event loop error");
+    if app.ipc_registered {
+        instance_ipc::unregister_instance(&instance_ipc::registry_path(), std::process::id());
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

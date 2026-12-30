@@ -237,6 +237,19 @@ both drop the layer; `pyro.term.write` does not touch it, so a text-only
 update keeps the chart. The list lives with the tab: switching tabs and back
 shows it again, no redraw needed.
 
+### Structured Keyboard Input (`pyro.term.on_key`)
+
+Workarea TUI tabs can subscribe to structured key events **before** terminal
+byte encoding via `pyro.term.on_key(id, fn|nil)` or the `on_key = fn` option
+in `pyro.tui.open { kind = "workarea", ... }` / `pyro.term.create`. This lets
+plugins handle `Ctrl+0`, `Ctrl+-`, `Ctrl++`, `Ctrl+9`, and other modified keys
+that have no VT100 byte representation.
+
+- Event table matches Popup TUI `on_key`: `{ key, text?, ctrl, shift, alt, pressed }`.
+- Return `true` to consume the event and suppress byte forwarding to `on_input`.
+- Return `false` or `nil` (or omit `on_key`) to preserve existing terminal behavior.
+- Errors are logged to stderr and surfaced once via a `TUI Plugin Error` alert.
+
 ### Migration notes (pixel layer in development builds -> 0.6.0)
 
 These only matter if you tried the pixel layer in a development build before

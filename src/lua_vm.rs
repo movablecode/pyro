@@ -100,6 +100,9 @@ struct WorkareaTuiCallbacks {
     mouse_hover: bool,
     /// tui-mouse: first `on_mouse` error already surfaced to the user.
     mouse_err_reported: bool,
+    /// Structured key callback for Workarea TUI tabs (`pyro.term.on_key`).
+    on_key: Option<RegistryKey>,
+    key_err_reported: bool,
     /// Owning plugin id captured from `pyro._current_plugin` when this Workarea
     /// TUI tab was created. When the last tab owned by `owner_plugin` closes
     /// (and `keep_alive` is false), the engine deactivates that plugin so the
@@ -243,13 +246,31 @@ fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
     Ok(pts)
 }
 
+/// Returns `true` when the currently executing plugin has `permissions.fs = true`
+/// approved in the hidden registry table `"__pyro_fs_plugins"`.
+fn current_plugin_has_fs(lua: &Lua) -> bool {
+    let pid = current_plugin_id(lua);
+    if pid.is_empty() {
+        return false;
+    }
+    lua.named_registry_value::<Table>("__pyro_fs_plugins")
+        .ok()
+        .and_then(|t| t.get::<bool>(pid).ok())
+        .unwrap_or(false)
+}
+
 /// g-04: `image()` source — a path string (sandboxed + decode-cached) or a
-/// handle returned by `load_image`.
-fn px_image_arg(src: &LuaValue) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
+/// handle returned by `load_image`. Plugins with `permissions.fs = true` may
+/// read `.png` / `.webp` from arbitrary paths (size/dimension caps still apply).
+fn px_image_arg(
+    lua: &Lua,
+    src: &LuaValue,
+) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
     match src {
-        LuaValue::String(s) => Ok(crate::pixel_layer::load_image(
+        LuaValue::String(s) => Ok(crate::pixel_layer::load_image_with_policy(
             &s.to_string_lossy(),
             &crate::pixel_layer::default_image_roots(),
+            current_plugin_has_fs(lua),
         )),
         LuaValue::Integer(i) if *i >= 0 => Ok(crate::pixel_layer::handle_get(*i as u32)
             .ok_or_else(|| format!("unknown or freed image handle {i}"))),
@@ -404,7 +425,7 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
     px_tbl.set(
         "image",
         lua.create_function(
-            move |_,
+            move |lua,
                   (src, x, y, w, h, alpha, opts): (
                 LuaValue,
                 f64,
@@ -415,7 +436,7 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                 Option<Table>,
             )|
                   -> LuaResult<(bool, Option<String>)> {
-                let img = match px_image_arg(&src)? {
+                let img = match px_image_arg(lua, &src)? {
                     Ok(i) => i,
                     Err(e) => return Ok((false, Some(e))),
                 };
@@ -474,7 +495,11 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                     LuaValue::String(lua.create_string(&e)?),
                 ]))
             };
-            let img = match crate::pixel_layer::load_image(&path, &crate::pixel_layer::default_image_roots()) {
+            let img = match crate::pixel_layer::load_image_with_policy(
+                &path,
+                &crate::pixel_layer::default_image_roots(),
+                current_plugin_has_fs(lua),
+            ) {
                 Ok(i) => i,
                 Err(e) => return fail(lua, e),
             };
@@ -537,6 +562,8 @@ fn open_workarea_tui(
         on_mouse: None,
         mouse_hover: false,
         mouse_err_reported: false,
+        on_key: None,
+        key_err_reported: false,
         owner_plugin: if owner.is_empty() { None } else { Some(owner) },
         confirm_close: true,
         keep_alive: false,
@@ -587,6 +614,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_mouse") {
             cb.on_mouse = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_key") {
+            cb.on_key = Some(lua.create_registry_value(f)?);
         }
         if let Ok(Some(b)) = t.get::<Option<bool>>("confirm_close") {
             cb.confirm_close = b;
@@ -1891,7 +1921,18 @@ impl LuaVm {
                 if not pyro._hooks[event] then
                     pyro._hooks[event] = {{}}
                 end
-                table.insert(pyro._hooks[event], fn)
+                local owner = pyro._current_plugin
+                table.insert(pyro._hooks[event], function(...)
+                    local prev = pyro._current_plugin
+                    if owner ~= nil then
+                        pyro._current_plugin = owner
+                    end
+                    local ok, err = pcall(fn, ...)
+                    pyro._current_plugin = prev
+                    if not ok then
+                        error(err, 0)
+                    end
+                end)
             end
             function pyro.emit(event, ...)
                 local list = pyro._hooks[event]
@@ -2636,10 +2677,33 @@ impl LuaVm {
 
         // pyro.workspace.open(path)
         let ws_c = workspace.clone();
+        let lp_c = self.lazy_plugins.clone();
         ws_tbl.set(
             "open",
-            self.lua.create_function(move |_, path: String| {
-                let ok = ws_c.borrow_mut().open_file(PathBuf::from(path)).is_ok();
+            self.lua.create_function(move |lua, path: String| {
+                let p = PathBuf::from(&path);
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if let Some(ext) = ext {
+                    let has_handler = lp_c.borrow().iter().any(|e| {
+                        e.manifest
+                            .activation
+                            .on_filetype
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&ext))
+                    });
+                    if has_handler {
+                        if let Ok(pyro_tbl) = lua.globals().get::<Table>("pyro") {
+                            if let Ok(emit_fn) = pyro_tbl.get::<Function>("emit") {
+                                let _ = emit_fn.call::<()>(("on_filetype", ext.as_str(), path.as_str()));
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                let ok = ws_c.borrow_mut().open_file(p).is_ok();
                 Ok(ok)
             })?,
         )?;
@@ -3042,6 +3106,8 @@ impl LuaVm {
                         on_mouse: None,
                         mouse_hover: false,
                         mouse_err_reported: false,
+                        on_key: None,
+                        key_err_reported: false,
                         owner_plugin: None,
                         confirm_close: true,
                         keep_alive: false,
@@ -3049,6 +3115,47 @@ impl LuaVm {
                     entry.on_mouse = key;
                     entry.mouse_hover = has_key && hover;
                     entry.mouse_err_reported = false;
+                    Ok(true)
+                },
+            )?,
+        )?;
+        // Structured key callback: pyro.term.on_key(id, fn|nil) -> true.
+        // Invoked before terminal byte encoding so Ctrl+0/-/+/9 etc. reach Lua.
+        // Returning `true` consumes the key and suppresses byte forwarding.
+        let ws_c = workspace.clone();
+        let tcb_c = self.workarea_callbacks.clone();
+        term_tbl.set(
+            "on_key",
+            self.lua.create_function(
+                move |lua, (term_id, f): (usize, Option<Function>)| {
+                    if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "pyro.term.on_key: unknown Workarea TUI id {term_id}"
+                        )));
+                    }
+                    let key = match f {
+                        Some(f) => Some(lua.create_registry_value(f)?),
+                        None => None,
+                    };
+                    let mut map = tcb_c.borrow_mut();
+                    let entry = map.entry(term_id).or_insert_with(|| WorkareaTuiCallbacks {
+                        on_input: None,
+                        on_resize: None,
+                        on_close: None,
+                        on_close_request: None,
+                        on_pane_open: None,
+                        context: None,
+                        on_mouse: None,
+                        mouse_hover: false,
+                        mouse_err_reported: false,
+                        on_key: None,
+                        key_err_reported: false,
+                        owner_plugin: None,
+                        confirm_close: true,
+                        keep_alive: false,
+                    });
+                    entry.on_key = key;
+                    entry.key_err_reported = false;
                     Ok(true)
                 },
             )?,
@@ -5845,6 +5952,15 @@ end
         self.pending_permission_requests.borrow_mut().pop_front()
     }
 
+    fn mark_plugin_fs_allowed(&self, plugin_id: &str) {
+        if let Ok(tbl) = self.lua.named_registry_value::<Table>("__pyro_fs_plugins") {
+            let _ = tbl.set(plugin_id, true);
+        } else if let Ok(tbl) = self.lua.create_table() {
+            let _ = tbl.set(plugin_id, true);
+            let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
+        }
+    }
+
     pub fn approve_plugin_permissions(
         &self,
         plugin_id: &str,
@@ -5857,6 +5973,9 @@ end
             entry.process |= perms.process;
             entry.net |= perms.net;
             entry.fs |= perms.fs;
+            if entry.fs {
+                self.mark_plugin_fs_allowed(plugin_id);
+            }
             if let Some(root) = self.plugins_root.borrow().as_ref() {
                 crate::plugin_manifest::save_permission_approvals(root, &approvals)?;
             }
@@ -5975,8 +6094,17 @@ end
             let _ = std::fs::create_dir_all(plugins_dir);
             return errors;
         }
-        *self.permission_approvals.borrow_mut() =
+        let loaded_approvals =
             crate::plugin_manifest::load_permission_approvals(&self.lua, plugins_dir);
+        if let Ok(tbl) = self.lua.create_table() {
+            for (pid, perms) in &loaded_approvals {
+                if perms.fs {
+                    let _ = tbl.set(pid.as_str(), true);
+                }
+            }
+            let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
+        }
+        *self.permission_approvals.borrow_mut() = loaded_approvals;
         *self.bus_grants.borrow_mut() =
             crate::plugin_manifest::load_bus_grants(&self.lua, plugins_dir);
 
@@ -6708,6 +6836,9 @@ end
         self.plugin_permissions
             .borrow_mut()
             .insert(plugin_name.clone(), (origin, perms.clone()));
+        if perms.fs {
+            self.mark_plugin_fs_allowed(&plugin_name);
+        }
 
         let _ = self.set_current_plugin(Some(&plugin_name));
         self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
@@ -6853,6 +6984,41 @@ end
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub fn has_filetype_handler(&self, ext: &str) -> bool {
+        self.lazy_plugins.borrow().iter().any(|e| {
+            e.manifest
+                .activation
+                .on_filetype
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(ext))
+        })
+    }
+
+    /// Emit `on_filetype(ext, full_path)` and lazily activate any plugin
+    /// declaring `activation.on_filetype` for `path`'s extension.
+    /// Returns `true` when at least one filetype handler matched so callers
+    /// can skip UTF-8 text opening and suppress binary-file errors.
+    pub fn emit_filetype_open(&self, path: &Path) -> bool {
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            return false;
+        };
+        if !self.has_filetype_handler(&ext) {
+            return false;
+        }
+        self.activate_for_event("on_filetype", Some(&ext));
+        let path_str = path.to_string_lossy().into_owned();
+        if let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") {
+            if let Ok(emit_fn) = pyro_tbl.get::<Function>("emit") {
+                let _ = emit_fn.call::<()>(("on_filetype", ext.as_str(), path_str.as_str()));
+            }
+        }
+        true
     }
 
     pub fn emit_event(&self, event: &str, arg: Option<&str>) {
@@ -7312,6 +7478,84 @@ end
         self.cursor_cache
             .borrow_mut()
             .get_or_load(path, hot_x, hot_y, size, dpi_scale, owner_plugin)
+    }
+
+    /// Deliver one structured key event to `pyro.term.on_key` of tab `tab_id`.
+    /// Uses the same event table shape as Popup TUI `on_key` (`key`, `text`,
+    /// `ctrl`, `shift`, `alt`) plus `pressed`. Returns `true` when the callback
+    /// returned `true` (consuming the key and suppressing byte encoding).
+    pub fn dispatch_term_key(
+        &self,
+        tab_id: usize,
+        key: &str,
+        text: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        pressed: bool,
+    ) -> bool {
+        let (func_opt, owner_opt): (Option<Function>, Option<String>) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&tab_id) {
+                Some(c) => (
+                    c.on_key
+                        .as_ref()
+                        .and_then(|rk| self.lua.registry_value::<Function>(rk).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
+        let Some(func) = func_opt else {
+            return false;
+        };
+        let Ok(ev) = self.lua.create_table() else {
+            return false;
+        };
+        let _ = ev.set("key", key);
+        if let Some(txt) = text {
+            let _ = ev.set("text", txt);
+        }
+        let _ = ev.set("ctrl", ctrl);
+        let _ = ev.set("shift", shift);
+        let _ = ev.set("alt", alt);
+        let _ = ev.set("pressed", pressed);
+        let pyro_tbl = self.lua.globals().get::<Table>("pyro").ok();
+        let prev_plugin = pyro_tbl
+            .as_ref()
+            .and_then(|p| p.get::<LuaValue>("_current_plugin").ok());
+        if let (Some(p), Some(owner)) = (&pyro_tbl, &owner_opt) {
+            let _ = p.set("_current_plugin", owner.as_str());
+        }
+        let call_res = func.call::<LuaValue>(ev);
+        if let (Some(p), Some(prev)) = (&pyro_tbl, prev_plugin) {
+            let _ = p.set("_current_plugin", prev);
+        }
+        match call_res {
+            Ok(LuaValue::Boolean(true)) => true,
+            Ok(_) => false,
+            Err(e) => {
+                crate::console::log_stderr(format!("[pyro.term] on_key error: {e}"));
+                let first = self
+                    .workarea_callbacks
+                    .borrow_mut()
+                    .get_mut(&tab_id)
+                    .map(|c| {
+                        let was = c.key_err_reported;
+                        c.key_err_reported = true;
+                        !was
+                    })
+                    .unwrap_or(false);
+                if first {
+                    if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                        if let Ok(alert) = pyro.get::<Function>("alert") {
+                            let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
+                        }
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
@@ -13391,6 +13635,8 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 on_mouse: None,
                 mouse_hover: false,
                 mouse_err_reported: false,
+                on_key: None,
+                key_err_reported: false,
                 owner_plugin: None,
                 confirm_close: false,
                 keep_alive: false,
@@ -15126,5 +15372,94 @@ mod sound_api_tests {
             .unwrap();
         assert_eq!(req2, "cpu");
         assert_eq!(act2, "cpu");
+    }
+
+    #[test]
+    fn test_workarea_term_on_key_ctrl_digits_and_consume() {
+        let vm = make_vm();
+
+        let tid: usize = vm
+            .lua
+            .load(
+                r#"
+                _G.__keys = {}
+                local id = pyro.tui.open({
+                  kind = "workarea",
+                  title = "viewer",
+                  on_key = function(ev)
+                    table.insert(_G.__keys, ev)
+                    if ev.ctrl and (ev.text == "0" or ev.text == "-" or ev.text == "+" or ev.text == "9") then
+                      return true
+                    end
+                    return false
+                  end
+                })
+                return id
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        assert!(vm.dispatch_term_key(tid, "Char", Some("0"), true, false, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("-"), true, false, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("+"), true, true, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("9"), true, false, false, true));
+        assert!(!vm.dispatch_term_key(tid, "Char", Some("a"), false, false, false, true));
+
+        let count: usize = vm.lua.load("return #_G.__keys").eval().unwrap();
+        assert_eq!(count, 5);
+
+        // Unsubscribe via pyro.term.on_key(id, nil)
+        vm.lua
+            .load(format!("pyro.term.on_key({tid}, nil)"))
+            .exec()
+            .unwrap();
+        assert!(!vm.dispatch_term_key(tid, "Char", Some("0"), true, false, false, true));
+    }
+
+    #[test]
+    fn test_on_filetype_scopes_plugin_id_and_allows_fs_load_image() {
+        let vm = make_vm();
+        // Write a tiny valid 1x1 PNG outside plugins_dir and cwd.
+        let dir = std::env::temp_dir().join(format!("pyro_fs_scope_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("outside.png");
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        img.save(&png_path).unwrap();
+        let png_s = png_path.to_string_lossy().replace('\\', "/");
+
+        // Mark "fs_viewer" as having manifest permissions.fs = true (no approval file).
+        vm.mark_plugin_fs_allowed("fs_viewer");
+
+        let ok: bool = vm
+            .lua
+            .load(format!(
+                r#"
+                _G.__fs_ok = false
+                _G.__nofs_denied = false
+                _G.__seen_owner = nil
+                pyro._current_plugin = "fs_viewer"
+                local tid = pyro.tui.open({{ kind = "workarea", title = "img" }})
+                pyro.on("on_filetype", function(ext, path)
+                  _G.__seen_owner = pyro._current_plugin
+                  local px = pyro.term.px(tid)
+                  local h, w, ht = px.load_image(path)
+                  _G.__fs_ok = (type(h) == "number" and w == 1 and ht == 1)
+                end)
+                pyro._current_plugin = "no_fs_viewer"
+                pyro.on("on_filetype", function(ext, path)
+                  local px = pyro.term.px(tid)
+                  local h, err = px.load_image(path)
+                  _G.__nofs_denied = (h == nil and type(err) == "string" and err:find("permission denied") ~= nil)
+                end)
+                pyro._current_plugin = nil
+                pyro.emit("on_filetype", "png", "{png_s}")
+                return _G.__fs_ok and _G.__nofs_denied and _G.__seen_owner == "fs_viewer" and pyro._current_plugin == nil
+                "#
+            ))
+            .eval()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "fs_viewer must load outside PNG in on_filetype; no_fs_viewer must remain denied");
     }
 }

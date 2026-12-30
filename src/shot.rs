@@ -165,10 +165,12 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                     .app
                     .as_mut()
                     .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
-                app.workspace
-                    .borrow_mut()
-                    .open_file(PathBuf::from(path))
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let p = PathBuf::from(&path);
+                if !app.open_file_or_dispatch(p, false) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "failed to open file: {path}"
+                    )));
+                }
                 app.ensure_cursor_visible = true;
                 app.render_current_frame();
                 Ok(())

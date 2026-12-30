@@ -36,6 +36,10 @@ On Windows 11 at 175% DPI, a `1280×960` logical game window produced a `2240×1
   - Unit-tested for `2240×1680 @ 2048 → 2048×1536`, `7680×4320 @ 32768 → 7680×4320`, `device_max_dim = 0` fallback, and `0×0 → 1×1`.
 - **Panic Hygiene Audit (`src/game`, `src/gpu_backend.rs`):**
   - Zero production `unwrap()` / `expect()` / `panic!` in `src/game/window.rs` and `src/gpu_backend.rs` (only compile-time embedded `src/game/hangul.rs:65` uses `expect`).
+- **Fail-Open Instance IPC (`src/instance_ipc.rs`):**
+  - Localhost TCP forwarding (`instances.tsv`) uses short connect/IO timeouts (`300 ms` / `500 ms`), prunes unreachable PIDs automatically, and falls back silently to launching a new instance on any error.
+- **Filetype Dispatch (`src/lua_vm.rs`, `src/main.rs`):**
+  - `on_filetype(ext, full_path)` activates lazy plugins before attempting UTF-8 text open so handled binary/image files never trigger spurious errors; unhandled extensions preserve existing behavior.
 - **Remaining Risks:**
   - Third-party Vulkan/DX12/Metal ICD crashes/segfaults cannot be caught in-process by Rust error scopes; users can explicitly force `backend = "cpu"`.
   - If the OS window handle itself becomes invalid during fallback, `softbuffer` returns `Err(String)` without panicking.
