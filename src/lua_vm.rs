@@ -100,6 +100,9 @@ struct WorkareaTuiCallbacks {
     mouse_hover: bool,
     /// tui-mouse: first `on_mouse` error already surfaced to the user.
     mouse_err_reported: bool,
+    /// Structured key callback for Workarea TUI tabs (`pyro.term.on_key`).
+    on_key: Option<RegistryKey>,
+    key_err_reported: bool,
     /// Owning plugin id captured from `pyro._current_plugin` when this Workarea
     /// TUI tab was created. When the last tab owned by `owner_plugin` closes
     /// (and `keep_alive` is false), the engine deactivates that plugin so the
@@ -559,6 +562,8 @@ fn open_workarea_tui(
         on_mouse: None,
         mouse_hover: false,
         mouse_err_reported: false,
+        on_key: None,
+        key_err_reported: false,
         owner_plugin: if owner.is_empty() { None } else { Some(owner) },
         confirm_close: true,
         keep_alive: false,
@@ -609,6 +614,9 @@ fn open_workarea_tui(
         }
         if let Ok(f) = t.get::<Function>("on_mouse") {
             cb.on_mouse = Some(lua.create_registry_value(f)?);
+        }
+        if let Ok(f) = t.get::<Function>("on_key") {
+            cb.on_key = Some(lua.create_registry_value(f)?);
         }
         if let Ok(Some(b)) = t.get::<Option<bool>>("confirm_close") {
             cb.confirm_close = b;
@@ -3087,6 +3095,8 @@ impl LuaVm {
                         on_mouse: None,
                         mouse_hover: false,
                         mouse_err_reported: false,
+                        on_key: None,
+                        key_err_reported: false,
                         owner_plugin: None,
                         confirm_close: true,
                         keep_alive: false,
@@ -3094,6 +3104,47 @@ impl LuaVm {
                     entry.on_mouse = key;
                     entry.mouse_hover = has_key && hover;
                     entry.mouse_err_reported = false;
+                    Ok(true)
+                },
+            )?,
+        )?;
+        // Structured key callback: pyro.term.on_key(id, fn|nil) -> true.
+        // Invoked before terminal byte encoding so Ctrl+0/-/+/9 etc. reach Lua.
+        // Returning `true` consumes the key and suppresses byte forwarding.
+        let ws_c = workspace.clone();
+        let tcb_c = self.workarea_callbacks.clone();
+        term_tbl.set(
+            "on_key",
+            self.lua.create_function(
+                move |lua, (term_id, f): (usize, Option<Function>)| {
+                    if ws_c.borrow().terminals.iter().all(|t| t.id != term_id) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "pyro.term.on_key: unknown Workarea TUI id {term_id}"
+                        )));
+                    }
+                    let key = match f {
+                        Some(f) => Some(lua.create_registry_value(f)?),
+                        None => None,
+                    };
+                    let mut map = tcb_c.borrow_mut();
+                    let entry = map.entry(term_id).or_insert_with(|| WorkareaTuiCallbacks {
+                        on_input: None,
+                        on_resize: None,
+                        on_close: None,
+                        on_close_request: None,
+                        on_pane_open: None,
+                        context: None,
+                        on_mouse: None,
+                        mouse_hover: false,
+                        mouse_err_reported: false,
+                        on_key: None,
+                        key_err_reported: false,
+                        owner_plugin: None,
+                        confirm_close: true,
+                        keep_alive: false,
+                    });
+                    entry.on_key = key;
+                    entry.key_err_reported = false;
                     Ok(true)
                 },
             )?,
@@ -7409,6 +7460,67 @@ end
         self.cursor_cache
             .borrow_mut()
             .get_or_load(path, hot_x, hot_y, size, dpi_scale, owner_plugin)
+    }
+
+    /// Deliver one structured key event to `pyro.term.on_key` of tab `tab_id`.
+    /// Uses the same event table shape as Popup TUI `on_key` (`key`, `text`,
+    /// `ctrl`, `shift`, `alt`) plus `pressed`. Returns `true` when the callback
+    /// returned `true` (consuming the key and suppressing byte encoding).
+    pub fn dispatch_term_key(
+        &self,
+        tab_id: usize,
+        key: &str,
+        text: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        pressed: bool,
+    ) -> bool {
+        let func_opt: Option<Function> = self
+            .workarea_callbacks
+            .borrow()
+            .get(&tab_id)
+            .and_then(|c| c.on_key.as_ref())
+            .and_then(|rk| self.lua.registry_value::<Function>(rk).ok());
+        let Some(func) = func_opt else {
+            return false;
+        };
+        let Ok(ev) = self.lua.create_table() else {
+            return false;
+        };
+        let _ = ev.set("key", key);
+        if let Some(txt) = text {
+            let _ = ev.set("text", txt);
+        }
+        let _ = ev.set("ctrl", ctrl);
+        let _ = ev.set("shift", shift);
+        let _ = ev.set("alt", alt);
+        let _ = ev.set("pressed", pressed);
+        match func.call::<LuaValue>(ev) {
+            Ok(LuaValue::Boolean(true)) => true,
+            Ok(_) => false,
+            Err(e) => {
+                crate::console::log_stderr(format!("[pyro.term] on_key error: {e}"));
+                let first = self
+                    .workarea_callbacks
+                    .borrow_mut()
+                    .get_mut(&tab_id)
+                    .map(|c| {
+                        let was = c.key_err_reported;
+                        c.key_err_reported = true;
+                        !was
+                    })
+                    .unwrap_or(false);
+                if first {
+                    if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
+                        if let Ok(alert) = pyro.get::<Function>("alert") {
+                            let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
+                        }
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
@@ -13488,6 +13600,8 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 on_mouse: None,
                 mouse_hover: false,
                 mouse_err_reported: false,
+                on_key: None,
+                key_err_reported: false,
                 owner_plugin: None,
                 confirm_close: false,
                 keep_alive: false,
@@ -15223,5 +15337,48 @@ mod sound_api_tests {
             .unwrap();
         assert_eq!(req2, "cpu");
         assert_eq!(act2, "cpu");
+    }
+
+    #[test]
+    fn test_workarea_term_on_key_ctrl_digits_and_consume() {
+        let vm = make_vm();
+
+        let tid: usize = vm
+            .lua
+            .load(
+                r#"
+                _G.__keys = {}
+                local id = pyro.tui.open({
+                  kind = "workarea",
+                  title = "viewer",
+                  on_key = function(ev)
+                    table.insert(_G.__keys, ev)
+                    if ev.ctrl and (ev.text == "0" or ev.text == "-" or ev.text == "+" or ev.text == "9") then
+                      return true
+                    end
+                    return false
+                  end
+                })
+                return id
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        assert!(vm.dispatch_term_key(tid, "Char", Some("0"), true, false, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("-"), true, false, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("+"), true, true, false, true));
+        assert!(vm.dispatch_term_key(tid, "Char", Some("9"), true, false, false, true));
+        assert!(!vm.dispatch_term_key(tid, "Char", Some("a"), false, false, false, true));
+
+        let count: usize = vm.lua.load("return #_G.__keys").eval().unwrap();
+        assert_eq!(count, 5);
+
+        // Unsubscribe via pyro.term.on_key(id, nil)
+        vm.lua
+            .load(format!("pyro.term.on_key({tid}, nil)"))
+            .exec()
+            .unwrap();
+        assert!(!vm.dispatch_term_key(tid, "Char", Some("0"), true, false, false, true));
     }
 }

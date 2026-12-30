@@ -12803,6 +12803,29 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             return;
                         }
                     }
+                    // Structured Workarea TUI key hook runs before terminal byte
+                    // encoding so Ctrl+0/-/+/9 etc. reach Lua; returning true
+                    // consumes the event and skips byte forwarding.
+                    let tab_tid = self
+                        .workspace
+                        .borrow()
+                        .active_terminal_tab_id()
+                        .unwrap_or(tid);
+                    let (key_name, text_opt) =
+                        tui_key_event_fields(&event.logical_key, event.text.as_deref(), ctrl, alt);
+                    if self.lua_vm.dispatch_term_key(
+                        tab_tid,
+                        key_name,
+                        text_opt,
+                        ctrl,
+                        shift,
+                        alt,
+                        true,
+                    ) {
+                        self.flush_lua_effects();
+                        self.request_redraw();
+                        return;
+                    }
                     let bytes = encode_terminal_key_bytes(
                         &event.logical_key,
                         event.text.as_deref(),
