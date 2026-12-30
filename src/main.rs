@@ -5387,7 +5387,9 @@ impl PyroApp {
         self.lua_vm.drain_audio_events();
         self.lua_vm.drain_pending_deactivates();
         if self.lua_vm.debug_output_pending_open.replace(false) {
-            self.open_debug_output_tab("Debug Output", 0, true);
+            let custom_title = self.lua_vm.debug_output_pending_title.borrow_mut().take();
+            let title = custom_title.as_deref().unwrap_or("Debug Output");
+            self.open_debug_output_tab(title, 0, true);
         }
         self.sync_live_debug_output_tab();
         if self.reload_syntax_flag.replace(false) {

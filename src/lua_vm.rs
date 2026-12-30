@@ -661,6 +661,7 @@ pub struct LuaVm {
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
     pub debug_output_pending_open: Rc<Cell<bool>>,
+    pub debug_output_pending_title: Rc<RefCell<Option<String>>>,
     game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
     game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
     game_next_sprite: Rc<Cell<u32>>,
@@ -946,6 +947,7 @@ impl LuaVm {
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
         let debug_output_pending_open = Rc::new(Cell::new(false));
+        let debug_output_pending_title = Rc::new(RefCell::new(None));
         let game_sprite_cache = Rc::new(RefCell::new(crate::game::sprite::SpriteCache::new(
             crate::game::sprite::DEFAULT_CACHE_CAP,
         )));
@@ -993,6 +995,7 @@ impl LuaVm {
             game_pending_close,
             game_pending_present,
             debug_output_pending_open,
+            debug_output_pending_title,
             game_sprite_cache,
             game_sprites,
             game_next_sprite,
@@ -4225,10 +4228,39 @@ impl LuaVm {
         {
             let dbg_tbl = self.lua.create_table()?;
             let flag = self.debug_output_pending_open.clone();
+            let title_slot = self.debug_output_pending_title.clone();
             dbg_tbl.set(
                 "open",
-                self.lua.create_function(move |_, ()| {
+                self.lua.create_function(move |_, opts: Option<Table>| {
+                    let custom_title = opts
+                        .and_then(|t| t.get::<Option<String>>("title").ok().flatten())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    *title_slot.borrow_mut() = custom_title;
                     flag.set(true);
+                    Ok(true)
+                })?,
+            )?;
+            dbg_tbl.set(
+                "log",
+                self.lua.create_function(|_, (level, msg): (String, String)| {
+                    match level.trim().to_ascii_lowercase().as_str() {
+                        "error" | "err" | "stderr" => {
+                            crate::console::log_stream_no_echo(crate::console::LogStream::Stderr, &msg);
+                        }
+                        "warn" | "warning" => {
+                            crate::console::log_stream_no_echo(
+                                crate::console::LogStream::Stderr,
+                                format!("[WARN] {msg}"),
+                            );
+                        }
+                        "print" | "stdout" => {
+                            crate::console::log_stream_no_echo(crate::console::LogStream::Stdout, &msg);
+                        }
+                        _ => {
+                            crate::console::log_stream_no_echo(crate::console::LogStream::Info, &msg);
+                        }
+                    }
                     Ok(true)
                 })?,
             )?;
@@ -14880,6 +14912,45 @@ mod sound_api_tests {
         let ok: bool = vm.lua.load("return pyro.debug_output.open()").eval().unwrap();
         assert!(ok);
         assert!(vm.debug_output_pending_open.get());
+        assert!(vm.debug_output_pending_title.borrow().is_none());
+
+        vm.debug_output_pending_open.set(false);
+        let ok2: bool = vm
+            .lua
+            .load(r#"return pyro.debug_output.open({ title = "Debug Output: PYRO DANMAKU" })"#)
+            .eval()
+            .unwrap();
+        assert!(ok2);
+        assert!(vm.debug_output_pending_open.get());
+        assert_eq!(
+            vm.debug_output_pending_title.borrow().as_deref(),
+            Some("Debug Output: PYRO DANMAKU")
+        );
+    }
+
+    #[test]
+    fn pyro_debug_output_log_writes_to_console_ring() {
+        let _g = crate::console::test_lock();
+        let vm = make_vm();
+        let before = crate::console::latest_seq();
+        vm.lua
+            .load(
+                r#"
+                assert(pyro.debug_output.log("info", "acm-info-line"))
+                assert(pyro.debug_output.log("warn", "acm-warn-line"))
+                assert(pyro.debug_output.log("error", "acm-err-line"))
+                assert(pyro.debug_output.log("print", "acm-print-line"))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let after = crate::console::latest_seq();
+        assert!(after >= before + 4);
+        let entries = crate::console::entries_since(before);
+        assert!(entries.iter().any(|e| e.text == "acm-info-line" && e.stream == crate::console::LogStream::Info));
+        assert!(entries.iter().any(|e| e.text == "[WARN] acm-warn-line" && e.stream == crate::console::LogStream::Stderr));
+        assert!(entries.iter().any(|e| e.text == "acm-err-line" && e.stream == crate::console::LogStream::Stderr));
+        assert!(entries.iter().any(|e| e.text == "acm-print-line" && e.stream == crate::console::LogStream::Stdout));
     }
 
     #[test]

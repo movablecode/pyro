@@ -11,4 +11,6 @@ When a game launches via `pyro.game.start(...)` (including `acm` / `adm` games),
 
 ## Manual Access
 - **Command Palette:** `Debug: Output` (`debug_output:open`) — opens the full history tab (`start_seq = 0`).
-- **Lua API:** `pyro.debug_output.open()` → `true`.
+- **Lua API:**
+  - `pyro.debug_output.open(opts?)` → `true` (optional `{ title = "..." }`; defaults to `"Debug Output"`).
+  - `pyro.debug_output.log(level, msg)` → `true` (`level`: `"info"` | `"warn"` | `"error"` | `"print"`; mirrored into `ConsoleLog` and immediately reflected in open Debug Output tabs).
