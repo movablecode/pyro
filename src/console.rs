@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,6 +100,18 @@ impl ConsoleLog {
         self.entries.is_empty()
     }
 
+    pub fn latest_seq(&self) -> u64 {
+        self.entries.back().map(|e| e.seq).unwrap_or(0)
+    }
+
+    pub fn entries_since(&self, after_seq: u64) -> Vec<ConsoleEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
     pub fn snapshot(&self) -> Vec<ConsoleEntry> {
         self.entries.iter().cloned().collect()
     }
@@ -136,35 +149,56 @@ fn format_utc_hms(now: SystemTime) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+static LATEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn global_log() -> &'static Mutex<ConsoleLog> {
     static LOG: OnceLock<Mutex<ConsoleLog>> = OnceLock::new();
     LOG.get_or_init(|| Mutex::new(ConsoleLog::new(MAX_CONSOLE_LINES)))
+}
+
+fn push_global(stream: LogStream, msg: &str) {
+    if let Ok(mut guard) = global_log().lock() {
+        guard.push(stream, msg);
+        LATEST_SEQ.store(guard.latest_seq(), Ordering::Release);
+    }
 }
 
 /// Mirror a stdout message to the real stdout stream AND the in-app ring buffer.
 pub fn log_stdout(msg: impl AsRef<str>) {
     let s = msg.as_ref();
     let _ = writeln!(std::io::stdout(), "{s}");
-    if let Ok(mut guard) = global_log().lock() {
-        guard.push(LogStream::Stdout, s);
-    }
+    push_global(LogStream::Stdout, s);
 }
 
 /// Mirror a stderr message to the real stderr stream AND the in-app ring buffer.
 pub fn log_stderr(msg: impl AsRef<str>) {
     let s = msg.as_ref();
     let _ = writeln!(std::io::stderr(), "{s}");
-    if let Ok(mut guard) = global_log().lock() {
-        guard.push(LogStream::Stderr, s);
-    }
+    push_global(LogStream::Stderr, s);
+}
+
+/// Record a diagnostic message in the ring buffer without echoing to process stdout/stderr.
+pub fn log_stream_no_echo(stream: LogStream, msg: impl AsRef<str>) {
+    push_global(stream, msg.as_ref());
 }
 
 /// Record an informational startup/diagnostic message in the ring buffer.
 pub fn log_info(msg: impl AsRef<str>) {
-    let s = msg.as_ref();
-    if let Ok(mut guard) = global_log().lock() {
-        guard.push(LogStream::Info, s);
-    }
+    push_global(LogStream::Info, msg.as_ref());
+}
+
+/// Monotonic sequence number of the newest entry (lock-free fast path for 60fps loops).
+#[inline]
+pub fn latest_seq() -> u64 {
+    LATEST_SEQ.load(Ordering::Acquire)
+}
+
+#[allow(dead_code)]
+pub fn entries_since(after_seq: u64) -> Vec<ConsoleEntry> {
+    global_log()
+        .lock()
+        .map(|g| g.entries_since(after_seq))
+        .unwrap_or_default()
 }
 
 pub fn format_all() -> String {
@@ -177,6 +211,7 @@ pub fn format_all() -> String {
 pub fn clear() {
     if let Ok(mut g) = global_log().lock() {
         g.clear();
+        LATEST_SEQ.store(0, Ordering::Release);
     }
 }
 
@@ -228,6 +263,33 @@ mod tests {
         assert!(rendered.contains("[INFO] four"));
         log.clear();
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn latest_seq_and_entries_since_track_updates() {
+        let mut log = ConsoleLog::new(4);
+        assert_eq!(log.latest_seq(), 0);
+        log.push(LogStream::Stdout, "a");
+        let s1 = log.latest_seq();
+        assert!(s1 >= 1);
+        log.push(LogStream::Stderr, "b");
+        log.push(LogStream::Info, "c");
+        let tail = log.entries_since(s1);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].text, "b");
+        assert_eq!(tail[1].text, "c");
+        assert!(log.entries_since(log.latest_seq()).is_empty());
+    }
+
+    #[test]
+    fn global_log_no_echo_advances_latest_seq() {
+        let _g = test_lock();
+        let before = latest_seq();
+        log_stream_no_echo(LogStream::Stderr, "diag-test-line");
+        let after = latest_seq();
+        assert!(after > before);
+        let new_entries = entries_since(before);
+        assert!(new_entries.iter().any(|e| e.text == "diag-test-line" && e.stream == LogStream::Stderr));
     }
 
     #[test]

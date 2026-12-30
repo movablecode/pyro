@@ -660,6 +660,7 @@ pub struct LuaVm {
     pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
+    pub debug_output_pending_open: Rc<Cell<bool>>,
     game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
     game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
     game_next_sprite: Rc<Cell<u32>>,
@@ -944,6 +945,7 @@ impl LuaVm {
         let game_pending_open = Rc::new(RefCell::new(None));
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
+        let debug_output_pending_open = Rc::new(Cell::new(false));
         let game_sprite_cache = Rc::new(RefCell::new(crate::game::sprite::SpriteCache::new(
             crate::game::sprite::DEFAULT_CACHE_CAP,
         )));
@@ -990,6 +992,7 @@ impl LuaVm {
             game_pending_open,
             game_pending_close,
             game_pending_present,
+            debug_output_pending_open,
             game_sprite_cache,
             game_sprites,
             game_next_sprite,
@@ -4216,6 +4219,20 @@ impl LuaVm {
             )?;
 
             pyro_tbl.set("game", game_tbl)?;
+        }
+
+        // --- pyro.debug_output.* (live in-app stdout/stderr/diag output tab) ---
+        {
+            let dbg_tbl = self.lua.create_table()?;
+            let flag = self.debug_output_pending_open.clone();
+            dbg_tbl.set(
+                "open",
+                self.lua.create_function(move |_, ()| {
+                    flag.set(true);
+                    Ok(true)
+                })?,
+            )?;
+            pyro_tbl.set("debug_output", dbg_tbl)?;
         }
 
         // --- pyro.term_profiles.* (term-01: local terminal profiles) ---
@@ -14854,6 +14871,15 @@ mod sound_api_tests {
         assert!(vm.dispatch_game_close());
         let after: bool = vm.lua.load("return _G.__closed_flag").eval().unwrap();
         assert!(after);
+    }
+
+    #[test]
+    fn pyro_debug_output_open_sets_pending_flag() {
+        let vm = make_vm();
+        assert!(!vm.debug_output_pending_open.get());
+        let ok: bool = vm.lua.load("return pyro.debug_output.open()").eval().unwrap();
+        assert!(ok);
+        assert!(vm.debug_output_pending_open.get());
     }
 
     #[test]

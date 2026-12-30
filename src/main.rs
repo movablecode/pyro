@@ -4773,6 +4773,7 @@ struct PyroApp {
     tui: Rc<RefCell<PopupTui>>,
     tui_window: Option<TuiWindow>,
     game_window: Option<game::window::GameWindow>,
+    last_debug_output_seq: u64,
     game_cursor_pos: Option<(f64, f64)>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
@@ -5073,6 +5074,7 @@ impl PyroApp {
             tui,
             tui_window: None,
             game_window: None,
+            last_debug_output_seq: 0,
             game_cursor_pos: None,
             screenshot_out,
             preferred_visual_x: None,
@@ -5377,6 +5379,10 @@ impl PyroApp {
         self.lua_vm.dispatch_pnt_events();
         self.lua_vm.drain_audio_events();
         self.lua_vm.drain_pending_deactivates();
+        if self.lua_vm.debug_output_pending_open.replace(false) {
+            self.open_debug_output_tab(true);
+        }
+        self.sync_live_debug_output_tab();
         if self.reload_syntax_flag.replace(false) {
             if let Some(gpu) = &mut self.gpu {
                 gpu.syntax_engine = SyntaxEngine::new(&syntax_dir_path());
@@ -6486,6 +6492,7 @@ impl PyroApp {
             PaletteItem { id: "open_keybindings".into(), label: "Config: Key Bindings...".into() },
             PaletteItem { id: "help:context".into(), label: "Help: Keys for This Context (F1)".into() },
             PaletteItem { id: "console:open".into(), label: "Tools: Open Console (Ctrl+Shift+C)".into() },
+            PaletteItem { id: "debug_output:open".into(), label: "Debug: Output".into() },
             PaletteItem { id: "console:clear".into(), label: "Tools: Clear Console Log".into() },
             PaletteItem { id: "console:save".into(), label: "Tools: Save Console Log...".into() },
             PaletteItem { id: "select_color_scheme".into(), label: "UI: Select Color Scheme...".into() },
@@ -7237,6 +7244,7 @@ impl PyroApp {
             // global-nav subset) sees it, opens the focused context's keys.
             "help:context" => self.open_context_help(),
             "console:open" => self.open_console_tab(),
+            "debug_output:open" => self.open_debug_output_tab(true),
             "console:clear" => {
                 crate::console::clear();
                 crate::console::log_info("Console log cleared");
@@ -8366,7 +8374,8 @@ impl PyroApp {
         if self.lua_vm.game_pending_close.replace(false) {
             self.game_window = None;
         }
-        if let Some(req) = self.lua_vm.game_pending_open.borrow_mut().take() {
+        let pending_open = self.lua_vm.game_pending_open.borrow_mut().take();
+        if let Some(req) = pending_open {
             self.game_window = None;
             if let Some(el) = event_loop {
                 match game::window::GameWindow::new_with_backend(
@@ -8387,6 +8396,8 @@ impl PyroApp {
                         *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
                         gw.request_redraw();
                         self.game_window = Some(gw);
+                        // Auto-open live Debug Output tab on game launch (stays open after exit).
+                        self.open_debug_output_tab(true);
                     }
                     Err(e) => {
                         eprintln!("[pyro.game] failed to open game window: {e}");
@@ -8825,6 +8836,71 @@ impl PyroApp {
             buf.move_doc_end(false);
         }
         drop(ws);
+        self.request_redraw();
+    }
+
+    fn open_debug_output_tab(&mut self, focus: bool) {
+        const TITLE: &str = "Debug Output";
+        let text = crate::console::format_all();
+        let seq = crate::console::latest_seq();
+        let mut ws = self.workspace.borrow_mut();
+        let existing_tab = ws.tabs.iter().position(|t| {
+            t.buffer_id().map_or(false, |bid| {
+                ws.buffers
+                    .iter()
+                    .find(|b| b.id == bid)
+                    .and_then(|b| b.title_override.as_deref())
+                    == Some(TITLE)
+            })
+        });
+        if let Some(tab_idx) = existing_tab {
+            if focus {
+                ws.switch_tab(tab_idx);
+            }
+            if let Some(bid) = ws.tabs[tab_idx].buffer_id() {
+                if let Some(buf) = ws.buffers.iter_mut().find(|b| b.id == bid) {
+                    buf.set_text(&text);
+                    buf.read_only = true;
+                    buf.dirty = false;
+                    buf.move_doc_end(false);
+                }
+            }
+        } else {
+            ws.new_tab();
+            if let Some(buf) = ws.active_buffer_mut() {
+                buf.set_text(&text);
+                buf.title_override = Some(TITLE.to_string());
+                buf.read_only = true;
+                buf.dirty = false;
+                buf.move_doc_end(false);
+            }
+        }
+        drop(ws);
+        self.last_debug_output_seq = seq;
+        self.request_redraw();
+    }
+
+    fn sync_live_debug_output_tab(&mut self) {
+        const TITLE: &str = "Debug Output";
+        let seq = crate::console::latest_seq();
+        if seq <= self.last_debug_output_seq {
+            return;
+        }
+        let ws = self.workspace.borrow();
+        let Some(bid) = ws.buffers.iter().find(|b| b.title_override.as_deref() == Some(TITLE)).map(|b| b.id) else {
+            return;
+        };
+        drop(ws);
+        let text = crate::console::format_all();
+        let mut ws = self.workspace.borrow_mut();
+        if let Some(buf) = ws.buffers.iter_mut().find(|b| b.id == bid) {
+            buf.set_text(&text);
+            buf.read_only = true;
+            buf.dirty = false;
+            buf.move_doc_end(false);
+        }
+        drop(ws);
+        self.last_debug_output_seq = seq;
         self.request_redraw();
     }
 
@@ -9304,6 +9380,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         // Always re-arm: callbacks may have added/cancelled timers or closed
         // the TUI, and a stale past deadline would turn the loop busy.
         self.arm_tui_timer_wakeup(event_loop);
+        self.sync_live_debug_output_tab();
 
         // Drive pyro.game frame loop when running (G4).
         if self.lua_vm.game_loop.borrow().running && self.game_window.is_some() {
@@ -12966,6 +13043,13 @@ pub(crate) fn diag_log_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn log_diag(line: &str) {
+    let lower = line.to_ascii_lowercase();
+    let stream = if lower.contains("panic") || lower.contains("error") || lower.contains("failed") {
+        crate::console::LogStream::Stderr
+    } else {
+        crate::console::LogStream::Info
+    };
+    crate::console::log_stream_no_echo(stream, line);
     let Some(path) = diag_log_path() else {
         return;
     };
