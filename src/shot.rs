@@ -339,7 +339,7 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                 } else {
                     let active_tid = app.workspace.borrow().active_terminal().map(|t| t.id);
                     if let Some(tid) = active_tid {
-                        app.lua_vm.emit_term_input(tid, text.as_bytes());
+                        app.emit_term_input_focused(tid, text.as_bytes());
                     } else if let Some(buf) = app.workspace.borrow_mut().active_buffer_mut() {
                         buf.insert_typing_str(&text);
                     }
@@ -392,7 +392,7 @@ fn install_shot_api(lua: &Lua, state: &Rc<RefCell<ShotState>>) -> mlua::Result<(
                     .ok_or_else(|| mlua::Error::RuntimeError("shot.init not called".into()))?;
                 let active_tid = app.workspace.borrow().active_terminal().map(|t| t.id);
                 if let Some(tid) = active_tid {
-                    app.lua_vm.emit_term_input(tid, text.as_bytes());
+                    app.emit_term_input_focused(tid, text.as_bytes());
                 }
                 app.render_current_frame();
                 Ok(())

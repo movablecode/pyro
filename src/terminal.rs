@@ -283,9 +283,11 @@ impl TerminalSession {
         if new_rows > self.rows {
             self.grid.resize(new_rows, vec![TermCell::default(); new_cols]);
         } else if new_rows < self.rows {
-            let extra = self.rows - new_rows;
             if self.alt_grid.is_none() {
-                let take = extra.min(self.cursor_row);
+                // Only scroll top rows off into scrollback when the cursor would
+                // otherwise fall below the new bottom row; drop trailing blank
+                // rows first so banners/prompts stay visible on initial resize.
+                let take = self.cursor_row.saturating_sub(new_rows.saturating_sub(1));
                 for top in self.grid.drain(..take) {
                     Self::push_scrollback_buf(&mut self.scrollback, top);
                 }
@@ -1935,5 +1937,34 @@ mod tests {
             let c = char::from_u32(cp).unwrap();
             assert!(is_wide_term_char(c), "U+{cp:X} must be wide in the grid");
         }
+    }
+
+    #[test]
+    fn resize_shrink_preserves_banner_when_cursor_fits() {
+        let mut term = TerminalSession::new(1, "Console REPL", 100, 30);
+        term.write_bytes(b"Pyro Console REPL\r\npyro> ");
+        assert_eq!(term.cursor_row, 1);
+        term.resize(83, 25);
+        assert!(
+            term.scrollback.is_empty(),
+            "banner must not be pushed to scrollback when trailing rows are blank"
+        );
+        let row0: String = term.grid[0].iter().map(|c| c.ch).collect();
+        let row1: String = term.grid[1].iter().map(|c| c.ch).collect();
+        assert!(row0.starts_with("Pyro Console REPL"), "row0={row0:?}");
+        assert!(row1.starts_with("pyro> "), "row1={row1:?}");
+        assert_eq!(term.cursor_row, 1);
+    }
+
+    #[test]
+    fn resize_shrink_scrolls_when_cursor_below_new_height() {
+        let mut term = TerminalSession::new(1, "sh", 80, 30);
+        for i in 0..20 {
+            term.write_bytes(format!("line{i}\r\n").as_bytes());
+        }
+        assert_eq!(term.cursor_row, 20);
+        term.resize(80, 10);
+        assert_eq!(term.cursor_row, 9);
+        assert_eq!(term.scrollback.len(), 11);
     }
 }
