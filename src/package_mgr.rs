@@ -1342,6 +1342,172 @@ pub fn install_from_index_package(
     res
 }
 
+/// Parses `Content-Length` from raw HTTP response headers (case-insensitive).
+pub fn parse_content_length(headers: &str) -> Option<u64> {
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .last()
+}
+
+/// Downloads a URL to a temp file using `curl` while invoking `on_progress(downloaded, total)`.
+pub fn download_bytes_with_progress<F>(url: &str, mut on_progress: F) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let mut head_cmd = crate::hidden_command("curl");
+    head_cmd.args(["-sIL", "--max-time", "10", url]);
+    let total_bytes = head_cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_content_length(&String::from_utf8_lossy(&o.stdout)));
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "pyro_pkg_dl_{}_{}.tmp",
+        std::process::id(),
+        now_epoch_secs()
+    ));
+    let mut dl_cmd = crate::hidden_command("curl");
+    dl_cmd.args([
+        "-sSL",
+        "--fail",
+        "--max-time",
+        "180",
+        "-o",
+        &tmp_path.to_string_lossy(),
+        url,
+    ]);
+    let mut child = dl_cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch curl: {e}"))?;
+
+    loop {
+        let dl = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        on_progress(dl, total_bytes);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("download failed (exit code {:?})", status.code()));
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(60)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("curl wait error: {e}"));
+            }
+        }
+    }
+
+    let bytes = std::fs::read(&tmp_path).map_err(|e| format!("read downloaded file failed: {e}"))?;
+    on_progress(bytes.len() as u64, total_bytes.or(Some(bytes.len() as u64)));
+    let _ = std::fs::remove_file(&tmp_path);
+    Ok(bytes)
+}
+
+/// Same contract as `install_from_index_package`, reporting download byte progress.
+pub fn install_from_index_package_with_progress<F>(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    pkg: &IndexPackage,
+    current_pyro: &str,
+    on_progress: F,
+) -> Result<PluginManifest, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    check_pyro_compat(
+        pkg.min_pyro.as_deref(),
+        pkg.max_pyro.as_deref(),
+        current_pyro,
+    )?;
+    if let Some((pak_url, pak_sha)) = pkg.effective_pak_target() {
+        let bytes = download_bytes_with_progress(pak_url, on_progress)?;
+        return install_pak_from_bytes(
+            compiler_lua,
+            plugins_dir,
+            &bytes,
+            pak_sha,
+            &pkg.channel,
+            &pkg.repo,
+            &pkg.tag,
+            Some(&pkg.name),
+            current_pyro,
+        );
+    }
+    let bytes = download_bytes_with_progress(&pkg.tarball_url, on_progress)?;
+    verify_sha256(&bytes, &pkg.sha256)?;
+
+    let ext = if pkg.tarball_url.to_ascii_lowercase().ends_with(".zip") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let tmp_archive = std::env::temp_dir().join(format!(
+        "pyro_pkg_install_{}_{}.{ext}",
+        pkg.name,
+        std::process::id()
+    ));
+    std::fs::write(&tmp_archive, &bytes).map_err(|e| e.to_string())?;
+    let res = install_from_archive(
+        compiler_lua,
+        plugins_dir,
+        &tmp_archive,
+        &pkg.channel,
+        &pkg.repo,
+        &pkg.tag,
+        Some(&pkg.sha256),
+        Some(&pkg.name),
+        current_pyro,
+    );
+    let _ = std::fs::remove_file(&tmp_archive);
+    res
+}
+
+/// Formats the completion modal `(title, body)` for "Update All Plugins".
+pub fn format_plugin_update_all_summary(
+    updated: &[(String, String, String)],
+    failed: &[(String, String)],
+) -> (String, String) {
+    if updated.is_empty() && failed.is_empty() {
+        return (
+            "Update All Plugins".to_string(),
+            "All plugins up to date.".to_string(),
+        );
+    }
+    let title = if failed.is_empty() {
+        format!("Updated {} plugin(s)", updated.len())
+    } else {
+        format!("Updated {} plugin(s) ({} failed)", updated.len(), failed.len())
+    };
+    let mut lines = Vec::new();
+    if !updated.is_empty() {
+        lines.push("Updated:".to_string());
+        for (name, from_v, to_v) in updated {
+            lines.push(format!("  - {name}: {from_v} -> {to_v}"));
+        }
+    }
+    if !failed.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Failed:".to_string());
+        for (name, err) in failed {
+            lines.push(format!("  - {name}: {err}"));
+        }
+    }
+    (title, lines.join("\n"))
+}
+
 const MAX_DEP_DEPTH: usize = 8;
 
 fn install_with_dependencies_inner(
@@ -2774,5 +2940,30 @@ mod tests {
         assert!(load_plugins_lock(&compiler, &tmp).iter().all(|e| e.name != "pakgame"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_update_all_summary_and_content_length() {
+        let (t0, b0) = format_plugin_update_all_summary(&[], &[]);
+        assert_eq!(t0, "Update All Plugins");
+        assert!(b0.contains("up to date"));
+
+        let updated = vec![
+            ("acm".into(), "0.1.3".into(), "0.1.4".into()),
+            ("danmaku".into(), "0.1.4".into(), "0.1.5".into()),
+        ];
+        let (t1, b1) = format_plugin_update_all_summary(&updated, &[]);
+        assert_eq!(t1, "Updated 2 plugin(s)");
+        assert!(b1.contains("acm: 0.1.3 -> 0.1.4"));
+        assert!(b1.contains("danmaku: 0.1.4 -> 0.1.5"));
+
+        let failed = vec![("bad".into(), "sha256 mismatch".into())];
+        let (t2, b2) = format_plugin_update_all_summary(&updated, &failed);
+        assert_eq!(t2, "Updated 2 plugin(s) (1 failed)");
+        assert!(b2.contains("bad: sha256 mismatch"));
+
+        let headers = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 27923\r\n";
+        assert_eq!(parse_content_length(headers), Some(27923));
+        assert_eq!(parse_content_length("HTTP/1.1 200 OK\r\n"), None);
     }
 }

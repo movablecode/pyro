@@ -69,6 +69,21 @@ enum UserEvent {
         result: Result<crate::package_mgr::RefreshReport, String>,
         manual: bool,
     },
+    PluginUpdateAllIndexReady {
+        result: Result<crate::package_mgr::RefreshReport, String>,
+    },
+    PluginUpdateAllProgress {
+        current: usize,
+        total_plugins: usize,
+        plugin_name: String,
+        downloaded: u64,
+        total_bytes: Option<u64>,
+        status: String,
+    },
+    PluginUpdateAllFinished {
+        updated: Vec<(String, String, String)>,
+        failed: Vec<(String, String)>,
+    },
 }
 
 use canvas::{draw_text_buffer, fill_rect, linear_to_srgb_u8, rgba_to_u32, ClipBounds, Rect};
@@ -3775,9 +3790,13 @@ impl ModalDialog {
     }
 
     fn update_progress(tag: &str) -> Self {
+        Self::progress_modal(format!("Updating pyro to {tag}"), "Preparing download...")
+    }
+
+    fn progress_modal(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
-            title: format!("Updating pyro to {tag}"),
-            body: "Preparing download...".to_string(),
+            title: title.into(),
+            body: body.into(),
             sel_anchor: None,
             sel_cursor: None,
             scroll_y: 0.0,
@@ -4798,6 +4817,7 @@ struct PyroApp {
     update_check_started: bool,
     index_refresh_started: bool,
     package_index_refreshing: bool,
+    plugin_update_all_running: bool,
     /// tui-mouse: press..release tracker of the Popup TUI subscriber.
     tui_mouse: tui_mouse::MouseTracker,
     /// tui-mouse: press..release tracker of the active Workarea TUI tab.
@@ -5100,6 +5120,7 @@ impl PyroApp {
             update_check_started: false,
             index_refresh_started: false,
             package_index_refreshing: false,
+            plugin_update_all_running: false,
             quit_in_progress: false,
             pending_quit: false,
             tui_mouse: tui_mouse::MouseTracker::default(),
@@ -5844,6 +5865,38 @@ impl PyroApp {
         self.palette = Some(CommandPalette::new(items, PaletteMode::PackageUpdate));
     }
 
+    fn start_update_all_plugins(&mut self) {
+        if self.plugin_update_all_running {
+            return;
+        }
+        let Some(proxy) = self.event_proxy.clone() else {
+            self.modal = Some(ModalDialog::new(
+                "Update All Plugins",
+                "Event loop unavailable; cannot start background update.".to_string(),
+            ));
+            return;
+        };
+        self.plugin_update_all_running = true;
+        self.modal = Some(ModalDialog::progress_modal(
+            "Updating All Plugins",
+            "Refreshing plugin index...",
+        ));
+        self.modal_dragging = false;
+        self.request_redraw();
+
+        let cache_dir = crate::config::cache_dir_path();
+        let channels = self.config.borrow().plugin_indexes.clone();
+        std::thread::Builder::new()
+            .name("pyro-plugin-update-all-index".into())
+            .spawn(move || {
+                let client = crate::package_mgr::CurlHttpClient;
+                let now = crate::package_mgr::now_epoch_secs();
+                let res = crate::package_mgr::refresh_indexes(&cache_dir, &channels, &client, now);
+                let _ = proxy.send_event(UserEvent::PluginUpdateAllIndexReady { result: res });
+            })
+            .ok();
+    }
+
     /// Reloads all plugins from `plugins_dir_path()`, refreshes plugin key
     /// bindings and chord prefixes, and returns any `(file, error)` pairs.
     fn reload_plugins_and_bindings(&mut self) -> Vec<(String, String)> {
@@ -6550,6 +6603,7 @@ impl PyroApp {
             PaletteItem { id: "package_install_local_archive".into(), label: "Package: Install from Local Archive...".into() },
             PaletteItem { id: "package_refresh_index".into(), label: "Package: Refresh Index".into() },
             PaletteItem { id: "package_update_plugins".into(), label: "Package: Update Plugins".into() },
+            PaletteItem { id: "package_update_all_plugins".into(), label: "Package: Update All Plugins".into() },
             PaletteItem { id: "package_remove_plugin".into(), label: "Package: Remove Plugin...".into() },
             PaletteItem { id: "package_list_plugins".into(), label: "Package: List Installed Plugins".into() },
             PaletteItem { id: "package_open_plugin".into(), label: "Package: Open Plugin...".into() },
@@ -8071,6 +8125,10 @@ impl PyroApp {
                 self.open_package_update_palette();
                 self.request_redraw();
             }
+            "package_update_all_plugins" => {
+                self.start_update_all_plugins();
+                self.request_redraw();
+            }
             "package_remove_plugin" => {
                 let lock = crate::package_mgr::load_plugins_lock(&self.lua_vm.lua, &plugins_dir_path());
                 if lock.is_empty() {
@@ -9472,6 +9530,9 @@ impl PyroApp {
             MenuAction::PackageUpdatePlugins => {
                 self.execute_command("package_update_plugins", event_loop);
             }
+            MenuAction::PackageUpdateAllPlugins => {
+                self.execute_command("package_update_all_plugins", event_loop);
+            }
             MenuAction::CheckUpdates => {
                 self.spawn_update_check(true);
             }
@@ -9626,6 +9687,162 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         }
                     }
                 }
+            }
+            UserEvent::PluginUpdateAllIndexReady { result } => {
+                let report = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.plugin_update_all_running = false;
+                        self.modal = Some(ModalDialog::new("Update All Plugins Failed", e));
+                        self.request_redraw();
+                        return;
+                    }
+                };
+                let updatable = crate::package_mgr::find_updatable_packages(
+                    &self.lua_vm.lua,
+                    &plugins_dir_path(),
+                    &report.index,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                if updatable.is_empty() {
+                    self.plugin_update_all_running = false;
+                    let (title, body) =
+                        crate::package_mgr::format_plugin_update_all_summary(&[], &[]);
+                    self.modal = Some(ModalDialog::new(title, body));
+                    self.request_redraw();
+                    return;
+                }
+                // Automatically deactivate/close any currently running target plugins before replacing files.
+                for u in &updatable {
+                    self.lua_vm.deactivate_plugin(&u.package.name);
+                }
+                let Some(proxy) = self.event_proxy.clone() else {
+                    self.plugin_update_all_running = false;
+                    return;
+                };
+                let total_plugins = updatable.len();
+                let plugins_dir = plugins_dir_path();
+                let current_pyro = env!("CARGO_PKG_VERSION").to_string();
+                if let Some(m) = &mut self.modal {
+                    m.progress = Some(0.0);
+                    m.body = format!("Found {total_plugins} plugin(s) to update...");
+                }
+                self.request_redraw();
+
+                std::thread::Builder::new()
+                    .name("pyro-plugin-update-all".into())
+                    .spawn(move || {
+                        let compiler = match mlua::Lua::new_with(
+                            mlua::StdLib::ALL_SAFE,
+                            mlua::LuaOptions::default(),
+                        ) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                let _ = proxy.send_event(UserEvent::PluginUpdateAllFinished {
+                                    updated: Vec::new(),
+                                    failed: vec![("compiler".into(), e.to_string())],
+                                });
+                                return;
+                            }
+                        };
+                        let _ = crate::lua_vm::register_moonscript_on(&compiler);
+                        let mut updated = Vec::new();
+                        let mut failed = Vec::new();
+                        for (idx, item) in updatable.into_iter().enumerate() {
+                            let name = item.package.name.clone();
+                            let from_v = item.current_version.clone();
+                            let to_v = item.package.version.clone();
+                            let current = idx + 1;
+                            let _ = proxy.send_event(UserEvent::PluginUpdateAllProgress {
+                                current,
+                                total_plugins,
+                                plugin_name: name.clone(),
+                                downloaded: 0,
+                                total_bytes: None,
+                                status: format!("Downloading {name} {from_v} -> {to_v}..."),
+                            });
+                            let res = crate::package_mgr::install_from_index_package_with_progress(
+                                &compiler,
+                                &plugins_dir,
+                                &item.package,
+                                &current_pyro,
+                                |downloaded, total_bytes| {
+                                    let _ = proxy.send_event(UserEvent::PluginUpdateAllProgress {
+                                        current,
+                                        total_plugins,
+                                        plugin_name: name.clone(),
+                                        downloaded,
+                                        total_bytes,
+                                        status: format!("Downloading {name} {from_v} -> {to_v}..."),
+                                    });
+                                },
+                            );
+                            match res {
+                                Ok(manifest) => {
+                                    updated.push((name, from_v, manifest.version));
+                                }
+                                Err(err) => {
+                                    failed.push((name, err));
+                                }
+                            }
+                        }
+                        let _ = proxy.send_event(UserEvent::PluginUpdateAllFinished {
+                            updated,
+                            failed,
+                        });
+                    })
+                    .ok();
+            }
+            UserEvent::PluginUpdateAllProgress {
+                current,
+                total_plugins,
+                plugin_name,
+                downloaded,
+                total_bytes,
+                status,
+            } => {
+                if let Some(m) = &mut self.modal {
+                    if m.progress.is_some() {
+                        let plugin_frac = match total_bytes.filter(|&t| t > 0) {
+                            Some(t) => (downloaded as f32 / t as f32).clamp(0.0, 1.0),
+                            None => 0.15,
+                        };
+                        let overall = ((current.saturating_sub(1) as f32 + plugin_frac)
+                            / total_plugins.max(1) as f32)
+                            .clamp(0.0, 1.0);
+                        let bytes_line = if let Some(tot) = total_bytes.filter(|&t| t > 0) {
+                            let dl_kb = downloaded as f64 / 1024.0;
+                            let tot_kb = tot as f64 / 1024.0;
+                            format!("{dl_kb:.1} KB / {tot_kb:.1} KB")
+                        } else {
+                            let dl_kb = downloaded as f64 / 1024.0;
+                            format!("{dl_kb:.1} KB downloaded")
+                        };
+                        m.progress = Some(overall);
+                        m.body = format!(
+                            "[{current}/{total_plugins}] {plugin_name}\n{status}\n\n{bytes_line}"
+                        );
+                        self.request_redraw();
+                    }
+                }
+            }
+            UserEvent::PluginUpdateAllFinished { updated, failed } => {
+                self.plugin_update_all_running = false;
+                let reload_errs = if !updated.is_empty() {
+                    self.reload_plugins_and_bindings()
+                } else {
+                    Vec::new()
+                };
+                let (title, mut body) =
+                    crate::package_mgr::format_plugin_update_all_summary(&updated, &failed);
+                if !reload_errs.is_empty() {
+                    body.push_str(&format!(
+                        "\n\nReload completed with errors:\n{}",
+                        Self::format_reload_errors(reload_errs)
+                    ));
+                }
+                self.modal = Some(ModalDialog::new(title, body));
+                self.request_redraw();
             }
         }
     }

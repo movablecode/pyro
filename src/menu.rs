@@ -73,6 +73,7 @@ pub enum MenuAction {
     PluginsSubmenu,
     PackageRefreshIndex,
     PackageUpdatePlugins,
+    PackageUpdateAllPlugins,
     CheckUpdates,
     About,
 }
@@ -169,6 +170,7 @@ pub const TOP_MENUS: &[TopMenu] = &[
             MenuItem { label: "Plugins          ▸", action: MenuAction::PluginsSubmenu },
             MenuItem { label: "Plugin: Refresh Index", action: MenuAction::PackageRefreshIndex },
             MenuItem { label: "Plugin: Update", action: MenuAction::PackageUpdatePlugins },
+            MenuItem { label: "Plugin: Update All", action: MenuAction::PackageUpdateAllPlugins },
         ],
     },
     TopMenu {
