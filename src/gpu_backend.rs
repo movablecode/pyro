@@ -178,17 +178,15 @@ impl GpuContext {
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "no suitable wgpu adapter found".to_string())?;
+        .map_err(|e| format!("no suitable wgpu adapter found: {e}"))?;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("pyro-gpu-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("pyro-gpu-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| format!("wgpu request_device failed: {e}"))?;
 
         Ok(Self::from_device_queue(device, queue, target_format))

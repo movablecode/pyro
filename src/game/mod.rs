@@ -85,6 +85,8 @@ pub struct GameBackendInfo {
     pub active: GameBackendMode,
     pub gpu_compiled: bool,
     pub fallback_reason: Option<String>,
+    pub adapter_name: Option<String>,
+    pub adapter_backend: Option<String>,
 }
 
 impl Default for GameBackendInfo {
@@ -98,6 +100,8 @@ impl Default for GameBackendInfo {
             } else {
                 Some("binary built without gpu feature".to_string())
             },
+            adapter_name: None,
+            adapter_backend: None,
         }
     }
 }

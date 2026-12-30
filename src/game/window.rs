@@ -156,6 +156,8 @@ struct GpuPresenter {
     fb_w: u32,
     fb_h: u32,
     rgba_scratch: Vec<u8>,
+    adapter_name: String,
+    adapter_backend: String,
 }
 
 #[cfg(feature = "gpu")]
@@ -173,16 +175,17 @@ impl GpuPresenter {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "no suitable wgpu adapter found".to_string())?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("pyro-game-wgpu-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
+        .map_err(|e| format!("no suitable wgpu adapter found: {e}"))?;
+        let adapter_info = adapter.get_info();
+        let adapter_name = adapter_info.name;
+        let adapter_backend = format!("{:?}", adapter_info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("pyro-game-wgpu-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| format!("wgpu request_device failed: {e}"))?;
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -220,6 +223,8 @@ impl GpuPresenter {
             fb_w: 0,
             fb_h: 0,
             rgba_scratch: Vec::new(),
+            adapter_name,
+            adapter_backend,
         };
         presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1));
         Ok(presenter)
@@ -286,14 +291,14 @@ impl GpuPresenter {
         }
         if let Some(tex) = &self.fb_tex {
             self.ctx.queue.write_texture(
-                wgpu::ImageCopyTexture {
+                wgpu::TexelCopyTextureInfo {
                     texture: tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 &self.rgba_scratch,
-                wgpu::ImageDataLayout {
+                wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(surf.w * 4),
                     rows_per_image: Some(surf.h),
@@ -429,17 +434,38 @@ impl GameWindow {
             None
         };
 
+        #[cfg(feature = "gpu")]
+        let (adapter_name, adapter_backend) = match &gpu {
+            Some(p) => (Some(p.adapter_name.clone()), Some(p.adapter_backend.clone())),
+            None => (None, None),
+        };
+        #[cfg(not(feature = "gpu"))]
+        let (adapter_name, adapter_backend): (Option<String>, Option<String>) = (None, None);
+
+        let backend_info = GameBackendInfo {
+            requested,
+            active,
+            gpu_compiled: cfg!(feature = "gpu"),
+            fallback_reason,
+            adapter_name,
+            adapter_backend,
+        };
+        crate::log_diag(&format!(
+            "[pyro.game] backend init: requested={} active={} gpu_compiled={} adapter={:?} backend={:?} fallback={:?}",
+            backend_info.requested.as_str(),
+            backend_info.active.as_str(),
+            backend_info.gpu_compiled,
+            backend_info.adapter_name,
+            backend_info.adapter_backend,
+            backend_info.fallback_reason
+        ));
+
         Ok(Self {
             window,
             cpu_surface,
             #[cfg(feature = "gpu")]
             gpu,
-            backend_info: GameBackendInfo {
-                requested,
-                active,
-                gpu_compiled: cfg!(feature = "gpu"),
-                fallback_reason,
-            },
+            backend_info,
             logical_w,
             logical_h,
         })
@@ -487,6 +513,7 @@ impl GameWindow {
         if let Some(gpu) = self.gpu.as_mut() {
             if let Err(e) = gpu.present(surf, size.width, size.height) {
                 eprintln!("[pyro.game] GPU present error, falling back to CPU: {e}");
+                crate::log_diag(&format!("[pyro.game] GPU present error, falling back to CPU: {e}"));
                 self.gpu = None;
                 self.backend_info.active = GameBackendMode::Cpu;
                 self.backend_info.fallback_reason = Some(e);

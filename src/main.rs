@@ -8385,7 +8385,10 @@ impl PyroApp {
                         gw.request_redraw();
                         self.game_window = Some(gw);
                     }
-                    Err(e) => eprintln!("[pyro.game] failed to open game window: {e}"),
+                    Err(e) => {
+                        eprintln!("[pyro.game] failed to open game window: {e}");
+                        log_diag(&format!("[pyro.game] failed to open game window: {e}"));
+                    }
                 }
             }
         }
@@ -12931,12 +12934,54 @@ pub fn tui_key_event_fields<'a>(
     }
 }
 
+pub(crate) fn diag_log_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("pyro").join("pyro.log"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("pyro").join("pyro.log"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".local").join("state").join("pyro").join("pyro.log"))
+    }
+}
+
+pub(crate) fn log_diag(line: &str) {
+    let Some(path) = diag_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
 fn main() {
     console::log_info(format!("pyro v{} started", env!("CARGO_PKG_VERSION")));
-    std::panic::set_hook(Box::new(|info| {
+    log_diag(&format!("pyro v{} started", env!("CARGO_PKG_VERSION")));
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[pyro panic] {info}\n{bt}\n");
         eprintln!("{msg}");
+        log_diag(&msg);
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let _ = std::fs::write(dir.join("pyro_crash.log"), &msg);
@@ -12950,6 +12995,7 @@ fn main() {
                 .set_description(&format!("{info}\n\nSaved details to pyro_crash.log"))
                 .show();
         }
+        prev_hook(info);
     }));
     let mut args = std::env::args().skip(1);
     let mut target: Option<PathBuf> = None;

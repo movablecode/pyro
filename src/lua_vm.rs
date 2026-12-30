@@ -3551,6 +3551,8 @@ impl LuaVm {
                         } else {
                             None
                         },
+                        adapter_name: None,
+                        adapter_backend: None,
                     };
                     let mut surf = crate::game::GameSurface::new(w, h);
                     surf.scale = scale;
@@ -4110,6 +4112,8 @@ impl LuaVm {
                         } else {
                             None
                         },
+                        adapter_name: None,
+                        adapter_backend: None,
                     };
                     let mut surf = crate::game::GameSurface::new(w, h);
                     surf.title = title.clone();
@@ -4149,6 +4153,14 @@ impl LuaVm {
                     match &info.fallback_reason {
                         Some(r) => t.set("fallback_reason", r.as_str())?,
                         None => t.set("fallback_reason", LuaValue::Nil)?,
+                    }
+                    match &info.adapter_name {
+                        Some(a) => t.set("adapter_name", a.as_str())?,
+                        None => t.set("adapter_name", LuaValue::Nil)?,
+                    }
+                    match &info.adapter_backend {
+                        Some(b) => t.set("adapter_backend", b.as_str())?,
+                        None => t.set("adapter_backend", LuaValue::Nil)?,
                     }
                     Ok(t)
                 })?,

@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.11
+
+### Changed
+- **Windows native DX12 enabled (`Cargo.toml`, `src/gpu_backend.rs`, `src/game/window.rs`)**: upgraded `wgpu` from `24` to `25` with explicit native backends (`wgsl`, `vulkan`, `dx12`, `metal`, `gles`, `webgpu`), eliminating the `wgpu-hal 24.0.4` / `gpu-allocator 0.27` (`windows 0.54` vs `0.58`) compile failure. Default `pyro.game` backend remains `"gpu"` with fail-open `"cpu"` fallback.
+- **Migrated deprecated `wgpu` calls**: updated `request_adapter` (`Result`), `request_device` (`trace: wgpu::Trace::Off`), and replaced `ImageCopyTexture` / `ImageDataLayout` with `TexelCopyTextureInfo` / `TexelCopyBufferLayout`.
+
+### Added
+- **Diagnostic file logging (`pyro.log`, `src/main.rs`, `src/game/window.rs`)**: writes startup, `pyro.game` backend init result (requested/active backend, adapter name, adapter backend type, fallback/failure reason), and panic messages (while preserving the default panic hook) to `%LOCALAPPDATA%\pyro\pyro.log` on Windows or `$XDG_STATE_HOME/pyro/pyro.log` (`~/.local/state/pyro/pyro.log`) on Linux/macOS.
+- **Adapter details in `pyro.game.backend_info()` (`src/game/mod.rs`, `src/lua_vm.rs`)**: added `adapter_name` and `adapter_backend` fields.
+
 ## [2026-12-30] — v0.9.10
 
 ### Changed

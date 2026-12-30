@@ -1,6 +1,6 @@
 [package]
 name = "pyro"
-version = "0.9.10"
+version = "0.9.11"
 edition = "2021"
 authors = ["movablecode / BillyCrew Inc."]
 license = "Apache-2.0"
@@ -19,7 +19,7 @@ shot = ["dep:gif", "dep:oxipng"]
 cpal = { version = "0.15", optional = true }
 ogg = { version = "0.9", optional = true }
 rusty-opus = { version = "1.2", optional = true }
-wgpu = { version = "24", optional = true, default-features = false, features = ["wgsl", "vulkan-portability", "metal", "angle", "webgpu"] }
+wgpu = { version = "25", optional = true, default-features = false, features = ["wgsl", "vulkan", "dx12", "metal", "gles", "webgpu"] }
 pollster = { version = "1", optional = true }
 gif = { version = "0.14", optional = true }
 oxipng = { version = "10", optional = true }
