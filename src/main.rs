@@ -8399,6 +8399,12 @@ impl PyroApp {
         self.sync_game_window(event_loop);
     }
 
+    fn has_pending_game_window_ops(&self) -> bool {
+        self.lua_vm.game_pending_open.borrow().is_some()
+            || self.lua_vm.game_pending_close.get()
+            || self.lua_vm.game_pending_present.get()
+    }
+
     fn sync_game_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
         if self.lua_vm.game_pending_close.replace(false) {
             self.game_window = None;
@@ -9621,6 +9627,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         // the TUI, and a stale past deadline would turn the loop busy.
         self.arm_tui_timer_wakeup(event_loop);
         self.sync_live_debug_output_tab();
+
+        // Drain pending pyro.game open/close/present even before `game_window`
+        // exists or while `game_loop.running` is false (e.g. synchronous
+        // `pyro.game.start()` / `open()` inside a plugin `startup` handler).
+        if self.has_pending_game_window_ops() {
+            self.sync_game_window(Some(event_loop));
+        }
 
         // Drive pyro.game frame loop when running (G4).
         if self.lua_vm.game_loop.borrow().running && self.game_window.is_some() {
@@ -16196,5 +16209,37 @@ mod g04_px {
         app.screenshot_out = Some(p2.clone());
         app.render_current_frame();
         assert!(p2.exists(), "proof PNG 2 missing");
+    }
+
+    #[test]
+    fn test_has_pending_game_window_ops() {
+        let mut app = PyroApp::new(None, None, None);
+        assert!(!app.has_pending_game_window_ops());
+        assert!(app.game_window.is_none());
+
+        // Synchronous pyro.game.start() during startup sets game_pending_open
+        // before game_window exists; about_to_wait must detect and drain it.
+        *app.lua_vm.game_pending_open.borrow_mut() = Some(game::GameOpenRequest {
+            w: 320,
+            h: 240,
+            scale: 1,
+            title: "Startup Test".to_string(),
+            fps: 60,
+            backend: game::GameBackendMode::Cpu,
+        });
+        assert!(app.has_pending_game_window_ops());
+        app.sync_game_window(None);
+        assert!(app.lua_vm.game_pending_open.borrow().is_none());
+        assert!(!app.has_pending_game_window_ops());
+
+        app.lua_vm.game_pending_present.set(true);
+        assert!(app.has_pending_game_window_ops());
+        app.sync_game_window(None);
+        assert!(!app.has_pending_game_window_ops());
+
+        app.lua_vm.game_pending_close.set(true);
+        assert!(app.has_pending_game_window_ops());
+        app.sync_game_window(None);
+        assert!(!app.has_pending_game_window_ops());
     }
 }
