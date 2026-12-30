@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.21
+
+### Fixed
+- **Debug Output tab auto-tail (`src/main.rs`)**: `sync_live_debug_output_tab()` now sets `ensure_cursor_visible` after refreshing the tab, so the viewport follows the newest line like `tail -f` while the game keeps logging.
+
 ## [2026-12-30] — v0.9.20
 
 ### Fixed
