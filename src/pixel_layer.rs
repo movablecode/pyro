@@ -124,10 +124,15 @@ fn div255(x: u32) -> u32 {
 }
 
 /// Sandbox policy for image paths: the path must name an existing regular
-/// `.png` or `.webp` file whose CANONICAL form (symlinks and `..` resolved)
-/// lies under one of `roots` (roots are canonicalized too; missing roots are
-/// skipped). Relative paths resolve against the process cwd, like `pyro.fs`.
-pub fn resolve_image_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+/// `.png` or `.webp` file within `MAX_IMAGE_FILE_BYTES`. When `allow_any_root`
+/// is `false`, the CANONICAL path (symlinks and `..` resolved) must also lie
+/// under one of `roots` (plugins dir, working dir). Plugins granted
+/// `permissions.fs = true` pass `allow_any_root = true`.
+pub fn resolve_image_path_with_policy(
+    raw: &str,
+    roots: &[PathBuf],
+    allow_any_root: bool,
+) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains('\0') {
         return Err("image path is empty or invalid".to_string());
@@ -146,12 +151,14 @@ pub fn resolve_image_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, Strin
         std::env::current_dir().map_err(|e| format!("cwd unavailable: {e}"))?.join(p)
     };
     let canon = std::fs::canonicalize(&abs).map_err(|_| format!("image not found: {raw}"))?;
-    let allowed = roots
-        .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
-        .any(|r| canon.starts_with(&r));
-    if !allowed {
-        return Err("permission denied: image path is outside the allowed roots (plugins dir, working dir)".to_string());
+    if !allow_any_root {
+        let allowed = roots
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .any(|r| canon.starts_with(&r));
+        if !allowed {
+            return Err("permission denied: image path is outside the allowed roots (plugins dir, working dir)".to_string());
+        }
     }
     let meta = std::fs::metadata(&canon).map_err(|e| format!("image unreadable: {e}"))?;
     if !meta.is_file() {
@@ -161,6 +168,11 @@ pub fn resolve_image_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, Strin
         return Err(format!("image file too large (max {} MiB)", MAX_IMAGE_FILE_BYTES >> 20));
     }
     Ok(canon)
+}
+
+/// Default sandboxed image path resolver (restricted to `roots`).
+pub fn resolve_image_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    resolve_image_path_with_policy(raw, roots, false)
 }
 
 /// Roots `pyro.tui.px.image` may read from: the plugins directory (bundled
@@ -406,7 +418,13 @@ thread_local! {
 
 /// Sandboxed + cached image lookup used by the Lua bindings.
 /// Supports both filesystem paths and virtual `<plugin>.pak/<inner>` paths.
-pub fn load_image(raw: &str, roots: &[PathBuf]) -> Result<Arc<PxImage>, String> {
+/// Resolve, decode and cache a `.png` / `.webp` image with optional `allow_any_root`
+/// (granted to plugins with `permissions.fs = true`).
+pub fn load_image_with_policy(
+    raw: &str,
+    roots: &[PathBuf],
+    allow_any_root: bool,
+) -> Result<Arc<PxImage>, String> {
     if let Some((pak_path, inner_rel)) = crate::pak::split_pak_path(raw) {
         let supported = Path::new(&inner_rel)
             .extension()
@@ -420,8 +438,12 @@ pub fn load_image(raw: &str, roots: &[PathBuf]) -> Result<Arc<PxImage>, String> 
         let img = Arc::new(decode_image(&bytes)?);
         return Ok(img);
     }
-    let canon = resolve_image_path(raw, roots)?;
+    let canon = resolve_image_path_with_policy(raw, roots, allow_any_root)?;
     CACHE.with(|c| c.borrow_mut().get(&canon))
+}
+
+pub fn load_image(raw: &str, roots: &[PathBuf]) -> Result<Arc<PxImage>, String> {
+    load_image_with_policy(raw, roots, false)
 }
 
 pub fn handle_new(img: Arc<PxImage>) -> Result<u32, String> {
@@ -844,6 +866,10 @@ mod tests {
         assert!(resolve_image_path("a\0.png", &roots).is_err());
         // No roots = nothing allowed.
         assert!(resolve_image_path(root.join("in.png").to_str().unwrap(), &[]).is_err());
+        // fs-permission policy allows arbitrary paths outside roots while still enforcing ext/size/file checks.
+        assert!(resolve_image_path_with_policy(other.join("out.png").to_str().unwrap(), &roots, true).is_ok());
+        assert!(resolve_image_path_with_policy(root.join("notes.txt").to_str().unwrap(), &roots, true).is_err());
+        assert!(resolve_image_path_with_policy(root.join("nope.png").to_str().unwrap(), &roots, true).is_err());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(other);
     }

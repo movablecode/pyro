@@ -243,13 +243,31 @@ fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
     Ok(pts)
 }
 
+/// Returns `true` when the currently executing plugin has `permissions.fs = true`
+/// approved in the hidden registry table `"__pyro_fs_plugins"`.
+fn current_plugin_has_fs(lua: &Lua) -> bool {
+    let pid = current_plugin_id(lua);
+    if pid.is_empty() {
+        return false;
+    }
+    lua.named_registry_value::<Table>("__pyro_fs_plugins")
+        .ok()
+        .and_then(|t| t.get::<bool>(pid).ok())
+        .unwrap_or(false)
+}
+
 /// g-04: `image()` source — a path string (sandboxed + decode-cached) or a
-/// handle returned by `load_image`.
-fn px_image_arg(src: &LuaValue) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
+/// handle returned by `load_image`. Plugins with `permissions.fs = true` may
+/// read `.png` / `.webp` from arbitrary paths (size/dimension caps still apply).
+fn px_image_arg(
+    lua: &Lua,
+    src: &LuaValue,
+) -> LuaResult<Result<std::sync::Arc<crate::pixel_layer::PxImage>, String>> {
     match src {
-        LuaValue::String(s) => Ok(crate::pixel_layer::load_image(
+        LuaValue::String(s) => Ok(crate::pixel_layer::load_image_with_policy(
             &s.to_string_lossy(),
             &crate::pixel_layer::default_image_roots(),
+            current_plugin_has_fs(lua),
         )),
         LuaValue::Integer(i) if *i >= 0 => Ok(crate::pixel_layer::handle_get(*i as u32)
             .ok_or_else(|| format!("unknown or freed image handle {i}"))),
@@ -404,7 +422,7 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
     px_tbl.set(
         "image",
         lua.create_function(
-            move |_,
+            move |lua,
                   (src, x, y, w, h, alpha, opts): (
                 LuaValue,
                 f64,
@@ -415,7 +433,7 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                 Option<Table>,
             )|
                   -> LuaResult<(bool, Option<String>)> {
-                let img = match px_image_arg(&src)? {
+                let img = match px_image_arg(lua, &src)? {
                     Ok(i) => i,
                     Err(e) => return Ok((false, Some(e))),
                 };
@@ -474,7 +492,11 @@ fn build_px_table(lua: &Lua, sink: PxSink) -> LuaResult<Table> {
                     LuaValue::String(lua.create_string(&e)?),
                 ]))
             };
-            let img = match crate::pixel_layer::load_image(&path, &crate::pixel_layer::default_image_roots()) {
+            let img = match crate::pixel_layer::load_image_with_policy(
+                &path,
+                &crate::pixel_layer::default_image_roots(),
+                current_plugin_has_fs(lua),
+            ) {
                 Ok(i) => i,
                 Err(e) => return fail(lua, e),
             };
@@ -2636,10 +2658,33 @@ impl LuaVm {
 
         // pyro.workspace.open(path)
         let ws_c = workspace.clone();
+        let lp_c = self.lazy_plugins.clone();
         ws_tbl.set(
             "open",
-            self.lua.create_function(move |_, path: String| {
-                let ok = ws_c.borrow_mut().open_file(PathBuf::from(path)).is_ok();
+            self.lua.create_function(move |lua, path: String| {
+                let p = PathBuf::from(&path);
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if let Some(ext) = ext {
+                    let has_handler = lp_c.borrow().iter().any(|e| {
+                        e.manifest
+                            .activation
+                            .on_filetype
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&ext))
+                    });
+                    if has_handler {
+                        if let Ok(pyro_tbl) = lua.globals().get::<Table>("pyro") {
+                            if let Ok(emit_fn) = pyro_tbl.get::<Function>("emit") {
+                                let _ = emit_fn.call::<()>(("on_filetype", ext.as_str(), path.as_str()));
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                let ok = ws_c.borrow_mut().open_file(p).is_ok();
                 Ok(ok)
             })?,
         )?;
@@ -5857,6 +5902,14 @@ end
             entry.process |= perms.process;
             entry.net |= perms.net;
             entry.fs |= perms.fs;
+            if entry.fs {
+                if let Ok(tbl) = self.lua.named_registry_value::<Table>("__pyro_fs_plugins") {
+                    let _ = tbl.set(plugin_id, true);
+                } else if let Ok(tbl) = self.lua.create_table() {
+                    let _ = tbl.set(plugin_id, true);
+                    let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
+                }
+            }
             if let Some(root) = self.plugins_root.borrow().as_ref() {
                 crate::plugin_manifest::save_permission_approvals(root, &approvals)?;
             }
@@ -5975,8 +6028,17 @@ end
             let _ = std::fs::create_dir_all(plugins_dir);
             return errors;
         }
-        *self.permission_approvals.borrow_mut() =
+        let loaded_approvals =
             crate::plugin_manifest::load_permission_approvals(&self.lua, plugins_dir);
+        if let Ok(tbl) = self.lua.create_table() {
+            for (pid, perms) in &loaded_approvals {
+                if perms.fs {
+                    let _ = tbl.set(pid.as_str(), true);
+                }
+            }
+            let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
+        }
+        *self.permission_approvals.borrow_mut() = loaded_approvals;
         *self.bus_grants.borrow_mut() =
             crate::plugin_manifest::load_bus_grants(&self.lua, plugins_dir);
 
@@ -6853,6 +6915,41 @@ end
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub fn has_filetype_handler(&self, ext: &str) -> bool {
+        self.lazy_plugins.borrow().iter().any(|e| {
+            e.manifest
+                .activation
+                .on_filetype
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(ext))
+        })
+    }
+
+    /// Emit `on_filetype(ext, full_path)` and lazily activate any plugin
+    /// declaring `activation.on_filetype` for `path`'s extension.
+    /// Returns `true` when at least one filetype handler matched so callers
+    /// can skip UTF-8 text opening and suppress binary-file errors.
+    pub fn emit_filetype_open(&self, path: &Path) -> bool {
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            return false;
+        };
+        if !self.has_filetype_handler(&ext) {
+            return false;
+        }
+        self.activate_for_event("on_filetype", Some(&ext));
+        let path_str = path.to_string_lossy().into_owned();
+        if let Ok(pyro_tbl) = self.lua.globals().get::<Table>("pyro") {
+            if let Ok(emit_fn) = pyro_tbl.get::<Function>("emit") {
+                let _ = emit_fn.call::<()>(("on_filetype", ext.as_str(), path_str.as_str()));
+            }
+        }
+        true
     }
 
     pub fn emit_event(&self, event: &str, arg: Option<&str>) {
