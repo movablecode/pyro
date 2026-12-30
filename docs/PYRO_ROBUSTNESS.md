@@ -1,4 +1,4 @@
-# Robust Code Principles (`ROBUST_CODE.md`)
+# Pyro Robustness Principles (`PYRO_ROBUSTNESS.md`)
 
 > **Core rule:** A hardcoded limit, a validation check, or an environment difference (DPI, driver, missing file, sandboxed OS, malformed data) must **never crash or freeze** the application.
 
