@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.12
+
+### Added
+- **Per-game live Debug Output tabs (`src/console.rs`, `src/main.rs`, `src/lua_vm.rs`, `docs/DEBUG_OUTPUT.md`)**: auto-opens a read-only `Debug Output: <game title>` tab on `pyro.game.start` (reused on relaunch of the same game, scoped from each tab's `start_seq`). Tabs remain open after the game closes, and the ring buffer continues collecting even when tabs are closed.
+- **Mirroring & access API**: mirrors `log_diag` lines into `ConsoleLog`, logs `present()` errors/fallbacks/panics, adds `pyro.debug_output.open()` Lua API, and adds the `Debug: Output` command palette entry.
+- **Deduplicated startup log**: avoids duplicate startup log entries.
+
 ## [2026-12-30] — v0.9.11
 
 ### Changed
