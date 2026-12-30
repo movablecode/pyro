@@ -146,6 +146,39 @@ pub fn blit_scaled(src: &[u32], sw: u32, sh: u32, dst: &mut [u32], dw: u32, dh: 
     }
 }
 
+pub const MAX_TITLE_ADAPTER_CHARS: usize = 40;
+
+pub fn truncate_adapter_name(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub fn format_title_probing(base_title: &str) -> String {
+    format!("{base_title} — probing GPU backend…")
+}
+
+pub fn format_title_gpu(base_title: &str, backend: &str, adapter_name: &str) -> String {
+    let short = truncate_adapter_name(adapter_name, MAX_TITLE_ADAPTER_CHARS);
+    if short.is_empty() {
+        format!("{base_title} — {backend}")
+    } else {
+        format!("{base_title} — {backend} · {short}")
+    }
+}
+
+pub fn format_title_cpu(base_title: &str, gpu_failed: bool) -> String {
+    if gpu_failed {
+        format!("{base_title} — cpu (GPU 실패)")
+    } else {
+        format!("{base_title} — cpu")
+    }
+}
+
 #[cfg(feature = "gpu")]
 struct GpuPresenter {
     surface: wgpu::Surface<'static>,
@@ -166,10 +199,12 @@ impl GpuPresenter {
         if cfg!(test) {
             return Err("gpu disabled under unit tests".to_string());
         }
+        crate::log_diag("[pyro.game] step 1/4: creating wgpu instance & surface (backends=PRIMARY)...");
         let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("wgpu create_surface failed: {e}"))?;
+        crate::log_diag("[pyro.game] step 2/4: requesting wgpu adapter (power=LowPower, fallback=false)...");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
@@ -187,6 +222,7 @@ impl GpuPresenter {
             adapter_info.driver,
             adapter_info.driver_info
         ));
+        crate::log_diag("[pyro.game] step 3/4: requesting wgpu device & queue...");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pyro-game-wgpu-device"),
             required_features: wgpu::Features::empty(),
@@ -195,6 +231,7 @@ impl GpuPresenter {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("wgpu request_device failed: {e}"))?;
+        crate::log_diag("[pyro.game] step 4/4: querying surface caps & configuring swapchain...");
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -227,6 +264,7 @@ impl GpuPresenter {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        crate::log_diag("[pyro.game] wgpu surface configured OK");
         let ctx = crate::gpu_backend::GpuContext::from_device_queue(device, queue, format);
         let mut presenter = Self {
             surface,
@@ -362,6 +400,7 @@ impl GpuPresenter {
 
 pub struct GameWindow {
     window: Arc<Window>,
+    base_title: String,
     cpu_surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     #[cfg(feature = "gpu")]
     gpu: Option<GpuPresenter>,
@@ -400,8 +439,14 @@ impl GameWindow {
         let scale = scale.max(1);
         let logical_w = logical_w.max(1);
         let logical_h = logical_h.max(1);
+        let base_title = title.to_string();
+        let initial_title = if requested == GameBackendMode::Gpu {
+            format_title_probing(&base_title)
+        } else {
+            format_title_cpu(&base_title, false)
+        };
         let attrs = Window::default_attributes()
-            .with_title(title)
+            .with_title(initial_title)
             .with_inner_size(LogicalSize::new(
                 (logical_w.saturating_mul(scale)) as f64,
                 (logical_h.saturating_mul(scale)) as f64,
@@ -413,6 +458,15 @@ impl GameWindow {
                 .map_err(|e| format!("failed to create game window: {e}"))?,
         );
 
+        crate::log_diag(&format!(
+            "[pyro.game] probe start: title={:?} requested={} gpu_compiled={} size={}x{} scale={}",
+            base_title,
+            requested.as_str(),
+            cfg!(feature = "gpu"),
+            logical_w,
+            logical_h,
+            scale
+        ));
         let mut fallback_reason: Option<String> = None;
         #[cfg(feature = "gpu")]
         let gpu = if requested == GameBackendMode::Gpu {
@@ -420,6 +474,7 @@ impl GameWindow {
                 Ok(p) => Some(p),
                 Err(reason) => {
                     eprintln!("[pyro.game] GPU init failed, falling back to CPU: {reason}");
+                    crate::log_diag(&format!("[pyro.game] GPU init failed, falling back to CPU: {reason}"));
                     fallback_reason = Some(reason);
                     None
                 }
@@ -478,8 +533,16 @@ impl GameWindow {
             backend_info.fallback_reason
         ));
 
+        let final_title = match (&backend_info.active, &backend_info.adapter_backend, &backend_info.adapter_name) {
+            (GameBackendMode::Gpu, Some(b), Some(n)) => format_title_gpu(&base_title, b, n),
+            (GameBackendMode::Gpu, _, _) => format_title_gpu(&base_title, "gpu", ""),
+            (GameBackendMode::Cpu, _, _) => format_title_cpu(&base_title, backend_info.fallback_reason.is_some()),
+        };
+        window.set_title(&final_title);
+
         Ok(Self {
             window,
+            base_title,
             cpu_surface,
             #[cfg(feature = "gpu")]
             gpu,
@@ -535,6 +598,7 @@ impl GameWindow {
                 self.gpu = None;
                 self.backend_info.active = GameBackendMode::Cpu;
                 self.backend_info.fallback_reason = Some(e);
+                self.window.set_title(&format_title_cpu(&self.base_title, true));
                 let context = softbuffer::Context::new(self.window.clone())
                     .map_err(|err| format!("failed to create game softbuffer context: {err}"))?;
                 self.cpu_surface = Some(
@@ -569,6 +633,32 @@ impl GameWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::{format_title_cpu, format_title_gpu, format_title_probing, truncate_adapter_name};
+
+    #[test]
+    fn backend_probe_title_formatting() {
+        assert_eq!(
+            format_title_probing("PYRO DANMAKU"),
+            "PYRO DANMAKU — probing GPU backend…"
+        );
+        assert_eq!(
+            format_title_gpu("PYRO DANMAKU", "Dx12", "NVIDIA GeForce RTX 4060"),
+            "PYRO DANMAKU — Dx12 · NVIDIA GeForce RTX 4060"
+        );
+        assert_eq!(
+            format_title_gpu("PYRO DANMAKU", "Vulkan", ""),
+            "PYRO DANMAKU — Vulkan"
+        );
+        let long = "Very Long Graphics Adapter Name Exceeding Forty Characters Easily";
+        let trunc = truncate_adapter_name(long, 40);
+        assert_eq!(trunc.chars().count(), 40);
+        assert!(trunc.ends_with('…'));
+        assert_eq!(
+            format_title_cpu("PYRO DANMAKU", true),
+            "PYRO DANMAKU — cpu (GPU 실패)"
+        );
+        assert_eq!(format_title_cpu("PYRO DANMAKU", false), "PYRO DANMAKU — cpu");
+    }
     use super::*;
 
     #[test]
