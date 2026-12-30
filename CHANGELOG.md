@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.18
+
+### Fixed
+- **Drain pending game window ops on startup (`src/main.rs`)**: `about_to_wait` now drains pending `open`/`close`/`present` requests even when the game loop isn't running yet, fixing synchronous `pyro.game.start()` during startup.
+- **Unified `close_game_window` cleanup (`src/main.rs`, `src/lua_vm.rs`, `src/game/window.rs`)**: centralizes close paths, dispatches `on_close` once, logs `[pyro.game] closed` to `pyro.log` / Debug Output, and keeps the game's Debug Output tab open after exit.
+
 ## [2026-12-30] — v0.9.17
 
 ### Fixed
