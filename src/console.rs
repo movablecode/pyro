@@ -208,6 +208,24 @@ pub fn format_all() -> String {
         .unwrap_or_default()
 }
 
+/// Format only entries strictly newer than `after_seq` (`0` = all entries).
+pub fn format_since(after_seq: u64) -> String {
+    if after_seq == 0 {
+        return format_all();
+    }
+    let entries = entries_since(after_seq);
+    if entries.is_empty() {
+        return "(Waiting for output — stdout/stderr/diag logs for this session appear here)\n"
+            .to_string();
+    }
+    let mut out = String::new();
+    for e in &entries {
+        out.push_str(&e.format_line());
+        out.push('\n');
+    }
+    out
+}
+
 pub fn clear() {
     if let Ok(mut g) = global_log().lock() {
         g.clear();
@@ -290,6 +308,21 @@ mod tests {
         assert!(after > before);
         let new_entries = entries_since(before);
         assert!(new_entries.iter().any(|e| e.text == "diag-test-line" && e.stream == LogStream::Stderr));
+    }
+
+    #[test]
+    fn format_since_filters_by_start_seq() {
+        let _g = test_lock();
+        log_stream_no_echo(LogStream::Info, "before-game");
+        let start = latest_seq();
+        assert!(format_since(start).contains("Waiting for output"));
+        log_stream_no_echo(LogStream::Stdout, "during-game");
+        let out = format_since(start);
+        assert!(!out.contains("before-game"));
+        assert!(out.contains("during-game"));
+        let all = format_since(0);
+        assert!(all.contains("before-game"));
+        assert!(all.contains("during-game"));
     }
 
     #[test]

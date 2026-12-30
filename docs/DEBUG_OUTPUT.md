@@ -1,17 +1,14 @@
-# Debug Output Tab (`Debug: Output` / `pyro.debug_output.open()`)
+# Debug Output Tabs (`Debug Output: <game title>` / `Debug: Output` / `pyro.debug_output.open()`)
 
-When a game launches via `pyro.game.start(...)` (including `acm` / `adm` games), Pyro automatically opens or refreshes a read-only **`Debug Output`** tab in the editor window.
+When a game launches via `pyro.game.start(...)` (including `acm` / `adm` games), Pyro automatically opens a dedicated read-only **`Debug Output: <game title>`** tab in the editor window.
 
-## What appears in the tab
-- Lua `print(...)` (`[STDOUT]`), plugin/Lua errors (`[STDERR]`), and startup info (`[INFO]`).
-- All diagnostic messages written to `pyro.log` (`log_diag`, including `pyro.game` adapter selection, surface capabilities, `present()` errors, `SurfaceError::Lost`/`Outdated`, and CPU fallback reasons).
-- Rust panic messages (default panic hook preserved).
+## Per-game behavior & ring buffer
+- **Dedicated tab per game:** launching a new game title creates a new tab (`Debug Output: <title>`). Re-launching the same game title reuses its existing tab.
+- **Per-tab `start_seq`:** each game tab records the log sequence number at launch and displays only entries emitted since that launch (including `wgpu` adapter/surface initialization logs).
+- **Stays open after exit:** closing the game window does not close or clear its Debug Output tab.
+- **Closing a tab never drops logs:** `ConsoleLog` keeps collecting up to `MAX_CONSOLE_LINES = 2000` entries while no tabs are open. Reopening `Debug: Output` (`start_seq = 0`) displays all buffered logs collected in the meantime.
+- **Windows GUI safe:** `log_diag` mirrors `pyro.log` and panic messages into `ConsoleLog` even under `#![windows_subsystem = "windows"]`.
 
-Because logs are mirrored to the in-app ring buffer (`MAX_CONSOLE_LINES = 2000`), this works even on **Windows GUI builds** (`windows_subsystem = "windows"`) where no process console is attached.
-
-## Lifecycle & Manual Access
-- **Auto-open:** triggered when `pyro.game.start(...)` opens a game window. The tab stays open with its contents preserved after the game window closes until manually closed.
-- **Command Palette:** `Debug: Output` (`debug_output:open`).
+## Manual Access
+- **Command Palette:** `Debug: Output` (`debug_output:open`) — opens the full history tab (`start_seq = 0`).
 - **Lua API:** `pyro.debug_output.open()` → `true`.
-- **Copy/Scroll:** reuses Pyro's standard read-only editor buffer (supports scroll, mouse selection, and `Ctrl+C`).
-- **Performance:** `latest_seq()` uses a lock-free `AtomicU64` fast path, returning immediately when no new log entry exists or when the tab is closed.
