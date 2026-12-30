@@ -177,8 +177,16 @@ impl GpuPresenter {
         }))
         .map_err(|e| format!("no suitable wgpu adapter found: {e}"))?;
         let adapter_info = adapter.get_info();
-        let adapter_name = adapter_info.name;
+        let adapter_name = adapter_info.name.clone();
         let adapter_backend = format!("{:?}", adapter_info.backend);
+        crate::log_diag(&format!(
+            "[pyro.game] wgpu adapter: name={:?} backend={:?} device_type={:?} driver={:?} driver_info={:?}",
+            adapter_info.name,
+            adapter_info.backend,
+            adapter_info.device_type,
+            adapter_info.driver,
+            adapter_info.driver_info
+        ));
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pyro-game-wgpu-device"),
             required_features: wgpu::Features::empty(),
@@ -198,17 +206,23 @@ impl GpuPresenter {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+        let present_mode = wgpu::PresentMode::AutoVsync;
+        crate::log_diag(&format!(
+            "[pyro.game] wgpu surface caps: size={}x{} formats={:?} alpha_modes={:?} present_modes={:?} chosen=(format={:?}, alpha={:?}, present={:?})",
+            width, height, caps.formats, caps.alpha_modes, caps.present_modes, format, alpha_mode, present_mode
+        ));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Opaque),
+            present_mode,
+            alpha_mode,
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
@@ -313,7 +327,11 @@ impl GpuPresenter {
 
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(err @ (wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated)) => {
+                crate::log_diag(&format!(
+                    "[pyro.game] wgpu surface {:?} ({}x{}), reconfiguring",
+                    err, self.config.width, self.config.height
+                ));
                 self.surface.configure(&self.ctx.device, &self.config);
                 return Ok(());
             }

@@ -9,8 +9,11 @@ All notable changes to `pyro` are grouped by release date and milestone (minor v
 - **Migrated deprecated `wgpu` calls**: updated `request_adapter` (`Result`), `request_device` (`trace: wgpu::Trace::Off`), and replaced `ImageCopyTexture` / `ImageDataLayout` with `TexelCopyTextureInfo` / `TexelCopyBufferLayout`.
 
 ### Added
-- **Diagnostic file logging (`pyro.log`, `src/main.rs`, `src/game/window.rs`)**: writes startup, `pyro.game` backend init result (requested/active backend, adapter name, adapter backend type, fallback/failure reason), and panic messages (while preserving the default panic hook) to `%LOCALAPPDATA%\pyro\pyro.log` on Windows or `$XDG_STATE_HOME/pyro/pyro.log` (`~/.local/state/pyro/pyro.log`) on Linux/macOS.
+- **Diagnostic file logging (`pyro.log`, `src/main.rs`, `src/game/window.rs`)**: writes startup, `pyro.game` backend init result (requested/active backend, full `adapter.get_info()`, surface caps & chosen format/alpha/present mode, fallback/failure reason), `present()` errors, `SurfaceError::Lost`/`Outdated`, and panic messages (while preserving the default panic hook) to `%LOCALAPPDATA%\pyro\pyro.log` on Windows or `$XDG_STATE_HOME/pyro/pyro.log` (`~/.local/state/pyro/pyro.log`) on Linux/macOS.
 - **Adapter details in `pyro.game.backend_info()` (`src/game/mod.rs`, `src/lua_vm.rs`)**: added `adapter_name` and `adapter_backend` fields.
+
+### Fixed
+- **Prevent past `ControlFlow::WaitUntil(deadline)` spin (`src/main.rs`)**: re-read `Instant::now()` after `dispatch_game_frame` / `sync_game_window` and clamp `deadline` to at least `now + 1ms` to avoid Win32 message-pump starvation when a frame takes longer than the frame interval.
 
 ## [2026-12-30] — v0.9.10
 

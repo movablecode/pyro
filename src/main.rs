@@ -8379,7 +8379,10 @@ impl PyroApp {
                 ) {
                     Ok(mut gw) => {
                         if let Some(surf) = self.lua_vm.game_surface.borrow().as_ref() {
-                            let _ = gw.present(surf);
+                            if let Err(e) = gw.present(surf) {
+                                eprintln!("[pyro.game] initial present failed: {e}");
+                                log_diag(&format!("[pyro.game] initial present failed: {e}"));
+                            }
                         }
                         *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
                         gw.request_redraw();
@@ -8397,7 +8400,10 @@ impl PyroApp {
                 self.game_window.as_mut(),
                 self.lua_vm.game_surface.borrow().as_ref(),
             ) {
-                let _ = gw.present(surf);
+                if let Err(e) = gw.present(surf) {
+                    eprintln!("[pyro.game] present failed: {e}");
+                    log_diag(&format!("[pyro.game] present failed: {e}"));
+                }
                 *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
             }
         }
@@ -9310,7 +9316,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     gw.request_redraw();
                 }
             }
-            let deadline = self.lua_vm.game_loop.borrow().next_deadline(now);
+            let after = std::time::Instant::now();
+            let min_deadline = after + std::time::Duration::from_millis(1);
+            let deadline = self
+                .lua_vm
+                .game_loop
+                .borrow()
+                .next_deadline(after)
+                .max(min_deadline);
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
     }
