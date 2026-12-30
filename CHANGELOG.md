@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.14
+
+### Fixed
+- **Surface `max_texture_dimension_2d` panic on high-DPI / large windows (`src/game/window.rs`, `src/gpu_backend.rs`)**: requests adapter limits via `using_resolution(adapter.limits())` instead of capping at `downlevel_defaults()` (`2048px`), clamps `SurfaceConfiguration` dimensions to `max_texture_dimension_2d`, and catches `configure` validation errors so oversized surfaces fail open cleanly to CPU instead of panicking.
+
 ## [2026-12-30] — v0.9.13
 
 ### Added
