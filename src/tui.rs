@@ -743,6 +743,8 @@ pub struct PopupTui {
     /// tui-mouse: the first `on_mouse` error of this session was already
     /// surfaced (alert); later ones only go to stderr so a drag cannot spam.
     pub mouse_err_reported: bool,
+    /// Owning plugin id captured from Rust `ActivePlugin` when opened.
+    pub owner_plugin: Option<String>,
 }
 
 impl PopupTui {
@@ -765,6 +767,7 @@ impl PopupTui {
             on_key_cb: None,
             on_mouse_cb: None,
             mouse_err_reported: false,
+            owner_plugin: None,
         }
     }
 
