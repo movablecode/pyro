@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.19
+
+### Added
+- **`Tools ▸ Plugins ▸ Update All` (`src/package_mgr.rs`, `src/menu.rs`, `src/main.rs`)**: refreshes the plugin index, computes outdated installed plugins, automatically deactivates running targets before updating, displays a live progress modal, and summarizes results.
+
 ## [2026-12-30] — v0.9.18
 
 ### Fixed
