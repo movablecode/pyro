@@ -4818,6 +4818,8 @@ struct PyroApp {
     index_refresh_started: bool,
     package_index_refreshing: bool,
     plugin_update_all_running: bool,
+    plugin_update_all_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    plugin_update_all_deactivated: bool,
     /// tui-mouse: press..release tracker of the Popup TUI subscriber.
     tui_mouse: tui_mouse::MouseTracker,
     /// tui-mouse: press..release tracker of the active Workarea TUI tab.
@@ -4941,6 +4943,19 @@ fn build_plugin_commands_for_plugin(
             }
         })
         .collect()
+}
+
+fn should_close_game_for_update(owner: Option<&str>, updatable_names: &[&str]) -> bool {
+    if updatable_names.is_empty() {
+        return false;
+    }
+    match owner {
+        // Unknown owner -> fail safe and stop the running game before replacing files.
+        None => true,
+        Some(active) => updatable_names
+            .iter()
+            .any(|&u| u == active || u == "acm" || u == "adventure"),
+    }
 }
 
 impl PyroApp {
@@ -5121,6 +5136,8 @@ impl PyroApp {
             index_refresh_started: false,
             package_index_refreshing: false,
             plugin_update_all_running: false,
+            plugin_update_all_cancel: None,
+            plugin_update_all_deactivated: false,
             quit_in_progress: false,
             pending_quit: false,
             tui_mouse: tui_mouse::MouseTracker::default(),
@@ -5877,6 +5894,9 @@ impl PyroApp {
             return;
         };
         self.plugin_update_all_running = true;
+        self.plugin_update_all_deactivated = false;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.plugin_update_all_cancel = Some(cancel.clone());
         self.modal = Some(ModalDialog::progress_modal(
             "Updating All Plugins",
             "Refreshing plugin index...",
@@ -5886,7 +5906,7 @@ impl PyroApp {
 
         let cache_dir = crate::config::cache_dir_path();
         let channels = self.config.borrow().plugin_indexes.clone();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("pyro-plugin-update-all-index".into())
             .spawn(move || {
                 let client = crate::package_mgr::CurlHttpClient;
@@ -5894,7 +5914,15 @@ impl PyroApp {
                 let res = crate::package_mgr::refresh_indexes(&cache_dir, &channels, &client, now);
                 let _ = proxy.send_event(UserEvent::PluginUpdateAllIndexReady { result: res });
             })
-            .ok();
+        {
+            self.plugin_update_all_running = false;
+            self.plugin_update_all_cancel = None;
+            self.modal = Some(ModalDialog::new(
+                "Update All Plugins Failed",
+                format!("Failed to start index refresh thread: {e}"),
+            ));
+            self.request_redraw();
+        }
     }
 
     /// Reloads all plugins from `plugins_dir_path()`, refreshes plugin key
@@ -9689,10 +9717,27 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
             }
             UserEvent::PluginUpdateAllIndexReady { result } => {
+                let cancelled_early = self
+                    .plugin_update_all_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+                if cancelled_early {
+                    self.plugin_update_all_running = false;
+                    self.plugin_update_all_cancel = None;
+                    if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
+                        self.modal = Some(ModalDialog::new(
+                            "Update All Plugins",
+                            "Update cancelled.".to_string(),
+                        ));
+                    }
+                    self.request_redraw();
+                    return;
+                }
                 let report = match result {
                     Ok(r) => r,
                     Err(e) => {
                         self.plugin_update_all_running = false;
+                        self.plugin_update_all_cancel = None;
                         self.modal = Some(ModalDialog::new("Update All Plugins Failed", e));
                         self.request_redraw();
                         return;
@@ -9706,20 +9751,46 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 );
                 if updatable.is_empty() {
                     self.plugin_update_all_running = false;
+                    self.plugin_update_all_cancel = None;
                     let (title, body) =
                         crate::package_mgr::format_plugin_update_all_summary(&[], &[]);
                     self.modal = Some(ModalDialog::new(title, body));
                     self.request_redraw();
                     return;
                 }
+                // Stop & close the active game window if its owning plugin (or core
+                // game middleware) is being updated, before deactivating or replacing files.
+                let game_active =
+                    self.game_window.is_some() || self.lua_vm.game_loop.borrow().running;
+                if game_active {
+                    let owner = self.lua_vm.game_owner_plugin.borrow().clone();
+                    let names: Vec<&str> = updatable.iter().map(|u| u.package.name.as_str()).collect();
+                    if should_close_game_for_update(owner.as_deref(), &names) {
+                        self.close_game_window("plugin update");
+                    }
+                }
                 // Automatically deactivate/close any currently running target plugins before replacing files.
                 for u in &updatable {
                     self.lua_vm.deactivate_plugin(&u.package.name);
                 }
+                self.plugin_update_all_deactivated = true;
                 let Some(proxy) = self.event_proxy.clone() else {
                     self.plugin_update_all_running = false;
+                    self.plugin_update_all_cancel = None;
+                    if self.plugin_update_all_deactivated {
+                        self.plugin_update_all_deactivated = false;
+                        self.reload_plugins_and_bindings();
+                    }
                     return;
                 };
+                let cancel = self
+                    .plugin_update_all_cancel
+                    .clone()
+                    .unwrap_or_else(|| {
+                        let c = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.plugin_update_all_cancel = Some(c.clone());
+                        c
+                    });
                 let total_plugins = updatable.len();
                 let plugins_dir = plugins_dir_path();
                 let current_pyro = env!("CARGO_PKG_VERSION").to_string();
@@ -9729,7 +9800,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 self.request_redraw();
 
-                std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name("pyro-plugin-update-all".into())
                     .spawn(move || {
                         let compiler = match mlua::Lua::new_with(
@@ -9749,6 +9820,9 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         let mut updated = Vec::new();
                         let mut failed = Vec::new();
                         for (idx, item) in updatable.into_iter().enumerate() {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
                             let name = item.package.name.clone();
                             let from_v = item.current_version.clone();
                             let to_v = item.package.version.clone();
@@ -9761,12 +9835,21 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                                 total_bytes: None,
                                 status: format!("Downloading {name} {from_v} -> {to_v}..."),
                             });
+                            let mut last_emit = std::time::Instant::now();
                             let res = crate::package_mgr::install_from_index_package_with_progress(
                                 &compiler,
                                 &plugins_dir,
                                 &item.package,
                                 &current_pyro,
                                 |downloaded, total_bytes| {
+                                    let is_done = total_bytes.is_some_and(|t| t > 0 && downloaded >= t);
+                                    if !is_done
+                                        && last_emit.elapsed()
+                                            < std::time::Duration::from_millis(50)
+                                    {
+                                        return;
+                                    }
+                                    last_emit = std::time::Instant::now();
                                     let _ = proxy.send_event(UserEvent::PluginUpdateAllProgress {
                                         current,
                                         total_plugins,
@@ -9791,7 +9874,19 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                             failed,
                         });
                     })
-                    .ok();
+                {
+                    self.plugin_update_all_running = false;
+                    self.plugin_update_all_cancel = None;
+                    if self.plugin_update_all_deactivated {
+                        self.plugin_update_all_deactivated = false;
+                        self.reload_plugins_and_bindings();
+                    }
+                    self.modal = Some(ModalDialog::new(
+                        "Update All Plugins Failed",
+                        format!("Failed to start update worker thread: {e}"),
+                    ));
+                    self.request_redraw();
+                }
             }
             UserEvent::PluginUpdateAllProgress {
                 current,
@@ -9801,6 +9896,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 total_bytes,
                 status,
             } => {
+                if self
+                    .plugin_update_all_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return;
+                }
                 if let Some(m) = &mut self.modal {
                     if m.progress.is_some() {
                         let plugin_frac = match total_bytes.filter(|&t| t > 0) {
@@ -9827,14 +9929,25 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
             }
             UserEvent::PluginUpdateAllFinished { updated, failed } => {
+                let was_cancelled = self
+                    .plugin_update_all_cancel
+                    .take()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire));
+                let had_deactivated = std::mem::replace(&mut self.plugin_update_all_deactivated, false);
                 self.plugin_update_all_running = false;
-                let reload_errs = if !updated.is_empty() {
+                let reload_errs = if !updated.is_empty() || had_deactivated {
                     self.reload_plugins_and_bindings()
                 } else {
                     Vec::new()
                 };
+                if was_cancelled && !self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
+                    return;
+                }
                 let (title, mut body) =
                     crate::package_mgr::format_plugin_update_all_summary(&updated, &failed);
+                if was_cancelled {
+                    body = format!("Cancelled.\n\n{body}");
+                }
                 if !reload_errs.is_empty() {
                     body.push_str(&format!(
                         "\n\nReload completed with errors:\n{}",
@@ -12238,6 +12351,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         return;
                     }
                     if self.modal.as_ref().is_some_and(|m| m.progress.is_some()) {
+                        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                            && self.plugin_update_all_running
+                        {
+                            if let Some(cancel) = &self.plugin_update_all_cancel {
+                                cancel.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            if let Some(m) = &mut self.modal {
+                                m.body = "Cancelling after current download...".to_string();
+                            }
+                            self.request_redraw();
+                        }
                         return;
                     }
                     if matches!(
@@ -16509,5 +16633,15 @@ mod g04_px {
         // Both Debug Output tabs stay open so exit logs remain visible.
         assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output: GameA"));
         assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output"));
+    }
+
+    #[test]
+    fn test_should_close_game_for_update() {
+        assert!(!should_close_game_for_update(Some("danmaku"), &[]));
+        assert!(should_close_game_for_update(Some("danmaku"), &["danmaku"]));
+        assert!(should_close_game_for_update(Some("danmaku"), &["acm"]));
+        assert!(should_close_game_for_update(Some("kq4"), &["adventure"]));
+        assert!(!should_close_game_for_update(Some("danmaku"), &["tetris"]));
+        assert!(should_close_game_for_update(None, &["tetris"]));
     }
 }

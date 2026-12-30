@@ -660,6 +660,7 @@ pub struct LuaVm {
     pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
+    pub game_owner_plugin: Rc<RefCell<Option<String>>>,
     pub debug_output_pending_open: Rc<Cell<bool>>,
     pub debug_output_pending_title: Rc<RefCell<Option<String>>>,
     pub console_repl_pending_open: Rc<Cell<bool>>,
@@ -947,6 +948,7 @@ impl LuaVm {
         let game_pending_open = Rc::new(RefCell::new(None));
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
+        let game_owner_plugin = Rc::new(RefCell::new(None));
         let debug_output_pending_open = Rc::new(Cell::new(false));
         let debug_output_pending_title = Rc::new(RefCell::new(None));
         let console_repl_pending_open = Rc::new(Cell::new(false));
@@ -996,6 +998,7 @@ impl LuaVm {
             game_pending_open,
             game_pending_close,
             game_pending_present,
+            game_owner_plugin,
             debug_output_pending_open,
             debug_output_pending_title,
             console_repl_pending_open,
@@ -1082,6 +1085,7 @@ impl LuaVm {
     }
 
     pub fn dispatch_game_close(&self) -> bool {
+        *self.game_owner_plugin.borrow_mut() = None;
         // Consume the registered callback so `on_close` fires at most once
         // even if both `pyro.game.close()` and `CloseRequested` occur.
         let key_opt = self.game_on_close.borrow_mut().take();
@@ -3596,9 +3600,12 @@ impl LuaVm {
             let gclose = self.game_pending_close.clone();
             let gpres = self.game_pending_present.clone();
             let gbinfo = self.game_backend_info.clone();
+            let gowner = self.game_owner_plugin.clone();
             game_tbl.set(
                 "open",
-                self.lua.create_function(move |_, opts: Option<Table>| {
+                self.lua.create_function(move |lua, opts: Option<Table>| {
+                    let owner = current_plugin_id(lua);
+                    *gowner.borrow_mut() = if owner.is_empty() { None } else { Some(owner) };
                     let mut w = crate::game::DEFAULT_W;
                     let mut h = crate::game::DEFAULT_H;
                     let mut scale = 1u32;
@@ -4126,7 +4133,10 @@ impl LuaVm {
             let gom = self.game_on_mouse.clone();
             let gocl = self.game_on_close.clone();
             let gbinfo = self.game_backend_info.clone();
+            let gowner = self.game_owner_plugin.clone();
             let start_fn = self.lua.create_function(move |lua, opts: Option<Table>| {
+                let owner = current_plugin_id(lua);
+                *gowner.borrow_mut() = if owner.is_empty() { None } else { Some(owner) };
                 let mut w = crate::game::DEFAULT_W;
                 let mut h = crate::game::DEFAULT_H;
                 let mut scale = 1u32;
