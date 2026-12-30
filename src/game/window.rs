@@ -6,7 +6,7 @@
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
@@ -623,12 +623,10 @@ impl GameWindow {
         } else {
             format_title_cpu(&base_title, false)
         };
+        let (phys_w, phys_h) = scaled_logical_size(logical_w, logical_h, scale);
         let attrs = Window::default_attributes()
             .with_title(initial_title)
-            .with_inner_size(LogicalSize::new(
-                (logical_w.saturating_mul(scale)) as f64,
-                (logical_h.saturating_mul(scale)) as f64,
-            ))
+            .with_inner_size(PhysicalSize::new(phys_w, phys_h))
             .with_resizable(true);
         let window = Arc::new(
             event_loop
@@ -749,7 +747,7 @@ impl GameWindow {
         let (w, h) = scaled_logical_size(logical_w, logical_h, scale);
         let _ = self
             .window
-            .request_inner_size(LogicalSize::new(w as f64, h as f64));
+            .request_inner_size(PhysicalSize::new(w, h));
         self.window.request_redraw();
     }
 
@@ -1013,10 +1011,12 @@ mod tests {
         // Zero clamping safety
         assert_eq!(scaled_logical_size(640, 480, 0), (640, 480));
         assert_eq!(scaled_logical_size(0, 0, 2), (2, 2));
-        // Exact integer viewport match with zero black bars & nearest-neighbour
+        // Exact integer physical pixel match regardless of OS DPI scale (no 175% inflation to 2240x1680).
         for s in [1u32, 2, 3] {
             let (w, h) = scaled_logical_size(640, 480, s);
             assert_eq!(compute_viewport(w, h, 640, 480), (0, 0, w, h, true));
+            let phys = PhysicalSize::new(w, h);
+            assert_eq!((phys.width, phys.height), (640 * s, 480 * s));
         }
     }
 }
