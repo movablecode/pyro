@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.15
+
+### Fixed
+- **DPI-independent game window sizing (`src/game/window.rs`)**: switched game window creation and integer-scale resize (`Ctrl+0`/`Ctrl+2`/`Ctrl+3`) from `LogicalSize` to `PhysicalSize` so high-DPI displays don't multiply window dimensions unexpectedly.
+
+### Added
+- **GPU fail-open hardening & capability negotiation (`src/game/window.rs`, `src/gpu_backend.rs`, `docs/PYRO_ROBUSTNESS.md`)**: hardened `wgpu` uncaptured error / device-lost handling with single-boundary capability negotiation and documented cross-system robustness principles.
+
 ## [2026-12-30] — v0.9.14
 
 ### Fixed
