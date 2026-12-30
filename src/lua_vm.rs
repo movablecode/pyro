@@ -1921,7 +1921,18 @@ impl LuaVm {
                 if not pyro._hooks[event] then
                     pyro._hooks[event] = {{}}
                 end
-                table.insert(pyro._hooks[event], fn)
+                local owner = pyro._current_plugin
+                table.insert(pyro._hooks[event], function(...)
+                    local prev = pyro._current_plugin
+                    if owner ~= nil then
+                        pyro._current_plugin = owner
+                    end
+                    local ok, err = pcall(fn, ...)
+                    pyro._current_plugin = prev
+                    if not ok then
+                        error(err, 0)
+                    end
+                end)
             end
             function pyro.emit(event, ...)
                 local list = pyro._hooks[event]
@@ -5941,6 +5952,15 @@ end
         self.pending_permission_requests.borrow_mut().pop_front()
     }
 
+    fn mark_plugin_fs_allowed(&self, plugin_id: &str) {
+        if let Ok(tbl) = self.lua.named_registry_value::<Table>("__pyro_fs_plugins") {
+            let _ = tbl.set(plugin_id, true);
+        } else if let Ok(tbl) = self.lua.create_table() {
+            let _ = tbl.set(plugin_id, true);
+            let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
+        }
+    }
+
     pub fn approve_plugin_permissions(
         &self,
         plugin_id: &str,
@@ -5954,12 +5974,7 @@ end
             entry.net |= perms.net;
             entry.fs |= perms.fs;
             if entry.fs {
-                if let Ok(tbl) = self.lua.named_registry_value::<Table>("__pyro_fs_plugins") {
-                    let _ = tbl.set(plugin_id, true);
-                } else if let Ok(tbl) = self.lua.create_table() {
-                    let _ = tbl.set(plugin_id, true);
-                    let _ = self.lua.set_named_registry_value("__pyro_fs_plugins", tbl);
-                }
+                self.mark_plugin_fs_allowed(plugin_id);
             }
             if let Some(root) = self.plugins_root.borrow().as_ref() {
                 crate::plugin_manifest::save_permission_approvals(root, &approvals)?;
@@ -6821,6 +6836,9 @@ end
         self.plugin_permissions
             .borrow_mut()
             .insert(plugin_name.clone(), (origin, perms.clone()));
+        if perms.fs {
+            self.mark_plugin_fs_allowed(&plugin_name);
+        }
 
         let _ = self.set_current_plugin(Some(&plugin_name));
         self.compiled_plugin_count.set(self.compiled_plugin_count.get() + 1);
@@ -7476,12 +7494,18 @@ end
         alt: bool,
         pressed: bool,
     ) -> bool {
-        let func_opt: Option<Function> = self
-            .workarea_callbacks
-            .borrow()
-            .get(&tab_id)
-            .and_then(|c| c.on_key.as_ref())
-            .and_then(|rk| self.lua.registry_value::<Function>(rk).ok());
+        let (func_opt, owner_opt): (Option<Function>, Option<String>) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&tab_id) {
+                Some(c) => (
+                    c.on_key
+                        .as_ref()
+                        .and_then(|rk| self.lua.registry_value::<Function>(rk).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
         let Some(func) = func_opt else {
             return false;
         };
@@ -7496,7 +7520,18 @@ end
         let _ = ev.set("shift", shift);
         let _ = ev.set("alt", alt);
         let _ = ev.set("pressed", pressed);
-        match func.call::<LuaValue>(ev) {
+        let pyro_tbl = self.lua.globals().get::<Table>("pyro").ok();
+        let prev_plugin = pyro_tbl
+            .as_ref()
+            .and_then(|p| p.get::<LuaValue>("_current_plugin").ok());
+        if let (Some(p), Some(owner)) = (&pyro_tbl, &owner_opt) {
+            let _ = p.set("_current_plugin", owner.as_str());
+        }
+        let call_res = func.call::<LuaValue>(ev);
+        if let (Some(p), Some(prev)) = (&pyro_tbl, prev_plugin) {
+            let _ = p.set("_current_plugin", prev);
+        }
+        match call_res {
             Ok(LuaValue::Boolean(true)) => true,
             Ok(_) => false,
             Err(e) => {
@@ -15380,5 +15415,51 @@ mod sound_api_tests {
             .exec()
             .unwrap();
         assert!(!vm.dispatch_term_key(tid, "Char", Some("0"), true, false, false, true));
+    }
+
+    #[test]
+    fn test_on_filetype_scopes_plugin_id_and_allows_fs_load_image() {
+        let vm = make_vm();
+        // Write a tiny valid 1x1 PNG outside plugins_dir and cwd.
+        let dir = std::env::temp_dir().join(format!("pyro_fs_scope_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("outside.png");
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        img.save(&png_path).unwrap();
+        let png_s = png_path.to_string_lossy().replace('\\', "/");
+
+        // Mark "fs_viewer" as having manifest permissions.fs = true (no approval file).
+        vm.mark_plugin_fs_allowed("fs_viewer");
+
+        let ok: bool = vm
+            .lua
+            .load(format!(
+                r#"
+                _G.__fs_ok = false
+                _G.__nofs_denied = false
+                _G.__seen_owner = nil
+                pyro._current_plugin = "fs_viewer"
+                local tid = pyro.tui.open({{ kind = "workarea", title = "img" }})
+                pyro.on("on_filetype", function(ext, path)
+                  _G.__seen_owner = pyro._current_plugin
+                  local px = pyro.term.px(tid)
+                  local h, w, ht = px.load_image(path)
+                  _G.__fs_ok = (type(h) == "number" and w == 1 and ht == 1)
+                end)
+                pyro._current_plugin = "no_fs_viewer"
+                pyro.on("on_filetype", function(ext, path)
+                  local px = pyro.term.px(tid)
+                  local h, err = px.load_image(path)
+                  _G.__nofs_denied = (h == nil and type(err) == "string" and err:find("permission denied") ~= nil)
+                end)
+                pyro._current_plugin = nil
+                pyro.emit("on_filetype", "png", "{png_s}")
+                return _G.__fs_ok and _G.__nofs_denied and _G.__seen_owner == "fs_viewer" and pyro._current_plugin == nil
+                "#
+            ))
+            .eval()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "fs_viewer must load outside PNG in on_filetype; no_fs_viewer must remain denied");
     }
 }
