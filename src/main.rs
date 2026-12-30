@@ -9258,6 +9258,7 @@ impl PyroApp {
             self.debug_output_tabs[idx].last_seq = seq;
         }
         drop(ws);
+        self.ensure_cursor_visible = true;
         self.request_redraw();
     }
 
@@ -16633,6 +16634,39 @@ mod g04_px {
         // Both Debug Output tabs stay open so exit logs remain visible.
         assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output: GameA"));
         assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output"));
+    }
+
+    #[test]
+    fn test_sync_live_debug_output_tab_sets_ensure_cursor_visible_and_tails() {
+        let _guard = crate::console::test_lock();
+        let mut app = PyroApp::new(None, None, None);
+
+        app.open_debug_output_tab("Debug Output", 0, true);
+        app.ensure_cursor_visible = false;
+
+        // No new output yet: sync must be a no-op and leave ensure_cursor_visible false.
+        app.sync_live_debug_output_tab();
+        assert!(!app.ensure_cursor_visible);
+
+        // Append new lines and verify sync triggers auto-tailing.
+        crate::console::log_stream_no_echo(
+            crate::console::LogStream::Stdout,
+            "tail-check-line-1\ntail-check-line-2",
+        );
+        app.sync_live_debug_output_tab();
+        assert!(app.ensure_cursor_visible);
+
+        let ws = app.workspace.borrow();
+        let buf = ws
+            .buffers
+            .iter()
+            .find(|b| b.title_override.as_deref() == Some("Debug Output"))
+            .expect("Debug Output buffer");
+        let last_line = buf.rope.len_lines().saturating_sub(1);
+        assert_eq!(buf.cursor_line, last_line);
+        let text = buf.rope.to_string();
+        assert!(text.contains("tail-check-line-1"));
+        assert!(text.contains("tail-check-line-2"));
     }
 
     #[test]
