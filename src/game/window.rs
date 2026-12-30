@@ -732,6 +732,10 @@ impl GameWindow {
         self.window.id()
     }
 
+    pub fn base_title(&self) -> &str {
+        &self.base_title
+    }
+
     pub fn request_redraw(&self) {
         self.window.request_redraw();
     }

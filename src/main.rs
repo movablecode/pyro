@@ -8405,19 +8405,44 @@ impl PyroApp {
             || self.lua_vm.game_pending_present.get()
     }
 
+    fn game_debug_tab_title(title: &str) -> String {
+        let t = title.trim();
+        if t.is_empty() {
+            "Debug Output".to_string()
+        } else {
+            format!("Debug Output: {t}")
+        }
+    }
+
+    fn close_game_window(&mut self, reason: &str) {
+        self.lua_vm.game_loop.borrow_mut().stop();
+        let closed_title = self.game_window.take().map(|gw| gw.base_title().to_string());
+        self.game_cursor_pos = None;
+        *self.lua_vm.game_surface.borrow_mut() = None;
+        if let Some(title) = closed_title {
+            // Keep the game's Debug Output tab open so the closing log remains visible.
+            log_diag(&format!("[pyro.game] closed: {title} ({reason})"));
+            self.lua_vm.dispatch_game_close();
+            self.sync_live_debug_output_tab();
+        } else if reason == "pyro.game.close()" {
+            log_diag(&format!("[pyro.game] closed: (no window) ({reason})"));
+            self.lua_vm.dispatch_game_close();
+            self.sync_live_debug_output_tab();
+        }
+        self.request_redraw();
+    }
+
     fn sync_game_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
         if self.lua_vm.game_pending_close.replace(false) {
-            self.game_window = None;
+            self.close_game_window("pyro.game.close()");
         }
         let pending_open = self.lua_vm.game_pending_open.borrow_mut().take();
         if let Some(req) = pending_open {
-            self.game_window = None;
+            if self.game_window.is_some() {
+                self.close_game_window("relaunch");
+            }
             let game_start_seq = crate::console::latest_seq();
-            let game_tab_title = if req.title.trim().is_empty() {
-                "Debug Output".to_string()
-            } else {
-                format!("Debug Output: {}", req.title.trim())
-            };
+            let game_tab_title = Self::game_debug_tab_title(&req.title);
             if let Some(el) = event_loop {
                 match game::window::GameWindow::new_with_backend(
                     el,
@@ -9779,11 +9804,7 @@ impl ApplicationHandler<UserEvent> for PyroApp {
         if self.game_window.as_ref().map_or(false, |gw| gw.window_id() == window_id) {
             match event {
                 WindowEvent::CloseRequested => {
-                    self.lua_vm.game_loop.borrow_mut().stop();
-                    self.game_window = None;
-                    self.game_cursor_pos = None;
-                    *self.lua_vm.game_surface.borrow_mut() = None;
-                    self.lua_vm.dispatch_game_close();
+                    self.close_game_window("window close");
                 }
                 WindowEvent::ModifiersChanged(mods) => {
                     self.modifiers = mods.state();
@@ -16241,5 +16262,35 @@ mod g04_px {
         assert!(app.has_pending_game_window_ops());
         app.sync_game_window(None);
         assert!(!app.has_pending_game_window_ops());
+    }
+
+    #[test]
+    fn test_close_game_window_dispatches_once_and_keeps_debug_tab() {
+        let mut app = PyroApp::new(None, None, None);
+
+        // Open manual global tab + per-game tab.
+        app.open_debug_output_tab("Debug Output", 0, false);
+        app.open_debug_output_tab("Debug Output: GameA", 0, false);
+
+        // dispatch_game_close() fires at most once across close paths.
+        app.lua_vm
+            .lua
+            .load(
+                r#"
+                _G.__close_calls = 0
+                pyro.game.on_close(function() _G.__close_calls = _G.__close_calls + 1 end)
+                "#,
+            )
+            .exec()
+            .expect("register on_close");
+        app.close_game_window("pyro.game.close()");
+        app.close_game_window("window close");
+        assert!(!app.lua_vm.dispatch_game_close());
+        let calls: i64 = app.lua_vm.lua.globals().get("__close_calls").expect("get count");
+        assert_eq!(calls, 1);
+
+        // Both Debug Output tabs stay open so exit logs remain visible.
+        assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output: GameA"));
+        assert!(app.debug_output_tabs.iter().any(|t| t.title == "Debug Output"));
     }
 }

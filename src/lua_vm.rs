@@ -1082,9 +1082,10 @@ impl LuaVm {
     }
 
     pub fn dispatch_game_close(&self) -> bool {
-        let cb: Option<Function> = self
-            .game_on_close
-            .borrow()
+        // Consume the registered callback so `on_close` fires at most once
+        // even if both `pyro.game.close()` and `CloseRequested` occur.
+        let key_opt = self.game_on_close.borrow_mut().take();
+        let cb: Option<Function> = key_opt
             .as_ref()
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         let Some(f) = cb else {
