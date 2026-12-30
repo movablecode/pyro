@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.16
+
+### Added
+- **Interactive Console REPL tab (`src/console_repl.rs`, `src/lua_vm.rs`, `src/main.rs`, `docs/TAB_INTERFACES.md`)**: adds an interactive Lua Console REPL tab and documents Pyro's tab interface architecture.
+
 ## [2026-12-30] — v0.9.15
 
 ### Fixed
