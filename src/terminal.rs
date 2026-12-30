@@ -1614,7 +1614,8 @@ mod tests {
         let mut term = TerminalSession::new(2, "ris", 20, 8);
         term.write_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5");
         term.resize(20, 4);
-        assert!(term.scrollback.len() >= 2);
+        assert_eq!(term.scrollback.len(), 1);
+        assert_eq!(term.cursor_row, 3);
         term.write_bytes(b"\x1bc");
         assert_eq!(term.cursor_row, 0);
         assert_eq!(term.cursor_col, 0);

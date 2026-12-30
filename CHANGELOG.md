@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.17
+
+### Fixed
+- **Console REPL `shot` input routing (`src/shot.rs`)**: routes `shot.term_input` / `type_text` through `emit_term_input_focused` so Console REPL receives scripted input properly.
+- **Terminal shrink resize preserves banner/prompt (`src/terminal.rs`)**: discards empty trailing rows first when shrinking height so banner and prompt lines aren't pushed out of view.
+
 ## [2026-12-30] — v0.9.16
 
 ### Added
