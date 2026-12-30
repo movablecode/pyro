@@ -246,10 +246,56 @@ fn px_points_arg(t: &Table) -> LuaResult<Vec<(f32, f32)>> {
     Ok(pts)
 }
 
-/// Returns `true` when the currently executing plugin has `permissions.fs = true`
-/// approved in the hidden registry table `"__pyro_fs_plugins"`.
+/// Authoritative Rust-side active plugin id. Stored in `mlua::Lua` app_data
+/// so Lua scripts cannot spoof permissions by writing `pyro._current_plugin`.
+#[derive(Clone)]
+struct ActivePlugin(Rc<RefCell<Option<String>>>);
+
+fn get_active_plugin(lua: &Lua) -> Option<String> {
+    lua.app_data_ref::<ActivePlugin>()
+        .and_then(|ap| ap.0.borrow().clone())
+}
+
+fn set_active_plugin_raw(lua: &Lua, owner: Option<&str>) -> Option<String> {
+    let prev = if let Some(ap) = lua.app_data_ref::<ActivePlugin>() {
+        std::mem::replace(&mut *ap.0.borrow_mut(), owner.map(|s| s.to_string()))
+    } else {
+        None
+    };
+    // Mirror into `pyro._current_plugin` for read-only Lua compatibility.
+    if let Ok(pyro_tbl) = lua.globals().get::<Table>("pyro") {
+        let _ = match owner {
+            Some(n) => pyro_tbl.set("_current_plugin", n),
+            None => pyro_tbl.set("_current_plugin", LuaValue::Nil),
+        };
+    }
+    prev
+}
+
+struct PluginScopeGuard<'a> {
+    lua: &'a Lua,
+    prev: Option<String>,
+}
+
+impl Drop for PluginScopeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = set_active_plugin_raw(self.lua, self.prev.as_deref());
+    }
+}
+
+fn with_plugin_scope<R>(lua: &Lua, owner: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let prev = set_active_plugin_raw(lua, owner);
+    let _guard = PluginScopeGuard { lua, prev };
+    f()
+}
+
+/// Returns `true` when the currently executing plugin (per authoritative Rust
+/// `ActivePlugin`, NOT Lua-writable `pyro._current_plugin`) has
+/// `permissions.fs = true` in the hidden registry table `"__pyro_fs_plugins"`.
 fn current_plugin_has_fs(lua: &Lua) -> bool {
-    let pid = current_plugin_id(lua);
+    let Some(pid) = get_active_plugin(lua) else {
+        return false;
+    };
     if pid.is_empty() {
         return false;
     }
@@ -707,10 +753,7 @@ pub struct LuaVm {
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
-    lua.globals()
-        .get::<Table>("pyro")
-        .ok()
-        .and_then(|p| p.get::<Option<String>>("_current_plugin").ok().flatten())
+    get_active_plugin(lua)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "user".to_string())
 }
@@ -935,6 +978,7 @@ impl LuaVm {
         budget: crate::config::PntBudgetConfig,
     ) -> LuaResult<Self> {
         let lua = unsafe { Lua::unsafe_new() };
+        lua.set_app_data(ActivePlugin(Rc::new(RefCell::new(None))));
         let has_ffi: bool = lua
             .load("local ok, f = pcall(require, 'ffi'); if ok then __FFI = f end; return ok")
             .eval()?;
@@ -1072,7 +1116,10 @@ impl LuaVm {
             .as_ref()
             .and_then(|k| self.lua.registry_value::<Function>(k).ok());
         if let Some(f) = cb {
-            return invoke_lua_callback("game", "on_frame", &f, dt_sec);
+            let owner = self.game_owner_plugin.borrow().clone();
+            return with_plugin_scope(&self.lua, owner.as_deref(), || {
+                invoke_lua_callback("game", "on_frame", &f, dt_sec)
+            });
         }
         false
     }
@@ -1099,7 +1146,10 @@ impl LuaVm {
         let _ = mods.set("ctrl", ctrl);
         let _ = mods.set("shift", shift);
         let _ = mods.set("alt", alt);
-        invoke_lua_callback("game", "on_key", &f, (key.to_string(), mods, pressed))
+        let owner = self.game_owner_plugin.borrow().clone();
+        with_plugin_scope(&self.lua, owner.as_deref(), || {
+            invoke_lua_callback("game", "on_key", &f, (key.to_string(), mods, pressed))
+        })
     }
 
     pub fn dispatch_game_mouse(&self, x: i32, y: i32, button: &str, pressed: bool) -> bool {
@@ -1111,11 +1161,14 @@ impl LuaVm {
         let Some(f) = cb else {
             return false;
         };
-        invoke_lua_callback("game", "on_mouse", &f, (x, y, button.to_string(), pressed))
+        let owner = self.game_owner_plugin.borrow().clone();
+        with_plugin_scope(&self.lua, owner.as_deref(), || {
+            invoke_lua_callback("game", "on_mouse", &f, (x, y, button.to_string(), pressed))
+        })
     }
 
     pub fn dispatch_game_close(&self) -> bool {
-        *self.game_owner_plugin.borrow_mut() = None;
+        let owner = self.game_owner_plugin.borrow_mut().take();
         // Consume the registered callback so `on_close` fires at most once
         // even if both `pyro.game.close()` and `CloseRequested` occur.
         let key_opt = self.game_on_close.borrow_mut().take();
@@ -1125,7 +1178,9 @@ impl LuaVm {
         let Some(f) = cb else {
             return false;
         };
-        invoke_lua_callback("game", "on_close", &f, ())
+        with_plugin_scope(&self.lua, owner.as_deref(), || {
+            invoke_lua_callback("game", "on_close", &f, ())
+        })
     }
 
     pub fn set_pnt_wake_callback(&self, wake_cb: WakeCallback) {
@@ -1146,17 +1201,25 @@ impl LuaVm {
     /// `pane_id` to the right PTY; ids beyond its own tab are announced by
     /// `on_pane_open`.
     pub fn emit_term_input_as(&self, cb_id: usize, pane_id: usize, data: &[u8]) {
-        let cb_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&cb_id)
-            .and_then(|c| c.on_input.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let (cb_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&cb_id) {
+                Some(c) => (
+                    c.on_input
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
         if let Some(f) = cb_opt {
             if let Ok(s) = self.lua.create_string(data) {
-                if let Err(e) = f.call::<()>((pane_id, s)) {
-                    eprintln!("[pyro.term] on_input error: {e}");
-                }
+                with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                    if let Err(e) = f.call::<()>((pane_id, s)) {
+                        eprintln!("[pyro.term] on_input error: {e}");
+                    }
+                });
             }
         }
         self.drain_pending_deactivates();
@@ -1168,21 +1231,30 @@ impl LuaVm {
 
     /// term-02b2: `on_resize` under `cb_id` tagged with split pane `pane_id`.
     pub fn emit_term_resize_as(&self, cb_id: usize, pane_id: usize, cols: usize, rows: usize) {
-        let cb_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&cb_id)
-            .and_then(|c| c.on_resize.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
-        if let Some(f) = cb_opt {
-            if let Err(e) = f.call::<()>((pane_id, cols, rows)) {
-                eprintln!("[pyro.term] on_resize error: {e}");
+        let (cb_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&cb_id) {
+                Some(c) => (
+                    c.on_resize
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
             }
+        };
+        if let Some(f) = cb_opt {
+            with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                if let Err(e) = f.call::<()>((pane_id, cols, rows)) {
+                    eprintln!("[pyro.term] on_resize error: {e}");
+                }
+            });
         }
     }
 
     pub fn emit_term_close(&self, term_id: usize) {
         let cb = self.workarea_callbacks.borrow_mut().remove(&term_id);
+        let owner_opt = cb.as_ref().and_then(|c| c.owner_plugin.clone());
         let deactivate_pid = cb.as_ref().and_then(|c| {
             if c.keep_alive {
                 return None;
@@ -1192,9 +1264,11 @@ impl LuaVm {
         // Call `on_close` BEFORE deactivating the owning plugin.
         if let Some(key) = cb.and_then(|c| c.on_close) {
             if let Ok(f) = self.lua.registry_value::<Function>(&key) {
-                if let Err(e) = f.call::<()>(term_id) {
-                    eprintln!("[pyro.term] on_close error: {e}");
-                }
+                with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                    if let Err(e) = f.call::<()>(term_id) {
+                        eprintln!("[pyro.term] on_close error: {e}");
+                    }
+                });
             }
         }
         if let Some(pid) = deactivate_pid {
@@ -1317,16 +1391,24 @@ impl LuaVm {
     /// `on_close(pane_id)` kills that pane's PTY; the callback table stays
     /// registered under `cb_id` for the surviving panes.
     pub fn emit_term_pane_close(&self, cb_id: usize, pane_id: usize) {
-        let cb_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&cb_id)
-            .and_then(|c| c.on_close.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
-        if let Some(f) = cb_opt {
-            if let Err(e) = f.call::<()>(pane_id) {
-                eprintln!("[pyro.term] on_close (pane {pane_id}) error: {e}");
+        let (cb_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&cb_id) {
+                Some(c) => (
+                    c.on_close
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
             }
+        };
+        if let Some(f) = cb_opt {
+            with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                if let Err(e) = f.call::<()>(pane_id) {
+                    eprintln!("[pyro.term] on_close (pane {pane_id}) error: {e}");
+                }
+            });
         }
     }
 
@@ -1335,20 +1417,28 @@ impl LuaVm {
     /// popup, or closed the tab synchronously); the app must NOT close the
     /// tab. False (no handler or a false/errored return) = normal close.
     pub fn emit_term_close_request(&self, term_id: usize) -> bool {
-        let cb_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&term_id)
-            .and_then(|c| c.on_close_request.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let (cb_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&term_id) {
+                Some(c) => (
+                    c.on_close_request
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
         let handled = match cb_opt {
-            Some(f) => match f.call::<bool>(term_id) {
-                Ok(handled) => handled,
-                Err(e) => {
-                    eprintln!("[pyro.term] on_close_request error: {e}");
-                    false
+            Some(f) => with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                match f.call::<bool>(term_id) {
+                    Ok(handled) => handled,
+                    Err(e) => {
+                        eprintln!("[pyro.term] on_close_request error: {e}");
+                        false
+                    }
                 }
-            },
+            }),
             None => false,
         };
         self.drain_pending_deactivates();
@@ -1371,20 +1461,28 @@ impl LuaVm {
     /// `pane_id` at `cols x rows` (and route input for `pane_id` inside
     /// `on_input`). False = no handler / handler error.
     pub fn emit_term_pane_open(&self, tab_tid: usize, pane_id: usize, cols: usize, rows: usize) -> bool {
-        let cb_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&tab_tid)
-            .and_then(|c| c.on_pane_open.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let (cb_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&tab_tid) {
+                Some(c) => (
+                    c.on_pane_open
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
         match cb_opt {
-            Some(f) => match f.call::<()>((pane_id, cols, rows)) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("[pyro.term] on_pane_open error: {e}");
-                    false
+            Some(f) => with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                match f.call::<()>((pane_id, cols, rows)) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("[pyro.term] on_pane_open error: {e}");
+                        false
+                    }
                 }
-            },
+            }),
             None => false,
         }
     }
@@ -1917,23 +2015,6 @@ impl LuaVm {
                     pyro._bindings[string.lower(chord)] = target
                 end
             end
-            function pyro.on(event, fn)
-                if not pyro._hooks[event] then
-                    pyro._hooks[event] = {{}}
-                end
-                local owner = pyro._current_plugin
-                table.insert(pyro._hooks[event], function(...)
-                    local prev = pyro._current_plugin
-                    if owner ~= nil then
-                        pyro._current_plugin = owner
-                    end
-                    local ok, err = pcall(fn, ...)
-                    pyro._current_plugin = prev
-                    if not ok then
-                        error(err, 0)
-                    end
-                end)
-            end
             function pyro.emit(event, ...)
                 local list = pyro._hooks[event]
                 if list then
@@ -1965,6 +2046,32 @@ impl LuaVm {
             Ok(())
         })?;
         pyro_tbl.set("insert", insert_fn.clone())?;
+        // Register pyro.on in Rust so the callback owner is captured from the
+        // authoritative Rust ActivePlugin (never Lua-writable _current_plugin).
+        pyro_tbl.set(
+            "on",
+            self.lua.create_function(|lua, (event, f): (String, Function)| {
+                let owner = get_active_plugin(lua);
+                let pyro_tbl: Table = lua.globals().get("pyro")?;
+                let hooks: Table = pyro_tbl.get("_hooks")?;
+                let list: Table = match hooks.get::<Option<Table>>(event.as_str())? {
+                    Some(t) => t,
+                    None => {
+                        let t = lua.create_table()?;
+                        hooks.set(event.as_str(), t.clone())?;
+                        t
+                    }
+                };
+                let key = lua.create_registry_value(f)?;
+                let wrapper = lua.create_function(move |lua, args: mlua::MultiValue| {
+                    let cb = lua.registry_value::<Function>(&key)?;
+                    with_plugin_scope(lua, owner.as_deref(), || cb.call::<()>(args))
+                })?;
+                let len = list.len()?;
+                list.set(len + 1, wrapper)?;
+                Ok(())
+            })?,
+        )?;
         buf_tbl.set("insert", insert_fn.clone())?;
         buf_tbl.set("replace_selection", insert_fn)?;
 
@@ -3389,6 +3496,7 @@ impl LuaVm {
                     let _ = lua.remove_registry_value(t.cb);
                 }
                 tui_c.borrow_mut().open(cols, rows, is_window, title, key);
+                tui_c.borrow_mut().owner_plugin = get_active_plugin(lua);
                 // tui-mouse: optional subscriber, same options table as on_key.
                 tui_c.borrow_mut().on_mouse_cb = opts
                     .as_ref()
@@ -6490,11 +6598,8 @@ end
     }
 
     fn set_current_plugin(&self, name: Option<&str>) -> LuaResult<()> {
-        let pyro_tbl: Table = self.lua.globals().get("pyro")?;
-        match name {
-            Some(n) => pyro_tbl.set("_current_plugin", n),
-            None => pyro_tbl.set("_current_plugin", mlua::Value::Nil),
-        }
+        let _ = set_active_plugin_raw(&self.lua, name);
+        Ok(())
     }
 
     pub fn list_plugin_commands(&self) -> Vec<(String, String)> {
@@ -6966,19 +7071,14 @@ end
             .map_err(|e| e.to_string())?;
         let cmds: Table = pyro_tbl.get("_commands").map_err(|e| e.to_string())?;
         if let Ok(func) = cmds.get::<Function>(name) {
-            let prev_plugin = pyro_tbl.get::<LuaValue>("_current_plugin").ok();
             let cmd_plugin = pyro_tbl
                 .get::<Table>("_command_meta")
                 .ok()
                 .and_then(|m| m.get::<Table>(name).ok())
                 .and_then(|info| info.get::<Option<String>>("plugin_id").ok().flatten());
-            if let Some(pid) = cmd_plugin {
-                let _ = pyro_tbl.set("_current_plugin", pid);
-            }
-            let res = func.call::<()>(()).map_err(|e| e.to_string());
-            if let Some(prev) = prev_plugin {
-                let _ = pyro_tbl.set("_current_plugin", prev);
-            }
+            let res = with_plugin_scope(&self.lua, cmd_plugin.as_deref(), || {
+                func.call::<()>(()).map_err(|e| e.to_string())
+            });
             self.drain_pending_deactivates();
             res?;
             return Ok(true);
@@ -7320,11 +7420,14 @@ end
         alt: bool,
     ) {
         // Extract Lua callback without holding a borrow across Lua execution
-        let func_opt: Option<Function> = {
+        let (func_opt, owner_opt): (Option<Function>, Option<String>) = {
             let t = tui.borrow();
-            t.on_key_cb
-                .as_ref()
-                .and_then(|rk| self.lua.registry_value::<Function>(rk).ok())
+            (
+                t.on_key_cb
+                    .as_ref()
+                    .and_then(|rk| self.lua.registry_value::<Function>(rk).ok()),
+                t.owner_plugin.clone(),
+            )
         };
         let Some(func) = func_opt else {
             return;
@@ -7337,7 +7440,10 @@ end
             let _ = ev.set("ctrl", ctrl);
             let _ = ev.set("shift", shift);
             let _ = ev.set("alt", alt);
-            if let Err(e) = func.call::<()>(ev) {
+            let call_res = with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+                func.call::<()>(ev)
+            });
+            if let Err(e) = call_res {
                 if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
                     if let Ok(alert) = pyro.get::<Function>("alert") {
                         let _ = alert.call::<()>(("TUI Plugin Error", e.to_string()));
@@ -7378,11 +7484,14 @@ end
     /// tui-mouse: deliver one event to the Popup TUI's `on_mouse(ev)`. Errors
     /// surface once per session (stderr + alert); the session survives.
     pub fn dispatch_tui_mouse(&self, tui: &Rc<RefCell<PopupTui>>, ev: &crate::tui_mouse::MouseEvent) {
-        let func_opt: Option<Function> = {
+        let (func_opt, owner_opt): (Option<Function>, Option<String>) = {
             let t = tui.borrow();
-            t.on_mouse_cb
-                .as_ref()
-                .and_then(|rk| self.lua.registry_value::<Function>(rk).ok())
+            (
+                t.on_mouse_cb
+                    .as_ref()
+                    .and_then(|rk| self.lua.registry_value::<Function>(rk).ok()),
+                t.owner_plugin.clone(),
+            )
         };
         let Some(func) = func_opt else {
             return;
@@ -7390,7 +7499,10 @@ end
         let Ok(tbl) = self.mouse_event_table(ev) else {
             return;
         };
-        if let Err(e) = func.call::<()>(tbl) {
+        let call_res = with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+            func.call::<()>(tbl)
+        });
+        if let Err(e) = call_res {
             crate::console::log_stderr(format!("[pyro.tui] on_mouse error: {e}"));
             let first = {
                 let mut t = tui.borrow_mut();
@@ -7520,17 +7632,9 @@ end
         let _ = ev.set("shift", shift);
         let _ = ev.set("alt", alt);
         let _ = ev.set("pressed", pressed);
-        let pyro_tbl = self.lua.globals().get::<Table>("pyro").ok();
-        let prev_plugin = pyro_tbl
-            .as_ref()
-            .and_then(|p| p.get::<LuaValue>("_current_plugin").ok());
-        if let (Some(p), Some(owner)) = (&pyro_tbl, &owner_opt) {
-            let _ = p.set("_current_plugin", owner.as_str());
-        }
-        let call_res = func.call::<LuaValue>(ev);
-        if let (Some(p), Some(prev)) = (&pyro_tbl, prev_plugin) {
-            let _ = p.set("_current_plugin", prev);
-        }
+        let call_res = with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+            func.call::<LuaValue>(ev)
+        });
         match call_res {
             Ok(LuaValue::Boolean(true)) => true,
             Ok(_) => false,
@@ -7560,19 +7664,28 @@ end
 
     /// tui-mouse: deliver one event to `pyro.term.on_mouse` of tab `tab_id`.
     pub fn emit_term_mouse(&self, tab_id: usize, ev: &crate::tui_mouse::MouseEvent) {
-        let func_opt = self
-            .workarea_callbacks
-            .borrow()
-            .get(&tab_id)
-            .and_then(|c| c.on_mouse.as_ref())
-            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let (func_opt, owner_opt) = {
+            let map = self.workarea_callbacks.borrow();
+            match map.get(&tab_id) {
+                Some(c) => (
+                    c.on_mouse
+                        .as_ref()
+                        .and_then(|k| self.lua.registry_value::<Function>(k).ok()),
+                    c.owner_plugin.clone(),
+                ),
+                None => (None, None),
+            }
+        };
         let Some(func) = func_opt else {
             return;
         };
         let Ok(tbl) = self.mouse_event_table(ev) else {
             return;
         };
-        if let Err(e) = func.call::<()>(tbl) {
+        let call_res = with_plugin_scope(&self.lua, owner_opt.as_deref(), || {
+            func.call::<()>(tbl)
+        });
+        if let Err(e) = call_res {
             crate::console::log_stderr(format!("[pyro.term] on_mouse error: {e}"));
             let first = {
                 let mut map = self.workarea_callbacks.borrow_mut();
@@ -7685,7 +7798,13 @@ end
             match self.lua.registry_value::<Function>(&t.cb) {
                 Ok(f) => {
                     fired += 1;
-                    if let Err(e) = f.call::<()>(()) {
+                    let owner = if t.plugin_id.is_empty() || t.plugin_id == "user" {
+                        None
+                    } else {
+                        Some(t.plugin_id.as_str())
+                    };
+                    let call_res = with_plugin_scope(&self.lua, owner, || f.call::<()>(()));
+                    if let Err(e) = call_res {
                         crate::console::log_stderr(format!("[pyro-plugin:{}] tui timer callback error:\n{e}", t.plugin_id));
                         if let Ok(pyro) = self.lua.globals().get::<Table>("pyro") {
                             if let Ok(alert) = pyro.get::<Function>("alert") {
@@ -8272,20 +8391,27 @@ end, "Play")
         vm.main_deactivate_hooks.borrow_mut().insert("multi_plug".to_string(), vm.lua.create_registry_value(hook1).unwrap());
         let hook2 = vm.lua.load("return function() _G.__KEEP_DEACT = (_G.__KEEP_DEACT or 0) + 1 end").eval::<Function>().unwrap();
         vm.main_deactivate_hooks.borrow_mut().insert("keep_plug".to_string(), vm.lua.create_registry_value(hook2).unwrap());
+        vm.lua.load("_G.__DEACT = 0").exec().unwrap();
+        vm.set_current_plugin(Some("multi_plug")).unwrap();
         vm.lua
             .load(
                 r#"
-                _G.__DEACT = 0
-                pyro._current_plugin = "multi_plug"
                 t1 = pyro.term.create({ title = "m1", cols = 40, rows = 12 })
                 t2 = pyro.term.create({ title = "m2", cols = 40, rows = 12, confirm_close = false })
-                pyro._current_plugin = "keep_plug"
-                tk = pyro.term.create({ title = "keep", cols = 40, rows = 12, keep_alive = true })
-                pyro._current_plugin = nil
                 "#,
             )
             .exec()
             .unwrap();
+        vm.set_current_plugin(Some("keep_plug")).unwrap();
+        vm.lua
+            .load(
+                r#"
+                tk = pyro.term.create({ title = "keep", cols = 40, rows = 12, keep_alive = true })
+                "#,
+            )
+            .exec()
+            .unwrap();
+        vm.set_current_plugin(None).unwrap();
         let t1: usize = vm.lua.globals().get("t1").unwrap();
         let t2: usize = vm.lua.globals().get("t2").unwrap();
         let tk: usize = vm.lua.globals().get("tk").unwrap();
@@ -12449,18 +12575,27 @@ end, "Play")
         let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
 
-        let connect_script = format!(
-            r#"
-            pyro._current_plugin = "alpha"
-            pyro.bus.subscribe("alpha.*", function() end)
-            pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{ on_receive = function() error('boom') end }}" }})
-            pyro._current_plugin = "beta"
-            pyro.bus.subscribe("beta.*", function() end)
-            pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{}}" }})
-            pyro._current_plugin = nil
-            "#
-        );
-        vm.lua.load(&connect_script).exec().unwrap();
+        vm.set_current_plugin(Some("alpha")).unwrap();
+        vm.lua
+            .load(format!(
+                r#"
+                pyro.bus.subscribe("alpha.*", function() end)
+                pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{ on_receive = function() error('boom') end }}" }})
+                "#
+            ))
+            .exec()
+            .unwrap();
+        vm.set_current_plugin(Some("beta")).unwrap();
+        vm.lua
+            .load(format!(
+                r#"
+                pyro.bus.subscribe("beta.*", function() end)
+                pyro.net.connect({{ host = "127.0.0.1", port = {port}, framing = "line", lang = "lua", script = "return {{}}" }})
+                "#
+            ))
+            .exec()
+            .unwrap();
+        vm.set_current_plugin(None).unwrap();
 
         // Synchronize with the listener before any release_plugin call: both
         // loopback connections must have completed their handshakes and been
@@ -12529,7 +12664,6 @@ end, "Play")
 
         let cycle_script = format!(
             r#"
-            pyro._current_plugin = "leak_probe"
             pyro.bus.subscribe("leak.*", function() end)
             pyro.net.connect({{
                 host = "127.0.0.1",
@@ -12538,13 +12672,14 @@ end, "Play")
                 lang = "lua",
                 script = "return {{ on_connect = function() end, on_receive = function() end, on_close = function() end }}",
             }})
-            pyro._current_plugin = nil
             "#
         );
 
         // Warm up 1 cycle so lazy PNT VM + baseline registry slots are initialized
         let _ = vm.get_or_create_plugin_env("leak_probe").unwrap();
+        vm.set_current_plugin(Some("leak_probe")).unwrap();
         vm.lua.load(&cycle_script).exec().unwrap();
+        vm.set_current_plugin(None).unwrap();
         vm.release_plugin("leak_probe");
         let _ = vm.lua.gc_collect();
         vm.lua.expire_registry_values();
@@ -12561,7 +12696,9 @@ end, "Play")
 
         for _ in 0..1000 {
             let _ = vm.get_or_create_plugin_env("leak_probe").unwrap();
+            vm.set_current_plugin(Some("leak_probe")).unwrap();
             vm.lua.load(&cycle_script).exec().unwrap();
+            vm.set_current_plugin(None).unwrap();
             vm.release_plugin("leak_probe");
         }
         let _ = vm.lua.gc_collect();
@@ -13738,18 +13875,11 @@ pyro.bus.publish "live.ready", "PNT_UP"
         let tui = Rc::new(RefCell::new(PopupTui::new()));
         let vm = LuaVm::new(ws, cfg, reload_flag, tui.clone()).expect("LuaVm::new must succeed");
 
-        vm.lua
-            .load(
-                r#"
-                pyro.tui.open({ cols = 24, rows = 8 })
-                pyro._current_plugin = "tickplug"
-                pyro.tui.set_interval(5000, function() end)
-                pyro._current_plugin = nil
-                assert(pyro.tui.set_interval(5000, function() end) ~= nil)
-            "#,
-            )
-            .exec()
-            .unwrap();
+        vm.lua.load("pyro.tui.open({ cols = 24, rows = 8 })").exec().unwrap();
+        vm.set_current_plugin(Some("tickplug")).unwrap();
+        vm.lua.load("pyro.tui.set_interval(5000, function() end)").exec().unwrap();
+        vm.set_current_plugin(None).unwrap();
+        vm.lua.load("assert(pyro.tui.set_interval(5000, function() end) ~= nil)").exec().unwrap();
         assert_eq!(vm.tui_timer_count(), 2);
 
         // Releasing the owning plugin drops only its timers.
@@ -15438,21 +15568,50 @@ mod sound_api_tests {
                 _G.__fs_ok = false
                 _G.__nofs_denied = false
                 _G.__seen_owner = nil
-                pyro._current_plugin = "fs_viewer"
                 local tid = pyro.tui.open({{ kind = "workarea", title = "img" }})
+                return tid ~= nil
+                "#
+            ))
+            .eval()
+            .unwrap();
+        assert!(ok);
+
+        // Register fs_viewer listener under authoritative Rust scope.
+        vm.set_current_plugin(Some("fs_viewer")).unwrap();
+        vm.lua
+            .load(
+                r#"
                 pyro.on("on_filetype", function(ext, path)
                   _G.__seen_owner = pyro._current_plugin
-                  local px = pyro.term.px(tid)
+                  local px = pyro.term.px(1)
                   local h, w, ht = px.load_image(path)
                   _G.__fs_ok = (type(h) == "number" and w == 1 and ht == 1)
                 end)
-                pyro._current_plugin = "no_fs_viewer"
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Register no_fs_viewer listener under authoritative Rust scope.
+        vm.set_current_plugin(Some("no_fs_viewer")).unwrap();
+        vm.lua
+            .load(
+                r#"
                 pyro.on("on_filetype", function(ext, path)
-                  local px = pyro.term.px(tid)
+                  local px = pyro.term.px(1)
                   local h, err = px.load_image(path)
                   _G.__nofs_denied = (h == nil and type(err) == "string" and err:find("permission denied") ~= nil)
                 end)
-                pyro._current_plugin = nil
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        vm.set_current_plugin(None).unwrap();
+        let ok: bool = vm
+            .lua
+            .load(format!(
+                r#"
                 pyro.emit("on_filetype", "png", "{png_s}")
                 return _G.__fs_ok and _G.__nofs_denied and _G.__seen_owner == "fs_viewer" and pyro._current_plugin == nil
                 "#
@@ -15461,5 +15620,81 @@ mod sound_api_tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "fs_viewer must load outside PNG in on_filetype; no_fs_viewer must remain denied");
+    }
+
+    #[test]
+    fn test_anti_spoofing_and_workarea_callbacks_keep_fs_scope() {
+        let vm = make_vm();
+        let dir = std::env::temp_dir().join(format!("pyro_scope_all_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("outside.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255]))
+            .save(&png_path)
+            .unwrap();
+        let png_s = png_path.to_string_lossy().replace('\\', "/");
+
+        vm.mark_plugin_fs_allowed("admex");
+
+        // 1. Spoofing pyro._current_plugin directly from Lua must NOT grant fs permission.
+        vm.set_current_plugin(Some("evil")).unwrap();
+        let spoof_denied: bool = vm
+            .lua
+            .load(format!(
+                r#"
+                local tid = pyro.tui.open({{ kind = "workarea", title = "evil" }})
+                pyro._current_plugin = "admex"
+                local px = pyro.term.px(tid)
+                local h, err = px.load_image("{png_s}")
+                return h == nil and type(err) == "string" and err:find("permission denied") ~= nil
+                "#
+            ))
+            .eval()
+            .unwrap();
+        assert!(spoof_denied, "spoofing pyro._current_plugin must NOT grant fs access");
+
+        // 2. Workarea on_input / on_resize / on_key / on_close and pyro.timer.after
+        //    must all preserve admex's Rust scope and allow loading outside PNG.
+        vm.set_current_plugin(Some("admex")).unwrap();
+        let tid: usize = vm
+            .lua
+            .load(format!(
+                r#"
+                _G.__ok_input = false
+                _G.__ok_resize = false
+                _G.__ok_key = false
+                _G.__ok_close = false
+                local id
+                local function try_load()
+                  local px = pyro.term.px(id)
+                  local h, w, ht = px.load_image("{png_s}")
+                  return type(h) == "number" and w == 1 and ht == 1
+                end
+                id = pyro.tui.open({{
+                  kind = "workarea",
+                  title = "admex",
+                  on_input = function() _G.__ok_input = try_load() end,
+                  on_resize = function() _G.__ok_resize = try_load() end,
+                  on_key = function() _G.__ok_key = try_load(); return true end,
+                  on_close = function() _G.__ok_close = try_load() end,
+                }})
+                return id
+                "#
+            ))
+            .eval()
+            .unwrap();
+        vm.set_current_plugin(None).unwrap();
+
+        vm.emit_term_input_as(tid, tid, b"a");
+        vm.emit_term_resize_as(tid, tid, 80, 24);
+        assert!(vm.dispatch_term_key(tid, "Char", Some("a"), false, false, false, true));
+        vm.emit_term_close(tid);
+
+        let all_ok: bool = vm
+            .lua
+            .load("return _G.__ok_input and _G.__ok_resize and _G.__ok_key and _G.__ok_close and pyro._current_plugin == nil")
+            .eval()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(all_ok, "all Workarea callbacks must keep admex Rust fs scope and restore afterward");
     }
 }
