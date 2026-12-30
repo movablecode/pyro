@@ -4,7 +4,8 @@
 //! verified headlessly in unit tests without opening a display server.
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
@@ -148,6 +149,78 @@ pub fn blit_scaled(src: &[u32], sw: u32, sh: u32, dst: &mut [u32], dw: u32, dh: 
 
 pub const MAX_TITLE_ADAPTER_CHARS: usize = 40;
 
+/// Thread-safe, zero-stall latch for asynchronous `wgpu` uncaptured and
+/// device-lost errors. Checked once per frame on an `AtomicBool` fast path so
+/// clean frames never lock a mutex.
+#[derive(Default)]
+pub struct GpuErrorLatch {
+    tripped: AtomicBool,
+    message: Mutex<Option<String>>,
+}
+
+impl GpuErrorLatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, msg: impl Into<String>) {
+        let mut guard = self.message.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(msg.into());
+        }
+        self.tripped.store(true, Ordering::Release);
+    }
+
+    pub fn take(&self) -> Option<String> {
+        if !self.tripped.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let mut guard = self.message.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+}
+
+/// Result of single-boundary surface capability negotiation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceNegotiation {
+    pub width: u32,
+    pub height: u32,
+    pub max_dim: u32,
+    pub was_clamped: bool,
+}
+
+/// Single boundary for computing and clamping a physical swapchain surface size
+/// against device/adapter texture limits. Never assumes a hardcoded limit such
+/// as `2048`.
+pub fn negotiate_surface_config(
+    req_w: u32,
+    req_h: u32,
+    adapter_max_dim: u32,
+    device_max_dim: u32,
+) -> SurfaceNegotiation {
+    let max_dim = if device_max_dim > 0 {
+        device_max_dim
+    } else if adapter_max_dim > 0 {
+        adapter_max_dim
+    } else {
+        1
+    };
+    let (width, height, was_clamped) = clamp_surface_size(req_w, req_h, max_dim);
+    SurfaceNegotiation {
+        width,
+        height,
+        max_dim,
+        was_clamped,
+    }
+}
+
+/// Choose device limits from adapter hardware capabilities instead of relying
+/// on conservative hardcoded defaults (e.g. `2048`).
+#[cfg(feature = "gpu")]
+fn negotiate_device_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits)
+}
+
 /// Clamp a requested physical surface size to `max_dim` while preserving aspect ratio.
 /// Returns `(clamped_w, clamped_h, was_clamped)`.
 pub fn clamp_surface_size(width: u32, height: u32, max_dim: u32) -> (u32, u32, bool) {
@@ -164,17 +237,28 @@ pub fn clamp_surface_size(width: u32, height: u32, max_dim: u32) -> (u32, u32, b
 }
 
 #[cfg(feature = "gpu")]
+fn pop_scopes(device: &wgpu::Device, context: &str) -> Result<(), String> {
+    let oom = pollster::block_on(device.pop_error_scope());
+    let val = pollster::block_on(device.pop_error_scope());
+    if let Some(err) = oom {
+        return Err(format!("wgpu {context} out-of-memory error: {err}"));
+    }
+    if let Some(err) = val {
+        return Err(format!("wgpu {context} validation error: {err}"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
 fn try_configure_surface(
     device: &wgpu::Device,
     surface: &wgpu::Surface<'_>,
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<(), String> {
     device.push_error_scope(wgpu::ErrorFilter::Validation);
+    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     surface.configure(device, config);
-    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
-        return Err(format!("wgpu Surface::configure validation error: {err}"));
-    }
-    Ok(())
+    pop_scopes(device, "Surface::configure")
 }
 
 pub fn truncate_adapter_name(name: &str, max_chars: usize) -> String {
@@ -213,6 +297,8 @@ struct GpuPresenter {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     ctx: crate::gpu_backend::GpuContext,
+    error_latch: Arc<GpuErrorLatch>,
+    adapter_max_dim: u32,
     fb_tex: Option<wgpu::Texture>,
     fb_bind_group: Option<wgpu::BindGroup>,
     fb_w: u32,
@@ -243,23 +329,41 @@ impl GpuPresenter {
         let adapter_info = adapter.get_info();
         let adapter_name = adapter_info.name.clone();
         let adapter_backend = format!("{:?}", adapter_info.backend);
+        let adapter_limits = adapter.limits();
+        let adapter_max_dim = adapter_limits.max_texture_dimension_2d;
         crate::log_diag(&format!(
-            "[pyro.game] wgpu adapter: name={:?} backend={:?} device_type={:?} driver={:?} driver_info={:?}",
+            "[pyro.game] wgpu adapter: name={:?} backend={:?} device_type={:?} driver={:?} driver_info={:?} max_tex={}",
             adapter_info.name,
             adapter_info.backend,
             adapter_info.device_type,
             adapter_info.driver,
-            adapter_info.driver_info
+            adapter_info.driver_info,
+            adapter_max_dim
         ));
         crate::log_diag("[pyro.game] step 3/4: requesting wgpu device & queue...");
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pyro-game-wgpu-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: negotiate_device_limits(adapter_limits),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("wgpu request_device failed: {e}"))?;
+
+        let error_latch = Arc::new(GpuErrorLatch::new());
+        let uncap_latch = error_latch.clone();
+        device.on_uncaptured_error(Box::new(move |err| {
+            let msg = format!("wgpu uncaptured error: {err}");
+            crate::log_diag(&format!("[pyro.game] {msg}"));
+            uncap_latch.record(msg);
+        }));
+        let lost_latch = error_latch.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let msg = format!("wgpu device lost ({reason:?}): {message}");
+            crate::log_diag(&format!("[pyro.game] {msg}"));
+            lost_latch.record(msg);
+        });
+
         crate::log_diag("[pyro.game] step 4/4: querying surface caps & configuring swapchain...");
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -270,12 +374,16 @@ impl GpuPresenter {
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "wgpu surface reports no supported formats".to_string())?;
         let size = window.inner_size();
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let (width, height, clamped) = clamp_surface_size(size.width, size.height, max_dim);
-        if clamped {
+        let neg = negotiate_surface_config(
+            size.width,
+            size.height,
+            adapter_max_dim,
+            device.limits().max_texture_dimension_2d,
+        );
+        if neg.was_clamped {
             crate::log_diag(&format!(
                 "[pyro.game] wgpu surface size {}x{} exceeded max_texture_dimension_2d={} -> clamped to {}x{}",
-                size.width, size.height, max_dim, width, height
+                size.width, size.height, neg.max_dim, neg.width, neg.height
             ));
         }
         let alpha_mode = caps
@@ -286,25 +394,30 @@ impl GpuPresenter {
         let present_mode = wgpu::PresentMode::AutoVsync;
         crate::log_diag(&format!(
             "[pyro.game] wgpu surface caps: size={}x{} (max_tex={}) formats={:?} alpha_modes={:?} present_modes={:?} chosen=(format={:?}, alpha={:?}, present={:?})",
-            width, height, max_dim, caps.formats, caps.alpha_modes, caps.present_modes, format, alpha_mode, present_mode
+            neg.width, neg.height, neg.max_dim, caps.formats, caps.alpha_modes, caps.present_modes, format, alpha_mode, present_mode
         ));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width,
-            height,
+            width: neg.width,
+            height: neg.height,
             present_mode,
             alpha_mode,
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
         try_configure_surface(&device, &surface, &config)?;
+        if let Some(err) = error_latch.take() {
+            return Err(err);
+        }
         crate::log_diag("[pyro.game] wgpu surface configured OK");
         let ctx = crate::gpu_backend::GpuContext::from_device_queue(device, queue, format);
         let mut presenter = Self {
             surface,
             config,
             ctx,
+            error_latch,
+            adapter_max_dim,
             fb_tex: None,
             fb_bind_group: None,
             fb_w: 0,
@@ -313,19 +426,29 @@ impl GpuPresenter {
             adapter_name,
             adapter_backend,
         };
-        presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1));
+        presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1))?;
         Ok(presenter)
     }
 
-    fn ensure_fb_texture(&mut self, w: u32, h: u32) {
-        if self.fb_tex.is_some() && self.fb_w == w && self.fb_h == h {
-            return;
+    fn ensure_fb_texture(&mut self, w: u32, h: u32) -> Result<(), String> {
+        let neg = negotiate_surface_config(
+            w,
+            h,
+            self.adapter_max_dim,
+            self.ctx.device.limits().max_texture_dimension_2d,
+        );
+        let tw = neg.width;
+        let th = neg.height;
+        if self.fb_tex.is_some() && self.fb_w == tw && self.fb_h == th {
+            return Ok(());
         }
+        self.ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pyro-game-fb"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width: tw,
+                height: th,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -350,30 +473,39 @@ impl GpuPresenter {
                 },
             ],
         });
+        pop_scopes(&self.ctx.device, "ensure_fb_texture")?;
         self.fb_tex = Some(tex);
         self.fb_bind_group = Some(bg);
-        self.fb_w = w;
-        self.fb_h = h;
+        self.fb_w = tw;
+        self.fb_h = th;
+        Ok(())
     }
 
     fn present(&mut self, surf: &GameSurface, win_w: u32, win_h: u32) -> Result<(), String> {
         if win_w == 0 || win_h == 0 || surf.w == 0 || surf.h == 0 {
             return Ok(());
         }
-        let max_dim = self.ctx.device.limits().max_texture_dimension_2d;
-        let (cw, ch, clamped) = clamp_surface_size(win_w, win_h, max_dim);
-        if self.config.width != cw || self.config.height != ch {
-            if clamped {
+        if let Some(err) = self.error_latch.take() {
+            return Err(err);
+        }
+        let neg = negotiate_surface_config(
+            win_w,
+            win_h,
+            self.adapter_max_dim,
+            self.ctx.device.limits().max_texture_dimension_2d,
+        );
+        if self.config.width != neg.width || self.config.height != neg.height {
+            if neg.was_clamped {
                 crate::log_diag(&format!(
                     "[pyro.game] wgpu resize {}x{} exceeded max_texture_dimension_2d={} -> clamped to {}x{}",
-                    win_w, win_h, max_dim, cw, ch
+                    win_w, win_h, neg.max_dim, neg.width, neg.height
                 ));
             }
-            self.config.width = cw;
-            self.config.height = ch;
+            self.config.width = neg.width;
+            self.config.height = neg.height;
             try_configure_surface(&self.ctx.device, &self.surface, &self.config)?;
         }
-        self.ensure_fb_texture(surf.w, surf.h);
+        self.ensure_fb_texture(surf.w, surf.h)?;
         let needed = (surf.w as usize) * (surf.h as usize) * 4;
         if self.rgba_scratch.len() != needed {
             self.rgba_scratch.resize(needed, 255);
@@ -437,6 +569,9 @@ impl GpuPresenter {
             self.ctx.encode_quad(&view, bg, &uniforms);
         }
         output.present();
+        if let Some(err) = self.error_latch.take() {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -676,7 +811,64 @@ impl GameWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_surface_size, format_title_cpu, format_title_gpu, format_title_probing, truncate_adapter_name};
+    use super::{
+        clamp_surface_size, format_title_cpu, format_title_gpu, format_title_probing,
+        negotiate_surface_config, truncate_adapter_name, GpuErrorLatch, SurfaceNegotiation,
+    };
+
+    #[test]
+    fn negotiate_surface_config_cases() {
+        // Windows 11 175% DPI hitting a 2048 device limit
+        assert_eq!(
+            negotiate_surface_config(2240, 1680, 16384, 2048),
+            SurfaceNegotiation {
+                width: 2048,
+                height: 1536,
+                max_dim: 2048,
+                was_clamped: true,
+            }
+        );
+        // 8K window on hardware with 32768 limit passes through untouched
+        assert_eq!(
+            negotiate_surface_config(7680, 4320, 32768, 32768),
+            SurfaceNegotiation {
+                width: 7680,
+                height: 4320,
+                max_dim: 32768,
+                was_clamped: false,
+            }
+        );
+        // Zero device limit falls back cleanly to adapter limit
+        assert_eq!(
+            negotiate_surface_config(3000, 1500, 2048, 0),
+            SurfaceNegotiation {
+                width: 2048,
+                height: 1024,
+                max_dim: 2048,
+                was_clamped: true,
+            }
+        );
+        // Degenerate zero sizes clamp safely to 1x1
+        assert_eq!(
+            negotiate_surface_config(0, 0, 0, 0),
+            SurfaceNegotiation {
+                width: 1,
+                height: 1,
+                max_dim: 1,
+                was_clamped: false,
+            }
+        );
+    }
+
+    #[test]
+    fn gpu_error_latch_records_once_and_clears() {
+        let latch = GpuErrorLatch::new();
+        assert_eq!(latch.take(), None);
+        latch.record("first validation error");
+        latch.record("second error ignored");
+        assert_eq!(latch.take().as_deref(), Some("first validation error"));
+        assert_eq!(latch.take(), None);
+    }
 
     #[test]
     fn clamp_surface_size_handles_hidpi_and_limits() {
