@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-30] — v0.9.22
+
+### Added
+- **Image viewer core support (`src/pixel_layer.rs`, `src/lua_vm.rs`, `src/main.rs`, `src/instance_ipc.rs`, `src/shot.rs`)**:
+  - `fs`-scoped `px.image` / `px.load_image` for PNG/WebP outside the default roots when a plugin declares/has `permissions.fs = true`.
+  - `on_filetype(ext, path)` lazy plugin dispatch with binary/undecodable error suppression.
+  - Structured `pyro.term.on_key` hook for Workarea TUI tabs with plugin ID scoping for `pyro.on` / `term.on_key` callbacks.
+  - Last Instance localhost IPC forwarding (`instances.tsv`) for single-window file handoff.
+  - Routed `shot.open_file` through `open_file_or_dispatch`.
+
 ## [2026-12-30] — v0.9.21
 
 ### Fixed
