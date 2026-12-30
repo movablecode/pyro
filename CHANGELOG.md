@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2026-12-31] — v0.9.23
+
+### Security & Fixed
+- **Rust-authoritative plugin scope across all callbacks (`src/lua_vm.rs`, `src/tui.rs`)**:
+  - Replaced mutable Lua `_current_plugin` trust with Rust-authoritative active plugin tracking to block `_current_plugin` spoofing.
+  - Applied `with_plugin_scope` across Workarea, Popup, timer, and game callbacks so plugin `permissions.fs` and scoped APIs consistently resolve to the owning plugin.
+
 ## [2026-12-30] — v0.9.22
 
 ### Added
