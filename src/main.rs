@@ -4806,6 +4806,12 @@ struct PyroApp {
     console_repls: RefCell<std::collections::HashMap<usize, console_repl::ConsoleRepl>>,
     pending_repl_cmds: RefCell<Vec<(usize, String)>>,
     game_cursor_pos: Option<(f64, f64)>,
+    /// Coalesced game-window mouse move: (logical x, logical y, inside).
+    game_pending_move: Option<(i32, i32, bool)>,
+    game_last_logical: Option<(i32, i32)>,
+    /// Applied game-window cursor tag (avoid re-setting the OS cursor every frame).
+    game_cursor_applied: Option<String>,
+    game_custom_cursors: std::collections::HashMap<String, winit::window::CustomCursor>,
     screenshot_out: Option<PathBuf>,
     preferred_visual_x: Option<f32>,
     nav_back: Vec<(usize, usize, usize)>,
@@ -5126,6 +5132,10 @@ impl PyroApp {
             console_repls: RefCell::new(std::collections::HashMap::new()),
             pending_repl_cmds: RefCell::new(Vec::new()),
             game_cursor_pos: None,
+            game_pending_move: None,
+            game_last_logical: None,
+            game_cursor_applied: None,
+            game_custom_cursors: std::collections::HashMap::new(),
             screenshot_out,
             preferred_visual_x: None,
             nav_back: Vec::new(),
@@ -8539,6 +8549,11 @@ impl PyroApp {
         self.lua_vm.game_loop.borrow_mut().stop();
         let closed_title = self.game_window.take().map(|gw| gw.base_title().to_string());
         self.game_cursor_pos = None;
+        self.game_pending_move = None;
+        self.game_last_logical = None;
+        self.game_cursor_applied = None;
+        self.game_custom_cursors.clear();
+        *self.lua_vm.game_cursor_spec.borrow_mut() = None;
         *self.lua_vm.game_surface.borrow_mut() = None;
         if let Some(title) = closed_title {
             // Keep the game's Debug Output tab open so the closing log remains visible.
@@ -8551,6 +8566,94 @@ impl PyroApp {
             self.sync_live_debug_output_tab();
         }
         self.request_redraw();
+    }
+
+    /// Apply `pyro.game.set_cursor` to the game window (system shape, custom PNG, or hidden).
+    fn apply_game_cursor(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gw) = self.game_window.as_ref() else {
+            return;
+        };
+        let win = gw.window_arc();
+        let icon = self.lua_vm.game_cursor_icon.borrow().clone();
+        let spec = self.lua_vm.game_cursor_spec.borrow().clone();
+        let tag = match (&icon, &spec) {
+            (Some(i), _) => format!("icon:{i}"),
+            (None, Some(cursor_api::CursorSpec::Hidden { .. })) => "hidden".to_string(),
+            (None, Some(cursor_api::CursorSpec::Image { path, hot_x, hot_y, size, .. })) => {
+                format!("img:{}:{}:{}:{:?}", path.display(), hot_x, hot_y, size)
+            }
+            _ => "default".to_string(),
+        };
+        if self.game_cursor_applied.as_deref() == Some(tag.as_str()) {
+            return;
+        }
+        match (&icon, &spec) {
+            (Some(i), _) => {
+                let shape = match i.as_str() {
+                    "pointer" | "hand" => winit::window::CursorIcon::Pointer,
+                    "text" | "ibeam" => winit::window::CursorIcon::Text,
+                    "crosshair" => winit::window::CursorIcon::Crosshair,
+                    "wait" | "busy" => winit::window::CursorIcon::Wait,
+                    "grab" => winit::window::CursorIcon::Grab,
+                    "grabbing" => winit::window::CursorIcon::Grabbing,
+                    "not-allowed" => winit::window::CursorIcon::NotAllowed,
+                    "help" => winit::window::CursorIcon::Help,
+                    "move" => winit::window::CursorIcon::AllScroll,
+                    "ew-resize" => winit::window::CursorIcon::EwResize,
+                    "ns-resize" => winit::window::CursorIcon::NsResize,
+                    "nwse-resize" => winit::window::CursorIcon::NwseResize,
+                    "nesw-resize" => winit::window::CursorIcon::NeswResize,
+                    _ => winit::window::CursorIcon::Default,
+                };
+                win.set_cursor_visible(true);
+                win.set_cursor(shape);
+            }
+            (None, Some(cursor_api::CursorSpec::Hidden { .. })) => {
+                win.set_cursor_visible(false);
+            }
+            (
+                None,
+                Some(cursor_api::CursorSpec::Image {
+                    path,
+                    hot_x,
+                    hot_y,
+                    size,
+                    owner_plugin,
+                }),
+            ) => {
+                if !self.game_custom_cursors.contains_key(&tag) {
+                    let scale = win.scale_factor();
+                    if let Ok(dec) = self.lua_vm.load_cursor_rgba(
+                        path,
+                        *hot_x,
+                        *hot_y,
+                        *size,
+                        scale,
+                        owner_plugin.as_deref(),
+                    ) {
+                        if let Ok(src) = winit::window::CustomCursor::from_rgba(
+                            dec.rgba,
+                            dec.width,
+                            dec.height,
+                            dec.hot_x,
+                            dec.hot_y,
+                        ) {
+                            let handle = event_loop.create_custom_cursor(src);
+                            self.game_custom_cursors.insert(tag.clone(), handle);
+                        }
+                    }
+                }
+                if let Some(handle) = self.game_custom_cursors.get(&tag) {
+                    win.set_cursor_visible(true);
+                    win.set_cursor(winit::window::Cursor::Custom(handle.clone()));
+                }
+            }
+            _ => {
+                win.set_cursor_visible(true);
+                win.set_cursor(winit::window::CursorIcon::Default);
+            }
+        }
+        self.game_cursor_applied = Some(tag);
     }
 
     fn sync_game_window(&mut self, event_loop: Option<&ActiveEventLoop>) {
@@ -10028,6 +10131,14 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             self.sync_game_window(Some(event_loop));
         }
 
+        // Game window: coalesced hover callback (once per event-loop wake) + OS cursor shape.
+        if self.game_window.is_some() {
+            if let Some((lx, ly, inside)) = self.game_pending_move.take() {
+                self.lua_vm.dispatch_game_mouse_move(lx, ly, inside);
+            }
+            self.apply_game_cursor(event_loop);
+        }
+
         // Drive pyro.game frame loop when running (G4).
         if self.lua_vm.game_loop.borrow().running && self.game_window.is_some() {
             let now = std::time::Instant::now();
@@ -10212,6 +10323,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.game_cursor_pos = Some((position.x, position.y));
+                    if let Some(gw) = self.game_window.as_ref() {
+                        if let Some((lx, ly)) = gw.cursor_logical(position.x, position.y) {
+                            self.game_last_logical = Some((lx, ly));
+                            self.game_pending_move = Some((lx, ly, true));
+                        }
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    if let Some((lx, ly)) = self.game_last_logical {
+                        self.game_pending_move = Some((lx, ly, false));
+                    }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let btn = match button {

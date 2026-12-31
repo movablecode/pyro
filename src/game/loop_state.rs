@@ -13,6 +13,8 @@ pub struct GameLoop {
     pub total_dt: f64, // accumulated seconds passed to callbacks
     pub last_frame_at: Option<Instant>,
     pub accumulator: f64,
+    /// Absolute instant the next frame is scheduled for (drift-free cadence).
+    pub next_frame_at: Option<Instant>,
 }
 
 impl Default for GameLoop {
@@ -30,6 +32,7 @@ impl GameLoop {
             total_dt: 0.0,
             last_frame_at: None,
             accumulator: 0.0,
+            next_frame_at: None,
         }
     }
 
@@ -41,12 +44,14 @@ impl GameLoop {
         self.running = true;
         self.last_frame_at = None;
         self.accumulator = 0.0;
+        self.next_frame_at = None;
     }
 
     pub fn stop(&mut self) {
         self.running = false;
         self.last_frame_at = None;
         self.accumulator = 0.0;
+        self.next_frame_at = None;
     }
 
     #[inline]
@@ -65,7 +70,7 @@ impl GameLoop {
         let interval = self.frame_interval();
         if self.accumulator + 1e-9 >= interval {
             let fired = self.accumulator;
-            self.accumulator = 0.0;
+            self.accumulator = (self.accumulator - interval).max(0.0);
             self.frame_count += 1;
             self.total_dt += fired;
             return Some(fired);
@@ -81,6 +86,7 @@ impl GameLoop {
         let dt = match self.last_frame_at {
             None => {
                 self.last_frame_at = Some(now);
+                self.next_frame_at = Some(now + Duration::from_secs_f64(self.frame_interval()));
                 return None;
             }
             Some(prev) => {
@@ -88,11 +94,33 @@ impl GameLoop {
                 now.saturating_duration_since(prev).as_secs_f64()
             }
         };
-        self.step(dt)
+        let out = self.step(dt);
+        if out.is_some() {
+            // Schedule the NEXT frame from the previously scheduled instant, not
+            // from `now`, so callback+draw time is not added to the interval.
+            // If we fell far behind, re-anchor to now instead of bursting.
+            let interval = Duration::from_secs_f64(self.frame_interval());
+            let next = match self.next_frame_at {
+                Some(prev_due) => {
+                    let cand = prev_due + interval;
+                    if cand + interval < now {
+                        now + interval
+                    } else {
+                        cand
+                    }
+                }
+                None => now + interval,
+            };
+            self.next_frame_at = Some(next);
+        }
+        out
     }
 
     /// Suggested next wake-up instant for `winit` `ControlFlow::WaitUntil`.
     pub fn next_deadline(&self, now: Instant) -> Instant {
+        if let Some(due) = self.next_frame_at {
+            return if due > now { due } else { now };
+        }
         let interval = self.frame_interval();
         let remaining = (interval - self.accumulator).max(0.0);
         now + Duration::from_secs_f64(remaining)
@@ -139,6 +167,49 @@ mod tests {
         gl.start();
         let dt = gl.step(10.0).expect("clamped frame should fire");
         assert!((dt - MAX_DT_SEC).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_next_deadline_follows_schedule_not_now() {
+        let mut gl = GameLoop::new(60);
+        let t0 = Instant::now();
+        gl.start();
+        assert_eq!(gl.tick_now(t0), None);
+        // First frame due 16.67ms after t0; wake 5ms late (callback+draw time).
+        let fire = t0 + Duration::from_millis(22);
+        assert!(gl.tick_now(fire).is_some());
+        let d2 = gl.next_deadline(fire);
+        // Still on the original cadence (t0+33.3ms), NOT fire+16.67ms.
+        let cadence = t0 + Duration::from_micros(33_333);
+        assert!(d2 <= cadence + Duration::from_millis(1), "d2={:?}", d2 - t0);
+        assert!(d2 < fire + Duration::from_millis(16));
+    }
+
+    #[test]
+    fn test_steady_60fps_not_stretched_by_late_wakes() {
+        let mut gl = GameLoop::new(60);
+        let t0 = Instant::now();
+        gl.start();
+        gl.tick_now(t0);
+        // 60 frames over 1 second, each wake 5ms late: must still fire 60 times.
+        let mut now = t0;
+        for _ in 0..60 {
+            now = now + Duration::from_millis(16) + Duration::from_millis(5);
+            let _ = gl.tick_now(now);
+        }
+        assert!(gl.frame_count >= 55, "frame_count={}", gl.frame_count);
+    }
+
+    #[test]
+    fn test_far_behind_reanchors_without_burst() {
+        let mut gl = GameLoop::new(60);
+        let t0 = Instant::now();
+        gl.start();
+        gl.tick_now(t0);
+        let late = t0 + Duration::from_secs(2);
+        assert!(gl.tick_now(late).is_some());
+        let d = gl.next_deadline(late);
+        assert!(d <= late + Duration::from_millis(17), "d={:?}", d - late);
     }
 
     #[test]

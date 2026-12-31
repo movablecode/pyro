@@ -46,12 +46,15 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `alpha` | `pyro.game.alpha(a)` | Sets global alpha multiplier (`0.0..=1.0`) applied to subsequent sprite and tile draws. |
 | `load_sprite` | `pyro.game.load_sprite(path) -> handle, w, h` | Loads a `.png` sprite (sandboxed to plugins dir / cwd, LRU-cached). Returns `nil, err` on failure. |
 | `free_sprite` | `pyro.game.free_sprite(handle)` | Releases a sprite handle. |
-| `sprite` | `pyro.game.sprite(handle, x, y[, opts])` | Blits a sprite at `(x, y)`. Options: `flip_x`, `flip_y`, `alpha`, `sx`, `sy` (integer scale uses nearest; fractional uses bilinear). |
+| `sprite` | `pyro.game.sprite(handle, x, y[, opts])` | Blits a sprite at `(x, y)`. Options: `flip_x`, `flip_y`, `alpha`, `sx`, `sy` (integer scale uses nearest; fractional uses bilinear), `gain` (`>= 0`, default `1.0`), `tint` (`"#rrggbb"`/`"#rrggbbaa"`, default white; same meaning as `px.image`), `src = { x, y, w, h }` (atlas sub-rectangle, works with flip/scale/tint). |
 | `tilemap` | `pyro.game.tilemap({ tileset, tile_w, tile_h, cols, rows }) -> handle` | Creates a tilemap descriptor reusing a sprite handle as the tileset sheet. |
 | `tiles` | `pyro.game.tiles(handle, map, cam_x, cam_y)` | Draws a flat 1-based tile array (`0` = empty) with pixel camera offset `(cam_x, cam_y)` and viewport culling. |
 | `on_frame` | `pyro.game.on_frame(fn)` | Registers `fn(dt_sec)` called each frame while the loop is running (`nil` clears). |
 | `on_key` | `pyro.game.on_key(fn)` | Registers `fn(key, mods, pressed)` where `mods = { ctrl, shift, alt }` (`nil` clears). |
 | `on_mouse` | `pyro.game.on_mouse(fn)` | Registers `fn(x, y, button, pressed)` in logical game pixels; clicks inside black bars are ignored (`nil` clears). |
+| `on_mouse_move` | `pyro.game.on_mouse_move(fn)` | Registers `fn(x, y, inside)` for game-window mouse hover in logical pixels (coalesced to at most once per frame; `inside=false` on leave; works across `Ctrl+0/2/3` scales and letterboxing; `nil` clears). |
+| `set_cursor` | `pyro.game.set_cursor(spec)` | Changes the game window's OS hardware cursor: `nil`/`"default"` (arrow), named system shapes (`"pointer"`, `"text"`, `"crosshair"`, `"wait"`, `"grab"`, `"not-allowed"`, `"help"`, `"move"`, resize shapes), `"hidden"`/`"none"`, or `{ image = "cursor.png", hot_x, hot_y, size }` (plugin-root PNG/WebP). |
+| `has_sprite_tint` / `has_sprite_src` | capability flags | `true` when `sprite` opts `gain`/`tint` and `src` are supported. |
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale`, `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |

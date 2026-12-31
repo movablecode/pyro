@@ -749,7 +749,12 @@ pub struct LuaVm {
     game_on_frame: Rc<RefCell<Option<RegistryKey>>>,
     game_on_key: Rc<RefCell<Option<RegistryKey>>>,
     game_on_mouse: Rc<RefCell<Option<RegistryKey>>>,
+    game_on_mouse_move: Rc<RefCell<Option<RegistryKey>>>,
     game_on_close: Rc<RefCell<Option<RegistryKey>>>,
+    /// Game-window OS cursor spec (set by `pyro.game.set_cursor`).
+    pub game_cursor_spec: Rc<RefCell<Option<crate::cursor_api::CursorSpec>>>,
+    /// Named system cursor shape for the game window (`pointer`, `text`, ...).
+    pub game_cursor_icon: Rc<RefCell<Option<String>>>,
 }
 
 fn current_plugin_id(lua: &Lua) -> String {
@@ -1037,7 +1042,10 @@ impl LuaVm {
         let game_on_frame = Rc::new(RefCell::new(None));
         let game_on_key = Rc::new(RefCell::new(None));
         let game_on_mouse = Rc::new(RefCell::new(None));
+        let game_on_mouse_move = Rc::new(RefCell::new(None));
         let game_on_close = Rc::new(RefCell::new(None));
+        let game_cursor_spec = Rc::new(RefCell::new(None));
+        let game_cursor_icon: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let vm = Self {
             lua,
             pnt,
@@ -1085,7 +1093,10 @@ impl LuaVm {
             game_on_frame,
             game_on_key,
             game_on_mouse,
+            game_on_mouse_move,
             game_on_close,
+            game_cursor_spec,
+            game_cursor_icon,
         };
         register_moonscript_on(&vm.lua)?;
         // Mirror Lua's global print() to both real stdout and the in-app Console ring buffer.
@@ -1164,6 +1175,22 @@ impl LuaVm {
         let owner = self.game_owner_plugin.borrow().clone();
         with_plugin_scope(&self.lua, owner.as_deref(), || {
             invoke_lua_callback("game", "on_mouse", &f, (x, y, button.to_string(), pressed))
+        })
+    }
+
+    /// Coalesced game-window cursor move/leave: `cb(x, y, inside)`. Logical coords.
+    pub fn dispatch_game_mouse_move(&self, x: i32, y: i32, inside: bool) -> bool {
+        let cb: Option<Function> = self
+            .game_on_mouse_move
+            .borrow()
+            .as_ref()
+            .and_then(|k| self.lua.registry_value::<Function>(k).ok());
+        let Some(f) = cb else {
+            return false;
+        };
+        let owner = self.game_owner_plugin.borrow().clone();
+        with_plugin_scope(&self.lua, owner.as_deref(), || {
+            invoke_lua_callback("game", "on_mouse_move", &f, (x, y, inside))
         })
     }
 
@@ -3810,6 +3837,9 @@ impl LuaVm {
             }
 
             let game_tbl = self.lua.create_table()?;
+            // Capability flags (plugin feature detection).
+            game_tbl.set("has_sprite_tint", true)?;
+            game_tbl.set("has_sprite_src", true)?;
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
@@ -4173,6 +4203,7 @@ impl LuaVm {
                             mlua::Error::RuntimeError(format!("unknown sprite handle {h}"))
                         })?;
                         let mut sopts = crate::game::sprite::SpriteOpts::default();
+                        let mut src_rect: Option<(u32, u32, u32, u32)> = None;
                         if let Some(t) = opts {
                             if let Ok(v) = t.get::<bool>("flip_x") {
                                 sopts.flip_x = v;
@@ -4189,9 +4220,46 @@ impl LuaVm {
                             if let Ok(v) = t.get::<f64>("sy") {
                                 sopts.sy = v as f32;
                             }
+                            if let Ok(Some(g)) = t.get::<Option<f64>>("gain") {
+                                if !g.is_finite() || g < 0.0 {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "sprite opts.gain must be a finite number >= 0".into(),
+                                    ));
+                                }
+                                sopts.gain = g as f32;
+                            }
+                            if let Ok(Some(hex)) = t.get::<Option<String>>("tint") {
+                                let c = crate::tui::TuiColor::parse_hex(&hex)
+                                    .map_err(mlua::Error::RuntimeError)?;
+                                let [r, g, b] = c.rgb();
+                                sopts.tint = [
+                                    r as f32 / 255.0,
+                                    g as f32 / 255.0,
+                                    b as f32 / 255.0,
+                                ];
+                            }
+                            // Optional atlas sub-rectangle: src = { x, y, w, h }.
+                            if let Ok(Some(src)) = t.get::<Option<Table>>("src") {
+                                let sx: i64 = src.get::<Option<i64>>("x")?.unwrap_or(0);
+                                let sy: i64 = src.get::<Option<i64>>("y")?.unwrap_or(0);
+                                let sw: i64 = src.get::<Option<i64>>("w")?.unwrap_or(spr.w as i64);
+                                let sh: i64 = src.get::<Option<i64>>("h")?.unwrap_or(spr.h as i64);
+                                if sx < 0 || sy < 0 || sw < 0 || sh < 0 {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "sprite opts.src x/y/w/h must be >= 0".into(),
+                                    ));
+                                }
+                                src_rect = Some((sx as u32, sy as u32, sw as u32, sh as u32));
+                            }
                         }
                         sopts.alpha *= surf.global_alpha;
-                        crate::game::sprite::blit(surf, &spr, x, y, sopts);
+                        if let Some((sx, sy, sw, sh)) = src_rect {
+                            crate::game::sprite::blit_region(
+                                surf, &spr, sx, sy, sw, sh, x, y, sopts,
+                            );
+                        } else {
+                            crate::game::sprite::blit(surf, &spr, x, y, sopts);
+                        }
                         Ok(())
                     },
                 )?,
@@ -4298,6 +4366,109 @@ impl LuaVm {
                         *slot = Some(lua.create_registry_value(f)?);
                     }
                     Ok(())
+                })?,
+            )?;
+
+            let gomm = self.game_on_mouse_move.clone();
+            game_tbl.set(
+                "on_mouse_move",
+                self.lua.create_function(move |lua, cb: Option<Function>| {
+                    let mut slot = gomm.borrow_mut();
+                    if let Some(old) = slot.take() {
+                        let _ = lua.remove_registry_value(old);
+                    }
+                    if let Some(f) = cb {
+                        *slot = Some(lua.create_registry_value(f)?);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            // pyro.game.set_cursor(nil | "default"|"none"| path.png | {image=, hot_x=, hot_y=, size=})
+            let gcur = self.game_cursor_spec.clone();
+            let gico = self.game_cursor_icon.clone();
+            let lp_c = self.lazy_plugins.clone();
+            game_tbl.set(
+                "set_cursor",
+                self.lua.create_function(move |lua, spec: LuaValue| {
+                    let (raw, hot_x, hot_y, size) = match spec {
+                        LuaValue::Nil => {
+                            *gcur.borrow_mut() = None;
+                            *gico.borrow_mut() = None;
+                            return Ok(true);
+                        }
+                        LuaValue::String(s) => (s.to_string_lossy().to_string(), 0u16, 0u16, None),
+                        LuaValue::Table(t) => {
+                            let image: String = t.get::<Option<String>>("image")?.ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "set_cursor table needs image = \"path.png\"".into(),
+                                )
+                            })?;
+                            (
+                                image,
+                                t.get::<Option<u16>>("hot_x")?.unwrap_or(0),
+                                t.get::<Option<u16>>("hot_y")?.unwrap_or(0),
+                                t.get::<Option<u32>>("size")?,
+                            )
+                        }
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "set_cursor expects nil, a shape name, or {{image=...}} (got {})",
+                                other.type_name()
+                            )))
+                        }
+                    };
+                    let plugin_id = current_plugin_id(lua);
+                    // Named system shapes (arrow/hand/text/...).
+                    let lower = raw.trim().to_ascii_lowercase();
+                    if !lower.contains('.') {
+                        match lower.as_str() {
+                            "default" | "arrow" => {
+                                *gcur.borrow_mut() = None;
+                                *gico.borrow_mut() = None;
+                                return Ok(true);
+                            }
+                            "hidden" | "none" => {
+                                *gcur.borrow_mut() =
+                                    Some(crate::cursor_api::CursorSpec::Hidden { owner_plugin: None });
+                                *gico.borrow_mut() = None;
+                                return Ok(true);
+                            }
+                            "pointer" | "hand" | "text" | "ibeam" | "crosshair" | "wait"
+                            | "busy" | "grab" | "grabbing" | "not-allowed" | "help" | "move"
+                            | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" => {
+                                *gcur.borrow_mut() = None;
+                                *gico.borrow_mut() = Some(lower);
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut roots = Vec::new();
+                    if let Some(dir) = lookup_plugin_dir(&lp_c, &plugin_id) {
+                        roots.push(dir);
+                    }
+                    let owner = if plugin_id.is_empty() { None } else { Some(plugin_id) };
+                    match crate::cursor_api::parse_cursor_spec(
+                        &raw,
+                        Some(hot_x),
+                        Some(hot_y),
+                        size,
+                        &roots,
+                        owner,
+                    ) {
+                        Ok(crate::cursor_api::CursorSpec::Default) => {
+                            *gcur.borrow_mut() = None;
+                            *gico.borrow_mut() = None;
+                            Ok(true)
+                        }
+                        Ok(parsed) => {
+                            *gcur.borrow_mut() = Some(parsed);
+                            *gico.borrow_mut() = None;
+                            Ok(true)
+                        }
+                        Err(e) => Err(mlua::Error::RuntimeError(e)),
+                    }
                 })?,
             )?;
 
@@ -15148,6 +15319,84 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert_eq!((cx, cy), (10, 12));
             assert_eq!(cbtn, "left");
             assert!(vm.game_loop.borrow_mut().step(1.0 / 60.0).is_none());
+        }
+
+        #[test]
+        fn test_pyro_game_sprite_tint_src_and_hover_cursor() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_game_tint_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            let png_path = tmp.join("tiles.png");
+            let mut img = image::RgbaImage::new(4, 2);
+            for y in 0..2 {
+                for x in 0..4 {
+                    let c = if x < 2 {
+                        image::Rgba([255, 0, 0, 255])
+                    } else {
+                        image::Rgba([0, 255, 0, 255])
+                    };
+                    img.put_pixel(x, y, c);
+                }
+            }
+            img.save(&png_path).unwrap();
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let png_abs = png_path.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                r##"
+                assert(pyro.game.has_sprite_tint == true)
+                assert(pyro.game.has_sprite_src == true)
+                pyro.game.open({{ w = 16, h = 16, title = "Tint Test" }})
+                pyro.game.clear("#000000")
+                local h = pyro.game.load_sprite("{png_abs}")
+                -- src = left 2x2 half, tinted blue + gain 0.5
+                pyro.game.sprite(h, 0, 0, {{ src = {{ x = 0, y = 0, w = 2, h = 2 }}, tint = "#0000ff", gain = 0.5 }})
+                -- identity path unchanged: full sprite, no tint
+                pyro.game.sprite(h, 4, 0, {{ src = {{ x = 2, y = 0, w = 2, h = 2 }} }})
+                -- gain only on the green half
+                pyro.game.sprite(h, 8, 0, {{ src = {{ x = 2, y = 0, w = 2, h = 2 }}, gain = 0.5 }})
+                moves = {{}}
+                pyro.game.on_mouse_move(function(x, y, inside)
+                  moves[#moves + 1] = {{ x = x, y = y, inside = inside }}
+                end)
+                pyro.game.set_cursor("pointer")
+                pyro.game.set_cursor("hidden")
+                pyro.game.set_cursor(nil)
+                pyro.game.free_sprite(h)
+                "##
+            );
+            vm.lua.load(&script).exec().unwrap();
+            {
+                let guard = vm.game_surface.borrow();
+                let s = guard.as_ref().unwrap();
+                // Tinted blue half gain 0.5: red pixel * blue = black
+                assert_eq!(s.fb[0], 0x000000);
+                // Unmodified region at x=4: green
+                assert_eq!(s.fb[4], 0x00FF00);
+                // Gain 0.5 on green half at x=8: (0,128,0)
+                assert_eq!(s.fb[8], 0x008000);
+            }
+            assert!(vm.dispatch_game_mouse_move(3, 4, true));
+            assert!(vm.dispatch_game_mouse_move(3, 4, false));
+            let (mcount, mx, my, inside1): (i64, i64, i64, bool) = vm
+                .lua
+                .load("return #moves, moves[1].x, moves[1].y, moves[1].inside")
+                .eval()
+                .unwrap();
+            assert_eq!((mcount, mx, my), (2, 3, 4));
+            assert!(inside1);
+            // Cursor spec reset by nil
+            assert!(vm.game_cursor_spec.borrow().is_none());
+            assert!(vm.game_cursor_icon.borrow().is_none());
+            vm.lua.load("pyro.game.set_cursor('pointer')").exec().unwrap();
+            assert_eq!(vm.game_cursor_icon.borrow().as_deref(), Some("pointer"));
+            vm.lua.load("pyro.game.set_cursor('hidden')").exec().unwrap();
+            assert!(vm.game_cursor_spec.borrow().is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
         }
 
         #[test]

@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.24
+
+### Added
+- **Game sprite tint/gain + atlas sub-rect (`src/game/sprite.rs`, `src/lua_vm.rs`)**: `pyro.game.sprite` now accepts `gain` (`>= 0`, default `1.0`), `tint` (`"#rrggbb"`/`"#rrggbbaa"`, default white; same semantics as `px.image`) and `src = { x, y, w, h }` sub-rectangles (compose with flip/scale/alpha/blend). Defaults are pixel-identical to the previous path. Capability flags `pyro.game.has_sprite_tint` / `has_sprite_src`.
+- **Game-window mouse hover + OS cursor shape (`src/main.rs`, `src/game/window.rs`, `src/lua_vm.rs`)**: `pyro.game.on_mouse_move(fn)` delivers logical `(x, y, inside)` coalesced to one call per frame (leave included, correct across `Ctrl+0/2/3` and letterboxing, plugin-scoped); `pyro.game.set_cursor(nil | "default" | named system shape | "hidden" | { image, hot_x, hot_y, size })` switches the OS hardware cursor on the game window.
+
+### Fixed
+- **Game loop cadence (`src/game/loop_state.rs`)**: the next frame deadline is scheduled from the previous scheduled instant + interval instead of `now + interval`, so callback/render time no longer stretches the interval (60 fps target no longer dropped to ~45 fps); far-behind frames re-anchor without bursting and the accumulator keeps its remainder.
+- **Docs**: `docs/plugins/api/game.md` updated for the new sprite opts, hover callback, cursor API and capability flags.
+
 ## [2026-12-31] — v0.9.23
 
 ### Security & Fixed

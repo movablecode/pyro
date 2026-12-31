@@ -736,6 +736,11 @@ impl GameWindow {
         &self.base_title
     }
 
+    /// Raw winit window handle (OS cursor control from `pyro.game.set_cursor`).
+    pub fn window_arc(&self) -> Arc<Window> {
+        self.window.clone()
+    }
+
     pub fn request_redraw(&self) {
         self.window.request_redraw();
     }

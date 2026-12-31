@@ -26,6 +26,8 @@ pub struct SpriteOpts {
     pub alpha: f32, // 0.0..=1.0, clamped
     pub sx: f32,    // scale x (>0, default 1.0)
     pub sy: f32,    // scale y (>0, default 1.0)
+    pub gain: f32,      // brightness multiplier (>= 0, default 1.0)
+    pub tint: [f32; 3], // multiplicative RGB tint (0..=1, default white)
 }
 
 impl Default for SpriteOpts {
@@ -36,8 +38,45 @@ impl Default for SpriteOpts {
             alpha: 1.0,
             sx: 1.0,
             sy: 1.0,
+            gain: 1.0,
+            tint: [1.0, 1.0, 1.0],
         }
     }
+}
+
+/// Q8 fixed-point light multipliers (tint * gain). Identity = 256 per channel.
+#[inline]
+fn light_q8(opts: &SpriteOpts) -> Option<(u32, u32, u32)> {
+    let gain = if opts.gain.is_finite() && opts.gain >= 0.0 {
+        opts.gain
+    } else {
+        1.0
+    };
+    let t = |i: usize| {
+        let v = opts.tint[i];
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let mr = (t(0) * gain * 256.0).round().clamp(0.0, 65535.0) as u32;
+    let mg = (t(1) * gain * 256.0).round().clamp(0.0, 65535.0) as u32;
+    let mb = (t(2) * gain * 256.0).round().clamp(0.0, 65535.0) as u32;
+    if mr == 256 && mg == 256 && mb == 256 {
+        None
+    } else {
+        Some((mr, mg, mb))
+    }
+}
+
+#[inline]
+fn apply_light_q8(px: u32, m: (u32, u32, u32)) -> u32 {
+    let (a, r, g, b) = unpack_argb(px);
+    let lr = ((r as u32 * m.0 + 128) >> 8).min(255) as u32;
+    let lg = ((g as u32 * m.1 + 128) >> 8).min(255) as u32;
+    let lb = ((b as u32 * m.2 + 128) >> 8).min(255) as u32;
+    ((a as u32) << 24) | (lr << 16) | (lg << 8) | lb
 }
 
 /// Bounded LRU cache of decoded sprites keyed by canonical path or `.pak` entry key.
@@ -380,6 +419,7 @@ pub fn blit_region(
     }
 
     let use_nearest = is_integer_scale(sx) && is_integer_scale(sy);
+    let light = light_q8(&opts);
     let stride = surf.w as usize;
     let sw = sprite.w as usize;
     let mode = surf.blend;
@@ -397,7 +437,10 @@ pub fn blit_region(
                 let local_x = (px - dx) as u32;
                 let ox = (local_x / isx).min(rw - 1);
                 let sx_idx = src_x + if opts.flip_x { rw - 1 - ox } else { ox };
-                let src_px = sprite.px[src_row + (sx_idx as usize)];
+                let mut src_px = sprite.px[src_row + (sx_idx as usize)];
+                if let Some(m) = light {
+                    src_px = apply_light_q8(src_px, m);
+                }
                 let dst_idx = dst_row + (px as usize);
                 surf.fb[dst_idx] = blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
             }
@@ -428,7 +471,10 @@ pub fn blit_region(
                     fx = (rw - 1) as f32 - fx;
                 }
                 fx += src_x as f32;
-                let src_px = sample_bilinear_region(sprite, src_x, src_y, rw, rh, fx, fy);
+                let mut src_px = sample_bilinear_region(sprite, src_x, src_y, rw, rh, fx, fy);
+                if let Some(m) = light {
+                    src_px = apply_light_q8(src_px, m);
+                }
                 let dst_idx = dst_row + (px as usize);
                 surf.fb[dst_idx] = blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
             }
@@ -587,6 +633,92 @@ mod tests {
         );
         let (r, _, _) = unpack_rgb(s.fb[1 * 3 + 1]);
         assert!(r >= 120 && r <= 136, "expected mid gray, got r={r}");
+    }
+
+    #[test]
+    fn test_tint_and_gain_apply_per_pixel() {
+        let mut s = GameSurface::new(2, 2);
+        s.clear([0, 0, 0, 255]);
+        let sp = sprite_2x2(); // red, green, blue, white
+        blit(
+            &mut s,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                tint: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.fb[0], pack_rgb(255, 0, 0));
+        assert_eq!(s.fb[1], pack_rgb(0, 0, 0));
+        assert_eq!(s.fb[2], pack_rgb(0, 0, 0));
+        assert_eq!(s.fb[3], pack_rgb(255, 0, 0));
+
+        let mut s2 = GameSurface::new(2, 2);
+        s2.clear([0, 0, 0, 255]);
+        blit(
+            &mut s2,
+            &sp,
+            0,
+            0,
+            SpriteOpts {
+                gain: 0.5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s2.fb[0], pack_rgb(128, 0, 0));
+        assert_eq!(s2.fb[3], pack_rgb(128, 128, 128));
+    }
+
+    #[test]
+    fn test_default_opts_pixel_identical_to_pre_tint_path() {
+        let mut s = GameSurface::new(2, 2);
+        s.clear([0, 0, 0, 255]);
+        let sp = sprite_2x2();
+        blit(&mut s, &sp, 0, 0, SpriteOpts::default());
+        assert_eq!(s.fb[0], pack_rgb(255, 0, 0));
+        assert_eq!(s.fb[1], pack_rgb(0, 255, 0));
+        assert_eq!(s.fb[2], pack_rgb(0, 0, 255));
+        assert_eq!(s.fb[3], pack_rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn test_src_rect_draws_only_sub_region() {
+        let mut s = GameSurface::new(2, 2);
+        s.clear([0, 0, 0, 255]);
+        let sp = sprite_2x2();
+        blit_region(&mut s, &sp, 1, 0, 1, 1, 0, 0, SpriteOpts::default());
+        assert_eq!(s.fb[0], pack_rgb(0, 255, 0));
+        assert_eq!(s.fb[1], pack_rgb(0, 0, 0));
+        assert_eq!(s.fb[2], pack_rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn test_src_rect_with_flip_and_scale() {
+        let mut s = GameSurface::new(4, 4);
+        s.clear([0, 0, 0, 255]);
+        let sp = sprite_2x2();
+        blit_region(
+            &mut s,
+            &sp,
+            0,
+            0,
+            1,
+            2,
+            0,
+            0,
+            SpriteOpts {
+                flip_y: true,
+                sx: 2.0,
+                sy: 1.0,
+                ..Default::default()
+            },
+        );
+        // Left column flipped: row0 = blue, row1 = red; x scaled 2x
+        assert_eq!(s.fb[0], pack_rgb(0, 0, 255));
+        assert_eq!(s.fb[1], pack_rgb(0, 0, 255));
+        assert_eq!(s.fb[4], pack_rgb(255, 0, 0));
     }
 
     #[test]
