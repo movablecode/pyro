@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.26
+
+### Fixed
+- **`pyro.game` loop `dt` double-counting after a frame hitch (`src/game/loop_state.rs`)**: fixed double-counting of `dt` that caused games to run 5–16× too fast after frame hitches; a separate `since_fire` accumulator now reports exact elapsed time since the last fired frame while `accumulator` handles cadence only.
+
 ## [2027-01-01] — v0.9.25
 
 ### Added
