@@ -13,6 +13,8 @@ pub struct GameLoop {
     pub total_dt: f64, // accumulated seconds passed to callbacks
     pub last_frame_at: Option<Instant>,
     pub accumulator: f64,
+    /// Real elapsed seconds accumulated since the last fired frame (returned as dt).
+    pub since_fire: f64,
     /// Absolute instant the next frame is scheduled for (drift-free cadence).
     pub next_frame_at: Option<Instant>,
 }
@@ -32,6 +34,7 @@ impl GameLoop {
             total_dt: 0.0,
             last_frame_at: None,
             accumulator: 0.0,
+            since_fire: 0.0,
             next_frame_at: None,
         }
     }
@@ -44,6 +47,7 @@ impl GameLoop {
         self.running = true;
         self.last_frame_at = None;
         self.accumulator = 0.0;
+        self.since_fire = 0.0;
         self.next_frame_at = None;
     }
 
@@ -51,6 +55,7 @@ impl GameLoop {
         self.running = false;
         self.last_frame_at = None;
         self.accumulator = 0.0;
+        self.since_fire = 0.0;
         self.next_frame_at = None;
     }
 
@@ -67,9 +72,10 @@ impl GameLoop {
         }
         let dt = dt_sec.min(MAX_DT_SEC);
         self.accumulator += dt;
+        self.since_fire += dt;
         let interval = self.frame_interval();
         if self.accumulator + 1e-9 >= interval {
-            let fired = self.accumulator;
+            let fired = std::mem::take(&mut self.since_fire);
             self.accumulator = (self.accumulator - interval).max(0.0);
             self.frame_count += 1;
             self.total_dt += fired;
@@ -167,6 +173,41 @@ mod tests {
         gl.start();
         let dt = gl.step(10.0).expect("clamped frame should fire");
         assert!((dt - MAX_DT_SEC).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_hitch_does_not_double_count_dt() {
+        let mut gl = GameLoop::new(60);
+        gl.start();
+        // Single 0.4s hitch (clamped to MAX_DT_SEC = 0.25s).
+        let hitch_dt = gl.step(0.4).expect("hitch frame should fire");
+        assert!((hitch_dt - MAX_DT_SEC).abs() < 1e-9);
+        assert_eq!(gl.since_fire, 0.0);
+
+        // Following 60 normal 60fps frames must report ~1/60s each, NOT stay stuck at ~0.23s.
+        let frame_dt = 1.0 / 60.0;
+        let mut sum = hitch_dt;
+        for i in 0..60 {
+            let dt = gl.step(frame_dt).expect("normal frame should fire");
+            assert!(
+                (dt - frame_dt).abs() < 1e-6,
+                "frame {i}: expected dt≈{frame_dt:.6}, got {dt:.6}"
+            );
+            sum += dt;
+        }
+        let expected_total = MAX_DT_SEC + 60.0 * frame_dt;
+        assert!((sum - expected_total).abs() < 1e-6, "sum={sum} expected={expected_total}");
+        assert!((gl.total_dt - expected_total).abs() < 1e-6);
+
+        // start() and stop() must reset since_fire.
+        gl.stop();
+        assert_eq!(gl.since_fire, 0.0);
+        gl.start();
+        assert_eq!(gl.since_fire, 0.0);
+        assert_eq!(gl.step(0.008), None);
+        assert!((gl.since_fire - 0.008).abs() < 1e-9);
+        gl.stop();
+        assert_eq!(gl.since_fire, 0.0);
     }
 
     #[test]
