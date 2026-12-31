@@ -3840,6 +3840,7 @@ impl LuaVm {
             // Capability flags (plugin feature detection).
             game_tbl.set("has_sprite_tint", true)?;
             game_tbl.set("has_sprite_src", true)?;
+            game_tbl.set("has_palette", true)?;
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
@@ -4090,13 +4091,273 @@ impl LuaVm {
             game_tbl.set(
                 "present",
                 self.lua.create_function(move |_, ()| {
-                    if gs.borrow().is_none() {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
                         return Err(mlua::Error::RuntimeError(
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
-                    }
+                    };
+                    crate::game::palette::apply_on_present(surf);
                     gpres.set(true);
                     Ok(())
+                })?,
+            )?;
+
+            // --- Palette + Bayer 8x8 ordered dithering filter ---
+            fn parse_palette_color_val(val: LuaValue) -> mlua::Result<u32> {
+                match val {
+                    LuaValue::String(s) => {
+                        let [r, g, b, _] = crate::game::parse_color_hex(&s.to_string_lossy())
+                            .map_err(mlua::Error::RuntimeError)?;
+                        Ok(crate::game::pack_rgb(r, g, b))
+                    }
+                    LuaValue::Integer(idx) => {
+                        if !(0..=15).contains(&idx) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "palette color index must be 0..=15 (got {idx})"
+                            )));
+                        }
+                        let [r, g, b, _] = crate::game::parse_color_palette(idx as u8)
+                            .map_err(mlua::Error::RuntimeError)?;
+                        Ok(crate::game::pack_rgb(r, g, b))
+                    }
+                    other => Err(mlua::Error::RuntimeError(format!(
+                        "palette color must be '#rrggbb' string or 0..=15 index (got {})",
+                        other.type_name()
+                    ))),
+                }
+            }
+
+            fn parse_palette_array(tbl: &Table) -> mlua::Result<Vec<u32>> {
+                let len = tbl.raw_len();
+                let mut colors = Vec::with_capacity(len);
+                for i in 1..=len {
+                    let v: LuaValue = tbl.raw_get(i)?;
+                    colors.push(parse_palette_color_val(v)?);
+                }
+                Ok(colors)
+            }
+
+            fn apply_palette_opts(
+                surf: &mut crate::game::GameSurface,
+                opts: &Table,
+                roots: &[std::path::PathBuf],
+            ) -> mlua::Result<()> {
+                if let Ok(v) = opts.get::<Option<LuaValue>>("colors") {
+                    if let Some(LuaValue::Table(ct)) = v {
+                        let colors = parse_palette_array(&ct)?;
+                        surf.palette.set_colors(colors).map_err(mlua::Error::RuntimeError)?;
+                    } else if let Some(other) = v {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "palette opts.colors must be a table (got {})",
+                            other.type_name()
+                        )));
+                    }
+                }
+                for key in ["path", "file", "png"] {
+                    if let Ok(Some(p)) = opts.get::<Option<String>>(key) {
+                        let colors =
+                            crate::game::palette::load_palette_png_sandboxed(&p, roots)
+                                .map_err(mlua::Error::RuntimeError)?;
+                        surf.palette.set_colors(colors).map_err(mlua::Error::RuntimeError)?;
+                        break;
+                    }
+                }
+                if let Ok(Some(val)) = opts.get::<Option<LuaValue>>("dither") {
+                    match val {
+                        LuaValue::Boolean(b) => {
+                            surf.palette.set_strength(if b { 1.0 } else { 0.0 });
+                        }
+                        LuaValue::Integer(n) => surf.palette.set_strength(n as f32),
+                        LuaValue::Number(n) => surf.palette.set_strength(n as f32),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "palette opts.dither must be boolean or number (got {})",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                }
+                if let Ok(Some(val)) = opts.get::<Option<LuaValue>>("strength") {
+                    match val {
+                        LuaValue::Integer(n) => surf.palette.set_strength(n as f32),
+                        LuaValue::Number(n) => surf.palette.set_strength(n as f32),
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "palette opts.strength must be a number (got {})",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                }
+                if let Ok(Some(auto)) = opts.get::<Option<bool>>("auto") {
+                    surf.palette.auto_apply = auto;
+                }
+                if let Ok(Some(en)) = opts.get::<Option<bool>>("enabled") {
+                    surf.palette.set_enabled(en);
+                }
+                Ok(())
+            }
+
+            let gs = self.game_surface.clone();
+            let proot = self.plugins_root.clone();
+            game_tbl.set(
+                "palette",
+                self.lua.create_function(move |_, (spec, opts): (LuaValue, Option<Table>)| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    let mut roots = Vec::new();
+                    if let Some(p) = proot.borrow().clone() {
+                        roots.push(p);
+                    }
+                    if let Ok(cwd) = std::env::current_dir() {
+                        roots.push(cwd);
+                    }
+                    match spec {
+                        LuaValue::Nil | LuaValue::Boolean(false) => {
+                            surf.palette.set_enabled(false);
+                        }
+                        LuaValue::Boolean(true) => {
+                            surf.palette.set_enabled(true);
+                        }
+                        LuaValue::String(s) => {
+                            let path = s.to_string_lossy().to_string();
+                            let colors =
+                                crate::game::palette::load_palette_png_sandboxed(&path, &roots)
+                                    .map_err(mlua::Error::RuntimeError)?;
+                            surf.palette.set_colors(colors).map_err(mlua::Error::RuntimeError)?;
+                            surf.palette.set_enabled(true);
+                        }
+                        LuaValue::Table(t) => {
+                            if t.raw_len() > 0 {
+                                let colors = parse_palette_array(&t)?;
+                                surf.palette
+                                    .set_colors(colors)
+                                    .map_err(mlua::Error::RuntimeError)?;
+                                surf.palette.set_enabled(true);
+                            } else {
+                                // Treat as options table (e.g. { colors = {...}, path = "...", dither = 0.5, enabled = true })
+                                let has_color_source = t.contains_key("colors")?
+                                    || t.contains_key("path")?
+                                    || t.contains_key("file")?
+                                    || t.contains_key("png")?;
+                                apply_palette_opts(surf, &t, &roots)?;
+                                if has_color_source && !t.contains_key("enabled")? {
+                                    surf.palette.set_enabled(true);
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "pyro.game.palette expects nil, bool, PNG path, color array, or opts table (got {})",
+                                other.type_name()
+                            )));
+                        }
+                    }
+                    if let Some(ref extra) = opts {
+                        apply_palette_opts(surf, extra, &roots)?;
+                    }
+                    Ok(surf.palette.color_count())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "palette_enabled",
+                self.lua.create_function(move |_, val: Option<bool>| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    if let Some(en) = val {
+                        surf.palette.set_enabled(en);
+                    }
+                    Ok(surf.palette.enabled)
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "palette_dither",
+                self.lua.create_function(move |_, val: Option<LuaValue>| {
+                    let mut guard = gs.borrow_mut();
+                    let Some(surf) = guard.as_mut() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    if let Some(v) = val {
+                        match v {
+                            LuaValue::Boolean(b) => {
+                                surf.palette.set_strength(if b { 1.0 } else { 0.0 });
+                            }
+                            LuaValue::Integer(n) => surf.palette.set_strength(n as f32),
+                            LuaValue::Number(n) => surf.palette.set_strength(n as f32),
+                            other => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "pyro.game.palette_dither expects bool or number (got {})",
+                                    other.type_name()
+                                )));
+                            }
+                        }
+                    }
+                    Ok(surf.palette.strength() as f64)
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "palette_apply",
+                self.lua.create_function(
+                    move |_, (x, y, w, h): (Option<i32>, Option<i32>, Option<u32>, Option<u32>)| {
+                        let mut guard = gs.borrow_mut();
+                        let Some(surf) = guard.as_mut() else {
+                            return Err(mlua::Error::RuntimeError(
+                                "pyro.game is not open — call pyro.game.open() first".into(),
+                            ));
+                        };
+                        let rect = match (x, y, w, h) {
+                            (Some(x), Some(y), Some(w), Some(h)) => {
+                                Some(crate::game::ClipRect { x, y, w, h })
+                            }
+                            (None, None, None, None) => None,
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "pyro.game.palette_apply expects 0 or 4 arguments (x, y, w, h)"
+                                        .into(),
+                                ));
+                            }
+                        };
+                        crate::game::palette::apply_to_surface(surf, rect);
+                        Ok(())
+                    },
+                )?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "palette_info",
+                self.lua.create_function(move |lua, ()| {
+                    let guard = gs.borrow();
+                    let Some(surf) = guard.as_ref() else {
+                        return Err(mlua::Error::RuntimeError(
+                            "pyro.game is not open — call pyro.game.open() first".into(),
+                        ));
+                    };
+                    let info = lua.create_table()?;
+                    info.set("enabled", surf.palette.enabled)?;
+                    info.set("colors", surf.palette.color_count())?;
+                    info.set("strength", surf.palette.strength() as f64)?;
+                    info.set("auto", surf.palette.auto_apply)?;
+                    info.set("lut_size", crate::game::palette::LUT_DIM)?;
+                    info.set("applied", surf.palette.applied_this_frame)?;
+                    Ok(info)
                 })?,
             )?;
 
@@ -15396,6 +15657,84 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert_eq!(vm.game_cursor_icon.borrow().as_deref(), Some("pointer"));
             vm.lua.load("pyro.game.set_cursor('hidden')").exec().unwrap();
             assert!(vm.game_cursor_spec.borrow().is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_palette_dither() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_palette_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let png_path = tmp.join("pal.png");
+            let mut img = image::RgbaImage::new(4, 1);
+            img.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+            img.put_pixel(1, 0, image::Rgba([255, 0, 0, 255]));
+            img.put_pixel(2, 0, image::Rgba([0, 255, 0, 255]));
+            img.put_pixel(3, 0, image::Rgba([255, 255, 255, 255]));
+            img.save(&png_path).unwrap();
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let png_abs = png_path.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                r##"
+                assert(pyro.game.has_palette == true)
+                pyro.game.open({{ w = 16, h = 16, title = "Palette Test" }})
+                local info0 = pyro.game.palette_info()
+                assert(info0.enabled == false)
+                assert(info0.colors == 64)
+                assert(info0.lut_size == 32)
+
+                -- Enable default 64-color palette
+                pyro.game.palette(true)
+                assert(pyro.game.palette_enabled() == true)
+                assert(pyro.game.palette_dither() == 1.0)
+                pyro.game.palette_dither(0.5)
+                assert(pyro.game.palette_dither() == 0.5)
+
+                -- Set custom hex array palette (black & white)
+                local n = pyro.game.palette({{ "#000000", "#ffffff" }})
+                assert(n == 2)
+                pyro.game.palette_dither(1.0)
+
+                -- Apply to scene, then draw UI pixel that must NOT be filtered on present()
+                pyro.game.clear("#808080")
+                pyro.game.palette_apply()
+                assert(pyro.game.palette_info().applied == true)
+                pyro.game.pixel(0, 0, "#ffc82a")
+                pyro.game.present()
+                assert(pyro.game.palette_info().applied == false)
+
+                -- Switch palette from PNG (room change)
+                local n2 = pyro.game.palette("{png_abs}")
+                assert(n2 == 4)
+
+                -- Disable via nil
+                pyro.game.palette(nil)
+                assert(pyro.game.palette_enabled() == false)
+
+                -- Options table form
+                pyro.game.palette({{ colors = {{ "#000000", "#ffffff" }}, dither = false, auto = true }})
+                local info1 = pyro.game.palette_info()
+                assert(info1.enabled == true)
+                assert(info1.colors == 2)
+                assert(info1.strength == 0.0)
+                assert(info1.auto == true)
+                "##
+            );
+            vm.lua.load(&script).exec().unwrap();
+            {
+                let guard = vm.game_surface.borrow();
+                let surf = guard.as_ref().unwrap();
+                // Verify UI pixel written after palette_apply() was NOT overwritten by present()
+                assert_eq!(surf.fb[0], crate::game::pack_rgb(0xff, 0xc8, 0x2a));
+            }
             let _ = std::fs::remove_dir_all(&tmp);
         }
 

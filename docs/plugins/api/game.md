@@ -55,11 +55,41 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `on_mouse_move` | `pyro.game.on_mouse_move(fn)` | Registers `fn(x, y, inside)` for game-window mouse hover in logical pixels (coalesced to at most once per frame; `inside=false` on leave; works across `Ctrl+0/2/3` scales and letterboxing; `nil` clears). |
 | `set_cursor` | `pyro.game.set_cursor(spec)` | Changes the game window's OS hardware cursor: `nil`/`"default"` (arrow), named system shapes (`"pointer"`, `"text"`, `"crosshair"`, `"wait"`, `"grab"`, `"not-allowed"`, `"help"`, `"move"`, resize shapes), `"hidden"`/`"none"`, or `{ image = "cursor.png", hot_x, hot_y, size }` (plugin-root PNG/WebP). |
 | `has_sprite_tint` / `has_sprite_src` | capability flags | `true` when `sprite` opts `gain`/`tint` and `src` are supported. |
+| `has_palette` | capability flag | `true` when the palette + Bayer 8×8 ordered dither filter API is supported. |
+| `palette` | `pyro.game.palette(spec[, opts]) -> color_count` | Configures and toggles the N-color palette + Bayer 8×8 ordered dither filter (disabled by default). `spec` may be `nil`/`false` (disable), `true` (enable with current or default 64-color 4×4×4 cube palette), an array of hex strings / `0..=15` indices (1..=256 colors), a sandboxed PNG path string (unique visible RGB colors, up to 256), or an options table `{ colors, path\|file\|png, enabled, dither, strength, auto }`. |
+| `palette_enabled` | `pyro.game.palette_enabled([bool]) -> bool` | Queries or toggles the palette filter on/off at runtime without rebuilding the 32³ LUT. |
+| `palette_dither` | `pyro.game.palette_dither([strength\|bool]) -> number` | Queries or sets Bayer 8×8 dither strength (`0.0` = nearest only, `1.0` = standard, clamped `0.0..=2.0`; `false` = `0.0`, `true` = `1.0`). |
+| `palette_apply` | `pyro.game.palette_apply([x, y, w, h])` | Immediately applies the palette + Bayer 8×8 filter to the logical framebuffer (respecting `clip` or an optional rect) and marks this frame as applied so `present()` will **not** re-filter text/UI drawn afterward. |
+| `palette_info` | `pyro.game.palette_info() -> table` | Returns `{ enabled, colors, strength, auto, lut_size, applied }`. |
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale`, `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
 | `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws bitmap dot-matrix text (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8 }` or integer scale. ASCII glyphs are vertically centered to match 16 px Hangul height. |
 | `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
+
+## Palette + Bayer 8×8 Ordered Dither Filter
+
+The optional post-process filter quantizes the logical game framebuffer (`GameSurface`, e.g. `1280×720`) to a custom palette of up to 256 colors (default **64-color** 4×4×4 RGB cube) using a **32³ RGB lookup table** and an integer **Bayer 8×8 ordered dither** matrix.
+
+- **Off by default:** sessions that do not call `pyro.game.palette(...)` incur zero allocation and zero frame overhead.
+- **Logical pixel locked:** filtering runs on `GameSurface` *before* window scaling (`Ctrl+0` / `Ctrl+2` / `Ctrl+3`), so the dither pattern stays crisp and works identically on both CPU (`softbuffer`) and GPU (`wgpu`) backends.
+- **Exclude text / UI from filtering:** call `pyro.game.palette_apply()` right after drawing the game scene, then draw dialogue/UI text on top, then call `pyro.game.present()`. `present()` detects that `palette_apply()` already ran for the frame and skips re-filtering. If `palette_apply()` is not called manually, `present()` auto-applies the filter across the full framebuffer when `auto = true` (default).
+- **Per-room palette swap:** call `pyro.game.palette({ "#0b0f16", ... })` or `pyro.game.palette("rooms/forest.png")` whenever switching rooms.
+
+```lua
+pyro.game.open({ w = 1280, h = 720, title = "Dither Demo" })
+pyro.game.palette({ "#0b0f16", "#24344c", "#e5c07b", "#f0f6fc" }, { dither = 1.0 })
+
+pyro.game.on_frame(function(dt)
+  -- 1. Draw scene / tiles / sprites
+  draw_world()
+  -- 2. Apply palette + Bayer 8x8 dither (locked to logical pixels)
+  pyro.game.palette_apply()
+  -- 3. Draw crisp UI / Hangul dialogue on top (unfiltered!)
+  pyro.game.text(40, 620, "대사는 필터를 거치지 않습니다.", "#ffffff", { scale = 2 })
+  pyro.game.present()
+end)
+```
 
 ## Bitmap Font Coverage & Limits
 
