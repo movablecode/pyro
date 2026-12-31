@@ -585,6 +585,7 @@ pub struct GameWindow {
     pub backend_info: GameBackendInfo,
     pub logical_w: u32,
     pub logical_h: u32,
+    pub resolved_scale: u32,
 }
 
 impl GameWindow {
@@ -596,16 +597,18 @@ impl GameWindow {
         scale: u32,
         title: &str,
     ) -> Result<Self, String> {
-        Self::new_with_backend(
+        Self::new_with_options(
             event_loop,
             logical_w,
             logical_h,
             scale,
+            false,
             title,
             GameBackendMode::Gpu,
         )
     }
 
+    #[allow(dead_code)]
     pub fn new_with_backend(
         event_loop: &ActiveEventLoop,
         logical_w: u32,
@@ -614,9 +617,58 @@ impl GameWindow {
         title: &str,
         requested: GameBackendMode,
     ) -> Result<Self, String> {
-        let scale = scale.max(1);
+        Self::new_with_options(
+            event_loop,
+            logical_w,
+            logical_h,
+            scale,
+            false,
+            title,
+            requested,
+        )
+    }
+
+    pub fn new_with_options(
+        event_loop: &ActiveEventLoop,
+        logical_w: u32,
+        logical_h: u32,
+        scale: u32,
+        scale_auto: bool,
+        title: &str,
+        requested: GameBackendMode,
+    ) -> Result<Self, String> {
         let logical_w = logical_w.max(1);
         let logical_h = logical_h.max(1);
+        let scale = if scale_auto {
+            let monitor = event_loop
+                .primary_monitor()
+                .or_else(|| event_loop.available_monitors().next());
+            if let Some(m) = monitor {
+                let sz = m.size();
+                let dpi = m.scale_factor();
+                let work_h = sz
+                    .height
+                    .saturating_sub((crate::game::DEFAULT_WORK_AREA_CHROME_H as f64 * dpi).round() as u32);
+                let resolved = crate::game::fit_auto_scale(
+                    logical_w,
+                    logical_h,
+                    sz.width,
+                    work_h,
+                    dpi,
+                    crate::game::DEFAULT_WINDOW_CHROME_W,
+                    crate::game::DEFAULT_WINDOW_CHROME_H,
+                );
+                crate::log_diag(&format!(
+                    "[pyro.game] scale=auto resolved={resolved}x (logical={}x{} monitor={}x{} work_h={} dpi={dpi:.2})",
+                    logical_w, logical_h, sz.width, sz.height, work_h
+                ));
+                resolved
+            } else {
+                scale.max(1)
+            }
+        } else {
+            scale.max(1)
+        };
         let base_title = title.to_string();
         let initial_title = if requested == GameBackendMode::Gpu {
             format_title_probing(&base_title)
@@ -725,6 +777,7 @@ impl GameWindow {
             backend_info,
             logical_w,
             logical_h,
+            resolved_scale: scale,
         })
     }
 

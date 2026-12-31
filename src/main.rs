@@ -8668,15 +8668,19 @@ impl PyroApp {
             let game_start_seq = crate::console::latest_seq();
             let game_tab_title = Self::game_debug_tab_title(&req.title);
             if let Some(el) = event_loop {
-                match game::window::GameWindow::new_with_backend(
+                match game::window::GameWindow::new_with_options(
                     el,
                     req.w,
                     req.h,
                     req.scale,
+                    req.scale_auto,
                     &req.title,
                     req.backend,
                 ) {
                     Ok(mut gw) => {
+                        if let Some(surf) = self.lua_vm.game_surface.borrow_mut().as_mut() {
+                            surf.scale = gw.resolved_scale;
+                        }
                         if let Some(surf) = self.lua_vm.game_surface.borrow().as_ref() {
                             if let Err(e) = gw.present(surf) {
                                 eprintln!("[pyro.game] initial present failed: {e}");
@@ -16802,6 +16806,7 @@ mod g04_px {
             w: 320,
             h: 240,
             scale: 1,
+            scale_auto: false,
             title: "Startup Test".to_string(),
             fps: 60,
             backend: game::GameBackendMode::Cpu,

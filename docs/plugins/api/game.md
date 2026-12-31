@@ -29,7 +29,7 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`), `title` (window title), `fps` (default `30`). |
+| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`, integer `1..=8`, or `"auto"` to pick the largest integer scale fitting the primary monitor's work area after subtracting taskbar and window chrome), `title` (window title), `fps` (default `30`). |
 | `close` | `pyro.game.close()` | Closes the game window and frees the framebuffer. |
 | `size` | `pyro.game.size() -> w, h` | Returns the logical width and height in pixels. |
 | `is_open` | `pyro.game.is_open() -> bool` | Returns `true` if the game surface and window are currently open. |
@@ -62,7 +62,7 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `palette_apply` | `pyro.game.palette_apply([x, y, w, h])` | Immediately applies the palette + Bayer 8×8 filter to the logical framebuffer (respecting `clip` or an optional rect) and marks this frame as applied so `present()` will **not** re-filter text/UI drawn afterward. |
 | `palette_info` | `pyro.game.palette_info() -> table` | Returns `{ enabled, colors, strength, auto, lut_size, applied }`. |
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
-| `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale`, `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
+| `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale` (integer `1..=8` or `"auto"`), `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
 | `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws bitmap dot-matrix text (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8 }` or integer scale. ASCII glyphs are vertically centered to match 16 px Hangul height. |
 | `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |

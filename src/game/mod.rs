@@ -107,11 +107,58 @@ impl Default for GameBackendInfo {
     }
 }
 
+/// Default taskbar / dock reservation in logical pixels when estimating monitor
+/// work area from `winit`'s full monitor size.
+pub const DEFAULT_WORK_AREA_CHROME_H: u32 = 48;
+/// Default window decoration margins (borders + title bar) in logical pixels.
+pub const DEFAULT_WINDOW_CHROME_W: u32 = 16;
+pub const DEFAULT_WINDOW_CHROME_H: u32 = 36;
+
+/// Compute the largest integer window scale (`>= 1`) whose physical inner size
+/// fits inside the monitor's usable work area after subtracting DPI-scaled
+/// window chrome (`chrome_w`, `chrome_h`).
+///
+/// - `logical_w`, `logical_h`: game logical framebuffer size (px)
+/// - `work_area_w`, `work_area_h`: usable monitor work-area size (physical px)
+/// - `dpi_scale`: monitor scale factor (`> 0.0`; invalid values default to `1.0`)
+/// - `chrome_w`, `chrome_h`: window decoration margins (logical px, scaled by `dpi_scale`)
+///
+/// Always returns at least `1`.
+pub fn fit_auto_scale(
+    logical_w: u32,
+    logical_h: u32,
+    work_area_w: u32,
+    work_area_h: u32,
+    dpi_scale: f64,
+    chrome_w: u32,
+    chrome_h: u32,
+) -> u32 {
+    let lw = logical_w.max(1) as f64;
+    let lh = logical_h.max(1) as f64;
+    let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let avail_w = (work_area_w as f64 - (chrome_w as f64) * dpi).max(0.0);
+    let avail_h = (work_area_h as f64 - (chrome_h as f64) * dpi).max(0.0);
+    let sx = (avail_w / lw).floor();
+    let sy = (avail_h / lh).floor();
+    let best = sx.min(sy);
+    if !best.is_finite() || best < 1.0 {
+        1
+    } else {
+        best.min(8.0) as u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameOpenRequest {
     pub w: u32,
     pub h: u32,
     pub scale: u32,
+    /// When `true`, `GameWindow` picks the largest integer scale fitting the monitor work area.
+    pub scale_auto: bool,
     pub title: String,
     pub fps: u32,
     pub backend: GameBackendMode,
@@ -536,5 +583,29 @@ mod tests {
         s.blend = BlendMode::None;
         s.pixel(2, 2, [200, 100, 0, 128]);
         assert_eq!(s.fb[2 * 4 + 2], pack_rgb(200, 100, 0));
+    }
+
+    #[test]
+    fn test_fit_auto_scale_common_displays() {
+        // 1280x720 game -> 3413x1920 desktop = 2x
+        assert_eq!(fit_auto_scale(1280, 720, 3413, 1920, 1.0, 0, 0), 2);
+        assert_eq!(fit_auto_scale(1280, 720, 3413, 1920, 1.0, 16, 36), 2);
+        // 1280x720 game -> 4K (3840x2160) exact work area = 3x
+        assert_eq!(fit_auto_scale(1280, 720, 3840, 2160, 1.0, 0, 0), 3);
+        // With window chrome on 4K, 3*1280 exceeds 3840-16 so it drops safely to 2x
+        assert_eq!(fit_auto_scale(1280, 720, 3840, 2160, 1.0, 16, 36), 2);
+        // 1280x720 game -> 1080p (1920x1080) = 1x
+        assert_eq!(fit_auto_scale(1280, 720, 1920, 1080, 1.0, 0, 0), 1);
+        assert_eq!(fit_auto_scale(1280, 720, 1920, 1080, 1.0, 16, 36), 1);
+        // Small / degenerate work area clamps to 1
+        assert_eq!(fit_auto_scale(1280, 720, 800, 600, 1.0, 16, 36), 1);
+        assert_eq!(fit_auto_scale(1280, 720, 0, 0, 1.0, 0, 0), 1);
+        // DPI scales chrome margin
+        assert_eq!(fit_auto_scale(1280, 720, 3840, 2160, 2.0, 16, 36), 2);
+        // Invalid DPI falls back safely to 1.0
+        assert_eq!(fit_auto_scale(1280, 720, 3413, 1920, f64::NAN, 16, 36), 2);
+        assert_eq!(fit_auto_scale(1280, 720, 3413, 1920, 0.0, 16, 36), 2);
+        // Smaller logical game scales higher (capped at 8)
+        assert_eq!(fit_auto_scale(640, 480, 3840, 2160, 1.0, 16, 36), 4);
     }
 }

@@ -3845,6 +3845,36 @@ impl LuaVm {
                 }
             }
 
+            fn parse_game_scale_opt(t: &Table) -> mlua::Result<Option<(u32, bool)>> {
+                let val: LuaValue = t.get("scale")?;
+                match val {
+                    LuaValue::Nil => Ok(None),
+                    LuaValue::Integer(v) => Ok(Some((v.clamp(1, 8) as u32, false))),
+                    LuaValue::Number(v) => {
+                        if !v.is_finite() {
+                            return Err(mlua::Error::RuntimeError(
+                                "game scale must be finite integer 1..=8 or \"auto\"".into(),
+                            ));
+                        }
+                        Ok(Some((v.round().clamp(1.0, 8.0) as u32, false)))
+                    }
+                    LuaValue::String(s) => {
+                        let raw = s.to_string_lossy();
+                        if raw.trim().eq_ignore_ascii_case("auto") {
+                            Ok(Some((1, true)))
+                        } else {
+                            Err(mlua::Error::RuntimeError(format!(
+                                "invalid game scale {raw:?} (expected integer 1..=8 or \"auto\")"
+                            )))
+                        }
+                    }
+                    other => Err(mlua::Error::RuntimeError(format!(
+                        "invalid game scale type {} (expected integer 1..=8 or \"auto\")",
+                        other.type_name()
+                    ))),
+                }
+            }
+
             let game_tbl = self.lua.create_table()?;
             // Capability flags (plugin feature detection).
             game_tbl.set("has_sprite_tint", true)?;
@@ -3864,6 +3894,7 @@ impl LuaVm {
                     let mut w = crate::game::DEFAULT_W;
                     let mut h = crate::game::DEFAULT_H;
                     let mut scale = 1u32;
+                    let mut scale_auto = false;
                     let mut fps = 30u32;
                     let mut title = "pyro game".to_string();
                     let mut explicit_backend: Option<String> = None;
@@ -3874,8 +3905,9 @@ impl LuaVm {
                         if let Ok(Some(v)) = t.get::<Option<i64>>("h") {
                             h = v.clamp(1, 4096) as u32;
                         }
-                        if let Ok(Some(v)) = t.get::<Option<i64>>("scale") {
-                            scale = v.clamp(1, 8) as u32;
+                        if let Some((s, auto)) = parse_game_scale_opt(&t)? {
+                            scale = s;
+                            scale_auto = auto;
                         }
                         if let Ok(Some(v)) = t.get::<Option<i64>>("fps") {
                             fps = v.clamp(16, 60) as u32;
@@ -3912,6 +3944,7 @@ impl LuaVm {
                         w,
                         h,
                         scale,
+                        scale_auto,
                         title,
                         fps,
                         backend,
@@ -4796,6 +4829,7 @@ impl LuaVm {
                 let mut w = crate::game::DEFAULT_W;
                 let mut h = crate::game::DEFAULT_H;
                 let mut scale = 1u32;
+                let mut scale_auto = false;
                 let mut title = "pyro game".to_string();
                 let mut fps = crate::game::loop_state::DEFAULT_FPS;
                 let mut explicit_backend: Option<String> = None;
@@ -4809,8 +4843,9 @@ impl LuaVm {
                         h = v.clamp(1, 4096);
                         should_open = true;
                     }
-                    if let Ok(v) = t.get::<u32>("scale") {
-                        scale = v.clamp(1, 8);
+                    if let Some((s, auto)) = parse_game_scale_opt(&t)? {
+                        scale = s;
+                        scale_auto = auto;
                     }
                     if let Ok(v) = t.get::<String>("title") {
                         title = v;
@@ -4877,6 +4912,7 @@ impl LuaVm {
                         w,
                         h,
                         scale,
+                        scale_auto,
                         title,
                         fps,
                         backend,
@@ -15745,6 +15781,45 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 assert_eq!(surf.fb[0], crate::game::pack_rgb(0xff, 0xc8, 0x2a));
             }
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_scale_auto_option() {
+            let vm = make_vm();
+            vm.lua
+                .load(r#"pyro.game.open({ w = 1280, h = 720, scale = "auto" })"#)
+                .exec()
+                .unwrap();
+            {
+                let req = vm.game_pending_open.borrow();
+                let req = req.as_ref().unwrap();
+                assert!(req.scale_auto);
+                assert_eq!(req.scale, 1);
+            }
+            vm.lua
+                .load(r#"pyro.game.open({ w = 1280, h = 720, scale = 2 })"#)
+                .exec()
+                .unwrap();
+            {
+                let req = vm.game_pending_open.borrow();
+                let req = req.as_ref().unwrap();
+                assert!(!req.scale_auto);
+                assert_eq!(req.scale, 2);
+            }
+            vm.lua
+                .load(r#"pyro.game.start({ w = 640, h = 480, scale = "auto" })"#)
+                .exec()
+                .unwrap();
+            {
+                let req = vm.game_pending_open.borrow();
+                let req = req.as_ref().unwrap();
+                assert!(req.scale_auto);
+            }
+            assert!(vm
+                .lua
+                .load(r#"pyro.game.open({ w = 640, h = 480, scale = "huge" })"#)
+                .exec()
+                .is_err());
         }
 
         #[test]
