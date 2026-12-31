@@ -7,6 +7,7 @@
 pub mod font;
 pub mod hangul;
 pub mod loop_state;
+pub mod palette;
 pub mod sprite;
 pub mod tilemap;
 pub mod window;
@@ -131,6 +132,8 @@ pub struct GameSurface {
     /// Toggled by `Ctrl+K` on the game window (routing hook for G4).
     pub game_key_mode: bool,
     pub dirty: bool,
+    /// Optional palette quantization + Bayer 8x8 ordered dithering filter (disabled by default).
+    pub palette: palette::PaletteFilter,
 }
 
 /// Parse `"#rrggbb"` or `"#rrggbbaa"` into `[r, g, b, a]`.
@@ -225,6 +228,7 @@ impl GameSurface {
             fps: 30,
             game_key_mode: false,
             dirty: true,
+            palette: palette::PaletteFilter::new_disabled(),
         }
     }
 
