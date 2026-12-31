@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.27
+
+### Added
+- **`pyro.game` `scale = "auto"` work-area integer scaling**: `pyro.game.open` / `pyro.game.start` support `scale = "auto"`, picking the largest integer scale (`1..=8`) that fits the primary monitor's usable work area after subtracting DPI-scaled taskbar and window chrome; `fit_auto_scale` pure helper with unit tests. Numeric `scale` and `Ctrl+0/2/3` shortcuts are unchanged.
+
 ## [2027-01-01] — v0.9.26
 
 ### Fixed
