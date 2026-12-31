@@ -2,6 +2,15 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.25
+
+### Added
+- **Palette quantization + Bayer 8×8 ordered dither filter (`src/game/palette.rs`, `src/game/mod.rs`, `src/lua_vm.rs`)**: optional logical-framebuffer post-process filter (disabled by default, zero overhead when unused) supporting custom palettes up to 256 colors (default 64-color 4×4×4 RGB cube) via a 32³ RGB LUT and integer Bayer 8×8 matrix. Adds `pyro.game.has_palette`, `palette`, `palette_enabled`, `palette_dither`, `palette_apply`, and `palette_info`. Runs before window scaling so pixels stay crisp across CPU/GPU backends and text/UI drawn after `palette_apply()` remains unfiltered.
+
+### Fixed
+- **`pyro.command` argument validation & docs alignment (`src/lua_vm.rs`, `docs/plugins/api/commands.md`, `docs/plugins/quickstart.md`, `docs/manual/terminal/local-terminal.md`)**: validates `pyro.command(name, fn, desc)` argument types (raises a Lua runtime error on non-string `name`, non-function `fn`, or non-string/non-nil `desc`) and aligns documentation to the `(name, fn, desc)` signature.
+- **Docs**: `docs/plugins/api/game.md` updated for the palette and Bayer 8×8 ordered dither API.
+
 ## [2027-01-01] — v0.9.24
 
 ### Added
