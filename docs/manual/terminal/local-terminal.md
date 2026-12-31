@@ -10,10 +10,12 @@ small plugin and bind it (or just use the Command Palette):
 
 ```moonscript
 -- plugins/terminal.moon
-pyro.command "terminal.local", "Terminal: New Local Shell", ->
+pyro.command "terminal.local", (->
   pyro.term_profiles.open!          -- default profile
-pyro.command "terminal.zsh", "Terminal: New zsh Shell", ->
+), "Terminal: New Local Shell"
+pyro.command "terminal.zsh", (->
   pyro.term_profiles.open "zsh"     -- explicit profile
+), "Terminal: New zsh Shell"
 ```
 
 ```moonscript

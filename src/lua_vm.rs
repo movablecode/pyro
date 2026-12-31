@@ -2031,6 +2031,15 @@ impl LuaVm {
                 return name
             end
             function pyro.command(name, fn, desc)
+                if type(name) ~= "string" then
+                    error("pyro.command: expected string for argument #1 (name), got " .. type(name), 2)
+                end
+                if type(fn) ~= "function" then
+                    error("pyro.command: expected function for argument #2 (fn), got " .. type(fn), 2)
+                end
+                if desc ~= nil and type(desc) ~= "string" then
+                    error("pyro.command: expected string or nil for argument #3 (desc), got " .. type(desc), 2)
+                end
                 local full = qualify_cmd(name)
                 pyro._commands[full] = fn
                 pyro._command_meta[full] = {{ id = full, desc = desc or "", plugin_id = pyro._current_plugin }}
@@ -15945,5 +15954,66 @@ mod sound_api_tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(all_ok, "all Workarea callbacks must keep admex Rust fs scope and restore afterward");
+    }
+
+    #[test]
+    fn test_pyro_command_valid_registration_and_type_checks() {
+        let ws = Rc::new(RefCell::new(Workspace::new(None)));
+        let cfg = Rc::new(RefCell::new(PyroConfig::default()));
+        let reload_flag = Rc::new(Cell::new(false));
+        let tui = Rc::new(RefCell::new(PopupTui::new()));
+        let vm = LuaVm::new(ws, cfg, reload_flag, tui).expect("LuaVm::new must succeed");
+
+        // Valid registration with desc
+        vm.lua
+            .load(r#"pyro.command("demo.with_desc", function() _G.__ran = true end, "Demo command")"#)
+            .exec()
+            .expect("valid pyro.command with desc must succeed");
+
+        // Valid registration with nil/omitted desc
+        vm.lua
+            .load(r#"pyro.command("demo.no_desc", function() end)"#)
+            .exec()
+            .expect("valid pyro.command without desc must succeed");
+
+        let cmds = vm.list_plugin_commands();
+        assert!(cmds.iter().any(|(id, desc)| id == "demo.with_desc" && desc == "Demo command"));
+        assert!(cmds.iter().any(|(id, desc)| id == "demo.no_desc" && desc == ""));
+
+        // Invalid argument types must raise Lua runtime errors
+        let err_name = vm
+            .lua
+            .load(r#"pyro.command(123, function() end, "bad name")"#)
+            .exec()
+            .expect_err("non-string name must error");
+        assert!(
+            err_name.to_string().contains("argument #1 (name)"),
+            "unexpected error for bad name: {err_name}"
+        );
+
+        let err_fn = vm
+            .lua
+            .load(r#"pyro.command("demo.swapped", "Title before fn", function() end)"#)
+            .exec()
+            .expect_err("non-function fn (e.g. swapped args) must error");
+        assert!(
+            err_fn.to_string().contains("argument #2 (fn)"),
+            "unexpected error for bad fn: {err_fn}"
+        );
+
+        let err_desc = vm
+            .lua
+            .load(r#"pyro.command("demo.bad_desc", function() end, 42)"#)
+            .exec()
+            .expect_err("non-string non-nil desc must error");
+        assert!(
+            err_desc.to_string().contains("argument #3 (desc)"),
+            "unexpected error for bad desc: {err_desc}"
+        );
+
+        // Failed registrations must not pollute _commands or _command_meta
+        let cmds_after = vm.list_plugin_commands();
+        assert!(!cmds_after.iter().any(|(id, _)| id == "demo.swapped"));
+        assert!(!cmds_after.iter().any(|(id, _)| id == "demo.bad_desc"));
     }
 }

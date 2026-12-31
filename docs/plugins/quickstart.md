@@ -7,8 +7,9 @@ Create a new file `plugins/hello_pyro.moon` (or `.lua`) next to the `pyro` execu
 ```moonscript
 -- plugins/hello_pyro.moon
 
-pyro.command "hello_pyro.greet", "Hello Pyro: Insert Greeting", ->
+pyro.command "hello_pyro.greet", (->
   pyro.buffer.insert "-- Hello from pyro plugin!\n"
+), "Hello Pyro: Insert Greeting"
 ```
 
 ## Lua Example
@@ -16,9 +17,9 @@ pyro.command "hello_pyro.greet", "Hello Pyro: Insert Greeting", ->
 ```lua
 -- plugins/hello_pyro.lua
 
-pyro.command("hello_pyro.greet", "Hello Pyro: Insert Greeting", function()
+pyro.command("hello_pyro.greet", function()
   pyro.buffer.insert("-- Hello from pyro plugin!\n")
-end)
+end, "Hello Pyro: Insert Greeting")
 ```
 
 ## Testing Your Plugin
@@ -34,7 +35,7 @@ You can open an interactive character-grid overlay using `pyro.tui`
 (a **Popup TUI** — see [TUI Kinds](/plugins/tui-kinds) for the two kinds):
 
 ```moonscript
-pyro.command "hello_pyro.popup", "Hello Pyro: Show TUI Box", ->
+pyro.command "hello_pyro.popup", (->
   render = ->
     pyro.tui.clear 7, 1
     pyro.tui.box 1, 1, 44, 10, 15, 1
@@ -45,6 +46,7 @@ pyro.command "hello_pyro.popup", "Hello Pyro: Show TUI Box", ->
     else
       render!
   render!
+), "Hello Pyro: Show TUI Box"
 ```
 
 There is no `on_render` callback: the cell API paints a persistent grid, and
