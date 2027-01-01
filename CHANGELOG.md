@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.34
+
+### Added
+- **Lazy sequential indexed-palette APNG animation loader (`src/game/apng.rs`, reusing `png 0.18.1`, zero new dependencies)**: `pyro.game.has_apng`, `load_anim(path) -> handle, w, h, frames, delays`, `free_anim(handle)`, and `sprite(handle, x, y, { frame = i, ... })`. Full `acTL`/`fcTL` support (sub-rect, `dispose_op`: NONE/BACKGROUND/PREVIOUS, `blend_op`: SOURCE/OVER). Color-type-3 + `tRNS` stays 1 byte/pixel + palette through decode and compositing (no RGBA expansion; 854×480 × 30 frames uses `452,488 B` resident vs `49,190,400 B` full RGBA, ~108.7× less RAM). Works inside `.pak`/`PakStack` and identically on CPU/GPU; ordinary single-frame PNGs are unchanged.
+
 ## [2027-01-01] — v0.9.33
 
 ### Added
