@@ -483,7 +483,7 @@ impl GpuPresenter {
 
     fn present(&mut self, surf: &GameSurface, win_w: u32, win_h: u32) -> Result<f64, String> {
         if win_w == 0 || win_h == 0 || surf.w == 0 || surf.h == 0 {
-            return Ok(());
+            return Ok(0.0);
         }
         if let Some(err) = self.error_latch.take() {
             return Err(err);
