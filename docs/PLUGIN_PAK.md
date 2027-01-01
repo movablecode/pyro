@@ -76,3 +76,23 @@ In `index.json`, a package can advertise a `.pak` release alongside or instead o
   sha256sum dist/bequest-v1.0.17.pak
   ```
 
+## Multi-PAK Overlay & Delta Updates (`v0.9.31+`)
+
+Games and large plugins can split distribution into multiple ordered `.pak` layers (for example `assets.pak` + `code.pak` + optional `patch.pak`):
+
+- **Overlay order (`PakStack`):** layers are read in order, with **later layers overriding earlier layers**. Single-pak plugins behave identically as a 1-layer stack, and development directories still take precedence over `.pak` files.
+- **Per-pak index schema (backward compatible):** each package entry in the plugin index may declare an optional `paks` array alongside (or instead of) legacy `tarball_url` / `pak_url`:
+  ```json
+  {
+    "name": "mygame",
+    "version": "2.0.0",
+    "paks": [
+      { "name": "assets", "version": "1.2.0", "url": "...", "sha256": "...", "size": 30000000 },
+      { "name": "code",   "version": "2.0.0", "url": "...", "sha256": "...", "size": 120000, "min_assets_version": "1.2.0" }
+    ]
+  }
+  ```
+- **Minimum version enforcement (`requires` / `min_assets_version`):** checked before updating (`check_pak_layer_requirements`), returning an explicit mismatch error (e.g. `pak 'code' requires 'assets' >= 2.0.0, but installed 'assets' is 1.0.0`).
+- **Delta updates & atomic swap (`plan_pak_updates`, `apply_pak_updates`):** only layers whose `sha256` changed (or whose file is missing) are downloaded. Each changed layer is written to a `.tmp` file, SHA-256 verified, and validated via `PakArchive::open` before swapping via atomic rename (with `.bak` rollback on failure). Any download/hash/zip failure leaves all existing `.pak` files untouched.
+- **Save preservation:** `saves/`, `save/`, and `settings.lua` live outside `.pak` archives and are never touched by updates.
+

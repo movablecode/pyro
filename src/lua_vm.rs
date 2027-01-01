@@ -4502,6 +4502,82 @@ impl LuaVm {
             )?;
 
             let sreg = self.game_sprites.clone();
+            let scache = self.game_sprite_cache.clone();
+            let gs = self.game_surface.clone();
+            let gbinfo = self.game_backend_info.clone();
+            let freg = self.game_fonts.clone();
+            game_tbl.set(
+                "memory_info",
+                self.lua.create_function(move |lua, log: Option<bool>| {
+                    let mut sprite_count = 0usize;
+                    let mut indexed_count = 0usize;
+                    let mut rgba_count = 0usize;
+                    let mut index_bytes = 0usize;
+                    let mut palette_bytes = 0usize;
+                    let mut rgba_bytes = 0usize;
+                    for spr in sreg.borrow().values() {
+                        sprite_count += 1;
+                        match &spr.data {
+                            crate::game::sprite::SpriteData::Indexed { indices, palette } => {
+                                indexed_count += 1;
+                                index_bytes += indices.len();
+                                palette_bytes += palette.len() * std::mem::size_of::<u32>();
+                            }
+                            crate::game::sprite::SpriteData::Rgba(px) => {
+                                rgba_count += 1;
+                                rgba_bytes += px.len() * std::mem::size_of::<u32>();
+                            }
+                        }
+                    }
+                    let total_sprite_bytes = index_bytes + palette_bytes + rgba_bytes;
+                    let cache_count = scache.borrow().len();
+                    let cache_cap = crate::game::sprite::DEFAULT_CACHE_CAP;
+                    let fb_bytes = gs
+                        .borrow()
+                        .as_ref()
+                        .map(|s| s.fb.len() * std::mem::size_of::<u32>())
+                        .unwrap_or(0);
+                    let gpu_fb_tex_bytes = if gbinfo.borrow().active == crate::game::GameBackendMode::Gpu {
+                        fb_bytes
+                    } else {
+                        0
+                    };
+                    let font_count = freg.borrow().len();
+                    if log.unwrap_or(false) {
+                        crate::log_diag(&format!(
+                            "[pyro.game.mem] sprites={} (idx={} rgba={}) total={:.2}MB (idx={:.2}MB pal={:.1}KB rgba={:.2}MB) cache={}/{} fb={:.2}MB gpu_tex={:.2}MB fonts={}",
+                            sprite_count,
+                            indexed_count,
+                            rgba_count,
+                            total_sprite_bytes as f64 / (1024.0 * 1024.0),
+                            index_bytes as f64 / (1024.0 * 1024.0),
+                            palette_bytes as f64 / 1024.0,
+                            rgba_bytes as f64 / (1024.0 * 1024.0),
+                            cache_count,
+                            cache_cap,
+                            fb_bytes as f64 / (1024.0 * 1024.0),
+                            gpu_fb_tex_bytes as f64 / (1024.0 * 1024.0),
+                            font_count,
+                        ));
+                    }
+                    let t = lua.create_table()?;
+                    t.set("sprite_count", sprite_count)?;
+                    t.set("indexed_count", indexed_count)?;
+                    t.set("rgba_count", rgba_count)?;
+                    t.set("index_bytes", index_bytes)?;
+                    t.set("palette_bytes", palette_bytes)?;
+                    t.set("rgba_bytes", rgba_bytes)?;
+                    t.set("total_sprite_bytes", total_sprite_bytes)?;
+                    t.set("cache_count", cache_count)?;
+                    t.set("cache_cap", cache_cap)?;
+                    t.set("fb_bytes", fb_bytes)?;
+                    t.set("gpu_fb_tex_bytes", gpu_fb_tex_bytes)?;
+                    t.set("font_count", font_count)?;
+                    Ok(t)
+                })?,
+            )?;
+
+            let sreg = self.game_sprites.clone();
             game_tbl.set(
                 "sprite_info",
                 self.lua.create_function(move |lua, h: u32| {
@@ -15978,6 +16054,68 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 .load(r#"pyro.game.open({ w = 640, h = 480, scale = "huge" })"#)
                 .exec()
                 .is_err());
+        }
+
+        #[test]
+        fn test_pyro_game_memory_info_reports_indexed_and_rgba() {
+            let tmp = std::env::temp_dir().join(format!("pyro_meminfo_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            // Indexed 8x8 PNG (color type 3, 2 colors + tRNS)
+            let idx_path = tmp.join("idx.png");
+            {
+                let mut out = Vec::new();
+                {
+                    let mut enc = png::Encoder::new(&mut out, 8, 8);
+                    enc.set_color(png::ColorType::Indexed);
+                    enc.set_depth(png::BitDepth::Eight);
+                    enc.set_palette(vec![0, 0, 0, 255, 0, 0]);
+                    enc.set_trns(vec![0, 255]);
+                    let mut w = enc.write_header().unwrap();
+                    w.write_image_data(&vec![1u8; 64]).unwrap();
+                }
+                std::fs::write(&idx_path, out).unwrap();
+            }
+            // Explicit RGBA (color type 6) 8x8 PNG
+            let rgba_path = tmp.join("rgba.png");
+            {
+                let mut out = Vec::new();
+                {
+                    let mut enc = png::Encoder::new(&mut out, 8, 8);
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    let mut w = enc.write_header().unwrap();
+                    w.write_image_data(&[0, 255, 0, 255].repeat(64)).unwrap();
+                }
+                std::fs::write(&rgba_path, out).unwrap();
+            }
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let idx_abs = idx_path.to_string_lossy().replace('\\', "/");
+            let rgba_abs = rgba_path.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                r#"
+                    pyro.game.open({{ w = 32, h = 16, title = "Mem" }})
+                    local h1, e1 = pyro.game.load_sprite("{idx_abs}")
+                    assert(h1 ~= nil, tostring(e1))
+                    local h2, e2 = pyro.game.load_sprite("{rgba_abs}")
+                    assert(h2 ~= nil, tostring(e2))
+                    local m = pyro.game.memory_info(true)
+                    assert(m.sprite_count == 2, "count=" .. tostring(m.sprite_count))
+                    assert(m.indexed_count == 1, "idx=" .. tostring(m.indexed_count))
+                    assert(m.rgba_count == 1, "rgba=" .. tostring(m.rgba_count))
+                    assert(m.index_bytes == 64)
+                    assert(m.palette_bytes == 8)
+                    assert(m.rgba_bytes == 256)
+                    assert(m.total_sprite_bytes == 328)
+                    assert(m.fb_bytes == 32 * 16 * 4)
+                    pyro.game.free_sprite(h1)
+                    pyro.game.free_sprite(h2)
+                    local m2 = pyro.game.memory_info()
+                    assert(m2.sprite_count == 0 and m2.total_sprite_bytes == 0)
+                "#
+            );
+            vm.lua.load(&script).exec().unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
         }
 
         #[test]

@@ -16352,6 +16352,7 @@ mod g04_px {
             sha256: "0".repeat(64),
             pak_url: None,
             pak_sha256: None,
+            paks: Vec::new(),
             min_pyro: None,
             max_pyro: None,
             vm: "lua".to_string(),

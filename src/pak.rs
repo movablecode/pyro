@@ -230,6 +230,119 @@ pub fn open_or_get_under_roots(pak_path: &Path, allowed_roots: &[PathBuf]) -> Re
     Ok(archive)
 }
 
+/// Global registry of multi-pak overlay stacks keyed by plugin name.
+fn stack_registry() -> &'static Mutex<HashMap<String, Arc<PakStack>>> {
+    static SREG: OnceLock<Mutex<HashMap<String, Arc<PakStack>>>> = OnceLock::new();
+    SREG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ordered multi-pak overlay stack for a single plugin.
+///
+/// Later layers override earlier layers (e.g. `[assets.pak, code.pak]` or
+/// `[assets.pak, code.pak, patch.pak]`). Single-pak plugins work identically
+/// as a 1-layer stack.
+pub struct PakStack {
+    pub plugin_name: String,
+    layers: Vec<Arc<PakArchive>>,
+}
+
+impl PakStack {
+    pub fn new(plugin_name: impl Into<String>, layers: Vec<Arc<PakArchive>>) -> Self {
+        Self {
+            plugin_name: plugin_name.into(),
+            layers,
+        }
+    }
+
+    /// Number of layers in the stack.
+    #[allow(dead_code)]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Layer names in load order (earliest first, highest priority last).
+    #[allow(dead_code)]
+    pub fn layer_names(&self) -> Vec<&str> {
+        self.layers.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    /// Return the index of the highest-priority layer containing `rel`, if any.
+    #[allow(dead_code)]
+    pub fn resolve_entry_layer(&self, rel: &str) -> Option<usize> {
+        let norm = normalize_entry_path(rel).ok()?;
+        for (idx, layer) in self.layers.iter().enumerate().rev() {
+            if layer.contains(&norm) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Returns true if any layer contains `rel`.
+    #[allow(dead_code)]
+    pub fn contains(&self, rel: &str) -> bool {
+        self.resolve_entry_layer(rel).is_some()
+    }
+
+    /// Read raw bytes from the highest-priority layer containing `rel`.
+    #[allow(dead_code)]
+    pub fn read_bytes(&self, rel: &str) -> Result<Vec<u8>, String> {
+        let norm = normalize_entry_path(rel)?;
+        for layer in self.layers.iter().rev() {
+            if layer.contains(&norm) {
+                return layer.read_bytes(&norm);
+            }
+        }
+        Err(format!(
+            "entry not found in pak stack '{}': {norm}",
+            self.plugin_name
+        ))
+    }
+
+    /// Read a UTF-8 entry from the highest-priority layer containing `rel`.
+    #[allow(dead_code)]
+    pub fn read_string(&self, rel: &str) -> Result<String, String> {
+        let bytes = self.read_bytes(rel)?;
+        String::from_utf8(bytes)
+            .map_err(|e| format!("pak stack entry '{rel}' is not valid UTF-8: {e}"))
+    }
+
+    /// Sorted unique list of all entry paths across all layers.
+    #[allow(dead_code)]
+    pub fn list(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for layer in &self.layers {
+            for entry in layer.list() {
+                set.insert(entry);
+            }
+        }
+        set.into_iter().collect()
+    }
+}
+
+/// Register a multi-pak stack for `plugin_name`.
+#[allow(dead_code)]
+pub fn register_stack(stack: Arc<PakStack>) {
+    if let Ok(mut reg) = stack_registry().lock() {
+        reg.insert(stack.plugin_name.clone(), stack);
+    }
+}
+
+/// Look up a registered multi-pak stack by `plugin_name`.
+#[allow(dead_code)]
+pub fn get_stack(plugin_name: &str) -> Option<Arc<PakStack>> {
+    let reg = stack_registry().lock().ok()?;
+    reg.get(plugin_name).cloned()
+}
+
+/// Remove a registered multi-pak stack.
+#[allow(dead_code)]
+pub fn unregister_stack(plugin_name: &str) {
+    if let Ok(mut reg) = stack_registry().lock() {
+        reg.remove(plugin_name);
+    }
+}
+
 /// Evict a registered archive when a plugin unloads.
 #[allow(dead_code)]
 pub fn unregister(pak_path: &Path) {
@@ -633,6 +746,87 @@ mod tests {
         assert_eq!(val2, "from_dir");
 
         unregister(&pak_path);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_raw_pak(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn test_pak_stack_2_and_3_layer_overlay_and_single_regression() {
+        let root = std::env::temp_dir().join(format!("pyro_pak_stack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let p_assets = root.join("game.assets.pak");
+        let p_code = root.join("game.code.pak");
+        let p_patch = root.join("game.patch.pak");
+
+        make_raw_pak(
+            &p_assets,
+            &[
+                ("art/hero.png", b"assets-hero"),
+                ("art/bg.png", b"assets-bg"),
+                ("shared.txt", b"from-assets"),
+            ],
+        );
+        make_raw_pak(
+            &p_code,
+            &[
+                ("init.lua", b"return 1"),
+                ("shared.txt", b"from-code"),
+            ],
+        );
+        make_raw_pak(
+            &p_patch,
+            &[
+                ("shared.txt", b"from-patch"),
+                ("art/hero.png", b"patch-hero"),
+            ],
+        );
+
+        let a_assets = Arc::new(PakArchive::open(&p_assets).unwrap());
+        let a_code = Arc::new(PakArchive::open(&p_code).unwrap());
+        let a_patch = Arc::new(PakArchive::open(&p_patch).unwrap());
+
+        // Single-pak regression: 1-layer stack matches direct archive.
+        let s1 = PakStack::new("game_single", vec![a_assets.clone()]);
+        assert_eq!(s1.layer_count(), 1);
+        assert_eq!(s1.read_bytes("shared.txt").unwrap(), b"from-assets");
+        assert!(!s1.contains("init.lua"));
+
+        // 2-pak overlay: code overrides assets.
+        let s2 = PakStack::new("game", vec![a_assets.clone(), a_code.clone()]);
+        assert_eq!(s2.layer_count(), 2);
+        assert_eq!(s2.resolve_entry_layer("art/bg.png"), Some(0));
+        assert_eq!(s2.resolve_entry_layer("shared.txt"), Some(1));
+        assert_eq!(s2.read_bytes("shared.txt").unwrap(), b"from-code");
+        assert_eq!(s2.read_bytes("art/bg.png").unwrap(), b"assets-bg");
+        assert_eq!(s2.read_bytes("init.lua").unwrap(), b"return 1");
+
+        // 3-pak overlay: patch overrides both code and assets.
+        let s3 = Arc::new(PakStack::new("game", vec![a_assets, a_code, a_patch]));
+        assert_eq!(s3.layer_count(), 3);
+        assert_eq!(s3.resolve_entry_layer("shared.txt"), Some(2));
+        assert_eq!(s3.resolve_entry_layer("art/hero.png"), Some(2));
+        assert_eq!(s3.read_bytes("shared.txt").unwrap(), b"from-patch");
+        assert_eq!(s3.read_bytes("art/hero.png").unwrap(), b"patch-hero");
+        assert_eq!(s3.read_bytes("art/bg.png").unwrap(), b"assets-bg");
+        assert_eq!(s3.list(), vec!["art/bg.png", "art/hero.png", "init.lua", "shared.txt"]);
+
+        register_stack(s3.clone());
+        assert_eq!(get_stack("game").unwrap().layer_count(), 3);
+        unregister_stack("game");
+        assert!(get_stack("game").is_none());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

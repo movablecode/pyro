@@ -25,6 +25,29 @@ pub const MOVABLECODE_INDEX_URL: &str =
 pub const MOVABLECODE_INDEX_PUBKEY_HEX: &str =
     "41414666c6b1bc30c8a509f9a2f73175d3f1ed6e6a2187fa8f26769759bb04a2";
 
+/// Per-layer descriptor for multi-pak plugin/game distribution (e.g. `assets`, `code`, `patch`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PakLayerSpec {
+    pub name: String,
+    pub filename: String,
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    /// Minimum version requirements on other layers (e.g. `code` -> `assets >= "1.2.0"`).
+    pub requires: std::collections::BTreeMap<String, String>,
+}
+
+/// Recorded state of an installed `.pak` layer for delta updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPakState {
+    pub name: String,
+    pub filename: String,
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexPackage {
     pub name: String,
@@ -37,6 +60,8 @@ pub struct IndexPackage {
     pub sha256: String,
     pub pak_url: Option<String>,
     pub pak_sha256: Option<String>,
+    /// Ordered multi-pak layers (later overrides earlier). Empty for legacy single-pak entries.
+    pub paks: Vec<PakLayerSpec>,
     pub min_pyro: Option<String>,
     pub max_pyro: Option<String>,
     pub vm: String,
@@ -416,15 +441,72 @@ pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<Plugi
             .and_then(|x| x.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let paks: Vec<PakLayerSpec> = item
+            .get("paks")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let lname = p.get("name")?.as_str()?.trim().to_string();
+                        let lver = p.get("version")?.as_str()?.trim().to_string();
+                        let lurl = p.get("url")?.as_str()?.trim().to_string();
+                        let lsha = p.get("sha256")?.as_str()?.trim().to_string();
+                        if lname.is_empty() || lver.is_empty() || lurl.is_empty() || lsha.is_empty()
+                        {
+                            return None;
+                        }
+                        let filename = p
+                            .get("filename")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("{name}.{lname}.pak"));
+                        let size = p.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let mut requires: std::collections::BTreeMap<String, String> = p
+                            .get("requires")
+                            .and_then(|x| x.as_object())
+                            .map(|m| {
+                                m.iter()
+                                    .filter_map(|(k, v)| {
+                                        v.as_str().map(|s| (k.clone(), s.to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        // Shorthand: `min_assets_version` on a layer maps to requires["assets"].
+                        if let Some(mav) = p.get("min_assets_version").and_then(|x| x.as_str()) {
+                            let mav = mav.trim();
+                            if !mav.is_empty() {
+                                requires
+                                    .entry("assets".to_string())
+                                    .or_insert_with(|| mav.to_string());
+                            }
+                        }
+                        Some(PakLayerSpec {
+                            name: lname,
+                            filename,
+                            version: lver,
+                            url: lurl,
+                            sha256: lsha,
+                            size,
+                            requires,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let has_tarball = !tarball_url.is_empty() && !sha256.is_empty();
         let has_pak = pak_url.is_some() && (pak_sha256.is_some() || !sha256.is_empty());
-        if name.is_empty() || version.is_empty() || (!has_tarball && !has_pak) {
+        let has_multi_pak = !paks.is_empty();
+        if name.is_empty() || version.is_empty() || (!has_tarball && !has_pak && !has_multi_pak) {
             continue;
         }
         let eff_sha = if !sha256.is_empty() {
             sha256
+        } else if let Some(ps) = &pak_sha256 {
+            ps.clone()
         } else {
-            pak_sha256.clone().unwrap_or_default()
+            paks.last().map(|l| l.sha256.clone()).unwrap_or_default()
         };
         let str_list = |key: &str| -> Vec<String> {
             item.get(key)
@@ -469,6 +551,7 @@ pub fn parse_plugin_index_json(raw: &str, default_channel: &str) -> Result<Plugi
             sha256: eff_sha,
             pak_url,
             pak_sha256,
+            paks,
             min_pyro: item
                 .get("min_pyro")
                 .and_then(|x| x.as_str())
@@ -519,6 +602,15 @@ fn serialize_plugin_index_json(idx: &PluginIndex) -> String {
                 "sha256": p.sha256,
                 "pak_url": p.pak_url,
                 "pak_sha256": p.pak_sha256,
+                "paks": p.paks.iter().map(|l| serde_json::json!({
+                    "name": l.name,
+                    "filename": l.filename,
+                    "version": l.version,
+                    "url": l.url,
+                    "sha256": l.sha256,
+                    "size": l.size,
+                    "requires": l.requires,
+                })).collect::<Vec<_>>(),
                 "min_pyro": p.min_pyro,
                 "max_pyro": p.max_pyro,
                 "vm": p.vm,
@@ -1687,6 +1779,163 @@ pub fn remove_installed_plugin(
     Ok(existed || lock.len() != before)
 }
 
+/// Check every layer's `requires` minimum-version constraints against the
+/// resulting layer versions (`available`: layer name -> version).
+#[allow(dead_code)]
+pub fn check_pak_layer_requirements(
+    layers: &[PakLayerSpec],
+    available: &HashMap<String, String>,
+) -> Result<(), String> {
+    for layer in layers {
+        for (dep, min_ver) in &layer.requires {
+            let Some(got_ver) = available.get(dep) else {
+                return Err(format!(
+                    "pak '{}' requires '{}' >= {min_ver}, but '{}' is not installed",
+                    layer.name, dep, dep
+                ));
+            };
+            if compare_semver(got_ver, min_ver) == std::cmp::Ordering::Less {
+                return Err(format!(
+                    "pak '{}' requires '{}' >= {min_ver}, but installed '{}' is {got_ver}",
+                    layer.name, dep, dep
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return only the layers that need downloading (SHA-256 differs or file missing on disk).
+/// Unchanged layers (e.g. a 30 MB `assets.pak` with matching SHA-256) are skipped.
+#[allow(dead_code)]
+pub fn plan_pak_updates(
+    target_layers: &[PakLayerSpec],
+    installed: &HashMap<String, InstalledPakState>,
+    paks_dir: &Path,
+) -> Vec<PakLayerSpec> {
+    target_layers
+        .iter()
+        .filter(|spec| {
+            let path = paks_dir.join(&spec.filename);
+            if !path.is_file() {
+                return true;
+            }
+            match installed.get(&spec.name) {
+                Some(cur) => !cur.sha256.eq_ignore_ascii_case(&spec.sha256),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Atomically download, SHA-256 verify, ZIP-validate, and swap only changed `.pak` layers.
+///
+/// If **any** layer fails version validation, download, SHA-256 verification, or ZIP parsing,
+/// all temporary files are removed and **no** existing `.pak` file is modified (no half-updated state).
+/// Save files outside `.pak` (e.g. `saves/`, `save/`, `settings.lua`) are never touched.
+#[allow(dead_code)]
+pub fn apply_pak_updates(
+    http: &dyn IndexHttpClient,
+    paks_dir: &Path,
+    target_layers: &[PakLayerSpec],
+    installed: &HashMap<String, InstalledPakState>,
+) -> Result<(Vec<InstalledPakState>, Vec<String>), String> {
+    let mut target_versions = HashMap::new();
+    for l in target_layers {
+        target_versions.insert(l.name.clone(), l.version.clone());
+    }
+    check_pak_layer_requirements(target_layers, &target_versions)?;
+
+    std::fs::create_dir_all(paks_dir)
+        .map_err(|e| format!("failed to create paks dir '{}': {e}", paks_dir.display()))?;
+
+    let to_download = plan_pak_updates(target_layers, installed, paks_dir);
+    let mut staged: Vec<(PakLayerSpec, PathBuf, PathBuf)> = Vec::with_capacity(to_download.len());
+
+    // Phase 1: Download + verify SHA-256 + verify ZIP into temp files.
+    for spec in &to_download {
+        let final_path = paks_dir.join(&spec.filename);
+        let tmp_path = paks_dir.join(format!("{}.tmp", spec.filename));
+        let bytes = match http.download_bytes(&spec.url) {
+            Ok(b) => b,
+            Err(e) => {
+                for (_, tp, _) in &staged {
+                    let _ = std::fs::remove_file(tp);
+                }
+                return Err(format!("failed downloading pak '{}': {e}", spec.name));
+            }
+        };
+        if let Err(e) = verify_sha256(&bytes, &spec.sha256) {
+            for (_, tp, _) in &staged {
+                let _ = std::fs::remove_file(tp);
+            }
+            return Err(format!("sha256 mismatch for pak '{}': {e}", spec.name));
+        }
+        if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+            for (_, tp, _) in &staged {
+                let _ = std::fs::remove_file(tp);
+            }
+            return Err(format!("failed writing temp pak '{}': {e}", tmp_path.display()));
+        }
+        if let Err(e) = crate::pak::PakArchive::open(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            for (_, tp, _) in &staged {
+                let _ = std::fs::remove_file(tp);
+            }
+            return Err(format!("invalid pak archive '{}': {e}", spec.name));
+        }
+        staged.push((spec.clone(), tmp_path, final_path));
+    }
+
+    // Phase 2: Atomic rename with backup rollback if any rename fails.
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut swapped: Vec<PathBuf> = Vec::new();
+    let mut updated_names = Vec::new();
+    for (spec, tmp_path, final_path) in staged {
+        let bak_path = paks_dir.join(format!("{}.bak", spec.filename));
+        if final_path.is_file() {
+            let _ = std::fs::remove_file(&bak_path);
+            if let Err(e) = std::fs::rename(&final_path, &bak_path) {
+                for (orig, bk) in backups.into_iter().rev() {
+                    let _ = std::fs::rename(&bk, &orig);
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("failed backing up pak '{}': {e}", spec.name));
+            }
+            backups.push((final_path.clone(), bak_path));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            for sw in swapped.into_iter().rev() {
+                let _ = std::fs::remove_file(&sw);
+            }
+            for (orig, bk) in backups.into_iter().rev() {
+                let _ = std::fs::rename(&bk, &orig);
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed activating pak '{}': {e}", spec.name));
+        }
+        swapped.push(final_path);
+        updated_names.push(spec.name);
+    }
+    for (_, bk) in backups {
+        let _ = std::fs::remove_file(bk);
+    }
+
+    let final_states = target_layers
+        .iter()
+        .map(|spec| InstalledPakState {
+            name: spec.name.clone(),
+            filename: spec.filename.clone(),
+            version: spec.version.clone(),
+            sha256: spec.sha256.clone(),
+            size: spec.size,
+        })
+        .collect();
+
+    Ok((final_states, updated_names))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,6 +2237,7 @@ mod tests {
             sha256: "deadbeef".repeat(8),
             pak_url: None,
             pak_sha256: None,
+            paks: vec![],
             min_pyro: None,
             max_pyro: None,
             vm: "main".into(),
@@ -2056,6 +2306,7 @@ mod tests {
                 sha256: hotfix_sha,
                 pak_url: None,
                 pak_sha256: None,
+                paks: vec![],
                 min_pyro: Some("0.5.0".into()),
                 max_pyro: None,
                 vm: "main".into(),
@@ -2558,6 +2809,7 @@ mod tests {
             sha256,
             pak_url: None,
             pak_sha256: None,
+            paks: vec![],
             min_pyro: Some("0.5.0".to_string()),
             max_pyro: None,
             vm: "main".to_string(),
@@ -2965,5 +3217,188 @@ mod tests {
         let headers = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 27923\r\n";
         assert_eq!(parse_content_length(headers), Some(27923));
         assert_eq!(parse_content_length("HTTP/1.1 200 OK\r\n"), None);
+    }
+
+    fn make_test_pak_bytes(entry_name: &str, content: &[u8]) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut out);
+            let opts =
+                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.start_file(entry_name, opts).unwrap();
+            std::io::Write::write_all(&mut z, content).unwrap();
+            z.finish().unwrap();
+        }
+        out.into_inner()
+    }
+
+    struct MockPakHttp {
+        files: HashMap<String, Result<Vec<u8>, String>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl IndexHttpClient for MockPakHttp {
+        fn fetch_with_etag(&self, _url: &str, _etag: Option<&str>) -> Result<HttpFetchOutcome, String> {
+            Err("unused".into())
+        }
+
+        fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(url.to_string());
+            self.files
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("404 {url}")))
+        }
+    }
+
+    #[test]
+    fn test_multi_pak_index_schema_and_legacy_compat() {
+        let raw = r#"{
+            "schema_version": 2,
+            "updated_at": "2027-01-01T00:00:00Z",
+            "packages": [
+                {
+                    "name": "legacy",
+                    "version": "1.0.0",
+                    "tarball_url": "https://example.com/legacy.tar.gz",
+                    "sha256": "abc123"
+                },
+                {
+                    "name": "mygame",
+                    "version": "2.0.0",
+                    "paks": [
+                        {
+                            "name": "assets",
+                            "version": "1.2.0",
+                            "url": "https://example.com/mygame.assets.pak",
+                            "sha256": "aaa111",
+                            "size": 30000000
+                        },
+                        {
+                            "name": "code",
+                            "version": "2.0.0",
+                            "url": "https://example.com/mygame.code.pak",
+                            "sha256": "bbb222",
+                            "size": 120000,
+                            "min_assets_version": "1.2.0"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let idx = parse_plugin_index_json(raw, "stable").unwrap();
+        assert_eq!(idx.packages.len(), 2);
+        assert!(idx.packages[0].paks.is_empty());
+        assert_eq!(idx.packages[1].paks.len(), 2);
+        assert_eq!(idx.packages[1].paks[0].filename, "mygame.assets.pak");
+        assert_eq!(
+            idx.packages[1].paks[1].requires.get("assets").map(|s| s.as_str()),
+            Some("1.2.0")
+        );
+    }
+
+    #[test]
+    fn test_pak_min_version_check_and_delta_atomic_update() {
+        let dir = std::env::temp_dir().join(format!("pyro_multipak_upd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saves_dir = dir.join("mygame").join("saves");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        let save_file = saves_dir.join("slot1.sav");
+        std::fs::write(&save_file, b"keep-my-save").unwrap();
+
+        let assets_v1 = make_test_pak_bytes("art/hero.png", b"assets-v1");
+        let code_v1 = make_test_pak_bytes("init.lua", b"return 1");
+        let code_v2 = make_test_pak_bytes("init.lua", b"return 2");
+
+        let sha_a1 = sha256_hex(&assets_v1);
+        let sha_c1 = sha256_hex(&code_v1);
+        let sha_c2 = sha256_hex(&code_v2);
+
+        std::fs::write(dir.join("mygame.assets.pak"), &assets_v1).unwrap();
+        std::fs::write(dir.join("mygame.code.pak"), &code_v1).unwrap();
+
+        let mut installed = HashMap::new();
+        installed.insert(
+            "assets".to_string(),
+            InstalledPakState {
+                name: "assets".into(),
+                filename: "mygame.assets.pak".into(),
+                version: "1.0.0".into(),
+                sha256: sha_a1.clone(),
+                size: assets_v1.len() as u64,
+            },
+        );
+        installed.insert(
+            "code".to_string(),
+            InstalledPakState {
+                name: "code".into(),
+                filename: "mygame.code.pak".into(),
+                version: "1.0.0".into(),
+                sha256: sha_c1.clone(),
+                size: code_v1.len() as u64,
+            },
+        );
+
+        let mut req_ok = std::collections::BTreeMap::new();
+        req_ok.insert("assets".into(), "1.0.0".into());
+
+        // 1) Delta update: only code changed -> assets MUST NOT be downloaded.
+        let target_v2 = vec![
+            PakLayerSpec {
+                name: "assets".into(),
+                filename: "mygame.assets.pak".into(),
+                version: "1.0.0".into(),
+                url: "https://ex/assets1".into(),
+                sha256: sha_a1.clone(),
+                size: assets_v1.len() as u64,
+                requires: Default::default(),
+            },
+            PakLayerSpec {
+                name: "code".into(),
+                filename: "mygame.code.pak".into(),
+                version: "1.1.0".into(),
+                url: "https://ex/code2".into(),
+                sha256: sha_c2.clone(),
+                size: code_v2.len() as u64,
+                requires: req_ok.clone(),
+            },
+        ];
+
+        // 2) Failed/corrupt download MUST keep previous code.pak untouched.
+        let bad_http = MockPakHttp {
+            files: HashMap::from([("https://ex/code2".into(), Ok(b"corrupt-data".to_vec()))]),
+            calls: Default::default(),
+        };
+        assert!(apply_pak_updates(&bad_http, &dir, &target_v2, &installed).is_err());
+        assert_eq!(std::fs::read(dir.join("mygame.code.pak")).unwrap(), code_v1);
+        assert_eq!(bad_http.calls.lock().unwrap().as_slice(), &["https://ex/code2"]);
+
+        // 3) Good download updates ONLY code.pak; assets.pak untouched & save untouched.
+        let good_http = MockPakHttp {
+            files: HashMap::from([("https://ex/code2".into(), Ok(code_v2.clone()))]),
+            calls: Default::default(),
+        };
+        let (states, updated) = apply_pak_updates(&good_http, &dir, &target_v2, &installed).unwrap();
+        assert_eq!(updated, vec!["code"]);
+        assert_eq!(good_http.calls.lock().unwrap().as_slice(), &["https://ex/code2"]);
+        assert_eq!(states.len(), 2);
+        assert_eq!(std::fs::read(dir.join("mygame.code.pak")).unwrap(), code_v2);
+        assert_eq!(std::fs::read(dir.join("mygame.assets.pak")).unwrap(), assets_v1);
+        assert_eq!(std::fs::read(&save_file).unwrap(), b"keep-my-save");
+
+        // 4) Minimum version mismatch returns clear error message.
+        let mut req_hi = std::collections::BTreeMap::new();
+        req_hi.insert("assets".into(), "2.0.0".into());
+        let bad_ver = vec![
+            target_v2[0].clone(),
+            PakLayerSpec {
+                requires: req_hi,
+                ..target_v2[1].clone()
+            },
+        ];
+        let err = apply_pak_updates(&good_http, &dir, &bad_ver, &installed).unwrap_err();
+        assert!(err.contains("requires 'assets' >= 2.0.0"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
