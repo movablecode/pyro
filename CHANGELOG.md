@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.31
+
+### Added
+- **`pyro.game.memory_info([log])`**: reports `{ sprite_count, indexed_count, rgba_count, index_bytes, palette_bytes, rgba_bytes, total_sprite_bytes, cache_count, cache_cap, fb_bytes, gpu_fb_tex_bytes, font_count }`, and optionally logs a 1-line summary to `Debug Output` when `log == true`. GPU backend verified to allocate only 1 `fb_tex` (zero per-sprite GPU textures).
+- **Multi-PAK overlay & delta atomic updates (`src/pak.rs`, `src/package_mgr.rs`)**: adds `PakStack` ordered overlay (later layers override earlier; legacy single-pak fully compatible), `PakLayerSpec` index schema with minimum version requirement checking, SHA-256 delta skipping, `.tmp` staging with `PakArchive::open` verification, and atomic rollback on failure.
+
 ## [2027-01-01] — v0.9.30
 
 ### Added
