@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.33
+
+### Added
+- **Game window borderless fullscreen toggle**: `pyro.game.has_fullscreen`, `set_fullscreen(bool)`, `is_fullscreen() -> bool`, `open`/`start` `{ fullscreen = true }`, and `Alt+Enter` shortcut on the game window (leaving `F11` free for games). Uses `Fullscreen::Borderless(current_monitor)` (no exclusive mode switch), restores previous size/position on exit, keeps aspect-ratio black letterboxing and accurate logical mouse coords/cursor on both CPU and GPU backends.
+
 ## [2027-01-01] — v0.9.32
 
 ### Changed
