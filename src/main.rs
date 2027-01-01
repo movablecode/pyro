@@ -4718,6 +4718,8 @@ struct DebugOutputTab {
     title: String,
     start_seq: u64,
     last_seq: u64,
+    /// `false` while showing the "(Waiting for output...)" placeholder before first real line.
+    has_entries: bool,
 }
 
 struct PyroApp {
@@ -9135,6 +9137,7 @@ impl PyroApp {
     }
 
     fn open_debug_output_tab(&mut self, title: &str, start_seq: u64, focus: bool) {
+        let has_entries = start_seq == 0 || !crate::console::entries_since(start_seq).is_empty();
         let text = crate::console::format_since(start_seq);
         let seq = crate::console::latest_seq();
         let mut ws = self.workspace.borrow_mut();
@@ -9173,11 +9176,13 @@ impl PyroApp {
         if let Some(entry) = self.debug_output_tabs.iter_mut().find(|t| t.title == title) {
             entry.start_seq = start_seq;
             entry.last_seq = seq;
+            entry.has_entries = has_entries;
         } else {
             self.debug_output_tabs.push(DebugOutputTab {
                 title: title.to_string(),
                 start_seq,
                 last_seq: seq,
+                has_entries,
             });
         }
         self.request_redraw();
@@ -9375,7 +9380,10 @@ impl PyroApp {
                     .find(|b| b.title_override.as_deref() == Some(tab.title.as_str()))
                     .map(|b| b.id)
                 {
-                    updates.push((idx, bid, crate::console::format_since(tab.start_seq)));
+                    let delta = crate::console::format_append_since(tab.last_seq.max(tab.start_seq));
+                    if !delta.is_empty() {
+                        updates.push((idx, bid, delta));
+                    }
                 }
             }
         }
@@ -9389,18 +9397,31 @@ impl PyroApp {
             });
             return;
         }
+        let mut should_tail = false;
         let mut ws = self.workspace.borrow_mut();
-        for (idx, bid, text) in updates {
+        for (idx, bid, delta) in updates {
             if let Some(buf) = ws.buffers.iter_mut().find(|b| b.id == bid) {
-                buf.set_text(&text);
+                let tail_threshold = buf.rope.len_lines().saturating_sub(2);
+                let at_bottom = buf.cursor_line >= tail_threshold;
+                if !self.debug_output_tabs[idx].has_entries {
+                    buf.set_text_no_undo(&delta);
+                    self.debug_output_tabs[idx].has_entries = true;
+                } else {
+                    buf.append_log_tail(&delta, crate::console::MAX_CONSOLE_LINES);
+                }
                 buf.read_only = true;
                 buf.dirty = false;
-                buf.move_doc_end(false);
+                if at_bottom {
+                    buf.move_doc_end(false);
+                    should_tail = true;
+                }
             }
             self.debug_output_tabs[idx].last_seq = seq;
         }
         drop(ws);
-        self.ensure_cursor_visible = true;
+        if should_tail {
+            self.ensure_cursor_visible = true;
+        }
         self.request_redraw();
     }
 
@@ -16888,6 +16909,70 @@ mod g04_px {
         let text = buf.rope.to_string();
         assert!(text.contains("tail-check-line-1"));
         assert!(text.contains("tail-check-line-2"));
+    }
+
+    #[test]
+    fn test_debug_output_append_only_trims_and_preserves_scroll() {
+        let _guard = crate::console::test_lock();
+        let mut app = PyroApp::new(None, None, None);
+        app.open_debug_output_tab("Debug Output", 0, true);
+
+        // First append while at bottom -> auto-tails.
+        crate::console::log_stream_no_echo(crate::console::LogStream::Stdout, "line-a\nline-b");
+        app.sync_live_debug_output_tab();
+        let (line_count_1, cursor_after_tail) = {
+            let ws = app.workspace.borrow();
+            let buf = ws
+                .buffers
+                .iter()
+                .find(|b| b.title_override.as_deref() == Some("Debug Output"))
+                .unwrap();
+            (buf.rope.len_lines(), buf.cursor_line)
+        };
+        assert_eq!(cursor_after_tail, line_count_1.saturating_sub(1));
+
+        // Simulate user scrolling up to line 0.
+        {
+            let mut ws = app.workspace.borrow_mut();
+            let buf = ws
+                .buffers
+                .iter_mut()
+                .find(|b| b.title_override.as_deref() == Some("Debug Output"))
+                .unwrap();
+            buf.cursor_line = 0;
+            buf.cursor_col = 0;
+            buf.scroll_y = 123.0;
+        }
+        app.ensure_cursor_visible = false;
+
+        // New log line arrives while user is scrolled up -> must NOT yank cursor/scroll to bottom.
+        crate::console::log_stream_no_echo(crate::console::LogStream::Stdout, "line-c");
+        app.sync_live_debug_output_tab();
+        assert!(!app.ensure_cursor_visible);
+        {
+            let mut ws = app.workspace.borrow_mut();
+            let buf = ws
+                .buffers
+                .iter_mut()
+                .find(|b| b.title_override.as_deref() == Some("Debug Output"))
+                .unwrap();
+            assert_eq!(buf.cursor_line, 0);
+            assert_eq!(buf.scroll_y, 123.0);
+            assert!(buf.rope.to_string().contains("line-c"));
+
+            // Exceed 2000-line cap -> oldest lines are trimmed from front.
+            let mut bulk = String::new();
+            for i in 0..2050 {
+                bulk.push_str(&format!("bulk-{i}\n"));
+            }
+            let trimmed = buf.append_log_tail(&bulk, crate::console::MAX_CONSOLE_LINES);
+            assert!(trimmed >= 50, "expected >=50 trimmed lines, got {trimmed}");
+            let content = buf.rope.to_string();
+            assert!(!content.contains("line-a"));
+            assert!(content.contains("bulk-2049"));
+            let lines = buf.rope.len_lines();
+            assert!(lines <= crate::console::MAX_CONSOLE_LINES + 1, "lines={lines}");
+        }
     }
 
     #[test]

@@ -76,7 +76,10 @@ impl GameLoop {
         let interval = self.frame_interval();
         if self.accumulator + 1e-9 >= interval {
             let fired = std::mem::take(&mut self.since_fire);
-            self.accumulator = (self.accumulator - interval).max(0.0);
+            // Discard catch-up debt so a single stall cannot trigger rapid
+            // back-to-back burst frames; preserve only sub-interval phase.
+            let rem = (self.accumulator - interval).max(0.0);
+            self.accumulator = if rem >= interval { 0.0 } else { rem };
             self.frame_count += 1;
             self.total_dt += fired;
             return Some(fired);
@@ -183,12 +186,20 @@ mod tests {
         let hitch_dt = gl.step(0.4).expect("hitch frame should fire");
         assert!((hitch_dt - MAX_DT_SEC).abs() < 1e-9);
         assert_eq!(gl.since_fire, 0.0);
+        // Catch-up debt must be discarded so the next sub-interval wake does NOT burst.
+        assert_eq!(gl.accumulator, 0.0);
+        assert_eq!(gl.step(0.007), None);
 
         // Following 60 normal 60fps frames must report ~1/60s each, NOT stay stuck at ~0.23s.
         let frame_dt = 1.0 / 60.0;
         let mut sum = hitch_dt;
         for i in 0..60 {
-            let dt = gl.step(frame_dt).expect("normal frame should fire");
+            let dt = if i == 0 {
+                // Remaining part of the first frame after the 7ms wake.
+                gl.step(frame_dt - 0.007).expect("first normal frame should fire")
+            } else {
+                gl.step(frame_dt).expect("normal frame should fire")
+            };
             assert!(
                 (dt - frame_dt).abs() < 1e-6,
                 "frame {i}: expected dt≈{frame_dt:.6}, got {dt:.6}"

@@ -226,6 +226,21 @@ pub fn format_since(after_seq: u64) -> String {
     out
 }
 
+/// Format only entries strictly newer than `after_seq` for append-only tailing.
+/// Returns an empty string when there are no new entries (no placeholder text).
+pub fn format_append_since(after_seq: u64) -> String {
+    let entries = entries_since(after_seq);
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(entries.len() * 64);
+    for e in &entries {
+        out.push_str(&e.format_line());
+        out.push('\n');
+    }
+    out
+}
+
 pub fn clear() {
     if let Ok(mut g) = global_log().lock() {
         g.clear();

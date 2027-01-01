@@ -3923,6 +3923,50 @@ impl Buffer {
         self.push_undo_entry(0, removed, text.to_string(), before_cursor, before_anchor, gid);
     }
 
+    /// Replace buffer contents directly without touching the undo stack (for read-only log tabs).
+    pub fn set_text_no_undo(&mut self, text: &str) {
+        self.rope = Rope::from_str(text);
+        self.selection_anchor = None;
+        let max_line = self.rope.len_lines().saturating_sub(1);
+        self.cursor_line = self.cursor_line.min(max_line);
+        let len = self.line_len_chars(self.cursor_line);
+        self.cursor_col = self.cursor_col.min(len);
+        self.dirty = false;
+    }
+
+    /// Append new log text at the end of the rope without pushing to the undo stack,
+    /// trimming leading lines if content lines exceed `max_lines`.
+    /// Returns the number of leading lines removed.
+    pub fn append_log_tail(&mut self, text: &str, max_lines: usize) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let end = self.rope.len_chars();
+        self.rope.insert(end, text);
+
+        // Trailing '\n' yields one empty final line in ropey; count content lines.
+        let total_lines = self.rope.len_lines();
+        let content_lines = if total_lines > 0 && self.rope.line(total_lines - 1).len_chars() == 0 {
+            total_lines - 1
+        } else {
+            total_lines
+        };
+        let trimmed = content_lines.saturating_sub(max_lines);
+        if trimmed > 0 {
+            let cut_chars = self.rope.line_to_char(trimmed);
+            self.rope.remove(0..cut_chars);
+            self.cursor_line = self.cursor_line.saturating_sub(trimmed);
+            if let Some(anchor) = self.selection_anchor {
+                self.selection_anchor = anchor.checked_sub(cut_chars);
+            }
+            let max_line = self.rope.len_lines().saturating_sub(1);
+            self.cursor_line = self.cursor_line.min(max_line);
+            let len = self.line_len_chars(self.cursor_line);
+            self.cursor_col = self.cursor_col.min(len);
+        }
+        trimmed
+    }
+
     pub fn get_line_text(&self, line_idx: usize) -> Option<String> {
         if line_idx >= self.rope.len_lines() {
             return None;
