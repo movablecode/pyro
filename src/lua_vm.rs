@@ -743,6 +743,9 @@ pub struct LuaVm {
     game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
     game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
     game_next_sprite: Rc<Cell<u32>>,
+    game_fonts: Rc<RefCell<std::collections::HashMap<u32, crate::game::ttf_font::GameFont>>>,
+    game_next_font: Rc<Cell<u32>>,
+    game_active_font: Rc<Cell<Option<u32>>>,
     game_tilemaps: Rc<RefCell<std::collections::HashMap<u32, crate::game::tilemap::Tilemap>>>,
     game_next_tilemap: Rc<Cell<u32>>,
     pub game_loop: Rc<RefCell<crate::game::loop_state::GameLoop>>,
@@ -1036,6 +1039,9 @@ impl LuaVm {
         )));
         let game_sprites = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let game_next_sprite = Rc::new(Cell::new(1));
+        let game_fonts = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let game_next_font = Rc::new(Cell::new(1));
+        let game_active_font = Rc::new(Cell::new(None));
         let game_tilemaps = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let game_next_tilemap = Rc::new(Cell::new(1));
         let game_loop = Rc::new(RefCell::new(crate::game::loop_state::GameLoop::default()));
@@ -1087,6 +1093,9 @@ impl LuaVm {
             game_sprite_cache,
             game_sprites,
             game_next_sprite,
+            game_fonts,
+            game_next_font,
+            game_active_font,
             game_tilemaps,
             game_next_tilemap,
             game_loop,
@@ -3880,6 +3889,7 @@ impl LuaVm {
             game_tbl.set("has_sprite_tint", true)?;
             game_tbl.set("has_sprite_src", true)?;
             game_tbl.set("has_palette", true)?;
+            game_tbl.set("has_custom_font", true)?;
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
@@ -4967,46 +4977,165 @@ impl LuaVm {
             // Non-blocking inside pyro's event loop so editor UI never blocks.
             game_tbl.set("run", start_fn)?;
 
-            // --- G5: bitmap font text / text_width (8x8 ASCII + 16x16 Hangul) ---
-            let parse_text_scale = |v: Option<LuaValue>| -> u32 {
+            // --- G5: bitmap font text / text_width (8x8 ASCII + 16x16 Hangul) + custom TTF/OTF ---
+            let parse_text_opts = |v: &Option<LuaValue>| -> (u32, Option<u32>) {
                 match v {
-                    Some(LuaValue::Table(t)) => t.get::<u32>("scale").unwrap_or(1).clamp(1, 8),
-                    Some(LuaValue::Integer(n)) => (n.max(1) as u32).clamp(1, 8),
-                    Some(LuaValue::Number(n)) => (n.max(1.0) as u32).clamp(1, 8),
-                    _ => 1,
+                    Some(LuaValue::Table(t)) => (
+                        t.get::<u32>("scale").unwrap_or(1).clamp(1, 8),
+                        t.get::<Option<u32>>("font").ok().flatten(),
+                    ),
+                    Some(LuaValue::Integer(n)) => ((*n).max(1) as u32, None),
+                    Some(LuaValue::Number(n)) => ((*n).max(1.0) as u32, None),
+                    _ => (1, None),
                 }
             };
 
+            let freg = self.game_fonts.clone();
+            let fnext = self.game_next_font.clone();
+            let proot = self.plugins_root.clone();
+            game_tbl.set(
+                "load_font",
+                self.lua.create_function(
+                    move |lua, (path, size, opts): (String, Option<f64>, Option<Table>)| {
+                        let size_px = size.unwrap_or(12.0) as f32;
+                        let mut threshold = true;
+                        if let Some(t) = opts {
+                            if let Ok(Some(aa)) = t.get::<Option<bool>>("aa") {
+                                threshold = !aa;
+                            }
+                            if let Ok(Some(th)) = t.get::<Option<bool>>("threshold") {
+                                threshold = th;
+                            }
+                        }
+                        let mut roots = Vec::new();
+                        if let Some(p) = proot.borrow().clone() {
+                            roots.push(p);
+                        }
+                        if let Ok(cwd) = std::env::current_dir() {
+                            roots.push(cwd);
+                        }
+                        match crate::game::ttf_font::GameFont::load_sandboxed(
+                            &path,
+                            &roots,
+                            size_px,
+                            threshold,
+                        ) {
+                            Ok(font) => {
+                                let h = fnext.get();
+                                fnext.set(h.saturating_add(1).max(1));
+                                let line_h = font.line_h;
+                                freg.borrow_mut().insert(h, font);
+                                Ok((
+                                    LuaValue::Integer(h as i64),
+                                    LuaValue::Integer(line_h as i64),
+                                ))
+                            }
+                            Err(e) => Ok((
+                                LuaValue::Nil,
+                                LuaValue::String(lua.create_string(&e)?),
+                            )),
+                        }
+                    },
+                )?,
+            )?;
+
+            let freg = self.game_fonts.clone();
+            let factive = self.game_active_font.clone();
+            game_tbl.set(
+                "free_font",
+                self.lua.create_function(move |_, h: u32| {
+                    freg.borrow_mut().remove(&h);
+                    if factive.get() == Some(h) {
+                        factive.set(None);
+                    }
+                    Ok(())
+                })?,
+            )?;
+
+            let freg = self.game_fonts.clone();
+            let factive = self.game_active_font.clone();
+            game_tbl.set(
+                "set_font",
+                self.lua.create_function(move |_, handle: Option<u32>| {
+                    match handle {
+                        None => {
+                            factive.set(None);
+                            Ok(true)
+                        }
+                        Some(h) => {
+                            if freg.borrow().contains_key(&h) {
+                                factive.set(Some(h));
+                                Ok(true)
+                            } else {
+                                Err(mlua::Error::RuntimeError(format!(
+                                    "unknown game font handle: {h}"
+                                )))
+                            }
+                        }
+                    }
+                })?,
+            )?;
+
             let gs = self.game_surface.clone();
+            let freg = self.game_fonts.clone();
+            let factive = self.game_active_font.clone();
             game_tbl.set(
                 "text",
                 self.lua.create_function(
                     move |_, (x, y, text, color, opts): (i32, i32, String, LuaValue, Option<LuaValue>)| {
                         let col = game_color_arg(color)?;
-                        let scale = parse_text_scale(opts);
+                        let (scale, opt_font) = parse_text_opts(&opts);
+                        let scale = scale.clamp(1, 8);
                         let mut guard = gs.borrow_mut();
                         let Some(surf) = guard.as_mut() else {
                             return Err(mlua::Error::RuntimeError(
                                 "pyro.game is not open — call pyro.game.open() first".into(),
                             ));
                         };
-                        let adv = crate::game::draw_text_mixed(
-                            surf,
-                            &text,
-                            x,
-                            y,
-                            col,
-                            crate::game::font::TextOpts { scale },
-                        );
+                        let fh = opt_font.or_else(|| factive.get());
+                        let adv = if let Some(h) = fh {
+                            let mut fonts = freg.borrow_mut();
+                            if let Some(font) = fonts.get_mut(&h) {
+                                font.draw_text(surf, &text, x, y, col, scale)
+                            } else {
+                                crate::game::draw_text_mixed(
+                                    surf,
+                                    &text,
+                                    x,
+                                    y,
+                                    col,
+                                    crate::game::font::TextOpts { scale },
+                                )
+                            }
+                        } else {
+                            crate::game::draw_text_mixed(
+                                surf,
+                                &text,
+                                x,
+                                y,
+                                col,
+                                crate::game::font::TextOpts { scale },
+                            )
+                        };
                         Ok(adv)
                     },
                 )?,
             )?;
 
+            let freg = self.game_fonts.clone();
+            let factive = self.game_active_font.clone();
             game_tbl.set(
                 "text_width",
                 self.lua.create_function(move |_, (text, opts): (String, Option<LuaValue>)| {
-                    let scale = parse_text_scale(opts);
+                    let (scale, opt_font) = parse_text_opts(&opts);
+                    let scale = scale.clamp(1, 8);
+                    let fh = opt_font.or_else(|| factive.get());
+                    if let Some(h) = fh {
+                        let mut fonts = freg.borrow_mut();
+                        if let Some(font) = fonts.get_mut(&h) {
+                            return Ok(font.text_width(&text, scale));
+                        }
+                    }
                     Ok(crate::game::text_width_mixed(
                         &text,
                         crate::game::font::TextOpts { scale },
@@ -15830,6 +15959,52 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 .load(r#"pyro.game.open({ w = 640, h = 480, scale = "huge" })"#)
                 .exec()
                 .is_err());
+        }
+
+        #[test]
+        fn test_pyro_game_custom_ttf_font_api() {
+            let tmp = std::env::temp_dir().join(format!("pyro_lua_font_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            let font_path = tmp.join("test.ttf");
+            std::fs::write(&font_path, include_bytes!("../assets/fonts/FiraCode-Regular.ttf"))
+                .unwrap();
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let script = r##"
+                assert(pyro.game.has_custom_font == true)
+                pyro.game.open({ w = 160, h = 64, title = "Font Test" })
+                pyro.game.clear("#000000")
+
+                -- Built-in bitmap font default unchanged
+                local w_builtin = pyro.game.text_width("Hello")
+                assert(w_builtin == 40)
+
+                -- Reject traversal outside plugin dir
+                local bad, err = pyro.game.load_font("../secret.ttf", 12)
+                assert(bad == nil and type(err) == "string")
+
+                -- Load custom TTF
+                local fh, lh = pyro.game.load_font("test.ttf", 14, { threshold = true })
+                assert(fh ~= nil and lh >= 14)
+
+                -- Active custom font
+                pyro.game.set_font(fh)
+                local w_ttf = pyro.game.text_width("Hello")
+                local adv = pyro.game.text(4, 4, "Hello", "#ffffff")
+                assert(adv == w_ttf and w_ttf > 0)
+
+                -- Per-call override works even after clearing active font
+                pyro.game.set_font(nil)
+                assert(pyro.game.text_width("Hello") == 40)
+                assert(pyro.game.text_width("Hello", { font = fh }) == w_ttf)
+
+                -- Freeing handle cleans up cleanly
+                pyro.game.free_font(fh)
+                assert(pyro.game.text_width("Hello") == 40)
+            "##;
+            vm.lua.load(script).exec().unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
         }
 
         #[test]

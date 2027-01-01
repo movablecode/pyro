@@ -10,6 +10,7 @@ pub mod loop_state;
 pub mod palette;
 pub mod sprite;
 pub mod tilemap;
+pub mod ttf_font;
 pub mod window;
 
 pub const DEFAULT_W: u32 = 640;

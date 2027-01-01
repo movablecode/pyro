@@ -65,8 +65,12 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale` (integer `1..=8` or `"auto"`), `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
 | `profile` | `pyro.game.profile([bool]) -> bool` | Queries or toggles per-stage frame loop timing diagnostics (off by default; can also be enabled via `PYRO_GAME_PROFILE=1`). Logs slow stages (`>= 50 ms`) immediately and emits a 1-second summary (`gap`, `callback`, `sync`, `present_acquire`, `present_total`, `editor_redraw`) to `Debug Output` / diag logs. |
-| `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws bitmap dot-matrix text (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8 }` or integer scale. ASCII glyphs are vertically centered to match 16 px Hangul height. |
-| `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
+| `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws text using the active custom font (if set via `set_font`), per-call `opts.font`, or the built-in bitmap dot-matrix font (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8, font = handle }` or integer scale. |
+| `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width using `opts.font`, the active custom font, or the built-in bitmap font (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
+| `has_custom_font` | capability flag | `true` when custom TTF/OTF font loading (`load_font`/`set_font`/`free_font`) is supported. |
+| `load_font` | `pyro.game.load_font(path[, size[, opts]]) -> handle, line_h` | Loads a `.ttf` or `.otf` font sandboxed to plugin/workspace roots (default `size = 12`). `opts`: `{ threshold = true\|false, aa = false\|true }` (`threshold = true` by default for crisp pixel fonts). Returns `nil, err` on failure. |
+| `set_font` | `pyro.game.set_font(handle \| nil) -> bool` | Sets the active font for subsequent `text`/`text_width` calls, or `nil` to revert to the built-in bitmap font. |
+| `free_font` | `pyro.game.free_font(handle)` | Releases a loaded font handle (clears active font if it matches). |
 
 ## Palette + Bayer 8×8 Ordered Dither Filter
 
@@ -90,6 +94,22 @@ pyro.game.on_frame(function(dt)
   pyro.game.text(40, 620, "대사는 필터를 거치지 않습니다.", "#ffffff", { scale = 2 })
   pyro.game.present()
 end)
+```
+
+## Custom TTF/OTF Fonts (e.g. Galmuri11 Bold)
+
+Plugins can load their own `.ttf` / `.otf` fonts from the plugin directory with zero extra dependencies (`cosmic-text` is reused internally) and full Unicode coverage — including all 11,172 precomposed Hangul syllables (`U+AC00..=U+D7A3`), Jamo, ASCII, and symbols. Rendering runs on `GameSurface`, so both CPU and GPU backends produce identical output.
+
+- **Default unchanged:** if `set_font` / `opts.font` are not used, `text` and `text_width` keep using the built-in 8×8 ASCII + 16×16 Hangul bitmap font.
+- **Pixel-art crispness:** `threshold = true` (default) snaps glyph coverage at `>= 128` for sharp pixel fonts such as Galmuri11 Bold; pass `{ aa = true }` for smooth anti-aliased rendering.
+- **Path sandboxing:** font paths must stay within the plugin root / workspace directory (`..` escapes are rejected).
+- **Licensing note:** font files (such as **Galmuri11 Bold**, licensed under the **SIL Open Font License 1.1**) are provided by the plugin and are **not** bundled into pyro.
+
+```lua
+local font, line_h = pyro.game.load_font("fonts/Galmuri11-Bold.ttf", 11)
+assert(font, line_h)
+pyro.game.set_font(font)
+pyro.game.text(24, 24, "안녕하세요! 뷁홝힣", "#ffffff")
 ```
 
 ## Bitmap Font Coverage & Limits
