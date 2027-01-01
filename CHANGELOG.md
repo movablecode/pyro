@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.30
+
+### Added
+- **8-bit indexed PNG sprite storage (`src/game/sprite.rs`, `src/game/tilemap.rs`, `src/game/palette.rs`, `src/lua_vm.rs`)**: color-type-3 indexed PNGs (including 1/2/4-bit packed) are stored as `SpriteData::Indexed { indices, palette }` (1 byte/pixel + per-image ARGB palette with `tRNS` alpha preserved) without expanding to RGBA (~3.95× memory reduction on a 256×256 193-color sprite). Reuses existing `png` crate (zero new downloads). Adds `pyro.game.sprite_info(handle)` and `pyro.game.has_indexed_sprites = true`. Existing RGBA PNG & WebP paths are unchanged.
+
 ## [2027-01-01] — v0.9.29
 
 ### Added
