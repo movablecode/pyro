@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.32
+
+### Changed
+- **Live `PakStack` plugin loader wiring (`src/pak.rs`, `src/lua_vm.rs`)**: wired `PakStack` into the live plugin loader (`load_plugins_dir`, `read_plugin_source`, `install_pak_scoped_require`, `read_virtual_bytes`) with companion `<plugin>.<layer>.pak` priority order (`assets` < `audio` < `data` < `code` < other < `patch`), preserving single-pak and dev-directory precedence.
+- **Live delta atomic multi-pak updates (`src/package_mgr.rs`)**: wired `apply_pak_updates` / `install_multi_pak_from_index` into `install_from_index_package` with persisted per-pak state (`.pak-states/<name>.json`) and `requires`/`min_assets_version` checks.
+
 ## [2027-01-01] — v0.9.31
 
 ### Added
