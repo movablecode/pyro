@@ -21,6 +21,7 @@ At editor startup, `pyro.game` does not allocate a framebuffer or create a windo
 - **`Ctrl+0`:** resets the window size to the exact logical resolution 1:1 (`w × h`).
 - **`Ctrl+2`:** resizes the window to exact `2×` integer scaling (`2w × 2h`, nearest-neighbour, no black bars).
 - **`Ctrl+3`:** resizes the window to exact `3×` integer scaling (`3w × 3h`, nearest-neighbour, no black bars).
+- **`Alt+Enter`:** toggles borderless fullscreen on the game window's current monitor (no exclusive display-mode switch, aspect-ratio preserved with black letterboxing, restores previous size/position on exit; **`F11`** is left free for games).
 - **`Ctrl+K`:** toggles the game-key mode hook. In G1 this flips a state flag for input routing; full editor-shortcut suppression and configurable chords are scheduled for G4.
 
 ## G1 API Reference
@@ -29,7 +30,10 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`, integer `1..=8`, or `"auto"` to pick the largest integer scale fitting the primary monitor's work area after subtracting taskbar and window chrome), `title` (window title), `fps` (default `30`). |
+| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`, integer `1..=8`, or `"auto"` to pick the largest integer scale fitting the primary monitor's work area after subtracting taskbar and window chrome), `fullscreen` (default `false`, opens in borderless fullscreen), `title` (window title), `fps` (default `30`). |
+| `has_fullscreen` | capability flag | `true` when borderless fullscreen (`set_fullscreen`/`is_fullscreen`/`Alt+Enter`) is supported. |
+| `set_fullscreen` | `pyro.game.set_fullscreen(bool) -> bool` | Toggles borderless fullscreen on the game window's current monitor (restores previous size/position when turning off). |
+| `is_fullscreen` | `pyro.game.is_fullscreen() -> bool` | Returns whether the game window is currently in borderless fullscreen. |
 | `close` | `pyro.game.close()` | Closes the game window and frees the framebuffer. |
 | `size` | `pyro.game.size() -> w, h` | Returns the logical width and height in pixels. |
 | `is_open` | `pyro.game.is_open() -> bool` | Returns `true` if the game surface and window are currently open. |

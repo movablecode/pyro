@@ -160,6 +160,8 @@ pub struct GameOpenRequest {
     pub scale: u32,
     /// When `true`, `GameWindow` picks the largest integer scale fitting the monitor work area.
     pub scale_auto: bool,
+    /// When `true`, opens the game window directly in borderless fullscreen.
+    pub fullscreen: bool,
     pub title: String,
     pub fps: u32,
     pub backend: GameBackendMode,

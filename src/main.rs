@@ -8538,6 +8538,7 @@ impl PyroApp {
         self.lua_vm.game_pending_open.borrow().is_some()
             || self.lua_vm.game_pending_close.get()
             || self.lua_vm.game_pending_present.get()
+            || self.lua_vm.game_pending_fullscreen.get().is_some()
     }
 
     fn game_debug_tab_title(title: &str) -> String {
@@ -8682,6 +8683,10 @@ impl PyroApp {
                     req.backend,
                 ) {
                     Ok(mut gw) => {
+                        if req.fullscreen {
+                            gw.set_fullscreen(true);
+                        }
+                        self.lua_vm.game_is_fullscreen.set(gw.is_fullscreen);
                         if let Some(surf) = self.lua_vm.game_surface.borrow_mut().as_mut() {
                             surf.scale = gw.resolved_scale;
                         }
@@ -8703,6 +8708,12 @@ impl PyroApp {
                         self.open_debug_output_tab(&game_tab_title, game_start_seq, true);
                     }
                 }
+            }
+        }
+        if let Some(fs_on) = self.lua_vm.game_pending_fullscreen.take() {
+            if let Some(gw) = self.game_window.as_mut() {
+                gw.set_fullscreen(fs_on);
+                self.lua_vm.game_is_fullscreen.set(gw.is_fullscreen);
             }
         }
         if self.lua_vm.game_pending_present.replace(false) {
@@ -10416,6 +10427,13 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                     let ctrl = self.modifiers.control_key();
                     let shift = self.modifiers.shift_key();
                     let alt = self.modifiers.alt_key();
+                    if pressed && alt && !ctrl && matches!(&event.logical_key, Key::Named(winit::keyboard::NamedKey::Enter)) {
+                        if let Some(gw) = self.game_window.as_mut() {
+                            let new_state = gw.toggle_fullscreen();
+                            self.lua_vm.game_is_fullscreen.set(new_state);
+                        }
+                        return;
+                    }
                     if pressed && ctrl {
                         if let Key::Character(c) = &event.logical_key {
                             let scale_opt = match c.as_str() {
@@ -16874,6 +16892,7 @@ mod g04_px {
             h: 240,
             scale: 1,
             scale_auto: false,
+            fullscreen: false,
             title: "Startup Test".to_string(),
             fps: 60,
             backend: game::GameBackendMode::Cpu,

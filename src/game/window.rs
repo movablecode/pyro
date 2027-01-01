@@ -596,6 +596,9 @@ pub struct GameWindow {
     pub resolved_scale: u32,
     /// Last `get_current_texture()` / CPU buffer acquire duration in ms (when profiling enabled).
     pub last_acquire_ms: f64,
+    /// Borderless fullscreen state for the game window.
+    pub is_fullscreen: bool,
+    saved_window_geom: Option<(PhysicalSize<u32>, Option<winit::dpi::PhysicalPosition<i32>>)>,
 }
 
 impl GameWindow {
@@ -789,7 +792,46 @@ impl GameWindow {
             logical_h,
             resolved_scale: scale,
             last_acquire_ms: 0.0,
+            is_fullscreen: false,
+            saved_window_geom: None,
         })
+    }
+
+    /// Toggle borderless fullscreen on the monitor currently containing the game window.
+    /// Does not perform exclusive display-mode switching. Leaving fullscreen restores
+    /// the previously saved window size and position.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        if on == self.is_fullscreen {
+            return;
+        }
+        if on {
+            let size = self.window.inner_size();
+            let pos = self.window.outer_position().ok();
+            self.saved_window_geom = Some((size, pos));
+            let mon = self.window.current_monitor();
+            self.window
+                .set_fullscreen(Some(winit::window::Fullscreen::Borderless(mon)));
+            self.is_fullscreen = true;
+        } else {
+            self.window.set_fullscreen(None);
+            if let Some((size, pos)) = self.saved_window_geom.take() {
+                if size.width > 0 && size.height > 0 {
+                    let _ = self.window.request_inner_size(size);
+                }
+                if let Some(p) = pos {
+                    self.window.set_outer_position(p);
+                }
+            }
+            self.is_fullscreen = false;
+        }
+        self.window.request_redraw();
+    }
+
+    /// Flip borderless fullscreen state and return the new state.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        let next = !self.is_fullscreen;
+        self.set_fullscreen(next);
+        self.is_fullscreen
     }
 
     pub fn window_id(&self) -> WindowId {

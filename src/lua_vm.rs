@@ -736,6 +736,8 @@ pub struct LuaVm {
     pub game_pending_open: Rc<RefCell<Option<crate::game::GameOpenRequest>>>,
     pub game_pending_close: Rc<Cell<bool>>,
     pub game_pending_present: Rc<Cell<bool>>,
+    pub game_pending_fullscreen: Rc<Cell<Option<bool>>>,
+    pub game_is_fullscreen: Rc<Cell<bool>>,
     pub game_owner_plugin: Rc<RefCell<Option<String>>>,
     pub debug_output_pending_open: Rc<Cell<bool>>,
     pub debug_output_pending_title: Rc<RefCell<Option<String>>>,
@@ -1030,6 +1032,8 @@ impl LuaVm {
         let game_pending_open = Rc::new(RefCell::new(None));
         let game_pending_close = Rc::new(Cell::new(false));
         let game_pending_present = Rc::new(Cell::new(false));
+        let game_pending_fullscreen = Rc::new(Cell::new(None));
+        let game_is_fullscreen = Rc::new(Cell::new(false));
         let game_owner_plugin = Rc::new(RefCell::new(None));
         let debug_output_pending_open = Rc::new(Cell::new(false));
         let debug_output_pending_title = Rc::new(RefCell::new(None));
@@ -1086,6 +1090,8 @@ impl LuaVm {
             game_pending_open,
             game_pending_close,
             game_pending_present,
+            game_pending_fullscreen,
+            game_is_fullscreen,
             game_owner_plugin,
             debug_output_pending_open,
             debug_output_pending_title,
@@ -3891,12 +3897,31 @@ impl LuaVm {
             game_tbl.set("has_palette", true)?;
             game_tbl.set("has_custom_font", true)?;
             game_tbl.set("has_indexed_sprites", true)?;
+            game_tbl.set("has_fullscreen", true)?;
+            let gfs_req = self.game_pending_fullscreen.clone();
+            let gfs_state = self.game_is_fullscreen.clone();
+            game_tbl.set(
+                "set_fullscreen",
+                self.lua.create_function(move |_, on: bool| {
+                    gfs_state.set(on);
+                    gfs_req.set(Some(on));
+                    Ok(on)
+                })?,
+            )?;
+
+            let gfs_state = self.game_is_fullscreen.clone();
+            game_tbl.set(
+                "is_fullscreen",
+                self.lua.create_function(move |_, ()| Ok(gfs_state.get()))?,
+            )?;
+
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
             let gpres = self.game_pending_present.clone();
             let gbinfo = self.game_backend_info.clone();
             let gowner = self.game_owner_plugin.clone();
+            let gfs_state = self.game_is_fullscreen.clone();
             game_tbl.set(
                 "open",
                 self.lua.create_function(move |lua, opts: Option<Table>| {
@@ -3906,6 +3931,7 @@ impl LuaVm {
                     let mut h = crate::game::DEFAULT_H;
                     let mut scale = 1u32;
                     let mut scale_auto = false;
+                    let mut fullscreen = false;
                     let mut fps = 30u32;
                     let mut title = "pyro game".to_string();
                     let mut explicit_backend: Option<String> = None;
@@ -3919,6 +3945,9 @@ impl LuaVm {
                         if let Some((s, auto)) = parse_game_scale_opt(&t)? {
                             scale = s;
                             scale_auto = auto;
+                        }
+                        if let Ok(Some(v)) = t.get::<Option<bool>>("fullscreen") {
+                            fullscreen = v;
                         }
                         if let Ok(Some(v)) = t.get::<Option<i64>>("fps") {
                             fps = v.clamp(16, 60) as u32;
@@ -3951,11 +3980,13 @@ impl LuaVm {
                     surf.fps = fps;
                     surf.title = title.clone();
                     *gs.borrow_mut() = Some(surf);
+                    gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
                         w,
                         h,
                         scale,
                         scale_auto,
+                        fullscreen,
                         title,
                         fps,
                         backend,
@@ -4938,6 +4969,7 @@ impl LuaVm {
             let gocl = self.game_on_close.clone();
             let gbinfo = self.game_backend_info.clone();
             let gowner = self.game_owner_plugin.clone();
+            let gfs_state = self.game_is_fullscreen.clone();
             let start_fn = self.lua.create_function(move |lua, opts: Option<Table>| {
                 let owner = current_plugin_id(lua);
                 *gowner.borrow_mut() = if owner.is_empty() { None } else { Some(owner) };
@@ -4945,6 +4977,7 @@ impl LuaVm {
                 let mut h = crate::game::DEFAULT_H;
                 let mut scale = 1u32;
                 let mut scale_auto = false;
+                let mut fullscreen = false;
                 let mut title = "pyro game".to_string();
                 let mut fps = crate::game::loop_state::DEFAULT_FPS;
                 let mut explicit_backend: Option<String> = None;
@@ -4961,6 +4994,9 @@ impl LuaVm {
                     if let Some((s, auto)) = parse_game_scale_opt(&t)? {
                         scale = s;
                         scale_auto = auto;
+                    }
+                    if let Ok(Some(v)) = t.get::<Option<bool>>("fullscreen") {
+                        fullscreen = v;
                     }
                     if let Ok(v) = t.get::<String>("title") {
                         title = v;
@@ -5023,11 +5059,13 @@ impl LuaVm {
                     surf.scale = scale;
                     surf.fps = fps;
                     *gs.borrow_mut() = Some(surf);
+                    gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
                         w,
                         h,
                         scale,
                         scale_auto,
+                        fullscreen,
                         title,
                         fps,
                         backend,
@@ -16152,6 +16190,27 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 assert_eq!(surf.fb[0], crate::game::pack_rgb(0xff, 0xc8, 0x2a));
             }
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_fullscreen_api() {
+            let vm = make_vm();
+            vm.lua
+                .load(
+                    r#"
+                    assert(pyro.game.has_fullscreen == true)
+                    assert(pyro.game.is_fullscreen() == false)
+                    pyro.game.open({ w = 1280, h = 720, fullscreen = true })
+                    assert(pyro.game.is_fullscreen() == true)
+                    pyro.game.set_fullscreen(false)
+                    assert(pyro.game.is_fullscreen() == false)
+                    pyro.game.start({ w = 640, h = 480, fullscreen = true })
+                    assert(pyro.game.is_fullscreen() == true)
+                    "#,
+                )
+                .exec()
+                .unwrap();
+            assert_eq!(vm.game_pending_open.borrow().as_ref().unwrap().fullscreen, true);
         }
 
         #[test]
