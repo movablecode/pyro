@@ -744,6 +744,7 @@ pub struct LuaVm {
     pub console_repl_pending_open: Rc<Cell<bool>>,
     game_sprite_cache: Rc<RefCell<crate::game::sprite::SpriteCache>>,
     game_sprites: Rc<RefCell<std::collections::HashMap<u32, std::sync::Arc<crate::game::sprite::Sprite>>>>,
+    game_anims: Rc<RefCell<std::collections::HashMap<u32, crate::game::apng::ApngAnim>>>,
     game_next_sprite: Rc<Cell<u32>>,
     game_fonts: Rc<RefCell<std::collections::HashMap<u32, crate::game::ttf_font::GameFont>>>,
     game_next_font: Rc<Cell<u32>>,
@@ -1042,6 +1043,7 @@ impl LuaVm {
             crate::game::sprite::DEFAULT_CACHE_CAP,
         )));
         let game_sprites = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let game_anims = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let game_next_sprite = Rc::new(Cell::new(1));
         let game_fonts = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let game_next_font = Rc::new(Cell::new(1));
@@ -1098,6 +1100,7 @@ impl LuaVm {
             console_repl_pending_open,
             game_sprite_cache,
             game_sprites,
+            game_anims,
             game_next_sprite,
             game_fonts,
             game_next_font,
@@ -3898,6 +3901,7 @@ impl LuaVm {
             game_tbl.set("has_custom_font", true)?;
             game_tbl.set("has_indexed_sprites", true)?;
             game_tbl.set("has_fullscreen", true)?;
+            game_tbl.set("has_apng", true)?;
             let gfs_req = self.game_pending_fullscreen.clone();
             let gfs_state = self.game_is_fullscreen.clone();
             game_tbl.set(
@@ -4524,10 +4528,64 @@ impl LuaVm {
             )?;
 
             let sreg = self.game_sprites.clone();
+            let areg = self.game_anims.clone();
             game_tbl.set(
                 "free_sprite",
                 self.lua.create_function(move |_, h: u32| {
                     sreg.borrow_mut().remove(&h);
+                    areg.borrow_mut().remove(&h);
+                    Ok(())
+                })?,
+            )?;
+
+            let areg = self.game_anims.clone();
+            let snext = self.game_next_sprite.clone();
+            let proot = self.plugins_root.clone();
+            game_tbl.set(
+                "load_anim",
+                self.lua.create_function(move |lua, path: String| {
+                    let mut roots = Vec::new();
+                    if let Some(p) = proot.borrow().clone() {
+                        roots.push(p);
+                    }
+                    if let Ok(cwd) = std::env::current_dir() {
+                        roots.push(cwd);
+                    }
+                    let anim = match crate::game::apng::ApngAnim::load_sandboxed(&path, &roots) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return Ok((
+                                LuaValue::Nil,
+                                LuaValue::String(lua.create_string(&e)?),
+                                LuaValue::Nil,
+                                LuaValue::Nil,
+                                LuaValue::Nil,
+                            ));
+                        }
+                    };
+                    let h = snext.get();
+                    snext.set(h.saturating_add(1).max(1));
+                    let (w, ht, fc) = (anim.w, anim.h, anim.frame_count);
+                    let delays = lua.create_table()?;
+                    for (i, &ms) in anim.delays_ms.iter().enumerate() {
+                        delays.raw_set(i + 1, ms)?;
+                    }
+                    areg.borrow_mut().insert(h, anim);
+                    Ok((
+                        LuaValue::Integer(h as i64),
+                        LuaValue::Integer(w as i64),
+                        LuaValue::Integer(ht as i64),
+                        LuaValue::Integer(fc as i64),
+                        LuaValue::Table(delays),
+                    ))
+                })?,
+            )?;
+
+            let areg = self.game_anims.clone();
+            game_tbl.set(
+                "free_anim",
+                self.lua.create_function(move |_, h: u32| {
+                    areg.borrow_mut().remove(&h);
                     Ok(())
                 })?,
             )?;
@@ -4628,6 +4686,7 @@ impl LuaVm {
 
             let gs = self.game_surface.clone();
             let sreg = self.game_sprites.clone();
+            let areg = self.game_anims.clone();
             game_tbl.set(
                 "sprite",
                 self.lua.create_function(
@@ -4638,12 +4697,25 @@ impl LuaVm {
                                 "pyro.game is not open — call pyro.game.open() first".into(),
                             ));
                         };
-                        let spr = sreg.borrow().get(&h).cloned().ok_or_else(|| {
-                            mlua::Error::RuntimeError(format!("unknown sprite handle {h}"))
-                        })?;
+                        let is_anim = areg.borrow().contains_key(&h);
+                        let (spr_w, spr_h) = if is_anim {
+                            let reg = areg.borrow();
+                            let a = reg.get(&h).unwrap();
+                            (a.w, a.h)
+                        } else {
+                            let reg = sreg.borrow();
+                            let spr = reg.get(&h).ok_or_else(|| {
+                                mlua::Error::RuntimeError(format!("unknown sprite handle {h}"))
+                            })?;
+                            (spr.w, spr.h)
+                        };
                         let mut sopts = crate::game::sprite::SpriteOpts::default();
                         let mut src_rect: Option<(u32, u32, u32, u32)> = None;
+                        let mut frame_idx = 0u32;
                         if let Some(t) = opts {
+                            if let Ok(Some(fi)) = t.get::<Option<i64>>("frame") {
+                                frame_idx = fi.max(0) as u32;
+                            }
                             if let Ok(v) = t.get::<bool>("flip_x") {
                                 sopts.flip_x = v;
                             }
@@ -4681,8 +4753,8 @@ impl LuaVm {
                             if let Ok(Some(src)) = t.get::<Option<Table>>("src") {
                                 let sx: i64 = src.get::<Option<i64>>("x")?.unwrap_or(0);
                                 let sy: i64 = src.get::<Option<i64>>("y")?.unwrap_or(0);
-                                let sw: i64 = src.get::<Option<i64>>("w")?.unwrap_or(spr.w as i64);
-                                let sh: i64 = src.get::<Option<i64>>("h")?.unwrap_or(spr.h as i64);
+                                let sw: i64 = src.get::<Option<i64>>("w")?.unwrap_or(spr_w as i64);
+                                let sh: i64 = src.get::<Option<i64>>("h")?.unwrap_or(spr_h as i64);
                                 if sx < 0 || sy < 0 || sw < 0 || sh < 0 {
                                     return Err(mlua::Error::RuntimeError(
                                         "sprite opts.src x/y/w/h must be >= 0".into(),
@@ -4692,6 +4764,14 @@ impl LuaVm {
                             }
                         }
                         sopts.alpha *= surf.global_alpha;
+                        if is_anim {
+                            let mut reg = areg.borrow_mut();
+                            let anim = reg.get_mut(&h).unwrap();
+                            anim.blit_frame(surf, frame_idx, x, y, sopts, src_rect)
+                                .map_err(mlua::Error::RuntimeError)?;
+                            return Ok(());
+                        }
+                        let spr = sreg.borrow().get(&h).cloned().unwrap();
                         if let Some((sx, sy, sw, sh)) = src_rect {
                             crate::game::sprite::blit_region(
                                 surf, &spr, sx, sy, sw, sh, x, y, sopts,
@@ -16188,6 +16268,57 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 let surf = guard.as_ref().unwrap();
                 // Verify UI pixel written after palette_apply() was NOT overwritten by present()
                 assert_eq!(surf.fb[0], crate::game::pack_rgb(0xff, 0xc8, 0x2a));
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_apng_load_anim_and_sprite_frame() {
+            let tmp = std::env::temp_dir().join(format!("pyro_lua_apng_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            let apng_path = tmp.join("walk.png");
+            {
+                let mut out = Vec::new();
+                {
+                    let mut enc = png::Encoder::new(&mut out, 2, 2);
+                    enc.set_color(png::ColorType::Indexed);
+                    enc.set_depth(png::BitDepth::Eight);
+                    enc.set_palette(vec![0, 0, 0, 255, 0, 0, 0, 255, 0]);
+                    enc.set_trns(vec![0, 255, 255]);
+                    enc.set_animated(2, 0).unwrap();
+                    enc.set_frame_delay(50, 1000).unwrap();
+                    let mut w = enc.write_header().unwrap();
+                    w.write_image_data(&[1, 1, 1, 1]).unwrap();
+                    w.set_frame_delay(100, 1000).unwrap();
+                    w.write_image_data(&[2, 2, 2, 2]).unwrap();
+                    w.finish().unwrap();
+                }
+                std::fs::write(&apng_path, out).unwrap();
+            }
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let abs = apng_path.to_string_lossy().replace('\\', "/");
+            let script = format!(
+                r##"
+                assert(pyro.game.has_apng == true)
+                pyro.game.open({{ w = 8, h = 8, title = "APNG" }})
+                local h, w, ht, fc, delays = pyro.game.load_anim("{abs}")
+                assert(h ~= nil, tostring(w))
+                assert(w == 2 and ht == 2 and fc == 2)
+                assert(delays[1] == 50 and delays[2] == 100)
+                pyro.game.clear("#000000")
+                pyro.game.sprite(h, 0, 0, {{ frame = 0 }})
+                pyro.game.sprite(h, 4, 0, {{ frame = 1, sx = 2, sy = 2, flip_x = true }})
+                pyro.game.free_anim(h)
+                "##
+            );
+            vm.lua.load(&script).exec().unwrap();
+            {
+                let guard = vm.game_surface.borrow();
+                let s = guard.as_ref().unwrap();
+                assert_eq!(s.fb[0], crate::game::pack_rgb(255, 0, 0)); // frame 0 red
+                assert_eq!(s.fb[4], crate::game::pack_rgb(0, 255, 0)); // frame 1 green
             }
             let _ = std::fs::remove_dir_all(&tmp);
         }
