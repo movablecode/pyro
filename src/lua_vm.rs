@@ -4814,6 +4814,16 @@ impl LuaVm {
                 })?,
             )?;
 
+            game_tbl.set(
+                "profile",
+                self.lua.create_function(|_, val: Option<bool>| {
+                    if let Some(on) = val {
+                        crate::game::loop_state::set_profile_enabled(on);
+                    }
+                    Ok(crate::game::loop_state::is_profile_enabled())
+                })?,
+            )?;
+
             let gloop = self.game_loop.clone();
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();

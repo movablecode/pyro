@@ -4,6 +4,9 @@ All notable changes to `pyro` are grouped by release date and milestone (minor v
 
 ## [2027-01-01] — v0.9.28
 
+### Added
+- **`pyro.game` frame loop stage profiler (`pyro.game.profile([bool])`, `PYRO_GAME_PROFILE=1`)**: optional per-stage diagnostic timing (off by default, zero overhead) measuring `gap`, `callback`, `sync`, `present_acquire` (`get_current_texture()`), `present_total`, and `editor_redraw`. Immediately logs slow stages (`>= 50 ms`) and emits a 1-second summary to `Debug Output` / diag logs.
+
 ### Fixed
 - **Debug Output append-only tailing**: Debug Output tab now uses append-only tailing (`format_append_since`, `append_log_tail`, `set_text_no_undo`) instead of rebuilding the full log and pushing it to the undo stack on every new line. Trims only leading lines beyond 2000 and preserves scroll/cursor position when scrolled up.
 - **`pyro.game` loop catch-up debt**: `GameLoop::step()` discards catch-up `accumulator` debt (`>= interval`) after frame stalls so early event-loop wakeups cannot fire rapid back-to-back burst frames; preserves sub-interval phase and exact `since_fire` `dt` reporting.

@@ -1,9 +1,174 @@
 //! Deterministic frame loop state & dt accumulator for `pyro.game` (G4a).
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_FPS: u32 = 60;
 pub const MAX_DT_SEC: f64 = 0.25;
+pub const SLOW_STAGE_MS: f64 = 50.0;
+
+// 0 = uninitialized, 1 = off, 2 = on
+static PROFILE_FLAG: AtomicU8 = AtomicU8::new(0);
+
+/// Whether per-stage game frame loop profiling is enabled (`PYRO_GAME_PROFILE=1` or `pyro.game.profile(true)`).
+#[inline]
+pub fn is_profile_enabled() -> bool {
+    match PROFILE_FLAG.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = std::env::var("PYRO_GAME_PROFILE")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
+            PROFILE_FLAG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Enable or disable per-stage game frame loop profiling at runtime.
+pub fn set_profile_enabled(on: bool) {
+    PROFILE_FLAG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageStats {
+    pub count: u32,
+    pub sum_ms: f64,
+    pub max_ms: f64,
+}
+
+impl StageStats {
+    #[inline]
+    pub fn record(&mut self, ms: f64) {
+        self.count = self.count.saturating_add(1);
+        self.sum_ms += ms;
+        if ms > self.max_ms {
+            self.max_ms = ms;
+        }
+    }
+
+    #[inline]
+    pub fn avg_ms(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum_ms / self.count as f64
+        }
+    }
+}
+
+/// Lightweight per-stage frame loop profiler (zero cost when disabled).
+#[derive(Clone, Debug)]
+pub struct FrameProfiler {
+    window_start: Instant,
+    last_frame_start: Option<Instant>,
+    pub gap: StageStats,
+    pub callback: StageStats,
+    pub sync: StageStats,
+    pub present_acquire: StageStats,
+    pub present_total: StageStats,
+    pub editor_redraw: StageStats,
+}
+
+impl Default for FrameProfiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameProfiler {
+    pub fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            last_frame_start: None,
+            gap: StageStats::default(),
+            callback: StageStats::default(),
+            sync: StageStats::default(),
+            present_acquire: StageStats::default(),
+            present_total: StageStats::default(),
+            editor_redraw: StageStats::default(),
+        }
+    }
+
+    pub fn note_frame_start(&mut self, now: Instant) -> Option<f64> {
+        let gap_ms = self
+            .last_frame_start
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+        self.last_frame_start = Some(now);
+        if let Some(g) = gap_ms {
+            self.gap.record(g);
+            if g >= SLOW_STAGE_MS {
+                crate::log_diag(&format!("[pyro.game.prof] SLOW gap={g:.2}ms"));
+            }
+        }
+        gap_ms
+    }
+
+    pub fn record_stage(&mut self, stage: &str, ms: f64) {
+        match stage {
+            "callback" => self.callback.record(ms),
+            "sync" => self.sync.record(ms),
+            "present_acquire" => self.present_acquire.record(ms),
+            "present_total" => self.present_total.record(ms),
+            "editor_redraw" => self.editor_redraw.record(ms),
+            _ => {}
+        }
+        if ms >= SLOW_STAGE_MS {
+            crate::log_diag(&format!("[pyro.game.prof] SLOW {stage}={ms:.2}ms"));
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        format!(
+            "[pyro.game.prof] 1s summary: frames={} gap(avg={:.2} max={:.2})ms cb(avg={:.2} max={:.2})ms sync(avg={:.2} max={:.2})ms acq(avg={:.2} max={:.2})ms pres(n={} avg={:.2} max={:.2})ms redraw(n={} avg={:.2} max={:.2})ms",
+            self.callback.count,
+            self.gap.avg_ms(),
+            self.gap.max_ms,
+            self.callback.avg_ms(),
+            self.callback.max_ms,
+            self.sync.avg_ms(),
+            self.sync.max_ms,
+            self.present_acquire.avg_ms(),
+            self.present_acquire.max_ms,
+            self.present_total.count,
+            self.present_total.avg_ms(),
+            self.present_total.max_ms,
+            self.editor_redraw.count,
+            self.editor_redraw.avg_ms(),
+            self.editor_redraw.max_ms,
+        )
+    }
+
+    pub fn maybe_emit_summary(&mut self, now: Instant) -> Option<String> {
+        if now.saturating_duration_since(self.window_start) < Duration::from_secs(1) {
+            return None;
+        }
+        let has_samples = self.callback.count > 0
+            || self.present_total.count > 0
+            || self.editor_redraw.count > 0;
+        let out = if has_samples {
+            let line = self.format_summary();
+            crate::log_diag(&line);
+            Some(line)
+        } else {
+            None
+        };
+        self.window_start = now;
+        self.gap = StageStats::default();
+        self.callback = StageStats::default();
+        self.sync = StageStats::default();
+        self.present_acquire = StageStats::default();
+        self.present_total = StageStats::default();
+        self.editor_redraw = StageStats::default();
+        out
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GameLoop {
@@ -282,5 +447,34 @@ mod tests {
             .expect("should fire after 18ms");
         assert!((dt - 0.018).abs() < 1e-6);
         assert_eq!(gl.frame_count, 1);
+    }
+
+    #[test]
+    fn test_frame_profiler_summary_and_reset() {
+        let prev = is_profile_enabled();
+        set_profile_enabled(true);
+        assert!(is_profile_enabled());
+        set_profile_enabled(false);
+        assert!(!is_profile_enabled());
+        set_profile_enabled(prev);
+
+        let mut prof = FrameProfiler::new();
+        let t0 = Instant::now();
+        assert_eq!(prof.note_frame_start(t0), None);
+        assert!(prof.note_frame_start(t0 + Duration::from_millis(16)).is_some());
+        prof.record_stage("callback", 2.5);
+        prof.record_stage("sync", 1.0);
+        prof.record_stage("present_acquire", 0.8);
+        prof.record_stage("present_total", 3.2);
+        prof.record_stage("editor_redraw", 4.0);
+        let summary = prof.format_summary();
+        assert!(summary.contains("frames=1"));
+        assert!(summary.contains("cb(avg=2.50 max=2.50)ms"));
+        assert!(summary.contains("acq(avg=0.80 max=0.80)ms"));
+        assert!(summary.contains("pres(n=1 avg=3.20 max=3.20)ms"));
+        assert!(summary.contains("redraw(n=1 avg=4.00 max=4.00)ms"));
+        assert!(prof.maybe_emit_summary(t0 + Duration::from_millis(500)).is_none());
+        assert!(prof.maybe_emit_summary(t0 + Duration::from_millis(1100)).is_some());
+        assert_eq!(prof.callback.count, 0);
     }
 }

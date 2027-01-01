@@ -481,7 +481,7 @@ impl GpuPresenter {
         Ok(())
     }
 
-    fn present(&mut self, surf: &GameSurface, win_w: u32, win_h: u32) -> Result<(), String> {
+    fn present(&mut self, surf: &GameSurface, win_w: u32, win_h: u32) -> Result<f64, String> {
         if win_w == 0 || win_h == 0 || surf.w == 0 || surf.h == 0 {
             return Ok(());
         }
@@ -538,6 +538,11 @@ impl GpuPresenter {
             );
         }
 
+        let acq_t0 = if crate::game::loop_state::is_profile_enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(err @ (wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated)) => {
@@ -546,10 +551,13 @@ impl GpuPresenter {
                     err, self.config.width, self.config.height
                 ));
                 try_configure_surface(&self.ctx.device, &self.surface, &self.config)?;
-                return Ok(());
+                return Ok(0.0);
             }
             Err(e) => return Err(format!("wgpu acquire failed: {e}")),
         };
+        let acquire_ms = acq_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -572,7 +580,7 @@ impl GpuPresenter {
         if let Some(err) = self.error_latch.take() {
             return Err(err);
         }
-        Ok(())
+        Ok(acquire_ms)
     }
 }
 
@@ -586,6 +594,8 @@ pub struct GameWindow {
     pub logical_w: u32,
     pub logical_h: u32,
     pub resolved_scale: u32,
+    /// Last `get_current_texture()` / CPU buffer acquire duration in ms (when profiling enabled).
+    pub last_acquire_ms: f64,
 }
 
 impl GameWindow {
@@ -778,6 +788,7 @@ impl GameWindow {
             logical_w,
             logical_h,
             resolved_scale: scale,
+            last_acquire_ms: 0.0,
         })
     }
 
@@ -830,7 +841,12 @@ impl GameWindow {
 
         #[cfg(feature = "gpu")]
         if let Some(gpu) = self.gpu.as_mut() {
-            if let Err(e) = gpu.present(surf, size.width, size.height) {
+            match gpu.present(surf, size.width, size.height) {
+                Ok(acq_ms) => {
+                    self.last_acquire_ms = acq_ms;
+                    return Ok(());
+                }
+                Err(e) => {
                 eprintln!("[pyro.game] GPU present error, falling back to CPU: {e}");
                 crate::log_diag(&format!("[pyro.game] GPU present error, falling back to CPU: {e}"));
                 self.gpu = None;
@@ -843,8 +859,7 @@ impl GameWindow {
                     softbuffer::Surface::new(&context, self.window.clone())
                         .map_err(|err| format!("failed to create game softbuffer surface: {err}"))?,
                 );
-            } else {
-                return Ok(());
+                }
             }
         }
 

@@ -64,6 +64,7 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale` (integer `1..=8` or `"auto"`), `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
+| `profile` | `pyro.game.profile([bool]) -> bool` | Queries or toggles per-stage frame loop timing diagnostics (off by default; can also be enabled via `PYRO_GAME_PROFILE=1`). Logs slow stages (`>= 50 ms`) immediately and emits a 1-second summary (`gap`, `callback`, `sync`, `present_acquire`, `present_total`, `editor_redraw`) to `Debug Output` / diag logs. |
 | `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws bitmap dot-matrix text (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8 }` or integer scale. ASCII glyphs are vertically centered to match 16 px Hangul height. |
 | `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
 

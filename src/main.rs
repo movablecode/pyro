@@ -4804,6 +4804,7 @@ struct PyroApp {
     tui: Rc<RefCell<PopupTui>>,
     tui_window: Option<TuiWindow>,
     game_window: Option<game::window::GameWindow>,
+    game_profiler: game::loop_state::FrameProfiler,
     debug_output_tabs: Vec<DebugOutputTab>,
     console_repls: RefCell<std::collections::HashMap<usize, console_repl::ConsoleRepl>>,
     pending_repl_cmds: RefCell<Vec<(usize, String)>>,
@@ -5130,6 +5131,7 @@ impl PyroApp {
             tui,
             tui_window: None,
             game_window: None,
+            game_profiler: game::loop_state::FrameProfiler::new(),
             debug_output_tabs: Vec::new(),
             console_repls: RefCell::new(std::collections::HashMap::new()),
             pending_repl_cmds: RefCell::new(Vec::new()),
@@ -8708,9 +8710,17 @@ impl PyroApp {
                 self.game_window.as_mut(),
                 self.lua_vm.game_surface.borrow().as_ref(),
             ) {
+                let prof = game::loop_state::is_profile_enabled();
+                let t0 = if prof { Some(std::time::Instant::now()) } else { None };
                 if let Err(e) = gw.present(surf) {
                     eprintln!("[pyro.game] present failed: {e}");
                     log_diag(&format!("[pyro.game] present failed: {e}"));
+                }
+                if let Some(start) = t0 {
+                    self.game_profiler
+                        .record_stage("present_acquire", gw.last_acquire_ms);
+                    self.game_profiler
+                        .record_stage("present_total", start.elapsed().as_secs_f64() * 1000.0);
                 }
                 *self.lua_vm.game_backend_info.borrow_mut() = gw.backend_info.clone();
             }
@@ -10169,10 +10179,27 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             let now = std::time::Instant::now();
             let dt_opt = self.lua_vm.game_loop.borrow_mut().tick_now(now);
             if let Some(dt) = dt_opt {
+                let prof = game::loop_state::is_profile_enabled();
+                if prof {
+                    self.game_profiler.note_frame_start(now);
+                }
+                let cb_t0 = if prof { Some(std::time::Instant::now()) } else { None };
                 self.lua_vm.dispatch_game_frame(dt);
+                if let Some(t) = cb_t0 {
+                    self.game_profiler
+                        .record_stage("callback", t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let sync_t0 = if prof { Some(std::time::Instant::now()) } else { None };
                 self.sync_game_window(Some(event_loop));
+                if let Some(t) = sync_t0 {
+                    self.game_profiler
+                        .record_stage("sync", t.elapsed().as_secs_f64() * 1000.0);
+                }
                 if let Some(gw) = &self.game_window {
                     gw.request_redraw();
+                }
+                if prof {
+                    self.game_profiler.maybe_emit_summary(std::time::Instant::now());
                 }
             }
             let after = std::time::Instant::now();
@@ -10341,8 +10368,18 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                         self.game_window.as_mut(),
                         self.lua_vm.game_surface.borrow().as_ref(),
                     ) {
+                        let prof = game::loop_state::is_profile_enabled();
+                        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
                         if let Err(e) = gw.present(surf) {
                             eprintln!("[pyro.game] present error: {e}");
+                        }
+                        if let Some(start) = t0 {
+                            self.game_profiler
+                                .record_stage("present_acquire", gw.last_acquire_ms);
+                            self.game_profiler.record_stage(
+                                "present_total",
+                                start.elapsed().as_secs_f64() * 1000.0,
+                            );
                         }
                     }
                 }
@@ -13345,7 +13382,15 @@ impl ApplicationHandler<UserEvent> for PyroApp {
             WindowEvent::RedrawRequested => {
                 self.window_geometry_tick();
                 self.hot_exit_tick();
-                if self.render_current_frame() {
+                let prof = game::loop_state::is_profile_enabled();
+                let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                let exit = self.render_current_frame();
+                if let Some(start) = t0 {
+                    self.game_profiler
+                        .record_stage("editor_redraw", start.elapsed().as_secs_f64() * 1000.0);
+                    self.game_profiler.maybe_emit_summary(std::time::Instant::now());
+                }
+                if exit {
                     event_loop.exit();
                 }
             }
