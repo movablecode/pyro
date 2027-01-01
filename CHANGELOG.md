@@ -2,6 +2,11 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.29
+
+### Added
+- **Custom TTF/OTF font loading for `pyro.game` (`src/game/ttf_font.rs`, reusing `cosmic-text`, zero new dependencies)**: `has_custom_font`, `load_font(path, size, opts)`, `set_font(handle|nil)`, `free_font(handle)`, and per-call `opts.font` on `text`/`text_width`. Supports full Unicode Hangul (11,172 syllables + Jamo + ASCII), crisp pixel-font thresholding (default, e.g. Galmuri11 Bold OFL) or optional AA (`aa = true`), plugin-dir sandboxing, and identical CPU/GPU rendering on `GameSurface`. Built-in bitmap font remains the default.
+
 ## [2027-01-01] — v0.9.28
 
 ### Added
