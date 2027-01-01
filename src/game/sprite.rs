@@ -11,12 +11,25 @@ use crate::game::{pack_rgb, BlendMode, GameSurface};
 
 pub const DEFAULT_CACHE_CAP: usize = 128;
 
-/// Sprite pixel buffer: straight ARGB (`0xAARRGGBB`) packed `u32`.
+/// Pixel storage for a `Sprite`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpriteData {
+    /// Full 32-bit straight ARGB (`0xAARRGGBB`) — existing RGBA PNG/WebP path.
+    Rgba(Vec<u32>),
+    /// 8-bit indexed palette sprite (1 byte/pixel + per-image ARGB palette).
+    /// Keeps resident memory ~4x smaller for PNG color-type-3 indexed sprites.
+    Indexed {
+        indices: Vec<u8>,
+        palette: Vec<u32>,
+    },
+}
+
+/// Sprite pixel buffer: either 32-bit straight ARGB or 8-bit indexed + palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sprite {
     pub w: u32,
     pub h: u32,
-    pub px: Vec<u32>,
+    pub data: SpriteData,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,10 +200,167 @@ impl Sprite {
             let b = ch[2] as u32;
             px.push((a << 24) | (r << 16) | (g << 8) | b);
         }
-        Ok(Self { w, h, px })
+        Ok(Self {
+            w,
+            h,
+            data: SpriteData::Rgba(px),
+        })
     }
 
-    /// Decode a PNG or WebP image from encoded bytes (magic-byte detected) into straight ARGB (`0xAARRGGBB`).
+    /// Return the straight ARGB (`0xAARRGGBB`) value of flat pixel `idx`.
+    #[inline]
+    pub fn pixel_at(&self, idx: usize) -> u32 {
+        match &self.data {
+            SpriteData::Rgba(px) => px.get(idx).copied().unwrap_or(0),
+            SpriteData::Indexed { indices, palette } => indices
+                .get(idx)
+                .and_then(|&pi| palette.get(pi as usize).copied())
+                .unwrap_or(0),
+        }
+    }
+
+    /// `true` if stored as 1 byte/pixel indexed data + per-image palette.
+    #[inline]
+    pub fn is_indexed(&self) -> bool {
+        matches!(self.data, SpriteData::Indexed { .. })
+    }
+
+    /// Number of palette entries (`0` for RGBA sprites).
+    #[inline]
+    pub fn palette_len(&self) -> usize {
+        match &self.data {
+            SpriteData::Rgba(_) => 0,
+            SpriteData::Indexed { palette, .. } => palette.len(),
+        }
+    }
+
+    /// Approximate resident heap bytes for pixel + palette storage.
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        match &self.data {
+            SpriteData::Rgba(px) => px.len() * std::mem::size_of::<u32>(),
+            SpriteData::Indexed { indices, palette } => {
+                indices.len() + palette.len() * std::mem::size_of::<u32>()
+            }
+        }
+    }
+
+    /// Materialize a temporary straight ARGB buffer (used only by infrequent helpers
+    /// such as extracting a palette from a palette PNG).
+    pub fn to_argb_vec(&self) -> Vec<u32> {
+        match &self.data {
+            SpriteData::Rgba(px) => px.clone(),
+            SpriteData::Indexed { indices, palette } => indices
+                .iter()
+                .map(|&pi| palette.get(pi as usize).copied().unwrap_or(0))
+                .collect(),
+        }
+    }
+
+    /// Decode a color-type-3 (indexed) PNG directly into 1-byte-per-pixel + palette
+    /// storage **without** expanding to RGBA. Returns `Ok(None)` for non-indexed PNGs.
+    pub fn try_load_indexed_png(bytes: &[u8], label: &str) -> Result<Option<Self>, String> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        // CRITICAL: keep palette indexed rather than expanding to RGB/RGBA.
+        decoder.set_transformations(png::Transformations::IDENTITY);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| format!("failed to read PNG header for {label}: {e}"))?;
+        let info = reader.info();
+        if info.color_type != png::ColorType::Indexed {
+            return Ok(None);
+        }
+        let w = info.width;
+        let h = info.height;
+        let bit_depth = info.bit_depth as u8;
+        let raw_pal = info
+            .palette
+            .as_ref()
+            .ok_or_else(|| format!("indexed PNG {label} is missing PLTE chunk"))?;
+        if raw_pal.len() < 3 {
+            return Err(format!("indexed PNG {label} has empty PLTE chunk"));
+        }
+        let pal_count = (raw_pal.len() / 3).min(256);
+        let trns = info.trns.as_deref().unwrap_or(&[]);
+        let mut palette = Vec::with_capacity(pal_count);
+        for i in 0..pal_count {
+            let r = raw_pal[i * 3] as u32;
+            let g = raw_pal[i * 3 + 1] as u32;
+            let b = raw_pal[i * 3 + 2] as u32;
+            let a = trns.get(i).copied().unwrap_or(255) as u32;
+            palette.push((a << 24) | (r << 16) | (g << 8) | b);
+        }
+
+        let buf_len = reader
+            .output_buffer_size()
+            .ok_or_else(|| format!("indexed PNG {label} output buffer size overflow"))?;
+        let mut raw = vec![0u8; buf_len];
+        let frame_info = reader
+            .next_frame(&mut raw)
+            .map_err(|e| format!("failed to decode indexed PNG frame for {label}: {e}"))?;
+        let row_bytes = frame_info.line_size;
+        let expected_px = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| format!("sprite dimensions overflow for {label}"))?;
+
+        let indices = match bit_depth {
+            8 => {
+                if row_bytes == w as usize && raw.len() >= expected_px {
+                    raw.truncate(expected_px);
+                    raw
+                } else {
+                    let mut out = Vec::with_capacity(expected_px);
+                    for y in 0..h as usize {
+                        let start = y * row_bytes;
+                        let end = (start + w as usize).min(raw.len());
+                        if start >= raw.len() {
+                            break;
+                        }
+                        out.extend_from_slice(&raw[start..end]);
+                    }
+                    out
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = (1u8 << bit_depth) - 1;
+                let pixels_per_byte = (8 / bit_depth) as usize;
+                let mut out = Vec::with_capacity(expected_px);
+                for y in 0..h as usize {
+                    let row_start = y * row_bytes;
+                    let mut written = 0usize;
+                    for b_off in 0..row_bytes {
+                        let Some(&byte) = raw.get(row_start + b_off) else {
+                            break;
+                        };
+                        for k in 0..pixels_per_byte {
+                            if written >= w as usize {
+                                break;
+                            }
+                            let shift = 8 - bit_depth * (k as u8 + 1);
+                            out.push((byte >> shift) & mask);
+                            written += 1;
+                        }
+                    }
+                }
+                out
+            }
+            other => {
+                return Err(format!(
+                    "unsupported indexed PNG bit depth {other} for {label}"
+                ));
+            }
+        };
+
+        Ok(Some(Self {
+            w,
+            h,
+            data: SpriteData::Indexed { indices, palette },
+        }))
+    }
+
+    /// Decode a PNG or WebP image from encoded bytes (magic-byte detected).
+    /// Color-type-3 indexed PNGs stay in 1-byte/pixel + per-image palette storage;
+    /// RGBA PNGs and WebP images keep the existing straight-ARGB path unchanged.
     pub fn load_from_bytes(bytes: &[u8], label: &str) -> Result<Self, String> {
         let format = image::guess_format(bytes)
             .map_err(|e| format!("failed to detect image format for {label}: {e}"))?;
@@ -198,6 +368,11 @@ impl Sprite {
             return Err(format!(
                 "unsupported sprite format {format:?} for {label} (only PNG/WebP supported)"
             ));
+        }
+        if format == image::ImageFormat::Png {
+            if let Some(indexed) = Self::try_load_indexed_png(bytes, label)? {
+                return Ok(indexed);
+            }
         }
         let img = image::load_from_memory_with_format(bytes, format)
             .map_err(|e| format!("failed to decode sprite {label}: {e}"))?
@@ -275,10 +450,10 @@ fn sample_bilinear_region(
     let ty = (fy - y0 as f32).clamp(0.0, 1.0);
 
     let sw = sprite.w as usize;
-    let p00 = sprite.px[(y0 as usize) * sw + (x0 as usize)];
-    let p10 = sprite.px[(y0 as usize) * sw + (x1 as usize)];
-    let p01 = sprite.px[(y1 as usize) * sw + (x0 as usize)];
-    let p11 = sprite.px[(y1 as usize) * sw + (x1 as usize)];
+    let p00 = sprite.pixel_at((y0 as usize) * sw + (x0 as usize));
+    let p10 = sprite.pixel_at((y0 as usize) * sw + (x1 as usize));
+    let p01 = sprite.pixel_at((y1 as usize) * sw + (x0 as usize));
+    let p11 = sprite.pixel_at((y1 as usize) * sw + (x1 as usize));
 
     let ch = |shift: u32| -> u32 {
         let top = lerp_u8(
@@ -427,22 +602,56 @@ pub fn blit_region(
     if use_nearest {
         let isx = sx.round() as u32;
         let isy = sy.round() as u32;
-        for py in y0..y1 {
-            let local_y = (py - dy) as u32;
-            let oy = (local_y / isy).min(rh - 1);
-            let sy_idx = src_y + if opts.flip_y { rh - 1 - oy } else { oy };
-            let src_row = (sy_idx as usize) * sw;
-            let dst_row = (py as usize) * stride;
-            for px in x0..x1 {
-                let local_x = (px - dx) as u32;
-                let ox = (local_x / isx).min(rw - 1);
-                let sx_idx = src_x + if opts.flip_x { rw - 1 - ox } else { ox };
-                let mut src_px = sprite.px[src_row + (sx_idx as usize)];
-                if let Some(m) = light {
-                    src_px = apply_light_q8(src_px, m);
+        match &sprite.data {
+            SpriteData::Rgba(px_buf) => {
+                for py in y0..y1 {
+                    let local_y = (py - dy) as u32;
+                    let oy = (local_y / isy).min(rh - 1);
+                    let sy_idx = src_y + if opts.flip_y { rh - 1 - oy } else { oy };
+                    let src_row = (sy_idx as usize) * sw;
+                    let dst_row = (py as usize) * stride;
+                    for px in x0..x1 {
+                        let local_x = (px - dx) as u32;
+                        let ox = (local_x / isx).min(rw - 1);
+                        let sx_idx = src_x + if opts.flip_x { rw - 1 - ox } else { ox };
+                        let mut src_px = px_buf[src_row + (sx_idx as usize)];
+                        if let Some(m) = light {
+                            src_px = apply_light_q8(src_px, m);
+                        }
+                        let dst_idx = dst_row + (px as usize);
+                        surf.fb[dst_idx] =
+                            blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
+                    }
                 }
-                let dst_idx = dst_row + (px as usize);
-                surf.fb[dst_idx] = blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
+            }
+            SpriteData::Indexed { indices, palette } => {
+                let pal_len = palette.len();
+                for py in y0..y1 {
+                    let local_y = (py - dy) as u32;
+                    let oy = (local_y / isy).min(rh - 1);
+                    let sy_idx = src_y + if opts.flip_y { rh - 1 - oy } else { oy };
+                    let src_row = (sy_idx as usize) * sw;
+                    let dst_row = (py as usize) * stride;
+                    for px in x0..x1 {
+                        let local_x = (px - dx) as u32;
+                        let ox = (local_x / isx).min(rw - 1);
+                        let sx_idx = src_x + if opts.flip_x { rw - 1 - ox } else { ox };
+                        let pi = indices[src_row + (sx_idx as usize)] as usize;
+                        if pi >= pal_len {
+                            continue;
+                        }
+                        let mut src_px = palette[pi];
+                        if (src_px >> 24) == 0 {
+                            continue;
+                        }
+                        if let Some(m) = light {
+                            src_px = apply_light_q8(src_px, m);
+                        }
+                        let dst_idx = dst_row + (px as usize);
+                        surf.fb[dst_idx] =
+                            blend_onto_rgb(surf.fb[dst_idx], src_px, alpha_mult, mode);
+                    }
+                }
             }
         }
     } else {
@@ -826,13 +1035,15 @@ mod tests {
             .load_png_sandboxed(&format!("{}/assets/hero.png", pak_path.display()), &roots)
             .unwrap();
         assert_eq!((s_png.w, s_png.h), (4, 3));
-        assert_eq!(s_png.px[0], 0xFF14_78DC);
+        assert!(!s_png.is_indexed());
+        assert_eq!(s_png.pixel_at(0), 0xFF14_78DC);
 
         let s_webp = cache
             .load_png_sandboxed(&format!("{}/assets/bg.webp", pak_path.display()), &roots)
             .unwrap();
         assert_eq!((s_webp.w, s_webp.h), (4, 3));
-        assert_eq!((s_webp.px[0] >> 24) & 0xFF, 255);
+        assert!(!s_webp.is_indexed());
+        assert_eq!((s_webp.pixel_at(0) >> 24) & 0xFF, 255);
 
         // Cache hit on second load
         assert_eq!(cache.len(), 2);
@@ -874,12 +1085,12 @@ mod tests {
         let bg = Sprite {
             w: 1280,
             h: 720,
-            px: vec![0xFF20_3040; 1280 * 720],
+            data: SpriteData::Rgba(vec![0xFF20_3040; 1280 * 720]),
         };
         let char_spr = Sprite {
             w: 256,
             h: 512,
-            px: vec![0xC0D0_8040; 256 * 512],
+            data: SpriteData::Rgba(vec![0xC0D0_8040; 256 * 512]),
         };
         let frames = 120usize;
         let t0 = std::time::Instant::now();
@@ -901,5 +1112,131 @@ mod tests {
             "BENCH 1280x720 (bg + 4x 256x512 alpha): {:.2} ms/frame ({:.1} fps over {} frames)",
             ms_per_frame, fps, frames
         );
+    }
+
+    fn encode_indexed_png_193(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut plte = Vec::with_capacity(193 * 3);
+        let mut trns = Vec::with_capacity(193);
+        // Index 0 = fully transparent
+        plte.extend_from_slice(&[0, 0, 0]);
+        trns.push(0);
+        // 64 colors x alpha 85 / 170 / 255 = 192 entries (indices 1..=192)
+        for c in 0..64u8 {
+            let r = ((c & 3) * 85) as u8;
+            let g = (((c >> 2) & 3) * 85) as u8;
+            let b = (((c >> 4) & 3) * 85) as u8;
+            for &a in &[85u8, 170u8, 255u8] {
+                plte.extend_from_slice(&[r, g, b]);
+                trns.push(a);
+            }
+        }
+        assert_eq!(plte.len(), 193 * 3);
+        assert_eq!(trns.len(), 193);
+
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(plte);
+            enc.set_trns(trns);
+            let mut writer = enc.write_header().expect("png header");
+            writer.write_image_data(pixels).expect("png data");
+        }
+        out
+    }
+
+    #[test]
+    fn test_indexed_png_193_palette_trns_and_memory() {
+        let (w, h) = (256u32, 256u32);
+        let mut idx_px = Vec::with_capacity((w * h) as usize);
+        for i in 0..(w * h) {
+            idx_px.push((i % 193) as u8);
+        }
+        let png_bytes = encode_indexed_png_193(w, h, &idx_px);
+        let spr = Sprite::load_from_bytes(&png_bytes, "pal193.png").expect("load indexed");
+
+        assert!(spr.is_indexed());
+        assert_eq!(spr.palette_len(), 193);
+        assert_eq!((spr.w, spr.h), (w, h));
+        // Index 0 -> transparent
+        assert_eq!(spr.pixel_at(0), 0x0000_0000);
+        // Index 1 -> color 0 (0,0,0), alpha 85
+        assert_eq!((spr.pixel_at(1) >> 24) & 0xFF, 85);
+        // Index 2 -> color 0 (0,0,0), alpha 170
+        assert_eq!((spr.pixel_at(2) >> 24) & 0xFF, 170);
+        // Index 3 -> color 0 (0,0,0), alpha 255
+        assert_eq!((spr.pixel_at(3) >> 24) & 0xFF, 255);
+        // Index 192 -> color 63 (255,255,255), alpha 255
+        assert_eq!(spr.pixel_at(192), 0xFFFF_FFFF);
+
+        let rgba_equiv = Sprite {
+            w,
+            h,
+            data: SpriteData::Rgba(spr.to_argb_vec()),
+        };
+        let idx_bytes = spr.resident_bytes();
+        let rgba_bytes = rgba_equiv.resident_bytes();
+        assert_eq!(idx_bytes, (w * h) as usize + 193 * 4);
+        assert_eq!(rgba_bytes, (w * h) as usize * 4);
+        let ratio = rgba_bytes as f64 / idx_bytes as f64;
+        eprintln!(
+            "[mem] 256x256 indexed(193)={} B vs rgba={} B ({:.2}x smaller)",
+            idx_bytes, rgba_bytes, ratio
+        );
+        assert!(ratio > 3.9);
+    }
+
+    #[test]
+    fn test_indexed_blit_matches_rgba_for_scale_and_flip() {
+        let (w, h) = (8u32, 6u32);
+        let mut idx_px = Vec::with_capacity((w * h) as usize);
+        for i in 0..(w * h) {
+            idx_px.push(((i * 7) % 193) as u8);
+        }
+        let png_bytes = encode_indexed_png_193(w, h, &idx_px);
+        let idx_spr = Sprite::load_from_bytes(&png_bytes, "blit.png").expect("load indexed");
+        assert!(idx_spr.is_indexed());
+        let rgba_spr = Sprite {
+            w,
+            h,
+            data: SpriteData::Rgba(idx_spr.to_argb_vec()),
+        };
+
+        let cases = [
+            SpriteOpts::default(),
+            SpriteOpts {
+                flip_x: true,
+                flip_y: false,
+                sx: 2.0,
+                sy: 2.0,
+                ..SpriteOpts::default()
+            },
+            SpriteOpts {
+                flip_x: false,
+                flip_y: true,
+                sx: 1.5,
+                sy: 1.5,
+                ..SpriteOpts::default()
+            },
+            SpriteOpts {
+                flip_x: true,
+                flip_y: true,
+                alpha: 0.7,
+                sx: 1.25,
+                sy: 1.75,
+                ..SpriteOpts::default()
+            },
+        ];
+
+        for (ci, opts) in cases.iter().enumerate() {
+            let mut s1 = GameSurface::new(32, 32);
+            let mut s2 = GameSurface::new(32, 32);
+            s1.clear([20, 40, 60, 255]);
+            s2.clear([20, 40, 60, 255]);
+            blit(&mut s1, &idx_spr, 2, 3, *opts);
+            blit(&mut s2, &rgba_spr, 2, 3, *opts);
+            assert_eq!(s1.fb, s2.fb, "mismatch in blit case {ci}");
+        }
     }
 }

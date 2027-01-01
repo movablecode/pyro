@@ -55,7 +55,7 @@ pub fn load_palette_png_sandboxed(path: &str, roots: &[impl AsRef<Path>]) -> Res
     let mut cache = SpriteCache::new(1);
     let root_bufs: Vec<std::path::PathBuf> = roots.iter().map(|r| r.as_ref().to_path_buf()).collect();
     let spr = cache.load_png_sandboxed(path, &root_bufs)?;
-    extract_palette_from_argb(&spr.px)
+    extract_palette_from_argb(&spr.to_argb_vec())
 }
 
 /// Extract unique visible RGB colors (alpha > 0) from straight ARGB pixels.

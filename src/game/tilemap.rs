@@ -173,7 +173,7 @@ mod tests {
             b, b, y, y,
             b, b, y, y,
         ];
-        Arc::new(Sprite { w: 4, h: 4, px })
+        Arc::new(Sprite { w: 4, h: 4, data: crate::game::sprite::SpriteData::Rgba(px) })
     }
 
     #[test]

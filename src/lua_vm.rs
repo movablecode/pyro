@@ -3890,6 +3890,7 @@ impl LuaVm {
             game_tbl.set("has_sprite_src", true)?;
             game_tbl.set("has_palette", true)?;
             game_tbl.set("has_custom_font", true)?;
+            game_tbl.set("has_indexed_sprites", true)?;
             let gs = self.game_surface.clone();
             let gopen = self.game_pending_open.clone();
             let gclose = self.game_pending_close.clone();
@@ -4497,6 +4498,24 @@ impl LuaVm {
                 self.lua.create_function(move |_, h: u32| {
                     sreg.borrow_mut().remove(&h);
                     Ok(())
+                })?,
+            )?;
+
+            let sreg = self.game_sprites.clone();
+            game_tbl.set(
+                "sprite_info",
+                self.lua.create_function(move |lua, h: u32| {
+                    let reg = sreg.borrow();
+                    let Some(spr) = reg.get(&h) else {
+                        return Ok(LuaValue::Nil);
+                    };
+                    let info = lua.create_table()?;
+                    info.set("w", spr.w)?;
+                    info.set("h", spr.h)?;
+                    info.set("indexed", spr.is_indexed())?;
+                    info.set("palette_len", spr.palette_len())?;
+                    info.set("bytes", spr.resident_bytes())?;
+                    Ok(LuaValue::Table(info))
                 })?,
             )?;
 

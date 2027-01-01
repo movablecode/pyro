@@ -44,8 +44,10 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `present` | `pyro.game.present()` | Presents the current framebuffer to the game window. |
 | `blend` | `pyro.game.blend(mode)` | Sets blend mode for subsequent sprite/tile draws: `"alpha"` (default, src-over), `"add"`, `"mul"`, or `"none"`. |
 | `alpha` | `pyro.game.alpha(a)` | Sets global alpha multiplier (`0.0..=1.0`) applied to subsequent sprite and tile draws. |
-| `load_sprite` | `pyro.game.load_sprite(path) -> handle, w, h` | Loads a `.png` sprite (sandboxed to plugins dir / cwd, LRU-cached). Returns `nil, err` on failure. |
+| `load_sprite` | `pyro.game.load_sprite(path) -> handle, w, h` | Loads a `.png`/`.webp` sprite (sandboxed to plugins dir / cwd, LRU-cached). Color-type-3 indexed PNGs (with optional `tRNS` alpha, e.g. 193-entry palette = transparent + 64 colors × alpha 85/170/255) stay stored in memory as **1 byte/pixel + per-image palette** (~4× less RAM than RGBA). Returns `nil, err` on failure. |
 | `free_sprite` | `pyro.game.free_sprite(handle)` | Releases a sprite handle. |
+| `sprite_info` | `pyro.game.sprite_info(handle) -> table \| nil` | Returns `{ w, h, indexed, palette_len, bytes }` describing the sprite's resident storage. |
+| `has_indexed_sprites` | capability flag | `true` when 8-bit indexed PNG sprites stay 1 byte/pixel + palette in memory. |
 | `sprite` | `pyro.game.sprite(handle, x, y[, opts])` | Blits a sprite at `(x, y)`. Options: `flip_x`, `flip_y`, `alpha`, `sx`, `sy` (integer scale uses nearest; fractional uses bilinear), `gain` (`>= 0`, default `1.0`), `tint` (`"#rrggbb"`/`"#rrggbbaa"`, default white; same meaning as `px.image`), `src = { x, y, w, h }` (atlas sub-rectangle, works with flip/scale/tint). |
 | `tilemap` | `pyro.game.tilemap({ tileset, tile_w, tile_h, cols, rows }) -> handle` | Creates a tilemap descriptor reusing a sprite handle as the tileset sheet. |
 | `tiles` | `pyro.game.tiles(handle, map, cam_x, cam_y)` | Draws a flat 1-based tile array (`0` = empty) with pixel camera offset `(cam_x, cam_y)` and viewport culling. |
