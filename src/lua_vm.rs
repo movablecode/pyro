@@ -7072,7 +7072,8 @@ end
             b_dir.cmp(&a_dir).then_with(|| a.cmp(b))
         });
 
-        for path in paths {
+        let mut grouped_paks_done = std::collections::HashSet::<String>::new();
+        for path in &paths {
             if path.is_dir() {
                 let dir_name = path
                     .file_name()
@@ -7191,6 +7192,120 @@ end
                 let _ = self.set_current_plugin(None);
             } else if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
                 if ext.eq_ignore_ascii_case("pak") {
+                    // Group companion multi-pak files (<plugin>.assets.pak, <plugin>.code.pak, <plugin>.patch.pak)
+                    // into an ordered PakStack; single <plugin>.pak behaves as a 1-layer stack.
+                    let (group_name, maybe_layer) = crate::pak::split_pak_group_and_layer(&path);
+                    if maybe_layer.is_some() {
+                        if !grouped_paks_done.insert(group_name.clone()) {
+                            continue;
+                        }
+                        let mut group_paths: Vec<(u8, String, PathBuf)> = Vec::new();
+                        for sibling in &paths {
+                            let is_pak = sibling
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("pak"));
+                            if !is_pak {
+                                continue;
+                            }
+                            let (gn, ml) = crate::pak::split_pak_group_and_layer(sibling);
+                            if gn == group_name {
+                                let lname = ml.unwrap_or_default();
+                                let rank = crate::pak::pak_layer_rank(&lname);
+                                group_paths.push((rank, lname, sibling.clone()));
+                            }
+                        }
+                        group_paths.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        let mut archives = Vec::new();
+                        for (_, _, gp) in &group_paths {
+                            match crate::pak::PakArchive::open(gp) {
+                                Ok(a) => {
+                                    let arc = std::sync::Arc::new(a);
+                                    crate::pak::register(arc.clone());
+                                    archives.push(arc);
+                                }
+                                Err(e) => {
+                                    eprintln!("[pyro-pak] WARN: skipping invalid pak '{}': {e}", gp.display());
+                                    errors.push((gp.display().to_string(), e));
+                                }
+                            }
+                        }
+                        if archives.is_empty() {
+                            continue;
+                        }
+                        let stack = std::sync::Arc::new(crate::pak::PakStack::new(
+                            group_name.clone(),
+                            archives,
+                        ));
+                        let manifest_src = match stack.read_string("pyro-plugin.moon") {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("[pyro-pak] WARN: multi-pak '{group_name}' missing pyro-plugin.moon: {e}");
+                                errors.push((group_name.clone(), e));
+                                continue;
+                            }
+                        };
+                        let manifest = match crate::plugin_manifest::parse_plugin_manifest_str(&self.lua, &manifest_src) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!("[pyro-pak] WARN: invalid manifest in multi-pak '{group_name}': {e}");
+                                errors.push((group_name.clone(), e));
+                                continue;
+                            }
+                        };
+                        if let Some(filter) = name_filter {
+                            if !filter.contains(&manifest.name) {
+                                continue;
+                            }
+                        }
+                        if !seen_names.insert(manifest.name.clone()) {
+                            eprintln!(
+                                "[pyro-pak] WARN: directory shadows multi-pak '{}' — directory wins",
+                                manifest.name
+                            );
+                            continue;
+                        }
+                        crate::pak::register_stack(stack.clone());
+                        self.plugin_bus_specs
+                            .borrow_mut()
+                            .insert(manifest.name.clone(), manifest.bus.clone());
+                        self.register_manifest_stubs(&manifest);
+                        let mut entry_rel = manifest.entry.replace('\\', "/");
+                        if !stack.contains(&entry_rel)
+                            && entry_rel == "init.moon"
+                            && stack.contains("init.lua")
+                        {
+                            entry_rel = "init.lua".to_string();
+                        }
+                        let top_path = crate::pak::highest_layer_path(&stack)
+                            .unwrap_or_else(|| path.clone());
+                        let entry_path = top_path.join(&entry_rel);
+                        let is_moon = entry_path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("moon"))
+                            .unwrap_or(true);
+                        let eager = manifest.activation.on_event.iter().any(|e| e == "startup");
+                        let idx = {
+                            let mut lp = self.lazy_plugins.borrow_mut();
+                            lp.push(LazyPluginEntry {
+                                manifest,
+                                dir: top_path,
+                                entry_path,
+                                is_moon,
+                                origin,
+                                activated: false,
+                            });
+                            lp.len() - 1
+                        };
+                        if eager {
+                            if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
+                                errors.push((path.display().to_string(), e));
+                            }
+                        }
+                        continue;
+                    }
+
                     let archive = match crate::pak::PakArchive::open(&path) {
                         Ok(a) => std::sync::Arc::new(a),
                         Err(e) => {
@@ -7385,6 +7500,9 @@ end
     fn read_plugin_source(path: &Path) -> Result<String, String> {
         let raw = path.to_string_lossy();
         if let Some((pak_path, inner_rel)) = crate::pak::split_pak_path(&raw) {
+            if let Some(stack) = crate::pak::get_stack_for_pak_path(&pak_path) {
+                return stack.read_string(&inner_rel);
+            }
             let archive = crate::pak::get_registered(&pak_path)
                 .ok_or_else(|| format!("pak archive not registered: {}", pak_path.display()))?;
             return archive.read_string(&inner_rel);
@@ -7398,9 +7516,16 @@ end
         pak_path: &Path,
         env: &Table,
     ) -> LuaResult<()> {
-        let Some(archive) = crate::pak::get_registered(pak_path) else {
-            return Ok(());
+        let stack_opt = crate::pak::get_stack(plugin_id)
+            .or_else(|| crate::pak::get_stack_for_pak_path(pak_path));
+        let archive_opt = if stack_opt.is_none() {
+            crate::pak::get_registered(pak_path)
+        } else {
+            None
         };
+        if stack_opt.is_none() && archive_opt.is_none() {
+            return Ok(());
+        }
         let fallback_req: Function = env
             .get::<Function>("require")
             .or_else(|_| self.lua.globals().get::<Function>("require"))?;
@@ -7433,11 +7558,23 @@ end
                 (format!("code/{rel_base}/init.moon"), true),
             ];
             for (rel, is_moon) in &candidates {
-                if archive.contains(rel) {
-                    let src = archive
-                        .read_string(rel)
-                        .map_err(mlua::Error::RuntimeError)?;
-                    let chunk_name = format!("@{}/{rel}", archive.path.display());
+                let hit = if let Some(ref st) = stack_opt {
+                    if st.contains(rel) {
+                        Some((st.read_string(rel), format!("@{}/{rel}", st.plugin_name)))
+                    } else {
+                        None
+                    }
+                } else if let Some(ref ar) = archive_opt {
+                    if ar.contains(rel) {
+                        Some((ar.read_string(rel), format!("@{}/{rel}", ar.path.display())))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((src_res, chunk_name)) = hit {
+                    let src = src_res.map_err(mlua::Error::RuntimeError)?;
                     let ret: LuaValue = if *is_moon {
                         let req_g: Function = lua.globals().get("require")?;
                         let ms: Table = req_g.call("moonscript.base")?;

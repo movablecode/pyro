@@ -80,7 +80,7 @@ In `index.json`, a package can advertise a `.pak` release alongside or instead o
 
 Games and large plugins can split distribution into multiple ordered `.pak` layers (for example `assets.pak` + `code.pak` + optional `patch.pak`):
 
-- **Overlay order (`PakStack`):** layers are read in order, with **later layers overriding earlier layers**. Single-pak plugins behave identically as a 1-layer stack, and development directories still take precedence over `.pak` files.
+- **Overlay order (`PakStack`):** layers are read in order, with **later layers overriding earlier layers**. Companion filenames follow `<plugin>.<layer>.pak` with deterministic priority order: `assets` (0) < `audio` (1) < `data` (2) < `code` (3) < other (4) < `patch` (5). The live plugin loader (`load_plugins_dir`), `read_plugin_source`, and `install_pak_scoped_require` all resolve through `PakStack`. Single-pak plugins behave identically as a 1-layer stack, and development directories still take precedence over `.pak` files.
 - **Per-pak index schema (backward compatible):** each package entry in the plugin index may declare an optional `paks` array alongside (or instead of) legacy `tarball_url` / `pak_url`:
   ```json
   {

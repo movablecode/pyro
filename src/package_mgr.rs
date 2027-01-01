@@ -1379,6 +1379,113 @@ pub fn install_pak_from_bytes(
     Ok(manifest)
 }
 
+fn pak_state_path(plugins_dir: &Path, pkg_name: &str) -> PathBuf {
+    plugins_dir
+        .join("installed")
+        .join(".pak-states")
+        .join(format!("{pkg_name}.json"))
+}
+
+fn load_pak_states(plugins_dir: &Path, pkg_name: &str) -> HashMap<String, InstalledPakState> {
+    let path = pak_state_path(plugins_dir, pkg_name);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let (Some(name), Some(filename), Some(version), Some(sha256)) = (
+                item.get("name").and_then(|v| v.as_str()),
+                item.get("filename").and_then(|v| v.as_str()),
+                item.get("version").and_then(|v| v.as_str()),
+                item.get("sha256").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            map.insert(
+                name.to_string(),
+                InstalledPakState {
+                    name: name.to_string(),
+                    filename: filename.to_string(),
+                    version: version.to_string(),
+                    sha256: sha256.to_string(),
+                    size,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn save_pak_states(
+    plugins_dir: &Path,
+    pkg_name: &str,
+    states: &[InstalledPakState],
+) -> Result<(), String> {
+    let path = pak_state_path(plugins_dir, pkg_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let arr: Vec<serde_json::Value> = states
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "filename": s.filename,
+                "version": s.version,
+                "sha256": s.sha256,
+                "size": s.size,
+            })
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&arr).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+/// Live multi-pak installer/updater called by `install_from_index_package`.
+/// Downloads only layers whose SHA-256 changed, validates `requires` / `min_assets_version`,
+/// verifies integrity before atomic rename, rolls back on failure, and persists per-pak state.
+pub fn install_multi_pak_from_index(
+    compiler_lua: &Lua,
+    plugins_dir: &Path,
+    pkg: &IndexPackage,
+    client: &dyn IndexHttpClient,
+    current_pyro: &str,
+) -> Result<PluginManifest, String> {
+    let installed_dir = plugins_dir.join("installed");
+    let existing = load_pak_states(plugins_dir, &pkg.name);
+    let (new_states, _updated) = apply_pak_updates(client, &installed_dir, &pkg.paks, &existing)?;
+
+    let mut ordered: Vec<(u8, String, std::sync::Arc<crate::pak::PakArchive>)> = Vec::new();
+    for spec in &pkg.paks {
+        let p = installed_dir.join(&spec.filename);
+        let arc = std::sync::Arc::new(crate::pak::PakArchive::open(&p)?);
+        ordered.push((
+            crate::pak::pak_layer_rank(&spec.name),
+            spec.name.clone(),
+            arc,
+        ));
+    }
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let stack = crate::pak::PakStack::new(
+        pkg.name.clone(),
+        ordered.into_iter().map(|(_, _, a)| a).collect(),
+    );
+    let manifest_src = stack.read_string("pyro-plugin.moon")?;
+    let manifest = crate::plugin_manifest::parse_plugin_manifest_str(compiler_lua, &manifest_src)?;
+    check_pyro_compat(
+        manifest.min_pyro.as_deref(),
+        manifest.max_pyro.as_deref(),
+        current_pyro,
+    )?;
+    save_pak_states(plugins_dir, &pkg.name, &new_states)?;
+    Ok(manifest)
+}
+
 pub fn install_from_index_package(
     compiler_lua: &Lua,
     plugins_dir: &Path,
@@ -1391,6 +1498,15 @@ pub fn install_from_index_package(
         pkg.max_pyro.as_deref(),
         current_pyro,
     )?;
+    if !pkg.paks.is_empty() {
+        return install_multi_pak_from_index(
+            compiler_lua,
+            plugins_dir,
+            pkg,
+            client,
+            current_pyro,
+        );
+    }
     if let Some((pak_url, pak_sha)) = pkg.effective_pak_target() {
         let bytes = client.download_bytes(pak_url)?;
         return install_pak_from_bytes(
@@ -3398,6 +3514,119 @@ mod tests {
         ];
         let err = apply_pak_updates(&good_http, &dir, &bad_ver, &installed).unwrap_err();
         assert!(err.contains("requires 'assets' >= 2.0.0"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_live_install_from_index_package_multi_pak_delta_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("pyro_live_idx_mp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("installed")).unwrap();
+
+        let lua = make_compiler_lua();
+        let lua = &lua;
+        let make_code_pak = |ver: &str| {
+            let manifest = format!(
+                "{{\n  name: 'mpgame'\n  version: '{ver}'\n  entry: 'init.lua'\n}}\n"
+            );
+            let mut out = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut out);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored);
+                z.start_file("pyro-plugin.moon", opts).unwrap();
+                std::io::Write::write_all(&mut z, manifest.as_bytes()).unwrap();
+                z.start_file("init.lua", opts).unwrap();
+                std::io::Write::write_all(&mut z, b"return true").unwrap();
+                z.finish().unwrap();
+            }
+            out.into_inner()
+        };
+        let assets_v1 = make_test_pak_bytes("art/bg.png", b"bg-v1");
+        let code_v1 = make_code_pak("1.0.0");
+        let code_v2 = make_code_pak("1.1.0");
+        let sha_a1 = sha256_hex(&assets_v1);
+        let sha_c1 = sha256_hex(&code_v1);
+        let sha_c2 = sha256_hex(&code_v2);
+
+        let make_pkg = |c_ver: &str, c_sha: &str, c_url: &str, min_assets: &str| IndexPackage {
+            name: "mpgame".into(),
+            version: c_ver.into(),
+            description: "Multi-pak game".into(),
+            author: "t".into(),
+            repo: "ex/mp".into(),
+            tag: format!("v{c_ver}"),
+            tarball_url: String::new(),
+            sha256: c_sha.into(),
+            pak_url: None,
+            pak_sha256: None,
+            paks: vec![
+                PakLayerSpec {
+                    name: "assets".into(),
+                    filename: "mpgame.assets.pak".into(),
+                    version: "1.0.0".into(),
+                    url: "https://ex/assets1".into(),
+                    sha256: sha_a1.clone(),
+                    size: assets_v1.len() as u64,
+                    requires: Default::default(),
+                },
+                PakLayerSpec {
+                    name: "code".into(),
+                    filename: "mpgame.code.pak".into(),
+                    version: c_ver.into(),
+                    url: c_url.into(),
+                    sha256: c_sha.into(),
+                    size: 100,
+                    requires: std::collections::BTreeMap::from([(
+                        "assets".into(),
+                        min_assets.into(),
+                    )]),
+                },
+            ],
+            min_pyro: None,
+            max_pyro: None,
+            vm: "main".into(),
+            permissions: vec![],
+            tags: vec![],
+            channel: "official".into(),
+            dependencies: Default::default(),
+        };
+
+        // 1) Initial install downloads both layers.
+        let http1 = MockPakHttp {
+            files: HashMap::from([
+                ("https://ex/assets1".into(), Ok(assets_v1.clone())),
+                ("https://ex/code1".into(), Ok(code_v1.clone())),
+            ]),
+            calls: Default::default(),
+        };
+        let pkg1 = make_pkg("1.0.0", &sha_c1, "https://ex/code1", "1.0.0");
+        let m1 = install_from_index_package(&lua, &dir, &pkg1, &http1, "0.9.32").unwrap();
+        assert_eq!(m1.version, "1.0.0");
+        assert_eq!(http1.calls.lock().unwrap().len(), 2);
+
+        // 2) Update only code -> live path downloads ONLY code, skipping unchanged assets!
+        let http2 = MockPakHttp {
+            files: HashMap::from([("https://ex/code2".into(), Ok(code_v2.clone()))]),
+            calls: Default::default(),
+        };
+        let pkg2 = make_pkg("1.1.0", &sha_c2, "https://ex/code2", "1.0.0");
+        let m2 = install_from_index_package(&lua, &dir, &pkg2, &http2, "0.9.32").unwrap();
+        assert_eq!(m2.version, "1.1.0");
+        assert_eq!(http2.calls.lock().unwrap().as_slice(), &["https://ex/code2"]);
+
+        // 3) Bad download fails and keeps code_v2 intact!
+        let http3 = MockPakHttp {
+            files: HashMap::from([("https://ex/code3".into(), Ok(b"broken".to_vec()))]),
+            calls: Default::default(),
+        };
+        let pkg3 = make_pkg("1.2.0", "deadbeef", "https://ex/code3", "1.0.0");
+        assert!(install_from_index_package(&lua, &dir, &pkg3, &http3, "0.9.32").is_err());
+        assert_eq!(
+            std::fs::read(dir.join("installed/mpgame.code.pak")).unwrap(),
+            code_v2
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

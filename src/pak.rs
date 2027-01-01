@@ -321,7 +321,6 @@ impl PakStack {
 }
 
 /// Register a multi-pak stack for `plugin_name`.
-#[allow(dead_code)]
 pub fn register_stack(stack: Arc<PakStack>) {
     if let Ok(mut reg) = stack_registry().lock() {
         reg.insert(stack.plugin_name.clone(), stack);
@@ -329,10 +328,55 @@ pub fn register_stack(stack: Arc<PakStack>) {
 }
 
 /// Look up a registered multi-pak stack by `plugin_name`.
-#[allow(dead_code)]
 pub fn get_stack(plugin_name: &str) -> Option<Arc<PakStack>> {
     let reg = stack_registry().lock().ok()?;
     reg.get(plugin_name).cloned()
+}
+
+/// Look up a registered multi-pak stack containing the given `.pak` file path.
+pub fn get_stack_for_pak_path(pak_path: &Path) -> Option<Arc<PakStack>> {
+    let canon = std::fs::canonicalize(pak_path).unwrap_or_else(|_| pak_path.to_path_buf());
+    let reg = stack_registry().lock().ok()?;
+    for stack in reg.values() {
+        if stack.layers.iter().any(|l| l.canonical_path == canon) {
+            return Some(stack.clone());
+        }
+    }
+    None
+}
+
+/// Layer priority rank for multi-pak companion naming (`<plugin>.<layer>.pak`).
+/// Lower rank loads first; higher rank overrides earlier layers.
+pub fn pak_layer_rank(layer_name: &str) -> u8 {
+    match layer_name.to_ascii_lowercase().as_str() {
+        "assets" | "asset" | "art" => 0,
+        "audio" | "sound" | "music" => 1,
+        "data" | "res" => 2,
+        "code" | "src" | "main" => 3,
+        "patch" | "hotfix" => 5,
+        _ => 4,
+    }
+}
+
+/// Parse a `.pak` filename stem into `(plugin_group, layer_name)`.
+/// E.g. `"mygame.assets.pak"` -> `("mygame", Some("assets"))`,
+///      `"mygame.pak"` -> `("mygame", None)`.
+pub fn split_pak_group_and_layer(path: &Path) -> (String, Option<String>) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plugin");
+    if let Some((prefix, suffix)) = stem.rsplit_once('.') {
+        if !prefix.is_empty() && !suffix.is_empty() {
+            return (prefix.to_string(), Some(suffix.to_string()));
+        }
+    }
+    (stem.to_string(), None)
+}
+
+/// Return the highest-priority layer path in this stack.
+pub fn highest_layer_path(stack: &PakStack) -> Option<PathBuf> {
+    stack.layers.last().map(|l| l.path.clone())
 }
 
 /// Remove a registered multi-pak stack.
@@ -353,11 +397,16 @@ pub fn unregister(pak_path: &Path) {
 }
 
 /// Read raw bytes from a `<pak_path>/<inner_rel>` virtual path, enforcing `allowed_roots`.
+/// Checks any registered multi-pak `PakStack` containing `pak_path` before falling back
+/// to the single archive.
 #[allow(dead_code)]
 pub fn read_virtual_bytes(raw: &str, allowed_roots: &[PathBuf]) -> Option<Result<Vec<u8>, String>> {
     let (pak_path, inner_rel) = split_pak_path(raw)?;
     let res = (|| {
         let archive = open_or_get_under_roots(&pak_path, allowed_roots)?;
+        if let Some(stack) = get_stack_for_pak_path(&archive.canonical_path) {
+            return stack.read_bytes(&inner_rel);
+        }
         archive.read_bytes(&inner_rel)
     })();
     Some(res)
@@ -824,9 +873,81 @@ mod tests {
 
         register_stack(s3.clone());
         assert_eq!(get_stack("game").unwrap().layer_count(), 3);
+        assert!(get_stack_for_pak_path(&p_assets).is_some());
+        assert!(get_stack_for_pak_path(&p_code).is_some());
+        assert!(get_stack_for_pak_path(&p_patch).is_some());
         unregister_stack("game");
         assert!(get_stack("game").is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_live_multi_pak_loader_overlay_and_dir_shadow() {
+        let root = std::env::temp_dir().join(format!("pyro_live_multipak_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inst = root.join("installed");
+        std::fs::create_dir_all(&inst).unwrap();
+
+        let p_assets = inst.join("livegame.assets.pak");
+        let p_code = inst.join("livegame.code.pak");
+        let p_patch = inst.join("livegame.patch.pak");
+
+        // assets.pak has NO manifest — only shared data & asset files.
+        make_raw_pak(
+            &p_assets,
+            &[
+                ("data/msg.lua", b"return 'from_assets'"),
+                ("art/only_asset.txt", b"asset-ok"),
+            ],
+        );
+        // code.pak has manifest + init.lua + overrides data/msg.lua.
+        make_raw_pak(
+            &p_code,
+            &[
+                (
+                    "pyro-plugin.moon",
+                    b"{\n  name: 'livegame'\n  version: '1.0.0'\n  entry: 'init.lua'\n  activation: { on_event: { 'startup' } }\n}\n",
+                ),
+                ("data/msg.lua", b"return 'from_code'"),
+                ("init.lua", b"_G.__LIVE_MP_MSG = require('data.msg')\n"),
+            ],
+        );
+
+        // 1) 2-pak load: code overrides assets.
+        let vm1 = make_vm();
+        let _errs1 = vm1.load_plugins_dir(&root);
+        let msg1: String = vm1.lua.globals().get("__LIVE_MP_MSG").unwrap();
+        assert_eq!(msg1, "from_code");
+        let stack = get_stack("livegame").expect("livegame stack registered");
+        assert_eq!(stack.layer_count(), 2);
+        assert_eq!(stack.read_bytes("art/only_asset.txt").unwrap(), b"asset-ok");
+
+        // 2) Add patch.pak -> 3-pak overlay: patch overrides code.
+        make_raw_pak(&p_patch, &[("data/msg.lua", b"return 'from_patch'")]);
+        let vm2 = make_vm();
+        let _errs2 = vm2.load_plugins_dir(&root);
+        let msg2: String = vm2.lua.globals().get("__LIVE_MP_MSG").unwrap();
+        assert_eq!(msg2, "from_patch");
+
+        // 3) Dev directory shadows entire multi-pak stack.
+        let dev_dir = inst.join("livegame");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::write(
+            dev_dir.join("pyro-plugin.moon"),
+            "{\n  name: 'livegame'\n  version: '9.9.9'\n  entry: 'init.lua'\n  activation: { on_event: { 'startup' } }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dev_dir.join("init.lua"), "_G.__LIVE_MP_MSG = 'from_dir'\n").unwrap();
+        let vm3 = make_vm();
+        let _errs3 = vm3.load_plugins_dir(&root);
+        let msg3: String = vm3.lua.globals().get("__LIVE_MP_MSG").unwrap();
+        assert_eq!(msg3, "from_dir");
+
+        unregister_stack("livegame");
+        unregister(&p_assets);
+        unregister(&p_code);
+        unregister(&p_patch);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
