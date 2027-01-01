@@ -2,6 +2,12 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [2027-01-01] — v0.9.28
+
+### Fixed
+- **Debug Output append-only tailing**: Debug Output tab now uses append-only tailing (`format_append_since`, `append_log_tail`, `set_text_no_undo`) instead of rebuilding the full log and pushing it to the undo stack on every new line. Trims only leading lines beyond 2000 and preserves scroll/cursor position when scrolled up.
+- **`pyro.game` loop catch-up debt**: `GameLoop::step()` discards catch-up `accumulator` debt (`>= interval`) after frame stalls so early event-loop wakeups cannot fire rapid back-to-back burst frames; preserves sub-interval phase and exact `since_fire` `dt` reporting.
+
 ## [2027-01-01] — v0.9.27
 
 ### Added
