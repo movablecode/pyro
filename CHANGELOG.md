@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.37] - 2027-01-02
+
+### Added
+- **Batched GPU sprite/shape compositor (`src/game/gpu_compositor.rs`)**: reuses existing `wgpu 25` with zero new dependencies.
+- Default `CompositorMode::Auto` enables GPU compositing automatically when the `gpu` display backend is active (no Lua changes required); adds `open({ compositor = "auto"|"gpu"|"cpu" })`, `compositor()`, `set_compositor()`, and `has_gpu_compositor` for explicit opt-out and safe CPU fallback.
+- Keeps 8-bit indexed sprites **1 byte/pixel** on GPU (`R8Uint` + 256×1 `Rgba8Unorm` palette LUT texture sampled in WGSL, preserving `tRNS` alpha); single render-pass / single `queue.submit` batching via `VertexStepMode::Instance`, hardware blend states (`Alpha`/`Add`/`Mul`/`None`), and hardware scissor `ClipRect`.
+- Adds pixel-exact CPU reference parity test (`test_draw_list_cpu_parity_all_core_ops`), `R8Uint` memory test, and `compositor` API tests. (Follow-up v0.9.38: GPU `text`, `circle`, `tiles`, `palette_apply`/dither, and `APNG` frames.)
+
 ## [0.9.36] - 2027-01-02
 
 ### Added
