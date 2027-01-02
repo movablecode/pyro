@@ -306,6 +306,13 @@ struct GpuPresenter {
     rgba_scratch: Vec<u8>,
     adapter_name: String,
     adapter_backend: String,
+    /// Lazily created when a game explicitly opts into `compositor = "gpu"`.
+    compositor: Option<crate::game::gpu_compositor::GpuCompositor>,
+    comp_rt_tex: Option<wgpu::Texture>,
+    comp_rt_view: Option<wgpu::TextureView>,
+    comp_rt_bg: Option<wgpu::BindGroup>,
+    comp_rt_w: u32,
+    comp_rt_h: u32,
 }
 
 #[cfg(feature = "gpu")]
@@ -425,6 +432,12 @@ impl GpuPresenter {
             rgba_scratch: Vec::new(),
             adapter_name,
             adapter_backend,
+            compositor: None,
+            comp_rt_tex: None,
+            comp_rt_view: None,
+            comp_rt_bg: None,
+            comp_rt_w: 0,
+            comp_rt_h: 0,
         };
         presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1))?;
         Ok(presenter)
@@ -506,36 +519,96 @@ impl GpuPresenter {
             try_configure_surface(&self.ctx.device, &self.surface, &self.config)?;
         }
         self.ensure_fb_texture(surf.w, surf.h)?;
-        let needed = (surf.w as usize) * (surf.h as usize) * 4;
-        if self.rgba_scratch.len() != needed {
-            self.rgba_scratch.resize(needed, 255);
-        }
-        for (dst, &px) in self.rgba_scratch.chunks_exact_mut(4).zip(surf.fb.iter()) {
-            dst[0] = ((px >> 16) & 0xFF) as u8;
-            dst[1] = ((px >> 8) & 0xFF) as u8;
-            dst[2] = (px & 0xFF) as u8;
-            dst[3] = 255;
-        }
-        if let Some(tex) = &self.fb_tex {
-            self.ctx.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &self.rgba_scratch,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(surf.w * 4),
-                    rows_per_image: Some(surf.h),
-                },
-                wgpu::Extent3d {
-                    width: surf.w,
-                    height: surf.h,
-                    depth_or_array_layers: 1,
-                },
-            );
+        let use_gpu_comp = surf.compositor_active == crate::game::CompositorMode::Gpu
+            && !surf.draw_list.has_cpu_fallback
+            && !surf.draw_list.is_empty();
+        if use_gpu_comp {
+            if self.compositor.is_none() {
+                self.compositor = Some(crate::game::gpu_compositor::GpuCompositor::new(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                ));
+            }
+            if self.comp_rt_tex.is_none() || self.comp_rt_w != surf.w || self.comp_rt_h != surf.h {
+                let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("pyro-game-comp-rt"),
+                    size: wgpu::Extent3d {
+                        width: surf.w,
+                        height: surf.h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("pyro-game-comp-rt-bg"),
+                    layout: &self.ctx.texture_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.ctx.sampler),
+                        },
+                    ],
+                });
+                self.comp_rt_tex = Some(tex);
+                self.comp_rt_view = Some(view);
+                self.comp_rt_bg = Some(bg);
+                self.comp_rt_w = surf.w;
+                self.comp_rt_h = surf.h;
+            }
+            if let (Some(comp), Some(rt_view)) = (&mut self.compositor, &self.comp_rt_view) {
+                comp.execute(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    rt_view,
+                    &surf.draw_list,
+                    surf.w,
+                    surf.h,
+                );
+            }
+        } else {
+            let needed = (surf.w as usize) * (surf.h as usize) * 4;
+            if self.rgba_scratch.len() != needed {
+                self.rgba_scratch.resize(needed, 255);
+            }
+            for (dst, &px) in self.rgba_scratch.chunks_exact_mut(4).zip(surf.fb.iter()) {
+                dst[0] = ((px >> 16) & 0xFF) as u8;
+                dst[1] = ((px >> 8) & 0xFF) as u8;
+                dst[2] = (px & 0xFF) as u8;
+                dst[3] = 255;
+            }
+            if let Some(tex) = &self.fb_tex {
+                self.ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.rgba_scratch,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(surf.w * 4),
+                        rows_per_image: Some(surf.h),
+                    },
+                    wgpu::Extent3d {
+                        width: surf.w,
+                        height: surf.h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
 
         let acq_t0 = if crate::game::loop_state::is_profile_enabled() {
@@ -573,7 +646,12 @@ impl GpuPresenter {
             light_tint: [1.0, 1.0, 1.0, 1.0],
             light_params: [1.0, 0.0, 0.0, 0.0],
         };
-        if let Some(bg) = &self.fb_bind_group {
+        let src_bg = if use_gpu_comp {
+            self.comp_rt_bg.as_ref().or(self.fb_bind_group.as_ref())
+        } else {
+            self.fb_bind_group.as_ref()
+        };
+        if let Some(bg) = src_bg {
             self.ctx.encode_quad(&view, bg, &uniforms);
         }
         output.present();

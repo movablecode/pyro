@@ -3902,6 +3902,39 @@ impl LuaVm {
             game_tbl.set("has_indexed_sprites", true)?;
             game_tbl.set("has_fullscreen", true)?;
             game_tbl.set("has_apng", true)?;
+            game_tbl.set("has_gpu_compositor", true)?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "compositor",
+                self.lua.create_function(move |_, ()| {
+                    let guard = gs.borrow();
+                    let mode = guard
+                        .as_ref()
+                        .map(|s| s.compositor_active)
+                        .unwrap_or(crate::game::CompositorMode::Cpu);
+                    Ok(mode.as_str())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            let gbinfo = self.game_backend_info.clone();
+            game_tbl.set(
+                "set_compositor",
+                self.lua.create_function(move |_, raw: String| {
+                    let req = crate::game::resolve_compositor_mode(Some(&raw))
+                        .map_err(mlua::Error::RuntimeError)?;
+                    let gpu_avail = cfg!(feature = "gpu")
+                        && gbinfo.borrow().active == crate::game::GameBackendMode::Gpu;
+                    let active = req.resolve_active(gpu_avail);
+                    if let Some(surf) = gs.borrow_mut().as_mut() {
+                        surf.compositor_requested = req;
+                        surf.compositor_active = active;
+                        surf.draw_list.clear();
+                    }
+                    Ok(active.as_str())
+                })?,
+            )?;
             let gfs_req = self.game_pending_fullscreen.clone();
             let gfs_state = self.game_is_fullscreen.clone();
             game_tbl.set(
@@ -3939,6 +3972,7 @@ impl LuaVm {
                     let mut fps = 30u32;
                     let mut title = "pyro game".to_string();
                     let mut explicit_backend: Option<String> = None;
+                    let mut explicit_compositor: Option<String> = None;
                     if let Some(t) = opts {
                         if let Ok(Some(v)) = t.get::<Option<i64>>("w") {
                             w = v.clamp(1, 4096) as u32;
@@ -3962,9 +3996,15 @@ impl LuaVm {
                         if let Ok(Some(v)) = t.get::<Option<String>>("backend") {
                             explicit_backend = Some(v);
                         }
+                        if let Ok(Some(v)) = t.get::<Option<String>>("compositor") {
+                            explicit_compositor = Some(v);
+                        }
                     }
                     let backend = crate::game::resolve_backend_mode(explicit_backend.as_deref())
                         .map_err(mlua::Error::RuntimeError)?;
+                    let compositor =
+                        crate::game::resolve_compositor_mode(explicit_compositor.as_deref())
+                            .map_err(mlua::Error::RuntimeError)?;
                     *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
                         requested: backend,
                         active: crate::game::GameBackendMode::Cpu,
@@ -3983,6 +4023,8 @@ impl LuaVm {
                     surf.scale = scale;
                     surf.fps = fps;
                     surf.title = title.clone();
+                    surf.compositor_requested = compositor;
+                    surf.compositor_active = crate::game::CompositorMode::Cpu;
                     *gs.borrow_mut() = Some(surf);
                     gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
@@ -3994,6 +4036,7 @@ impl LuaVm {
                         title,
                         fps,
                         backend,
+                        compositor,
                     });
                     gclose.set(false);
                     gpres.set(true);
@@ -4044,6 +4087,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.push_clear(col, surf.clip);
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Fill,
                         || surf.clear(col),
@@ -4063,6 +4109,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.push_fill(x, y, 1, 1, col, surf.blend, surf.clip);
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Fill,
                         || surf.pixel(x, y, col),
@@ -4083,6 +4132,9 @@ impl LuaVm {
                                 "pyro.game is not open — call pyro.game.open() first".into(),
                             ));
                         };
+                        if surf.compositor_requested.wants_gpu() {
+                            surf.draw_list.push_fill(x, y, w, h, col, surf.blend, surf.clip);
+                        }
                         crate::game::loop_state::profile_draw(
                             crate::game::loop_state::DrawKind::Fill,
                             || surf.fill(x, y, w, h, col),
@@ -4103,6 +4155,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.push_rect(x, y, w, h, col, surf.blend, surf.clip);
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Fill,
                         || surf.rect(x, y, w, h, col),
@@ -4122,6 +4177,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.push_line(x1, y1, x2, y2, col, surf.blend, surf.clip);
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Line,
                         || surf.line(x1, y1, x2, y2, col),
@@ -4141,6 +4199,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.mark_cpu_fallback();
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Other,
                         || surf.circle(cx, cy, r, col),
@@ -4160,6 +4221,9 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
+                    if surf.compositor_requested.wants_gpu() {
+                        surf.draw_list.mark_cpu_fallback();
+                    }
                     crate::game::loop_state::profile_draw(
                         crate::game::loop_state::DrawKind::Other,
                         || surf.fill_circle(cx, cy, r, col),
@@ -4210,6 +4274,9 @@ impl LuaVm {
                         && surf.palette.auto_apply
                         && !surf.palette.applied_this_frame
                     {
+                        if surf.compositor_requested.wants_gpu() {
+                            surf.draw_list.mark_cpu_fallback();
+                        }
                         crate::game::loop_state::profile_draw(
                             crate::game::loop_state::DrawKind::Dither,
                             || crate::game::palette::apply_on_present(surf),
@@ -4454,6 +4521,9 @@ impl LuaVm {
                             }
                         };
                         if surf.palette.enabled {
+                            if surf.compositor_requested.wants_gpu() {
+                                surf.draw_list.mark_cpu_fallback();
+                            }
                             crate::game::loop_state::profile_draw(
                                 crate::game::loop_state::DrawKind::Dither,
                                 || crate::game::palette::apply_to_surface(surf, rect),
@@ -4827,6 +4897,9 @@ impl LuaVm {
                         }
                         sopts.alpha *= surf.global_alpha;
                         if is_anim {
+                            if surf.compositor_requested.wants_gpu() {
+                                surf.draw_list.mark_cpu_fallback();
+                            }
                             let mut reg = areg.borrow_mut();
                             let anim = reg.get_mut(&h).unwrap();
                             crate::game::loop_state::profile_draw(
@@ -4837,6 +4910,17 @@ impl LuaVm {
                             return Ok(());
                         }
                         let spr = sreg.borrow().get(&h).cloned().unwrap();
+                        if surf.compositor_requested.wants_gpu() {
+                            surf.draw_list.push_sprite(
+                                spr.clone(),
+                                src_rect,
+                                x,
+                                y,
+                                sopts,
+                                surf.blend,
+                                surf.clip,
+                            );
+                        }
                         crate::game::loop_state::profile_draw(
                             crate::game::loop_state::DrawKind::Sprite,
                             || {
@@ -4899,6 +4983,9 @@ impl LuaVm {
                         for i in 1..=n {
                             let v: u32 = map_tbl.raw_get::<Option<u32>>(i)?.unwrap_or(0);
                             map.push(v);
+                        }
+                        if surf.compositor_requested.wants_gpu() {
+                            surf.draw_list.mark_cpu_fallback();
                         }
                         crate::game::loop_state::profile_draw(
                             crate::game::loop_state::DrawKind::Other,
@@ -5136,6 +5223,7 @@ impl LuaVm {
                 let mut title = "pyro game".to_string();
                 let mut fps = crate::game::loop_state::DEFAULT_FPS;
                 let mut explicit_backend: Option<String> = None;
+                let mut explicit_compositor: Option<String> = None;
                 let mut should_open = gs.borrow().is_none();
                 if let Some(t) = opts {
                     if let Ok(v) = t.get::<u32>("w") {
@@ -5161,6 +5249,10 @@ impl LuaVm {
                     }
                     if let Ok(Some(v)) = t.get::<Option<String>>("backend") {
                         explicit_backend = Some(v);
+                        should_open = true;
+                    }
+                    if let Ok(Some(v)) = t.get::<Option<String>>("compositor") {
+                        explicit_compositor = Some(v);
                         should_open = true;
                     }
                     if let Ok(f) = t.get::<Function>("on_frame") {
@@ -5194,6 +5286,9 @@ impl LuaVm {
                 }
                 let backend = crate::game::resolve_backend_mode(explicit_backend.as_deref())
                     .map_err(mlua::Error::RuntimeError)?;
+                let compositor =
+                    crate::game::resolve_compositor_mode(explicit_compositor.as_deref())
+                        .map_err(mlua::Error::RuntimeError)?;
                 if should_open {
                     *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
                         requested: backend,
@@ -5213,6 +5308,8 @@ impl LuaVm {
                     surf.title = title.clone();
                     surf.scale = scale;
                     surf.fps = fps;
+                    surf.compositor_requested = compositor;
+                    surf.compositor_active = crate::game::CompositorMode::Cpu;
                     *gs.borrow_mut() = Some(surf);
                     gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
@@ -5224,6 +5321,7 @@ impl LuaVm {
                         title,
                         fps,
                         backend,
+                        compositor,
                     });
                 }
                 let mut lp = gloop.borrow_mut();
@@ -5382,6 +5480,9 @@ impl LuaVm {
                             ));
                         };
                         let fh = opt_font.or_else(|| factive.get());
+                        if surf.compositor_requested.wants_gpu() {
+                            surf.draw_list.mark_cpu_fallback();
+                        }
                         let adv = crate::game::loop_state::profile_draw(
                             crate::game::loop_state::DrawKind::Text,
                             || {
@@ -16273,6 +16374,63 @@ pyro.bus.publish "live.ready", "PNT_UP"
             vm.lua.load("pyro.game.set_cursor('hidden')").exec().unwrap();
             assert!(vm.game_cursor_spec.borrow().is_some());
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_compositor_api_and_default_auto() {
+            let vm = make_vm();
+            vm.lua
+                .load(
+                    r##"
+                    assert(pyro.game.has_gpu_compositor == true)
+                    -- Before open (no active GPU backend), reports "cpu"
+                    assert(pyro.game.compositor() == "cpu")
+                    pyro.game.open({ w = 64, h = 64, title = "Comp Test" })
+                    -- Without active GPU backend (headless/test), "auto" falls back cleanly to "cpu"
+                    assert(pyro.game.compositor() == "cpu")
+                    -- Invalid value rejected
+                    local ok = pcall(function() pyro.game.set_compositor("invalid") end)
+                    assert(not ok)
+                    -- Requesting "gpu" or "auto" without an active GPU backend falls back cleanly to "cpu"
+                    assert(pyro.game.set_compositor("gpu") == "cpu")
+                    assert(pyro.game.set_compositor("auto") == "cpu")
+                    -- Explicit opt-out to "cpu" works
+                    assert(pyro.game.set_compositor("cpu") == "cpu")
+                    "##,
+                )
+                .exec()
+                .unwrap();
+
+            // Verify draw_list stays empty when explicitly opted out to Cpu
+            vm.lua
+                .load(
+                    r##"
+                    pyro.game.clear("#101018")
+                    pyro.game.fill(1, 1, 8, 8, "#ff0000")
+                    "##,
+                )
+                .exec()
+                .unwrap();
+            assert!(vm.game_surface.borrow().as_ref().unwrap().draw_list.is_empty());
+
+            // Verify default open() ("auto") records DrawList automatically for GPU backend
+            vm.lua
+                .load(
+                    r##"
+                    pyro.game.open({ w = 32, h = 32 })
+                    pyro.game.clear("#000000")
+                    pyro.game.fill(2, 2, 10, 10, "#00ff00")
+                    pyro.game.rect(4, 4, 12, 12, "#ffffff")
+                    pyro.game.line(0, 0, 31, 31, "#ff00ff")
+                    "##,
+                )
+                .exec()
+                .unwrap();
+            let guard = vm.game_surface.borrow();
+            let surf = guard.as_ref().unwrap();
+            assert_eq!(surf.compositor_requested, crate::game::CompositorMode::Auto);
+            assert!(!surf.draw_list.is_empty());
+            assert!(!surf.draw_list.has_cpu_fallback);
         }
 
         #[test]

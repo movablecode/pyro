@@ -6,6 +6,7 @@
 
 pub mod apng;
 pub mod font;
+pub mod gpu_compositor;
 pub mod hangul;
 pub mod loop_state;
 pub mod palette;
@@ -13,6 +14,8 @@ pub mod sprite;
 pub mod tilemap;
 pub mod ttf_font;
 pub mod window;
+
+pub use gpu_compositor::{resolve_compositor_mode, CompositorMode};
 
 pub const DEFAULT_W: u32 = 640;
 pub const DEFAULT_H: u32 = 480;
@@ -166,6 +169,8 @@ pub struct GameOpenRequest {
     pub title: String,
     pub fps: u32,
     pub backend: GameBackendMode,
+    /// Opt-in GPU sprite/shape compositor (defaults strictly to `Cpu`).
+    pub compositor: CompositorMode,
 }
 
 /// CPU-side logical framebuffer (`w x h`, `0x00RRGGBB`).
@@ -185,6 +190,12 @@ pub struct GameSurface {
     pub dirty: bool,
     /// Optional palette quantization + Bayer 8x8 ordered dithering filter (disabled by default).
     pub palette: palette::PaletteFilter,
+    /// Requested compositor mode (`"cpu"` by default; only `"gpu"` when explicitly opted in).
+    pub compositor_requested: CompositorMode,
+    /// Active compositor mode (only `Gpu` when requested AND GPU backend is active).
+    pub compositor_active: CompositorMode,
+    /// Per-frame GPU draw command list (empty/untouched when `compositor_requested == Cpu`).
+    pub draw_list: gpu_compositor::DrawList,
 }
 
 /// Parse `"#rrggbb"` or `"#rrggbbaa"` into `[r, g, b, a]`.
@@ -280,6 +291,9 @@ impl GameSurface {
             game_key_mode: false,
             dirty: true,
             palette: palette::PaletteFilter::new_disabled(),
+            compositor_requested: CompositorMode::Auto,
+            compositor_active: CompositorMode::Cpu,
+            draw_list: gpu_compositor::DrawList::default(),
         }
     }
 

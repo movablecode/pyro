@@ -30,7 +30,10 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`, integer `1..=8`, or `"auto"` to pick the largest integer scale fitting the primary monitor's work area after subtracting taskbar and window chrome), `fullscreen` (default `false`, opens in borderless fullscreen), `title` (window title), `fps` (default `30`). |
+| `open` | `pyro.game.open(opts)` | Initializes the framebuffer and opens the game window. Options: `w` (default `640`), `h` (default `480`), `scale` (default `1`, integer `1..=8`, or `"auto"` to pick the largest integer scale fitting the primary monitor's work area after subtracting taskbar and window chrome), `fullscreen` (default `false`, opens in borderless fullscreen), `title` (window title), `fps` (default `30`), `backend` (`"gpu"` default or `"cpu"`), `compositor` (`"auto"` default, `"gpu"`, or `"cpu"` — `"auto"` enables the GPU sprite/shape compositor automatically when the `gpu` backend is active and keeps indexed sprites 1 byte/pixel on GPU as `R8Uint` + 256×1 palette LUT texture; pass `"cpu"` to opt out). |
+| `has_gpu_compositor` | capability flag | `true` when the GPU sprite/shape compositor (`compositor = "auto" \| "gpu" \| "cpu"`) is supported. |
+| `compositor` | `pyro.game.compositor() -> "cpu" \| "gpu"` | Returns the active compositor mode (`"gpu"` when active on the GPU backend, `"cpu"` on fallback/headless/opt-out). Independent of display `backend`. |
+| `set_compositor` | `pyro.game.set_compositor("auto" \| "cpu" \| "gpu") -> "cpu" \| "gpu"` | Switches compositor mode at runtime. Requesting `"auto"` or `"gpu"` without an active GPU (`wgpu`) backend safely stays on `"cpu"`. |
 | `has_fullscreen` | capability flag | `true` when borderless fullscreen (`set_fullscreen`/`is_fullscreen`/`Alt+Enter`) is supported. |
 | `set_fullscreen` | `pyro.game.set_fullscreen(bool) -> bool` | Toggles borderless fullscreen on the game window's current monitor (restores previous size/position when turning off). |
 | `is_fullscreen` | `pyro.game.is_fullscreen() -> bool` | Returns whether the game window is currently in borderless fullscreen. |

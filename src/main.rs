@@ -8689,6 +8689,11 @@ impl PyroApp {
                         self.lua_vm.game_is_fullscreen.set(gw.is_fullscreen);
                         if let Some(surf) = self.lua_vm.game_surface.borrow_mut().as_mut() {
                             surf.scale = gw.resolved_scale;
+                            let gpu_active =
+                                gw.backend_info.active == game::GameBackendMode::Gpu
+                                    && cfg!(feature = "gpu");
+                            surf.compositor_active =
+                                surf.compositor_requested.resolve_active(gpu_active);
                         }
                         if let Some(surf) = self.lua_vm.game_surface.borrow().as_ref() {
                             if let Err(e) = gw.present(surf) {
@@ -16902,6 +16907,7 @@ mod g04_px {
             title: "Startup Test".to_string(),
             fps: 60,
             backend: game::GameBackendMode::Cpu,
+            compositor: game::CompositorMode::Cpu,
         });
         assert!(app.has_pending_game_window_ops());
         app.sync_game_window(None);
