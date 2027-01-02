@@ -2,6 +2,16 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.38] - 2027-01-02
+
+### Changed
+- **Breaking default change:** Default `compositor` is now **`"cpu"`** (explicit opt-in: games must pass `compositor = "gpu"` or `"auto"` to enable the GPU compositor; `compositor()`, `set_compositor()`, and `has_gpu_compositor` are preserved).
+
+### Added
+- Extend batched GPU compositor to cover `text` (built-in 8×8 ASCII, 16×16 Hangul, and custom TTF/OTF `GameFont` as `R8Uint` 1 B/px glyph masks), `circle`/`fill_circle` (exact midpoint/scanline `Fill`), `tiles` (culled `R8Uint` tileset quads), and indexed `APNG anim` frames keyed by `(handle, frame_idx)`.
+- Record `PaletteDither` commands with pixel-exact CPU reference parity (`mismatched == 0`), keeping safe `has_cpu_fallback = true` when `palette_apply`/auto-dither fires until the ping-pong post-process shader pass is verified on real GPU hardware.
+- Add `test_draw_list_cpu_parity_v0938_all_rest_ops` and lock default `"cpu"` in `test_compositor_mode_defaults_to_cpu` / `test_pyro_game_compositor_api_and_default_cpu`.
+
 ## [0.9.37] - 2027-01-02
 
 ### Added
