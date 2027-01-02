@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.39] - 2027-01-02
+
+### Added
+- Add `pyro.plugin.read_text(rel)`, `pyro.plugin.exists(rel)`, and `pyro.plugin.list([rel_dir])` reading through the current plugin's `PakStack` (`patch` > `code` > `assets`) or unpacked dev folder, strictly rejecting empty (except `list`), NUL, leading `/` or `\`, Windows drive letters, and `..` traversal.
+- Enforce topological load order for `manifest.dependencies` across all plugin tiers (`load_plugins_dir`) and report missing/incompatible versions via `pyro.log` (`[pyro-plugin] DEP_WARN: ...`) and the plugin load modal.
+- Log startup (`LOAD_ERROR`) and reload (`RELOAD_ERROR`) plugin load errors to `pyro.log` in addition to the editor modal.
+- Add `docs/plugins/api/plugin.md` and 3 unit tests covering 3-layer `PakStack`, dev folder + path rejection, and dependency ordering/warnings.
+
 ## [0.9.38] - 2027-01-02
 
 ### Changed
