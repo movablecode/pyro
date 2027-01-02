@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.40] - 2027-01-02
+
+### Fixed
+- Fix GPU compositor sRGB double-encoding brightness shift on sRGB swapchains (e.g. Windows Vulkan `Bgra8UnormSrgb`, `(44, 21, 8)` → `(115, 81, 50)`).
+- Keep `comp_rt_tex` render view as `Rgba8Unorm` (raw sRGB bytes, no write encode) and sample it via an `Rgba8UnormSrgb` view when presenting to an sRGB swapchain (`comp_rt_srgb` tracked for format changes), matching `fb_tex` 1:1 with 0 error.
+- Add `test_gpu_compositor_srgb_surface_no_double_encoding` reproducing the double-encode shift and verifying 0 channel error across all 256 byte values on both sRGB and linear swapchains.
+
 ## [0.9.39] - 2027-01-02
 
 ### Added
