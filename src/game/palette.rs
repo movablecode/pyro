@@ -246,6 +246,17 @@ impl PaletteFilter {
         Ok(())
     }
 
+    /// Snapshot the initialized 32³ LUT, 8×8 Bayer dither table, and `no_dither` flag
+    /// for recording a GPU `PaletteDither` command.
+    pub fn snapshot_for_gpu(&mut self) -> (std::sync::Arc<[u32]>, [[i16; 8]; 8], bool) {
+        self.ensure_initialized();
+        (
+            std::sync::Arc::from(self.lut.as_slice()),
+            self.dither_table,
+            self.strength <= 0.0,
+        )
+    }
+
     /// Apply palette quantization + Bayer 8x8 ordered dithering in-place to `fb`.
     /// `rect` is clamped to `(w, h)`; `None` processes the full surface.
     pub fn apply_to_buffer(&mut self, fb: &mut [u32], w: u32, h: u32, rect: Option<ClipRect>) {

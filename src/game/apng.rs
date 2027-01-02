@@ -534,6 +534,22 @@ impl ApngAnim {
         Ok(())
     }
 
+    /// Current frame index if any frame has been decoded into `current_data`.
+    #[inline]
+    pub fn current_frame(&self) -> Option<u32> {
+        self.current_frame
+    }
+
+    /// Clone the current decoded frame canvas as an `Arc<Sprite>` preserving
+    /// 8-bit indexed (`1 B/px`) storage for GPU texture caching.
+    pub fn snapshot_current_frame(&self) -> Arc<Sprite> {
+        Arc::new(Sprite {
+            w: self.w,
+            h: self.h,
+            data: self.current_data.clone(),
+        })
+    }
+
     /// Blit frame `frame` (0-based) onto `surf` with zero canvas buffer cloning.
     pub fn blit_frame(
         &mut self,

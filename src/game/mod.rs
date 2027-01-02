@@ -291,7 +291,7 @@ impl GameSurface {
             game_key_mode: false,
             dirty: true,
             palette: palette::PaletteFilter::new_disabled(),
-            compositor_requested: CompositorMode::Auto,
+            compositor_requested: CompositorMode::Cpu,
             compositor_active: CompositorMode::Cpu,
             draw_list: gpu_compositor::DrawList::default(),
         }
@@ -504,6 +504,75 @@ pub fn text_width_mixed(text: &str, opts: font::TextOpts) -> u32 {
         }
     }
     w
+}
+
+/// Record mixed ASCII (8x8) + Hangul (16x16) text onto `surf.draw_list` as batched
+/// `R8Uint` 1 B/px glyph mask quads (zero CPU fallback).
+pub fn record_text_mixed_gpu(
+    surf: &mut GameSurface,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: [u8; 4],
+    opts: font::TextOpts,
+) {
+    let scale = opts.scale.clamp(1, 8);
+    let ascii_y_off = (4 * scale) as i32;
+    let afont = font::Font8x8::builtin();
+    let hfont = hangul::HangulFont::builtin();
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            if let Some(bm) = afont.glyph(ch) {
+                let mut alpha = Vec::with_capacity(8 * 8);
+                for row in bm {
+                    for bit in (0..8).rev() {
+                        alpha.push(if (row >> bit) & 1 != 0 { 255 } else { 0 });
+                    }
+                }
+                let key = 0xA5_00_00_00_00_00_00_00u64 ^ (ch as u64);
+                surf.draw_list.push_glyph_mask(
+                    key,
+                    8,
+                    8,
+                    std::sync::Arc::from(alpha.as_slice()),
+                    cx,
+                    y + ascii_y_off,
+                    color,
+                    scale,
+                    true,
+                    surf.blend,
+                    surf.clip,
+                );
+                cx = cx.saturating_add((font::GLYPH_W * scale) as i32);
+            }
+        } else if let Some(bm) = hfont.glyph(ch) {
+            let mut alpha = Vec::with_capacity(16 * 16);
+            for row in 0..16 {
+                let b0 = bm[row * 2];
+                let b1 = bm[row * 2 + 1];
+                let bits = ((b0 as u16) << 8) | (b1 as u16);
+                for bit in (0..16).rev() {
+                    alpha.push(if (bits >> bit) & 1 != 0 { 255 } else { 0 });
+                }
+            }
+            let key = 0xB6_00_00_00_00_00_00_00u64 ^ (ch as u64);
+            surf.draw_list.push_glyph_mask(
+                key,
+                16,
+                16,
+                std::sync::Arc::from(alpha.as_slice()),
+                cx,
+                y,
+                color,
+                scale,
+                true,
+                surf.blend,
+                surf.clip,
+            );
+            cx = cx.saturating_add((hangul::HANGUL_W * scale) as i32);
+        }
+    }
 }
 
 /// Draw mixed ASCII (8x8, vertically centered to 16px line) + Hangul (16x16) text.

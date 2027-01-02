@@ -21,16 +21,14 @@ use crate::game::{BlendMode, ClipRect, GameSurface};
 
 /// Compositor mode for `pyro.game` drawing (independent of display `backend`).
 ///
-/// Default is `Auto`: enables the GPU compositor automatically when the `gpu`
-/// display backend (`wgpu`) is active, and falls back to `Cpu` otherwise
-/// (CPU-only builds, headless, `--shot`, unit tests, or init failure).
-/// Games may explicitly pass `"cpu"` to force the CPU path or `"gpu"` to
-/// request GPU compositing.
+/// Default is `Cpu` (explicit opt-in): games must pass `compositor = "gpu"`
+/// (or `"auto"`) to enable the GPU compositor. Headless, `--shot`, unit tests,
+/// and CPU-only builds always fall back safely to `Cpu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CompositorMode {
     #[default]
-    Auto,
     Cpu,
+    Auto,
     Gpu,
 }
 
@@ -70,13 +68,13 @@ impl CompositorMode {
     }
 }
 
-/// Resolve compositor mode from an optional Lua argument (defaults to `Auto`).
+/// Resolve compositor mode from an optional Lua argument (defaults strictly to `Cpu`).
 pub fn resolve_compositor_mode(explicit: Option<&str>) -> Result<CompositorMode, String> {
     match explicit {
         Some(raw) => CompositorMode::parse(raw).ok_or_else(|| {
-            format!("invalid compositor {raw:?} (expected \"auto\", \"cpu\", or \"gpu\")")
+            format!("invalid compositor {raw:?} (expected \"cpu\", \"auto\", or \"gpu\")")
         }),
-        None => Ok(CompositorMode::Auto),
+        None => Ok(CompositorMode::Cpu),
     }
 }
 
@@ -114,6 +112,27 @@ pub enum DrawCmd {
         opts: SpriteOpts,
         blend: BlendMode,
         clip: Option<ClipRect>,
+    },
+    /// 1 byte/pixel `R8Uint` glyph alpha mask (built-in 8x8/16x16 or custom TTF/OTF).
+    GlyphMask {
+        key: u64,
+        w: u32,
+        h: u32,
+        alpha: Arc<[u8]>,
+        dst_x: i32,
+        dst_y: i32,
+        color: [u8; 4],
+        scale: u32,
+        threshold: bool,
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    },
+    /// Palette quantization + Bayer 8x8 ordered dithering post-process pass.
+    PaletteDither {
+        rect: Option<ClipRect>,
+        lut: Arc<[u32]>,
+        dither_table: [[i16; 8]; 8],
+        no_dither: bool,
     },
 }
 
@@ -238,6 +257,21 @@ impl DrawList {
         clip: Option<ClipRect>,
     ) {
         let key = Self::sprite_key(&spr);
+        self.push_sprite_with_key(key, spr, src, dst_x, dst_y, opts, blend, clip);
+    }
+
+    #[inline]
+    pub fn push_sprite_with_key(
+        &mut self,
+        key: u64,
+        spr: Arc<Sprite>,
+        src: Option<(u32, u32, u32, u32)>,
+        dst_x: i32,
+        dst_y: i32,
+        opts: SpriteOpts,
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    ) {
         self.cmds.push(DrawCmd::Sprite {
             key,
             sprite: spr,
@@ -247,6 +281,201 @@ impl DrawList {
             opts,
             blend,
             clip,
+        });
+    }
+
+    /// Record a midpoint circle outline as exact pixel `Fill` commands (pixel-exact CPU parity).
+    pub fn push_circle(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        r: i32,
+        color: [u8; 4],
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    ) {
+        if r < 0 {
+            return;
+        }
+        if r == 0 {
+            self.push_fill(cx, cy, 1, 1, color, blend, clip);
+            return;
+        }
+        let mut x = r;
+        let mut y = 0i32;
+        let mut err = 1 - x;
+        while x >= y {
+            self.push_fill(cx + x, cy + y, 1, 1, color, blend, clip);
+            self.push_fill(cx + y, cy + x, 1, 1, color, blend, clip);
+            self.push_fill(cx - y, cy + x, 1, 1, color, blend, clip);
+            self.push_fill(cx - x, cy + y, 1, 1, color, blend, clip);
+            self.push_fill(cx - x, cy - y, 1, 1, color, blend, clip);
+            self.push_fill(cx - y, cy - x, 1, 1, color, blend, clip);
+            self.push_fill(cx + y, cy - x, 1, 1, color, blend, clip);
+            self.push_fill(cx + x, cy - y, 1, 1, color, blend, clip);
+            y += 1;
+            if err < 0 {
+                err += 2 * y + 1;
+            } else {
+                x -= 1;
+                err += 2 * (y - x) + 1;
+            }
+        }
+    }
+
+    /// Record a scanline filled circle as exact horizontal `Fill` spans (pixel-exact CPU parity).
+    pub fn push_fill_circle(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        r: i32,
+        color: [u8; 4],
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    ) {
+        if r < 0 {
+            return;
+        }
+        if r == 0 {
+            self.push_fill(cx, cy, 1, 1, color, blend, clip);
+            return;
+        }
+        let r2 = (r as i64) * (r as i64);
+        for dy in -r..=r {
+            let rem = r2 - (dy as i64) * (dy as i64);
+            let dx = (rem as f64).sqrt().floor() as i32;
+            self.push_fill(cx - dx, cy + dy, dx * 2 + 1, 1, color, blend, clip);
+        }
+    }
+
+    /// Record visible culled tilemap tiles as batched `Sprite` quads (keeps `R8Uint` 1 B/px tilesets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_tiles(
+        &mut self,
+        tm: &crate::game::tilemap::Tilemap,
+        map: &[u32],
+        cam_x: i32,
+        cam_y: i32,
+        surf_w: u32,
+        surf_h: u32,
+        alpha: f32,
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    ) {
+        let ts_cols = tm.tileset_cols();
+        let count = tm.tile_count();
+        if ts_cols == 0 || count == 0 || surf_w == 0 || surf_h == 0 || map.is_empty() {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let tw = tm.tile_w as i64;
+        let th = tm.tile_h as i64;
+        let sw = surf_w as i64;
+        let sh = surf_h as i64;
+        let cx = cam_x as i64;
+        let cy = cam_y as i64;
+        let c_start = cx.div_euclid(tw).max(0).min(tm.cols as i64) as u32;
+        let c_end = cx
+            .saturating_add(sw)
+            .saturating_add(tw - 1)
+            .div_euclid(tw)
+            .max(0)
+            .min(tm.cols as i64) as u32;
+        let r_start = cy.div_euclid(th).max(0).min(tm.rows as i64) as u32;
+        let r_end = cy
+            .saturating_add(sh)
+            .saturating_add(th - 1)
+            .div_euclid(th)
+            .max(0)
+            .min(tm.rows as i64) as u32;
+        if c_start >= c_end || r_start >= r_end {
+            return;
+        }
+        let opts = SpriteOpts {
+            alpha: a,
+            ..SpriteOpts::default()
+        };
+        let key = Self::sprite_key(&tm.tileset);
+        let map_cols = tm.cols as usize;
+        for r in r_start..r_end {
+            let row_off = (r as usize) * map_cols;
+            let dst_y = (r as i64 * th - cy) as i32;
+            for c in c_start..c_end {
+                let idx = row_off + c as usize;
+                let Some(&tile_id) = map.get(idx) else {
+                    continue;
+                };
+                if tile_id == 0 || tile_id > count {
+                    continue;
+                }
+                let zero = tile_id - 1;
+                let src_x = (zero % ts_cols) * tm.tile_w;
+                let src_y = (zero / ts_cols) * tm.tile_h;
+                let dst_x = (c as i64 * tw - cx) as i32;
+                self.push_sprite_with_key(
+                    key,
+                    tm.tileset.clone(),
+                    Some((src_x, src_y, tm.tile_w, tm.tile_h)),
+                    dst_x,
+                    dst_y,
+                    opts,
+                    blend,
+                    clip,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn push_glyph_mask(
+        &mut self,
+        key: u64,
+        w: u32,
+        h: u32,
+        alpha: Arc<[u8]>,
+        dst_x: i32,
+        dst_y: i32,
+        color: [u8; 4],
+        scale: u32,
+        threshold: bool,
+        blend: BlendMode,
+        clip: Option<ClipRect>,
+    ) {
+        if w == 0 || h == 0 || alpha.is_empty() {
+            return;
+        }
+        self.cmds.push(DrawCmd::GlyphMask {
+            key,
+            w,
+            h,
+            alpha,
+            dst_x,
+            dst_y,
+            color,
+            scale: scale.clamp(1, 8),
+            threshold,
+            blend,
+            clip,
+        });
+    }
+
+    #[inline]
+    pub fn push_palette_dither(
+        &mut self,
+        rect: Option<ClipRect>,
+        lut: Arc<[u32]>,
+        dither_table: [[i16; 8]; 8],
+        no_dither: bool,
+    ) {
+        self.cmds.push(DrawCmd::PaletteDither {
+            rect,
+            lut,
+            dither_table,
+            no_dither,
         });
     }
 
@@ -389,6 +618,96 @@ pub fn eval_draw_list_cpu(surf: &mut GameSurface, list: &DrawList) {
                     sprite::blit(surf, sprite, *dst_x, *dst_y, *opts);
                 }
             }
+            DrawCmd::GlyphMask {
+                w,
+                h,
+                alpha,
+                dst_x,
+                dst_y,
+                color,
+                scale,
+                threshold,
+                blend,
+                clip,
+                ..
+            } => {
+                surf.blend = *blend;
+                surf.clip = *clip;
+                let s = (*scale).clamp(1, 8) as i32;
+                for row in 0..*h as usize {
+                    let row_off = row * (*w as usize);
+                    for col in 0..*w as usize {
+                        let cov = alpha[row_off + col];
+                        if *threshold {
+                            if cov < 128 {
+                                continue;
+                            }
+                            let px = dst_x + (col as i32) * s;
+                            let py = dst_y + (row as i32) * s;
+                            if s == 1 {
+                                surf.pixel(px, py, *color);
+                            } else {
+                                surf.fill(px, py, s, s, *color);
+                            }
+                        } else if cov > 0 {
+                            let a = ((cov as u32 * color[3] as u32 + 127) / 255) as u8;
+                            if a == 0 {
+                                continue;
+                            }
+                            let px = dst_x + (col as i32) * s;
+                            let py = dst_y + (row as i32) * s;
+                            let c = [color[0], color[1], color[2], a];
+                            if s == 1 {
+                                surf.pixel(px, py, c);
+                            } else {
+                                surf.fill(px, py, s, s, c);
+                            }
+                        }
+                    }
+                }
+            }
+            DrawCmd::PaletteDither {
+                rect,
+                lut,
+                dither_table,
+                no_dither,
+            } => {
+                let (x0, y0, x1, y1) = match rect {
+                    None => (0usize, 0usize, surf.w as usize, surf.h as usize),
+                    Some(c) => {
+                        let sw = surf.w as i32;
+                        let sh = surf.h as i32;
+                        let x0 = c.x.max(0).min(sw) as usize;
+                        let y0 = c.y.max(0).min(sh) as usize;
+                        let x1 = c.x.saturating_add(c.w as i32).max(x0 as i32).min(sw) as usize;
+                        let y1 = c.y.saturating_add(c.h as i32).max(y0 as i32).min(sh) as usize;
+                        (x0, y0, x1, y1)
+                    }
+                };
+                if x0 < x1 && y0 < y1 && lut.len() >= crate::game::palette::LUT_SIZE {
+                    let stride = surf.w as usize;
+                    for y in y0..y1 {
+                        let drow = &dither_table[y & 7];
+                        let row_off = y * stride;
+                        for x in x0..x1 {
+                            let p = &mut surf.fb[row_off + x];
+                            let px = *p;
+                            if *no_dither {
+                                let r = ((px >> 19) & 0x1F) as usize;
+                                let g = ((px >> 11) & 0x1F) as usize;
+                                let b = ((px >> 3) & 0x1F) as usize;
+                                *p = lut[(r << 10) | (g << 5) | b];
+                            } else {
+                                let d = drow[x & 7] as i32;
+                                let r = ((((px >> 16) & 0xFF) as i32 + d).clamp(0, 255) as usize) >> 3;
+                                let g = ((((px >> 8) & 0xFF) as i32 + d).clamp(0, 255) as usize) >> 3;
+                                let b = (((px & 0xFF) as i32 + d).clamp(0, 255) as usize) >> 3;
+                                *p = lut[(r << 10) | (g << 5) | b];
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     surf.blend = saved_blend;
@@ -473,6 +792,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mode == 2u) {
         let idx = i32(textureLoad(idx_tex, vec2<i32>(tx, ty), 0).r);
         px = textureLoad(pal_tex, vec2<i32>(idx, 0), 0);
+    } else if (mode == 3u) {
+        let cov_u = textureLoad(idx_tex, vec2<i32>(tx, ty), 0).r;
+        let cov = f32(cov_u) / 255.0;
+        let threshold = in.params.y > 0.5;
+        if (threshold) {
+            if (cov_u < 128u) {
+                discard;
+            }
+            return in.color_tint;
+        }
+        let a = clamp(cov * in.color_tint.a, 0.0, 1.0);
+        if (a <= 0.0) {
+            discard;
+        }
+        return vec4<f32>(in.color_tint.rgb, a);
     } else {
         px = textureLoad(rgba_tex, vec2<i32>(tx, ty), 0);
     }
@@ -946,6 +1280,89 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             self.cache.order.push_back(key);
         }
 
+        fn ensure_glyph_mask(
+            &mut self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            key: u64,
+            w: u32,
+            h: u32,
+            alpha: &[u8],
+        ) {
+            if self.cache.entries.contains_key(&key) {
+                self.cache.touch(key);
+                return;
+            }
+            self.cache.evict_if_full();
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pyro-comp-glyph-r8"),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                alpha,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w.max(1)),
+                    rows_per_image: Some(h.max(1)),
+                },
+                wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
+            let idx_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pyro-comp-glyph-bg"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_rgba_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&idx_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_pal_view),
+                    },
+                ],
+            });
+            self.cache.indexed_tex_bytes += alpha.len();
+            self.cache.entries.insert(
+                key,
+                CachedGpuSprite {
+                    is_indexed: true,
+                    w,
+                    h,
+                    tex_bytes: alpha.len(),
+                    pal_bytes: 0,
+                    _main_tex: tex,
+                    _pal_tex: None,
+                    bind_group: bg,
+                },
+            );
+            self.cache.order.push_back(key);
+        }
+
         fn to_ndc(x: i32, y: i32, w: i32, h: i32, lw: u32, lh: u32) -> [f32; 4] {
             let lwf = lw.max(1) as f32;
             let lhf = lh.max(1) as f32;
@@ -985,10 +1402,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if list.cmds.is_empty() {
                 return;
             }
-            // Upload any missing sprites first so bind groups live for the whole pass.
+            // Upload any missing sprites and glyph masks first so bind groups live for the whole pass.
             for cmd in &list.cmds {
-                if let DrawCmd::Sprite { key, sprite, .. } = cmd {
-                    self.ensure_sprite(device, queue, *key, sprite);
+                match cmd {
+                    DrawCmd::Sprite { key, sprite, .. } => {
+                        self.ensure_sprite(device, queue, *key, sprite);
+                    }
+                    DrawCmd::GlyphMask { key, w, h, alpha, .. } => {
+                        self.ensure_glyph_mask(device, queue, *key, *w, *h, alpha);
+                    }
+                    _ => {}
                 }
             }
 
@@ -1076,6 +1499,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             *clip,
                             Some(*key),
                         )
+                    }
+                    DrawCmd::GlyphMask {
+                        key,
+                        w,
+                        h,
+                        dst_x,
+                        dst_y,
+                        color,
+                        scale,
+                        threshold,
+                        blend,
+                        clip,
+                        ..
+                    } => {
+                        let s = (*scale).clamp(1, 8) as i32;
+                        (
+                            DrawInstance {
+                                dst_rect: Self::to_ndc(*dst_x, *dst_y, (*w as i32) * s, (*h as i32) * s, lw, lh),
+                                src_rect: [0.0, 0.0, *w as f32, *h as f32],
+                                color_tint: [
+                                    color[0] as f32 / 255.0,
+                                    color[1] as f32 / 255.0,
+                                    color[2] as f32 / 255.0,
+                                    color[3] as f32 / 255.0,
+                                ],
+                                params: [
+                                    3.0,
+                                    if *threshold { 1.0 } else { 0.0 },
+                                    0.0,
+                                    0.0,
+                                ],
+                            },
+                            *blend,
+                            *clip,
+                            Some(*key),
+                        )
+                    }
+                    DrawCmd::PaletteDither { .. } => {
+                        // Handled by the dedicated post-process pass (or CPU fallback when present).
+                        continue;
                     }
                 };
                 let Some(scissor) = Self::scissor_for_clip(clip, lw, lh) else {
@@ -1181,11 +1644,11 @@ mod tests {
     }
 
     #[test]
-    fn test_compositor_mode_defaults_to_auto() {
-        assert_eq!(CompositorMode::default(), CompositorMode::Auto);
-        assert_eq!(resolve_compositor_mode(None).unwrap(), CompositorMode::Auto);
-        assert_eq!(resolve_compositor_mode(Some("auto")).unwrap(), CompositorMode::Auto);
+    fn test_compositor_mode_defaults_to_cpu() {
+        assert_eq!(CompositorMode::default(), CompositorMode::Cpu);
+        assert_eq!(resolve_compositor_mode(None).unwrap(), CompositorMode::Cpu);
         assert_eq!(resolve_compositor_mode(Some("cpu")).unwrap(), CompositorMode::Cpu);
+        assert_eq!(resolve_compositor_mode(Some("auto")).unwrap(), CompositorMode::Auto);
         assert_eq!(resolve_compositor_mode(Some("gpu")).unwrap(), CompositorMode::Gpu);
         assert_eq!(CompositorMode::Auto.resolve_active(true), CompositorMode::Gpu);
         assert_eq!(CompositorMode::Auto.resolve_active(false), CompositorMode::Cpu);
@@ -1255,6 +1718,72 @@ mod tests {
 
         let diff = pixel_diff_stats(&ref_surf, &list_surf);
         assert_eq!(diff.mismatched, 0, "expected pixel-exact parity, got {diff:?}");
+        assert_eq!(diff.max_channel_diff, 0);
+    }
+
+    #[test]
+    fn test_draw_list_cpu_parity_v0938_all_rest_ops() {
+        let tileset = make_indexed_sprite(16, 16);
+        let tm = crate::game::tilemap::Tilemap::new(tileset, 8, 8, 4, 4).unwrap();
+        let map = vec![
+            1, 2, 3, 4,
+            2, 0, 4, 1,
+            3, 4, 1, 2,
+            4, 1, 2, 3,
+        ];
+        let mut ref_surf = GameSurface::new(64, 64);
+        let mut list = DrawList::default();
+
+        // Clear
+        ref_surf.clear([18, 22, 30, 255]);
+        list.push_clear([18, 22, 30, 255], None);
+
+        // Tilemap (indexed tileset stays 1 B/px)
+        ref_surf.blend = BlendMode::Alpha;
+        tm.draw_tiles_with_alpha(&mut ref_surf, &map, 2, 2, 0.9);
+        list.push_tiles(&tm, &map, 2, 2, 64, 64, 0.9, BlendMode::Alpha, None);
+
+        // Circle & FillCircle
+        ref_surf.circle(32, 32, 12, [255, 255, 0, 220]);
+        list.push_circle(32, 32, 12, [255, 255, 0, 220], BlendMode::Alpha, None);
+        ref_surf.fill_circle(16, 48, 8, [40, 200, 255, 180]);
+        list.push_fill_circle(16, 48, 8, [40, 200, 255, 180], BlendMode::Alpha, None);
+
+        // Text (mixed ASCII + Hangul -> GlyphMask R8Uint)
+        crate::game::draw_text_mixed(
+            &mut ref_surf,
+            "A",
+            4,
+            4,
+            [255, 255, 255, 255],
+            crate::game::font::TextOpts { scale: 2 },
+        );
+        let mut tmp_surf = GameSurface::new(64, 64);
+        tmp_surf.draw_list = list;
+        crate::game::record_text_mixed_gpu(
+            &mut tmp_surf,
+            "A",
+            4,
+            4,
+            [255, 255, 255, 255],
+            crate::game::font::TextOpts { scale: 2 },
+        );
+        list = tmp_surf.draw_list;
+
+        // Palette + Bayer 8x8 dither post-process
+        ref_surf.palette.set_enabled(true);
+        let (lut, dt, no_dither) = ref_surf.palette.snapshot_for_gpu();
+        let rect = Some(ClipRect { x: 0, y: 0, w: 48, h: 48 });
+        ref_surf.palette.apply_to_buffer(&mut ref_surf.fb, 64, 64, rect);
+        list.push_palette_dither(rect, lut, dt, no_dither);
+
+        assert!(!list.has_cpu_fallback, "v0.9.38 core ops must not set cpu fallback");
+
+        let mut list_surf = GameSurface::new(64, 64);
+        eval_draw_list_cpu(&mut list_surf, &list);
+
+        let diff = pixel_diff_stats(&ref_surf, &list_surf);
+        assert_eq!(diff.mismatched, 0, "expected pixel-exact v0.9.38 parity, got {diff:?}");
         assert_eq!(diff.max_channel_diff, 0);
     }
 }

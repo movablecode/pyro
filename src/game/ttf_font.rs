@@ -247,6 +247,46 @@ impl GameFont {
         w.max(0) as u32
     }
 
+    /// Record `text` onto `surf.draw_list` as batched `R8Uint` 1 B/px glyph mask quads
+    /// (zero CPU fallback). Returns total horizontal advance in logical pixels.
+    pub fn record_text_gpu(
+        &mut self,
+        surf: &mut GameSurface,
+        text: &str,
+        x: i32,
+        y: i32,
+        color: [u8; 4],
+        scale: u32,
+    ) -> u32 {
+        let s = scale.clamp(1, 8);
+        let threshold = self.threshold;
+        let font_tag = (self as *const Self as usize as u64).rotate_left(17);
+        let mut cx = x;
+        for ch in text.chars() {
+            let g = self.glyph_cached(ch).clone();
+            if g.w > 0 && g.h > 0 {
+                let gx0 = cx + g.off_x * s as i32;
+                let gy0 = y + g.off_y * s as i32;
+                let key = font_tag ^ (ch as u64) ^ (0xF0_00_00_00_00_00_00_00);
+                surf.draw_list.push_glyph_mask(
+                    key,
+                    g.w,
+                    g.h,
+                    std::sync::Arc::from(g.alpha.as_slice()),
+                    gx0,
+                    gy0,
+                    color,
+                    s,
+                    threshold,
+                    BlendMode::Alpha,
+                    surf.clip,
+                );
+            }
+            cx = cx.saturating_add(g.advance.saturating_mul(s as i32));
+        }
+        cx.saturating_sub(x).max(0) as u32
+    }
+
     /// Draw `text` onto `surf` at `(x, y)` (top-left of line box).
     /// Returns total horizontal advance in logical pixels.
     pub fn draw_text(
