@@ -313,6 +313,7 @@ struct GpuPresenter {
     comp_rt_bg: Option<wgpu::BindGroup>,
     comp_rt_w: u32,
     comp_rt_h: u32,
+    comp_rt_srgb: bool,
 }
 
 #[cfg(feature = "gpu")]
@@ -438,6 +439,7 @@ impl GpuPresenter {
             comp_rt_bg: None,
             comp_rt_w: 0,
             comp_rt_h: 0,
+            comp_rt_srgb: false,
         };
         presenter.ensure_fb_texture(logical_w.max(1), logical_h.max(1))?;
         Ok(presenter)
@@ -530,7 +532,17 @@ impl GpuPresenter {
                     wgpu::TextureFormat::Rgba8Unorm,
                 ));
             }
-            if self.comp_rt_tex.is_none() || self.comp_rt_w != surf.w || self.comp_rt_h != surf.h {
+            let want_srgb = self.config.format.is_srgb();
+            if self.comp_rt_tex.is_none()
+                || self.comp_rt_w != surf.w
+                || self.comp_rt_h != surf.h
+                || self.comp_rt_srgb != want_srgb
+            {
+                let view_formats: &[wgpu::TextureFormat] = if want_srgb {
+                    &[wgpu::TextureFormat::Rgba8UnormSrgb]
+                } else {
+                    &[]
+                };
                 let tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("pyro-game-comp-rt"),
                     size: wgpu::Extent3d {
@@ -541,19 +553,37 @@ impl GpuPresenter {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
+                    // Render raw sRGB bytes into Rgba8Unorm without hardware encoding on write.
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
+                    view_formats,
                 });
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let rt_view = tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("pyro-game-comp-rt-view"),
+                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    ..Default::default()
+                });
+                // When presenting to an sRGB swapchain (e.g. Bgra8UnormSrgb), sample the
+                // offscreen RT through an Rgba8UnormSrgb view so hardware decodes sRGB->linear
+                // on sample and re-encodes linear->sRGB once on swapchain write (matching fb_tex).
+                let sample_fmt = if want_srgb {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
+                let sample_view = tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("pyro-game-comp-rt-sample-view"),
+                    format: Some(sample_fmt),
+                    ..Default::default()
+                });
                 let bg = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("pyro-game-comp-rt-bg"),
                     layout: &self.ctx.texture_bgl,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
+                            resource: wgpu::BindingResource::TextureView(&sample_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -562,10 +592,11 @@ impl GpuPresenter {
                     ],
                 });
                 self.comp_rt_tex = Some(tex);
-                self.comp_rt_view = Some(view);
+                self.comp_rt_view = Some(rt_view);
                 self.comp_rt_bg = Some(bg);
                 self.comp_rt_w = surf.w;
                 self.comp_rt_h = surf.h;
+                self.comp_rt_srgb = want_srgb;
             }
             if let (Some(comp), Some(rt_view)) = (&mut self.compositor, &self.comp_rt_view) {
                 comp.execute(

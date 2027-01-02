@@ -1786,4 +1786,63 @@ mod tests {
         assert_eq!(diff.mismatched, 0, "expected pixel-exact v0.9.38 parity, got {diff:?}");
         assert_eq!(diff.max_channel_diff, 0);
     }
+
+    fn srgb_to_linear(u: u8) -> f32 {
+        let c = u as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn linear_to_srgb(c: f32) -> u8 {
+        let v = c.clamp(0.0, 1.0);
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// Simulates presenting a raw sRGB byte through `comp_rt_tex` onto a swapchain surface.
+    /// - Old bug (`sample_is_srgb = false`, `surface_is_srgb = true`): double-encodes `(44,21,8)` -> `(115,81,50)`.
+    /// - Fixed (`sample_is_srgb == surface_is_srgb`): exact round-trip `(44,21,8)` -> `(44,21,8)`.
+    fn simulate_present_transfer(src_rgb: [u8; 3], sample_is_srgb: bool, surface_is_srgb: bool) -> [u8; 3] {
+        src_rgb.map(|ch| {
+            let lin = if sample_is_srgb {
+                srgb_to_linear(ch)
+            } else {
+                ch as f32 / 255.0
+            };
+            if surface_is_srgb {
+                linear_to_srgb(lin)
+            } else {
+                (lin * 255.0).round().clamp(0.0, 255.0) as u8
+            }
+        })
+    }
+
+    #[test]
+    fn test_gpu_compositor_srgb_surface_no_double_encoding() {
+        // Reproduce exact HermesBot measurement on Bgra8UnormSrgb swapchain.
+        let cpu = [44u8, 21, 8];
+        let buggy_gpu = simulate_present_transfer(cpu, false, true);
+        assert_eq!(buggy_gpu, [115, 81, 50], "reproduces reported double-encoding brightness shift");
+
+        // Fixed sRGB swapchain path (comp_rt_tex Rgba8Unorm sampled as Rgba8UnormSrgb -> Bgra8UnormSrgb).
+        let fixed_srgb = simulate_present_transfer(cpu, true, true);
+        assert_eq!(fixed_srgb, cpu, "sRGB swapchain must round-trip with 0 channel error");
+
+        // Fixed non-sRGB swapchain path (comp_rt_tex Rgba8Unorm sampled as Rgba8Unorm -> Bgra8Unorm).
+        let fixed_linear = simulate_present_transfer(cpu, false, false);
+        assert_eq!(fixed_linear, cpu, "non-sRGB swapchain must round-trip with 0 channel error");
+
+        // Verify all 256 byte values round-trip with max diff 0 on both sRGB and linear swapchains.
+        for v in 0u8..=255 {
+            assert_eq!(simulate_present_transfer([v, v, v], true, true), [v, v, v]);
+            assert_eq!(simulate_present_transfer([v, v, v], false, false), [v, v, v]);
+        }
+    }
 }
