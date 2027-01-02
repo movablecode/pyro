@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.36] - 2027-01-02
+
+### Added
+- **Frame profiler callback breakdown (`src/game/loop_state.rs`, `src/lua_vm.rs`, `src/main.rs`)**: splits `callback` into `lua` vs `draw` total and per-kind draw buckets (`sprite`, `fill`, `line`, `text`, `dither`, `other`) with `n`/`sum`/`avg`/`max` in the 1s summary and immediate breakdown logging on slow callbacks (`>= 50 ms`).
+- Off by default with a single relaxed atomic load (`is_profile_enabled()`) when disabled.
+- Updated `docs/plugins/api/game.md` with exact `PYRO_GAME_PROFILE=1` / `pyro.game.profile([bool])` summary format and category mapping.
+
 ## [0.9.35] - 2027-01-02
 
 ### Fixed
