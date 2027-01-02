@@ -2,6 +2,13 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.35] - 2027-01-02
+
+### Fixed
+- Route `pixel_layer`, `sprite`, `audio`, and `ttf_font` loaders through `PakStack` so assets in `<plugin>.assets.pak` load via relative paths from `<plugin>.code.pak` and `patch.pak` overrides win.
+- Key `sprite` LRU cache by `stack:{plugin}#{layer_tag}::{norm}` to prevent patch-layer override collisions.
+- Add virtual `.pak`/`PakStack` support to `GameFont::load_sandboxed` and `resolve_game_path_via_pak_stack` for `load_sprite`, `load_anim`, and `load_font`.
+
 ## [2027-01-01] — v0.9.34
 
 ### Added
