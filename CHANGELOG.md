@@ -2,6 +2,14 @@
 
 All notable changes to `pyro` are grouped by release date and milestone (minor version) in this file.
 
+## [0.9.41] - 2027-01-02
+
+### Added
+- Match GPU compositor sprite scaling to CPU rules: integer scales stay nearest-neighbor (`mode 1/2`), fractional scales use bilinear color interpolation (`mode 4/5`).
+- Indexed sprites (`mode == 5u`) look up all 4 neighboring texels in `pal_tex` separately and interpolate **RGBA colors** (preserving `tRNS` alpha, `src_rect` clamping, and `flip_x`/`flip_y`) — never interpolating palette indices.
+- Add `sprite_filter = "smooth" | "crisp"` option (default `"smooth"`), `pyro.game.sprite_filter()`, and `pyro.game.set_sprite_filter("smooth"|"crisp")` shared across both CPU and GPU compositors (`"crisp"` forces nearest-neighbor at all scales).
+- Add `test_gpu_bilinear_indexed_and_rgba_parity` and `test_pyro_game_sprite_filter_api`, and update `docs/plugins/api/game.md`.
+
 ## [0.9.40] - 2027-01-02
 
 ### Fixed
