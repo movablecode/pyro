@@ -74,7 +74,7 @@ All coordinates are in logical game pixels with `(0, 0)` at the top-left corner.
 | `key_mode` | `pyro.game.key_mode([bool]) -> bool` | Queries or sets the `Ctrl+K` game-key mode flag. |
 | `start` / `run` | `pyro.game.start([opts])` | Opens (if needed) and starts the non-blocking frame loop inside pyro's event loop. Options: `w`, `h`, `scale` (integer `1..=8` or `"auto"`), `title`, `fps` (default `60`), `on_frame`, `on_key`, `on_mouse`. (`run` is a non-blocking alias so the editor UI never stalls.) |
 | `stop` | `pyro.game.stop()` | Stops the frame loop without closing the window. |
-| `profile` | `pyro.game.profile([bool]) -> bool` | Queries or toggles per-stage frame loop timing diagnostics (off by default; can also be enabled via `PYRO_GAME_PROFILE=1`). Logs slow stages (`>= 50 ms`) immediately and emits a 1-second summary (`gap`, `callback`, `sync`, `present_acquire`, `present_total`, `editor_redraw`) to `Debug Output` / diag logs. |
+| `profile` | `pyro.game.profile([bool]) -> bool` | Queries or toggles per-stage frame loop timing diagnostics (off by default; can also be enabled via `PYRO_GAME_PROFILE=1`). Zero overhead when off. Logs slow stages (`>= 50 ms`, including Lua/draw breakdown for `callback`) immediately and emits a 1-second summary splitting `cb` into `lua` and `draw` by category (`sprite`, `fill` [incl. `clear`/`pixel`/`rect`], `line`, `text`, `dither`, `other` [incl. `circle`/`fill_circle`/`tiles`]) with `n`/`sum`/`avg`/`max` to `Debug Output` / diag logs. |
 | `text` | `pyro.game.text(x, y, str, color[, opts]) -> advance_px` | Draws text using the active custom font (if set via `set_font`), per-call `opts.font`, or the built-in bitmap dot-matrix font (8×8 ASCII + 16×16 KS X 1001 Hangul). `opts`: `{ scale = 1..8, font = handle }` or integer scale. |
 | `text_width` | `pyro.game.text_width(str[, opts]) -> px` | Returns pixel width using `opts.font`, the active custom font, or the built-in bitmap font (`8 * scale` per ASCII char, `16 * scale` per Hangul syllable). |
 | `has_custom_font` | capability flag | `true` when custom TTF/OTF font loading (`load_font`/`set_font`/`free_font`) is supported. |
@@ -155,6 +155,40 @@ pyro.game.circle(320, 240, 48, "#f0f6fc")
 pyro.game.line(40, 420, 600, 420, "#56d364")
 pyro.game.present()
 ```
+
+## Frame Loop Profiler (`PYRO_GAME_PROFILE=1` / `pyro.game.profile(true)`)
+
+The frame loop profiler is **off by default** (zero overhead when disabled: a single relaxed atomic load, no timers or allocations).
+
+Enable it either before launch or dynamically from Lua:
+
+```bash
+PYRO_GAME_PROFILE=1 pyro
+```
+
+```lua
+pyro.game.profile(true)   -- enable
+pyro.game.profile(false)  -- disable
+pyro.game.profile()       -- query current state
+```
+
+Every second (when at least one sample is recorded), a summary line is written to `Debug Output` and the diag log:
+
+```text
+[pyro.game.prof] 1s summary: frames=60 gap(avg=16.67 max=17.40)ms cb(sum=500.00 avg=8.33 max=16.20)ms lua(sum=120.00 avg=2.00 max=4.10)ms draw(calls=1440 sum=380.00 avg=6.33 max=12.10)ms sprite(n=900 sum=210.00 avg=0.23 max=0.80)ms fill(n=240 sum=40.00 avg=0.17 max=0.50)ms line(n=60 sum=5.00 avg=0.08 max=0.20)ms text(n=120 sum=30.00 avg=0.25 max=0.60)ms dither(n=60 sum=90.00 avg=1.50 max=1.90)ms other(n=60 sum=5.00 avg=0.08 max=0.25)ms sync(avg=0.05 max=0.12)ms acq(avg=0.20 max=0.40)ms pres(n=60 avg=1.00 max=2.10)ms redraw(n=12 avg=0.80 max=1.50)ms
+```
+
+- `cb`: total `on_frame(dt)` callback time (`sum`/`avg`/`max` per frame).
+- `lua`: non-draw portion of `cb` (`max(0, cb - draw)` per frame).
+- `draw`: total draw call time across all categories (`calls` total in the window, `sum`/`avg`/`max` per frame).
+- Per-category buckets (`n` = calls, `sum` = total ms, `avg` = ms per call, `max` = max single call ms):
+  - `sprite`: `pyro.game.sprite` (static sprites and APNG animation frames)
+  - `fill`: `clear`, `pixel`, `fill`, `fill_rect`, `rect`
+  - `line`: `line`
+  - `text`: `text` (custom TTF/OTF and built-in bitmap font)
+  - `dither`: palette + Bayer 8×8 filter inside `palette_apply` and auto-apply in `present`
+  - `other`: `circle`, `fill_circle`, `tiles`
+- Any single stage or callback `>= 50 ms` immediately logs a `[pyro.game.prof] SLOW ...` line; for `callback`, it includes the Lua/draw breakdown for that frame.
 
 ## Milestones
 

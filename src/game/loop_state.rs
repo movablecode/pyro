@@ -1,5 +1,6 @@
 //! Deterministic frame loop state & dt accumulator for `pyro.game` (G4a).
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,119 @@ pub const SLOW_STAGE_MS: f64 = 50.0;
 
 // 0 = uninitialized, 1 = off, 2 = on
 static PROFILE_FLAG: AtomicU8 = AtomicU8::new(0);
+
+/// Categories for breaking down `callback` draw time in `FrameProfiler`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DrawKind {
+    Sprite = 0,
+    Fill = 1,
+    Line = 2,
+    Text = 3,
+    Dither = 4,
+    Other = 5,
+}
+
+impl DrawKind {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Sprite,
+        Self::Fill,
+        Self::Line,
+        Self::Text,
+        Self::Dither,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sprite => "sprite",
+            Self::Fill => "fill",
+            Self::Line => "line",
+            Self::Text => "text",
+            Self::Dither => "dither",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Per-frame draw call accumulator captured during a `pyro.game` frame callback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawBreakdown {
+    pub kinds: [StageStats; DrawKind::COUNT],
+}
+
+impl DrawBreakdown {
+    #[inline]
+    pub fn record(&mut self, kind: DrawKind, ms: f64) {
+        self.kinds[kind as usize].record(ms);
+    }
+
+    #[inline]
+    pub fn total_ms(&self) -> f64 {
+        let mut sum = 0.0;
+        for s in &self.kinds {
+            sum += s.sum_ms;
+        }
+        sum
+    }
+
+    #[inline]
+    pub fn total_calls(&self) -> u32 {
+        let mut n = 0u32;
+        for s in &self.kinds {
+            n = n.saturating_add(s.count);
+        }
+        n
+    }
+
+    #[inline]
+    pub fn merge_from(&mut self, other: &Self) {
+        for i in 0..DrawKind::COUNT {
+            let dst = &mut self.kinds[i];
+            let src = &other.kinds[i];
+            dst.count = dst.count.saturating_add(src.count);
+            dst.sum_ms += src.sum_ms;
+            if src.max_ms > dst.max_ms {
+                dst.max_ms = src.max_ms;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static FRAME_DRAW_ACC: RefCell<DrawBreakdown> = RefCell::new(DrawBreakdown::default());
+}
+
+/// Reset the current thread's per-frame draw breakdown accumulator before invoking `on_frame`.
+#[inline]
+pub fn clear_frame_draw_breakdown() {
+    FRAME_DRAW_ACC.with(|c| *c.borrow_mut() = DrawBreakdown::default());
+}
+
+/// Take and reset the current thread's per-frame draw breakdown accumulator after `on_frame`.
+#[inline]
+pub fn take_frame_draw_breakdown() -> DrawBreakdown {
+    FRAME_DRAW_ACC.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+/// Record a single draw call duration in the current thread's frame accumulator.
+#[inline]
+pub fn record_draw_call(kind: DrawKind, ms: f64) {
+    FRAME_DRAW_ACC.with(|c| c.borrow_mut().record(kind, ms));
+}
+
+/// Time a draw call when profiling is enabled. Single relaxed atomic load when disabled.
+#[inline]
+pub fn profile_draw<R>(kind: DrawKind, f: impl FnOnce() -> R) -> R {
+    if !is_profile_enabled() {
+        return f();
+    }
+    let t0 = Instant::now();
+    let out = f();
+    record_draw_call(kind, t0.elapsed().as_secs_f64() * 1000.0);
+    out
+}
 
 /// Whether per-stage game frame loop profiling is enabled (`PYRO_GAME_PROFILE=1` or `pyro.game.profile(true)`).
 #[inline]
@@ -70,6 +184,10 @@ pub struct FrameProfiler {
     last_frame_start: Option<Instant>,
     pub gap: StageStats,
     pub callback: StageStats,
+    pub lua_exec: StageStats,
+    pub draw_frame: StageStats,
+    pub draw_calls: u32,
+    pub draw_kinds: DrawBreakdown,
     pub sync: StageStats,
     pub present_acquire: StageStats,
     pub present_total: StageStats,
@@ -89,6 +207,10 @@ impl FrameProfiler {
             last_frame_start: None,
             gap: StageStats::default(),
             callback: StageStats::default(),
+            lua_exec: StageStats::default(),
+            draw_frame: StageStats::default(),
+            draw_calls: 0,
+            draw_kinds: DrawBreakdown::default(),
             sync: StageStats::default(),
             present_acquire: StageStats::default(),
             present_total: StageStats::default(),
@@ -110,6 +232,29 @@ impl FrameProfiler {
         gap_ms
     }
 
+    /// Record a `callback` sample split into Lua execution time and per-kind draw calls.
+    pub fn record_callback(&mut self, cb_ms: f64, draws: DrawBreakdown) {
+        let draw_ms = draws.total_ms();
+        let draw_calls = draws.total_calls();
+        let lua_ms = (cb_ms - draw_ms).max(0.0);
+        self.callback.record(cb_ms);
+        self.lua_exec.record(lua_ms);
+        self.draw_frame.record(draw_ms);
+        self.draw_calls = self.draw_calls.saturating_add(draw_calls);
+        self.draw_kinds.merge_from(&draws);
+        if cb_ms >= SLOW_STAGE_MS {
+            crate::log_diag(&format!(
+                "[pyro.game.prof] SLOW callback={cb_ms:.2}ms lua={lua_ms:.2}ms draw={draw_ms:.2}ms(calls={draw_calls}) sprite={:.2} fill={:.2} line={:.2} text={:.2} dither={:.2} other={:.2}",
+                draws.kinds[DrawKind::Sprite as usize].sum_ms,
+                draws.kinds[DrawKind::Fill as usize].sum_ms,
+                draws.kinds[DrawKind::Line as usize].sum_ms,
+                draws.kinds[DrawKind::Text as usize].sum_ms,
+                draws.kinds[DrawKind::Dither as usize].sum_ms,
+                draws.kinds[DrawKind::Other as usize].sum_ms,
+            ));
+        }
+    }
+
     pub fn record_stage(&mut self, stage: &str, ms: f64) {
         match stage {
             "callback" => self.callback.record(ms),
@@ -125,13 +270,33 @@ impl FrameProfiler {
     }
 
     pub fn format_summary(&self) -> String {
+        let sp = &self.draw_kinds.kinds[DrawKind::Sprite as usize];
+        let fl = &self.draw_kinds.kinds[DrawKind::Fill as usize];
+        let ln = &self.draw_kinds.kinds[DrawKind::Line as usize];
+        let tx = &self.draw_kinds.kinds[DrawKind::Text as usize];
+        let dt = &self.draw_kinds.kinds[DrawKind::Dither as usize];
+        let ot = &self.draw_kinds.kinds[DrawKind::Other as usize];
         format!(
-            "[pyro.game.prof] 1s summary: frames={} gap(avg={:.2} max={:.2})ms cb(avg={:.2} max={:.2})ms sync(avg={:.2} max={:.2})ms acq(avg={:.2} max={:.2})ms pres(n={} avg={:.2} max={:.2})ms redraw(n={} avg={:.2} max={:.2})ms",
+            "[pyro.game.prof] 1s summary: frames={} gap(avg={:.2} max={:.2})ms cb(sum={:.2} avg={:.2} max={:.2})ms lua(sum={:.2} avg={:.2} max={:.2})ms draw(calls={} sum={:.2} avg={:.2} max={:.2})ms sprite(n={} sum={:.2} avg={:.2} max={:.2})ms fill(n={} sum={:.2} avg={:.2} max={:.2})ms line(n={} sum={:.2} avg={:.2} max={:.2})ms text(n={} sum={:.2} avg={:.2} max={:.2})ms dither(n={} sum={:.2} avg={:.2} max={:.2})ms other(n={} sum={:.2} avg={:.2} max={:.2})ms sync(avg={:.2} max={:.2})ms acq(avg={:.2} max={:.2})ms pres(n={} avg={:.2} max={:.2})ms redraw(n={} avg={:.2} max={:.2})ms",
             self.callback.count,
             self.gap.avg_ms(),
             self.gap.max_ms,
+            self.callback.sum_ms,
             self.callback.avg_ms(),
             self.callback.max_ms,
+            self.lua_exec.sum_ms,
+            self.lua_exec.avg_ms(),
+            self.lua_exec.max_ms,
+            self.draw_calls,
+            self.draw_frame.sum_ms,
+            self.draw_frame.avg_ms(),
+            self.draw_frame.max_ms,
+            sp.count, sp.sum_ms, sp.avg_ms(), sp.max_ms,
+            fl.count, fl.sum_ms, fl.avg_ms(), fl.max_ms,
+            ln.count, ln.sum_ms, ln.avg_ms(), ln.max_ms,
+            tx.count, tx.sum_ms, tx.avg_ms(), tx.max_ms,
+            dt.count, dt.sum_ms, dt.avg_ms(), dt.max_ms,
+            ot.count, ot.sum_ms, ot.avg_ms(), ot.max_ms,
             self.sync.avg_ms(),
             self.sync.max_ms,
             self.present_acquire.avg_ms(),
@@ -162,6 +327,10 @@ impl FrameProfiler {
         self.window_start = now;
         self.gap = StageStats::default();
         self.callback = StageStats::default();
+        self.lua_exec = StageStats::default();
+        self.draw_frame = StageStats::default();
+        self.draw_calls = 0;
+        self.draw_kinds = DrawBreakdown::default();
         self.sync = StageStats::default();
         self.present_acquire = StageStats::default();
         self.present_total = StageStats::default();
@@ -469,12 +638,52 @@ mod tests {
         prof.record_stage("editor_redraw", 4.0);
         let summary = prof.format_summary();
         assert!(summary.contains("frames=1"));
-        assert!(summary.contains("cb(avg=2.50 max=2.50)ms"));
+        assert!(summary.contains("cb(sum=2.50 avg=2.50 max=2.50)ms"));
         assert!(summary.contains("acq(avg=0.80 max=0.80)ms"));
         assert!(summary.contains("pres(n=1 avg=3.20 max=3.20)ms"));
         assert!(summary.contains("redraw(n=1 avg=4.00 max=4.00)ms"));
         assert!(prof.maybe_emit_summary(t0 + Duration::from_millis(500)).is_none());
         assert!(prof.maybe_emit_summary(t0 + Duration::from_millis(1100)).is_some());
         assert_eq!(prof.callback.count, 0);
+        assert_eq!(prof.draw_calls, 0);
+    }
+
+    #[test]
+    fn test_frame_profiler_callback_breakdown_and_reset() {
+        let mut prof = FrameProfiler::new();
+        let mut d1 = DrawBreakdown::default();
+        d1.record(DrawKind::Sprite, 2.0);
+        d1.record(DrawKind::Sprite, 1.0);
+        d1.record(DrawKind::Fill, 0.5);
+        d1.record(DrawKind::Line, 0.25);
+        d1.record(DrawKind::Text, 0.75);
+        d1.record(DrawKind::Dither, 1.5);
+        d1.record(DrawKind::Other, 0.5);
+        // total draw = 6.5ms, callback = 8.5ms -> lua = 2.0ms
+        prof.record_callback(8.5, d1);
+
+        let mut d2 = DrawBreakdown::default();
+        d2.record(DrawKind::Sprite, 4.0);
+        // total draw = 4.0ms, callback = 6.0ms -> lua = 2.0ms
+        prof.record_callback(6.0, d2);
+
+        let summary = prof.format_summary();
+        assert!(summary.contains("frames=2"));
+        assert!(summary.contains("cb(sum=14.50 avg=7.25 max=8.50)ms"));
+        assert!(summary.contains("lua(sum=4.00 avg=2.00 max=2.00)ms"));
+        assert!(summary.contains("draw(calls=8 sum=10.50 avg=5.25 max=6.50)ms"));
+        assert!(summary.contains("sprite(n=3 sum=7.00 avg=2.33 max=4.00)ms"));
+        assert!(summary.contains("fill(n=1 sum=0.50 avg=0.50 max=0.50)ms"));
+        assert!(summary.contains("line(n=1 sum=0.25 avg=0.25 max=0.25)ms"));
+        assert!(summary.contains("text(n=1 sum=0.75 avg=0.75 max=0.75)ms"));
+        assert!(summary.contains("dither(n=1 sum=1.50 avg=1.50 max=1.50)ms"));
+        assert!(summary.contains("other(n=1 sum=0.50 avg=0.50 max=0.50)ms"));
+
+        let t_reset = prof.window_start + Duration::from_millis(1100);
+        assert!(prof.maybe_emit_summary(t_reset).is_some());
+        assert_eq!(prof.lua_exec.count, 0);
+        assert_eq!(prof.draw_frame.count, 0);
+        assert_eq!(prof.draw_calls, 0);
+        assert_eq!(prof.draw_kinds.total_calls(), 0);
     }
 }

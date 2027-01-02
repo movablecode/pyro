@@ -10194,11 +10194,17 @@ impl ApplicationHandler<UserEvent> for PyroApp {
                 if prof {
                     self.game_profiler.note_frame_start(now);
                 }
-                let cb_t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                let cb_t0 = if prof {
+                    game::loop_state::clear_frame_draw_breakdown();
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 self.lua_vm.dispatch_game_frame(dt);
                 if let Some(t) = cb_t0 {
+                    let draws = game::loop_state::take_frame_draw_breakdown();
                     self.game_profiler
-                        .record_stage("callback", t.elapsed().as_secs_f64() * 1000.0);
+                        .record_callback(t.elapsed().as_secs_f64() * 1000.0, draws);
                 }
                 let sync_t0 = if prof { Some(std::time::Instant::now()) } else { None };
                 self.sync_game_window(Some(event_loop));

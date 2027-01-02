@@ -4044,7 +4044,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.clear(col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Fill,
+                        || surf.clear(col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4060,7 +4063,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.pixel(x, y, col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Fill,
+                        || surf.pixel(x, y, col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4077,7 +4083,10 @@ impl LuaVm {
                                 "pyro.game is not open — call pyro.game.open() first".into(),
                             ));
                         };
-                        surf.fill(x, y, w, h, col);
+                        crate::game::loop_state::profile_draw(
+                            crate::game::loop_state::DrawKind::Fill,
+                            || surf.fill(x, y, w, h, col),
+                        );
                         Ok(())
                     })?,
                 )?;
@@ -4094,7 +4103,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.rect(x, y, w, h, col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Fill,
+                        || surf.rect(x, y, w, h, col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4110,7 +4122,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.line(x1, y1, x2, y2, col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Line,
+                        || surf.line(x1, y1, x2, y2, col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4126,7 +4141,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.circle(cx, cy, r, col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Other,
+                        || surf.circle(cx, cy, r, col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4142,7 +4160,10 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    surf.fill_circle(cx, cy, r, col);
+                    crate::game::loop_state::profile_draw(
+                        crate::game::loop_state::DrawKind::Other,
+                        || surf.fill_circle(cx, cy, r, col),
+                    );
                     Ok(())
                 })?,
             )?;
@@ -4185,7 +4206,17 @@ impl LuaVm {
                             "pyro.game is not open — call pyro.game.open() first".into(),
                         ));
                     };
-                    crate::game::palette::apply_on_present(surf);
+                    if surf.palette.enabled
+                        && surf.palette.auto_apply
+                        && !surf.palette.applied_this_frame
+                    {
+                        crate::game::loop_state::profile_draw(
+                            crate::game::loop_state::DrawKind::Dither,
+                            || crate::game::palette::apply_on_present(surf),
+                        );
+                    } else {
+                        crate::game::palette::apply_on_present(surf);
+                    }
                     gpres.set(true);
                     Ok(())
                 })?,
@@ -4422,7 +4453,14 @@ impl LuaVm {
                                 ));
                             }
                         };
-                        crate::game::palette::apply_to_surface(surf, rect);
+                        if surf.palette.enabled {
+                            crate::game::loop_state::profile_draw(
+                                crate::game::loop_state::DrawKind::Dither,
+                                || crate::game::palette::apply_to_surface(surf, rect),
+                            );
+                        } else {
+                            crate::game::palette::apply_to_surface(surf, rect);
+                        }
                         Ok(())
                     },
                 )?,
@@ -4791,18 +4829,26 @@ impl LuaVm {
                         if is_anim {
                             let mut reg = areg.borrow_mut();
                             let anim = reg.get_mut(&h).unwrap();
-                            anim.blit_frame(surf, frame_idx, x, y, sopts, src_rect)
-                                .map_err(mlua::Error::RuntimeError)?;
+                            crate::game::loop_state::profile_draw(
+                                crate::game::loop_state::DrawKind::Sprite,
+                                || anim.blit_frame(surf, frame_idx, x, y, sopts, src_rect),
+                            )
+                            .map_err(mlua::Error::RuntimeError)?;
                             return Ok(());
                         }
                         let spr = sreg.borrow().get(&h).cloned().unwrap();
-                        if let Some((sx, sy, sw, sh)) = src_rect {
-                            crate::game::sprite::blit_region(
-                                surf, &spr, sx, sy, sw, sh, x, y, sopts,
-                            );
-                        } else {
-                            crate::game::sprite::blit(surf, &spr, x, y, sopts);
-                        }
+                        crate::game::loop_state::profile_draw(
+                            crate::game::loop_state::DrawKind::Sprite,
+                            || {
+                                if let Some((sx, sy, sw, sh)) = src_rect {
+                                    crate::game::sprite::blit_region(
+                                        surf, &spr, sx, sy, sw, sh, x, y, sopts,
+                                    );
+                                } else {
+                                    crate::game::sprite::blit(surf, &spr, x, y, sopts);
+                                }
+                            },
+                        );
                         Ok(())
                     },
                 )?,
@@ -4854,12 +4900,17 @@ impl LuaVm {
                             let v: u32 = map_tbl.raw_get::<Option<u32>>(i)?.unwrap_or(0);
                             map.push(v);
                         }
-                        tm.draw_tiles_with_alpha(
-                            surf,
-                            &map,
-                            cam_x.unwrap_or(0),
-                            cam_y.unwrap_or(0),
-                            surf.global_alpha,
+                        crate::game::loop_state::profile_draw(
+                            crate::game::loop_state::DrawKind::Other,
+                            || {
+                                tm.draw_tiles_with_alpha(
+                                    surf,
+                                    &map,
+                                    cam_x.unwrap_or(0),
+                                    cam_y.unwrap_or(0),
+                                    surf.global_alpha,
+                                )
+                            },
                         );
                         Ok(())
                     },
@@ -5331,30 +5382,35 @@ impl LuaVm {
                             ));
                         };
                         let fh = opt_font.or_else(|| factive.get());
-                        let adv = if let Some(h) = fh {
-                            let mut fonts = freg.borrow_mut();
-                            if let Some(font) = fonts.get_mut(&h) {
-                                font.draw_text(surf, &text, x, y, col, scale)
-                            } else {
-                                crate::game::draw_text_mixed(
-                                    surf,
-                                    &text,
-                                    x,
-                                    y,
-                                    col,
-                                    crate::game::font::TextOpts { scale },
-                                )
-                            }
-                        } else {
-                            crate::game::draw_text_mixed(
-                                surf,
-                                &text,
-                                x,
-                                y,
-                                col,
-                                crate::game::font::TextOpts { scale },
-                            )
-                        };
+                        let adv = crate::game::loop_state::profile_draw(
+                            crate::game::loop_state::DrawKind::Text,
+                            || {
+                                if let Some(h) = fh {
+                                    let mut fonts = freg.borrow_mut();
+                                    if let Some(font) = fonts.get_mut(&h) {
+                                        font.draw_text(surf, &text, x, y, col, scale)
+                                    } else {
+                                        crate::game::draw_text_mixed(
+                                            surf,
+                                            &text,
+                                            x,
+                                            y,
+                                            col,
+                                            crate::game::font::TextOpts { scale },
+                                        )
+                                    }
+                                } else {
+                                    crate::game::draw_text_mixed(
+                                        surf,
+                                        &text,
+                                        x,
+                                        y,
+                                        col,
+                                        crate::game::font::TextOpts { scale },
+                                    )
+                                }
+                            },
+                        );
                         Ok(adv)
                     },
                 )?,
@@ -16216,6 +16272,94 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert_eq!(vm.game_cursor_icon.borrow().as_deref(), Some("pointer"));
             vm.lua.load("pyro.game.set_cursor('hidden')").exec().unwrap();
             assert!(vm.game_cursor_spec.borrow().is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_prof_breakdown_headless() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_prof_breakdown_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let png_path = tmp.join("sp.png");
+            let mut img = image::RgbaImage::new(8, 8);
+            for p in img.pixels_mut() {
+                *p = image::Rgba([200, 120, 40, 255]);
+            }
+            img.save(&png_path).unwrap();
+
+            let vm = make_vm();
+            *vm.plugins_root.borrow_mut() = Some(tmp.clone());
+            let png_abs = png_path.to_string_lossy().replace('\\', "/");
+
+            let prev = crate::game::loop_state::is_profile_enabled();
+            // When off, draw calls must not accumulate.
+            crate::game::loop_state::set_profile_enabled(false);
+            crate::game::loop_state::clear_frame_draw_breakdown();
+            vm.lua
+                .load(format!(
+                    r##"
+                    pyro.game.open({{ w = 64, h = 64, title = "Prof Test" }})
+                    local sp = pyro.game.load_sprite("{png_abs}")
+                    assert(sp ~= nil)
+                    pyro.game.palette({{ "#000000", "#ffffff" }})
+                    pyro.game.on_frame(function(dt)
+                        local acc = 0
+                        for i = 1, 200 do acc = acc + i end
+                        pyro.game.clear("#101018")
+                        pyro.game.fill(2, 2, 16, 16, "#ff0000")
+                        pyro.game.rect(4, 4, 20, 20, "#00ff00")
+                        pyro.game.pixel(1, 1, "#ffffff")
+                        pyro.game.line(0, 0, 63, 63, "#ffff00")
+                        pyro.game.circle(32, 32, 10, "#00ffff")
+                        pyro.game.sprite(sp, 8, 8)
+                        pyro.game.text(2, 2, "HI", "#ffffff")
+                        pyro.game.palette_apply()
+                        pyro.game.present()
+                    end)
+                    "##
+                ))
+                .exec()
+                .unwrap();
+            assert!(vm.dispatch_game_frame(0.016));
+            let off_draws = crate::game::loop_state::take_frame_draw_breakdown();
+            assert_eq!(off_draws.total_calls(), 0);
+
+            // When on, all 6 categories must be populated cleanly.
+            crate::game::loop_state::set_profile_enabled(true);
+            crate::game::loop_state::clear_frame_draw_breakdown();
+            let t0 = std::time::Instant::now();
+            assert!(vm.dispatch_game_frame(0.016));
+            let cb_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let on_draws = crate::game::loop_state::take_frame_draw_breakdown();
+            crate::game::loop_state::set_profile_enabled(prev);
+
+            use crate::game::loop_state::DrawKind;
+            assert_eq!(on_draws.kinds[DrawKind::Sprite as usize].count, 1);
+            assert_eq!(on_draws.kinds[DrawKind::Fill as usize].count, 4); // clear, fill, rect, pixel
+            assert_eq!(on_draws.kinds[DrawKind::Line as usize].count, 1);
+            assert_eq!(on_draws.kinds[DrawKind::Text as usize].count, 1);
+            assert_eq!(on_draws.kinds[DrawKind::Dither as usize].count, 1); // palette_apply (present skips)
+            assert_eq!(on_draws.kinds[DrawKind::Other as usize].count, 1); // circle
+            assert_eq!(on_draws.total_calls(), 9);
+
+            let mut prof = crate::game::loop_state::FrameProfiler::new();
+            prof.record_callback(cb_ms, on_draws);
+            let summary = prof.format_summary();
+            assert!(summary.contains("frames=1"));
+            assert!(summary.contains("draw(calls=9 "));
+            assert!(summary.contains("sprite(n=1 "));
+            assert!(summary.contains("fill(n=4 "));
+            assert!(summary.contains("line(n=1 "));
+            assert!(summary.contains("text(n=1 "));
+            assert!(summary.contains("dither(n=1 "));
+            assert!(summary.contains("other(n=1 "));
+
             let _ = std::fs::remove_dir_all(&tmp);
         }
 
