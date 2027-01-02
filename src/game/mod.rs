@@ -17,6 +17,42 @@ pub mod window;
 
 pub use gpu_compositor::{resolve_compositor_mode, CompositorMode};
 
+/// Sprite scaling filter mode shared by CPU and GPU compositors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpriteFilterMode {
+    /// Default: integer scale uses nearest-neighbor; fractional scale uses bilinear.
+    #[default]
+    Smooth,
+    /// Always nearest-neighbor (crisp pixel edges at every scale).
+    Crisp,
+}
+
+impl SpriteFilterMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smooth" => Some(Self::Smooth),
+            "crisp" => Some(Self::Crisp),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Crisp => "crisp",
+        }
+    }
+}
+
+pub fn resolve_sprite_filter_mode(explicit: Option<&str>) -> Result<SpriteFilterMode, String> {
+    match explicit {
+        Some(raw) => SpriteFilterMode::parse(raw).ok_or_else(|| {
+            format!("invalid sprite_filter {raw:?} (expected \"smooth\" or \"crisp\")")
+        }),
+        None => Ok(SpriteFilterMode::Smooth),
+    }
+}
+
 pub const DEFAULT_W: u32 = 640;
 pub const DEFAULT_H: u32 = 480;
 
@@ -194,6 +230,8 @@ pub struct GameSurface {
     pub compositor_requested: CompositorMode,
     /// Active compositor mode (only `Gpu` when requested AND GPU backend is active).
     pub compositor_active: CompositorMode,
+    /// Sprite scaling filter mode (`Smooth` default, `Crisp` forces nearest).
+    pub sprite_filter: SpriteFilterMode,
     /// Per-frame GPU draw command list (empty/untouched when `compositor_requested == Cpu`).
     pub draw_list: gpu_compositor::DrawList,
 }
@@ -293,6 +331,7 @@ impl GameSurface {
             palette: palette::PaletteFilter::new_disabled(),
             compositor_requested: CompositorMode::Cpu,
             compositor_active: CompositorMode::Cpu,
+            sprite_filter: SpriteFilterMode::Smooth,
             draw_list: gpu_compositor::DrawList::default(),
         }
     }

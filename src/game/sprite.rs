@@ -611,7 +611,8 @@ pub fn blit_region(
         return;
     }
 
-    let use_nearest = is_integer_scale(sx) && is_integer_scale(sy);
+    let use_nearest = surf.sprite_filter == crate::game::SpriteFilterMode::Crisp
+        || (is_integer_scale(sx) && is_integer_scale(sy));
     let light = light_q8(&opts);
     let stride = surf.w as usize;
     let sw = sprite.w as usize;

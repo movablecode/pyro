@@ -776,6 +776,14 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
+fn fetch_sprite_px(mode: u32, x: i32, y: i32) -> vec4<f32> {
+    if (mode == 2u || mode == 5u) {
+        let idx = i32(textureLoad(idx_tex, vec2<i32>(x, y), 0).r);
+        return textureLoad(pal_tex, vec2<i32>(idx, 0), 0);
+    }
+    return textureLoad(rgba_tex, vec2<i32>(x, y), 0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = u32(in.params.x + 0.5);
@@ -789,7 +797,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tx = i32(in.src_rect.x + floor(fu * in.src_rect.z));
     let ty = i32(in.src_rect.y + floor(fv * in.src_rect.w));
     var px: vec4<f32>;
-    if (mode == 2u) {
+    if (mode == 4u || mode == 5u) {
+        // Bilinear sampling for fractional scale (matches sprite::sample_bilinear_region).
+        // For indexed sprites (mode == 5u), look up all 4 neighbors in pal_tex first and
+        // interpolate their RGBA colors — NEVER interpolate palette indices.
+        let sx = in.src_rect.x;
+        let sy = in.src_rect.y;
+        let sw = in.src_rect.z;
+        let sh = in.src_rect.w;
+        let max_x = i32(sx + sw) - 1;
+        let max_y = i32(sy + sh) - 1;
+        let fx = clamp(fu * max(sw - 1.0, 0.0) + sx, sx, f32(max_x));
+        let fy = clamp(fv * max(sh - 1.0, 0.0) + sy, sy, f32(max_y));
+        let x0 = clamp(i32(floor(fx)), i32(sx), max_x);
+        let y0 = clamp(i32(floor(fy)), i32(sy), max_y);
+        let x1 = min(x0 + 1, max_x);
+        let y1 = min(y0 + 1, max_y);
+        let bx = clamp(fx - f32(x0), 0.0, 1.0);
+        let by = clamp(fy - f32(y0), 0.0, 1.0);
+        let p00 = fetch_sprite_px(mode, x0, y0);
+        let p10 = fetch_sprite_px(mode, x1, y0);
+        let p01 = fetch_sprite_px(mode, x0, y1);
+        let p11 = fetch_sprite_px(mode, x1, y1);
+        let top = mix(p00, p10, bx);
+        let bot = mix(p01, p11, bx);
+        px = mix(top, bot, by);
+    } else if (mode == 2u) {
         let idx = i32(textureLoad(idx_tex, vec2<i32>(tx, ty), 0).r);
         px = textureLoad(pal_tex, vec2<i32>(idx, 0), 0);
     } else if (mode == 3u) {
@@ -1398,6 +1431,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             list: &DrawList,
             lw: u32,
             lh: u32,
+            sprite_filter: crate::game::SpriteFilterMode,
         ) {
             if list.cmds.is_empty() {
                 return;
@@ -1482,7 +1516,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         let (sx, sy, sw, sh) = src.unwrap_or((0, 0, entry.w, entry.h));
                         let dw = ((sw as f32) * opts.sx.max(0.0)).round().max(1.0) as i32;
                         let dh = ((sh as f32) * opts.sy.max(0.0)).round().max(1.0) as i32;
-                        let shader_mode = if entry.is_indexed { 2.0 } else { 1.0 };
+                        let is_int = |s: f32| s.is_finite() && s >= 1.0 && (s - s.round()).abs() < 1e-4;
+                        let use_nearest = sprite_filter == crate::game::SpriteFilterMode::Crisp
+                            || (is_int(opts.sx) && is_int(opts.sy));
+                        let shader_mode = match (entry.is_indexed, use_nearest) {
+                            (true, true) => 2.0,
+                            (false, true) => 1.0,
+                            (true, false) => 5.0,
+                            (false, false) => 4.0,
+                        };
                         (
                             DrawInstance {
                                 dst_rect: Self::to_ndc(*dst_x, *dst_y, dw, dh, lw, lh),
@@ -1843,6 +1885,150 @@ mod tests {
         for v in 0u8..=255 {
             assert_eq!(simulate_present_transfer([v, v, v], true, true), [v, v, v]);
             assert_eq!(simulate_present_transfer([v, v, v], false, false), [v, v, v]);
+        }
+    }
+
+    /// Reference mirror of WGSL `mode == 4u / 5u` bilinear sampling (palette lookup BEFORE mix).
+    fn wgsl_sample_sprite(
+        spr: &Sprite,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        fu: f32,
+        fv: f32,
+        flip_x: bool,
+        flip_y: bool,
+        bilinear: bool,
+    ) -> [u8; 4] {
+        let u = if flip_x { 1.0 - fu } else { fu };
+        let v = if flip_y { 1.0 - fv } else { fv };
+        let fetch = |x: i32, y: i32| -> [f32; 4] {
+            let px = spr.pixel_at((y as usize) * (spr.w as usize) + (x as usize));
+            [
+                ((px >> 16) & 0xFF) as f32 / 255.0,
+                ((px >> 8) & 0xFF) as f32 / 255.0,
+                (px & 0xFF) as f32 / 255.0,
+                ((px >> 24) & 0xFF) as f32 / 255.0,
+            ]
+        };
+        let rgba = if bilinear {
+            let sx = rx as f32;
+            let sy = ry as f32;
+            let sw = rw as f32;
+            let sh = rh as f32;
+            let max_x = (rx + rw - 1) as i32;
+            let max_y = (ry + rh - 1) as i32;
+            let fx = (u * (sw - 1.0).max(0.0) + sx).clamp(sx, max_x as f32);
+            let fy = (v * (sh - 1.0).max(0.0) + sy).clamp(sy, max_y as f32);
+            let x0 = (fx.floor() as i32).clamp(rx as i32, max_x);
+            let y0 = (fy.floor() as i32).clamp(ry as i32, max_y);
+            let x1 = (x0 + 1).min(max_x);
+            let y1 = (y0 + 1).min(max_y);
+            let bx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let by = (fy - y0 as f32).clamp(0.0, 1.0);
+            let p00 = fetch(x0, y0);
+            let p10 = fetch(x1, y0);
+            let p01 = fetch(x0, y1);
+            let p11 = fetch(x1, y1);
+            let mix4 = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+                [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                    a[3] + (b[3] - a[3]) * t,
+                ]
+            };
+            mix4(mix4(p00, p10, bx), mix4(p01, p11, bx), by)
+        } else {
+            let tx = (rx as f32 + (u * rw as f32).floor()) as i32;
+            let ty = (ry as f32 + (v * rh as f32).floor()) as i32;
+            fetch(tx.clamp(rx as i32, (rx + rw - 1) as i32), ty.clamp(ry as i32, (ry + rh - 1) as i32))
+        };
+        [
+            (rgba[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgba[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgba[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgba[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    #[test]
+    fn test_gpu_bilinear_indexed_and_rgba_parity() {
+        // Indexed 2x2 sprite with transparent index 0 (tRNS) + contrasting colors.
+        let idx_spr = Arc::new(Sprite {
+            w: 2,
+            h: 2,
+            data: SpriteData::Indexed {
+                indices: vec![0, 1, 2, 3],
+                palette: vec![0x00000000, 0xFFFF0000, 0xFF00FF00, 0xFF0000FF],
+            },
+        });
+        let rgba_spr = Arc::new(Sprite {
+            w: 2,
+            h: 2,
+            data: SpriteData::Rgba(vec![0x00000000, 0xFFFF0000, 0xFF00FF00, 0xFF0000FF]),
+        });
+
+        // 1. Fractional scale uses bilinear and NEVER interpolates palette indices:
+        // midpoint between red (1) and green (2) / blue (3) matches RGBA bilinear exactly.
+        for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+            for &fu in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                for &fv in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                    let g_idx = wgsl_sample_sprite(&idx_spr, 0, 0, 2, 2, fu, fv, flip_x, flip_y, true);
+                    let g_rgba = wgsl_sample_sprite(&rgba_spr, 0, 0, 2, 2, fu, fv, flip_x, flip_y, true);
+                    assert_eq!(g_idx, g_rgba, "indexed vs RGBA bilinear must match identically");
+                }
+            }
+        }
+        // Center sample averages transparent (0,0,0,0), red (255,0,0,255), green (0,255,0,255), blue (0,0,255,255)
+        let center = wgsl_sample_sprite(&idx_spr, 0, 0, 2, 2, 0.5, 0.5, false, false, true);
+        assert_eq!(center, [64, 64, 64, 191]);
+
+        // 2. Integer scale (2.0x) stays nearest-neighbor (exact crisp corners, no blending).
+        assert_eq!(wgsl_sample_sprite(&idx_spr, 0, 0, 2, 2, 0.25, 0.25, false, false, false), [0, 0, 0, 0]);
+        assert_eq!(wgsl_sample_sprite(&idx_spr, 0, 0, 2, 2, 0.75, 0.25, false, false, false), [255, 0, 0, 255]);
+
+        // 3. DrawList CPU parity for fractional indexed + RGBA sprites with src_rect and flip.
+        let mut ref_surf = GameSurface::new(32, 32);
+        let mut list = DrawList::default();
+        let opts = SpriteOpts {
+            flip_x: true,
+            flip_y: false,
+            alpha: 0.85,
+            sx: 1.7,
+            sy: 1.35,
+            gain: 1.1,
+            tint: [0.95, 0.9, 1.0],
+        };
+        sprite::blit_region(&mut ref_surf, &idx_spr, 0, 0, 2, 2, 2, 2, opts);
+        sprite::blit_region(&mut ref_surf, &rgba_spr, 0, 0, 2, 2, 12, 2, opts);
+        list.push_sprite(idx_spr.clone(), Some((0, 0, 2, 2)), 2, 2, opts, BlendMode::Alpha, None);
+        list.push_sprite(rgba_spr.clone(), Some((0, 0, 2, 2)), 12, 2, opts, BlendMode::Alpha, None);
+
+        let mut list_surf = GameSurface::new(32, 32);
+        eval_draw_list_cpu(&mut list_surf, &list);
+        let diff = pixel_diff_stats(&ref_surf, &list_surf);
+        assert_eq!(diff.mismatched, 0);
+        assert_eq!(diff.max_channel_diff, 0);
+
+        // 4. SpriteFilterMode::Crisp forces nearest-neighbor on CPU even at fractional scale.
+        let mut smooth_surf = GameSurface::new(32, 32);
+        smooth_surf.sprite_filter = crate::game::SpriteFilterMode::Smooth;
+        let mut crisp_surf = GameSurface::new(32, 32);
+        crisp_surf.sprite_filter = crate::game::SpriteFilterMode::Crisp;
+        let frac_opts = SpriteOpts { sx: 2.5, sy: 2.5, ..SpriteOpts::default() };
+        sprite::blit(&mut smooth_surf, &idx_spr, 0, 0, frac_opts);
+        sprite::blit(&mut crisp_surf, &idx_spr, 0, 0, frac_opts);
+        assert_ne!(
+            pixel_diff_stats(&smooth_surf, &crisp_surf).mismatched,
+            0,
+            "smooth (bilinear) and crisp (nearest) must differ at fractional scale"
+        );
+        // Every pixel emitted by crisp mode must match one of the original 4 palette colors exactly.
+        let pal: [u32; 4] = [0x000000, 0xFF0000, 0x00FF00, 0x0000FF];
+        for &px in &crisp_surf.fb {
+            assert!(pal.contains(&px), "crisp mode must not invent interpolated colors (got {px:#x})");
         }
     }
 }

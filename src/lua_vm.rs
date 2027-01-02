@@ -3935,6 +3935,32 @@ impl LuaVm {
                     Ok(active.as_str())
                 })?,
             )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "sprite_filter",
+                self.lua.create_function(move |_, ()| {
+                    let guard = gs.borrow();
+                    let mode = guard
+                        .as_ref()
+                        .map(|s| s.sprite_filter)
+                        .unwrap_or(crate::game::SpriteFilterMode::Smooth);
+                    Ok(mode.as_str())
+                })?,
+            )?;
+
+            let gs = self.game_surface.clone();
+            game_tbl.set(
+                "set_sprite_filter",
+                self.lua.create_function(move |_, raw: String| {
+                    let mode = crate::game::resolve_sprite_filter_mode(Some(&raw))
+                        .map_err(mlua::Error::RuntimeError)?;
+                    if let Some(surf) = gs.borrow_mut().as_mut() {
+                        surf.sprite_filter = mode;
+                    }
+                    Ok(mode.as_str())
+                })?,
+            )?;
             let gfs_req = self.game_pending_fullscreen.clone();
             let gfs_state = self.game_is_fullscreen.clone();
             game_tbl.set(
@@ -3973,6 +3999,7 @@ impl LuaVm {
                     let mut title = "pyro game".to_string();
                     let mut explicit_backend: Option<String> = None;
                     let mut explicit_compositor: Option<String> = None;
+                    let mut explicit_sprite_filter: Option<String> = None;
                     if let Some(t) = opts {
                         if let Ok(Some(v)) = t.get::<Option<i64>>("w") {
                             w = v.clamp(1, 4096) as u32;
@@ -3999,11 +4026,17 @@ impl LuaVm {
                         if let Ok(Some(v)) = t.get::<Option<String>>("compositor") {
                             explicit_compositor = Some(v);
                         }
+                        if let Ok(Some(v)) = t.get::<Option<String>>("sprite_filter") {
+                            explicit_sprite_filter = Some(v);
+                        }
                     }
                     let backend = crate::game::resolve_backend_mode(explicit_backend.as_deref())
                         .map_err(mlua::Error::RuntimeError)?;
                     let compositor =
                         crate::game::resolve_compositor_mode(explicit_compositor.as_deref())
+                            .map_err(mlua::Error::RuntimeError)?;
+                    let sprite_filter =
+                        crate::game::resolve_sprite_filter_mode(explicit_sprite_filter.as_deref())
                             .map_err(mlua::Error::RuntimeError)?;
                     *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
                         requested: backend,
@@ -4025,6 +4058,7 @@ impl LuaVm {
                     surf.title = title.clone();
                     surf.compositor_requested = compositor;
                     surf.compositor_active = crate::game::CompositorMode::Cpu;
+                    surf.sprite_filter = sprite_filter;
                     *gs.borrow_mut() = Some(surf);
                     gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
@@ -5253,6 +5287,7 @@ impl LuaVm {
                 let mut fps = crate::game::loop_state::DEFAULT_FPS;
                 let mut explicit_backend: Option<String> = None;
                 let mut explicit_compositor: Option<String> = None;
+                let mut explicit_sprite_filter: Option<String> = None;
                 let mut should_open = gs.borrow().is_none();
                 if let Some(t) = opts {
                     if let Ok(v) = t.get::<u32>("w") {
@@ -5283,6 +5318,9 @@ impl LuaVm {
                     if let Ok(Some(v)) = t.get::<Option<String>>("compositor") {
                         explicit_compositor = Some(v);
                         should_open = true;
+                    }
+                    if let Ok(Some(v)) = t.get::<Option<String>>("sprite_filter") {
+                        explicit_sprite_filter = Some(v);
                     }
                     if let Ok(f) = t.get::<Function>("on_frame") {
                         let mut slot = gof.borrow_mut();
@@ -5318,6 +5356,9 @@ impl LuaVm {
                 let compositor =
                     crate::game::resolve_compositor_mode(explicit_compositor.as_deref())
                         .map_err(mlua::Error::RuntimeError)?;
+                let sprite_filter =
+                    crate::game::resolve_sprite_filter_mode(explicit_sprite_filter.as_deref())
+                        .map_err(mlua::Error::RuntimeError)?;
                 if should_open {
                     *gbinfo.borrow_mut() = crate::game::GameBackendInfo {
                         requested: backend,
@@ -5339,6 +5380,7 @@ impl LuaVm {
                     surf.fps = fps;
                     surf.compositor_requested = compositor;
                     surf.compositor_active = crate::game::CompositorMode::Cpu;
+                    surf.sprite_filter = sprite_filter;
                     *gs.borrow_mut() = Some(surf);
                     gfs_state.set(fullscreen);
                     *gopen.borrow_mut() = Some(crate::game::GameOpenRequest {
@@ -16899,6 +16941,28 @@ pyro.bus.publish "live.ready", "PNT_UP"
                 "expected version mismatch warning, got {errs:?}"
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_game_sprite_filter_api() {
+            let vm = make_vm();
+            vm.lua
+                .load(
+                    r##"
+                    assert(pyro.game.sprite_filter() == "smooth")
+                    pyro.game.open({ w = 32, h = 32 })
+                    assert(pyro.game.sprite_filter() == "smooth")
+                    assert(pyro.game.set_sprite_filter("crisp") == "crisp")
+                    assert(pyro.game.sprite_filter() == "crisp")
+                    assert(pyro.game.set_sprite_filter("smooth") == "smooth")
+                    local ok = pcall(function() pyro.game.set_sprite_filter("bicubic") end)
+                    assert(not ok)
+                    pyro.game.open({ w = 32, h = 32, sprite_filter = "crisp" })
+                    assert(pyro.game.sprite_filter() == "crisp")
+                    "##,
+                )
+                .exec()
+                .unwrap();
         }
 
         #[test]

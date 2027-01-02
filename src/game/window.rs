@@ -606,6 +606,7 @@ impl GpuPresenter {
                     &surf.draw_list,
                     surf.w,
                     surf.h,
+                    surf.sprite_filter,
                 );
             }
         } else {
