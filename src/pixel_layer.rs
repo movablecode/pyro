@@ -434,7 +434,11 @@ pub fn load_image_with_policy(
             return Err("only .png and .webp images are supported".to_string());
         }
         let archive = crate::pak::open_or_get_under_roots(&pak_path, roots)?;
-        let bytes = archive.read_bytes(&inner_rel)?;
+        let bytes = if let Some(stack) = crate::pak::get_stack_for_pak_path(&archive.canonical_path) {
+            stack.read_bytes(&inner_rel)?
+        } else {
+            archive.read_bytes(&inner_rel)?
+        };
         let img = Arc::new(decode_image(&bytes)?);
         return Ok(img);
     }

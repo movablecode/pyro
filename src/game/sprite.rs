@@ -123,13 +123,31 @@ impl SpriteCache {
                 return Err("only .png and .webp sprites are supported".to_string());
             }
             let archive = crate::pak::open_or_get_under_roots(&pak_path, roots)?;
-            let key = format!("{}::{}", archive.canonical_path.display(), norm);
-            if let Some(existing) = self.entries.get(&key) {
-                let hit = Arc::clone(existing);
-                self.touch(&key);
-                return Ok(hit);
-            }
-            let bytes = archive.read_bytes(&norm)?;
+            let stack_opt = crate::pak::get_stack_for_pak_path(&archive.canonical_path);
+            let (key, bytes) = if let Some(stack) = stack_opt {
+                let layer_idx = stack
+                    .resolve_entry_layer(&norm)
+                    .ok_or_else(|| format!("entry not found in pak stack '{}': {norm}", stack.plugin_name))?;
+                let layer_tag = stack
+                    .layer_canonical_path(layer_idx)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!("layer{layer_idx}"));
+                let cache_key = format!("stack:{}#{layer_tag}::{norm}", stack.plugin_name);
+                if let Some(existing) = self.entries.get(&cache_key) {
+                    let hit = Arc::clone(existing);
+                    self.touch(&cache_key);
+                    return Ok(hit);
+                }
+                (cache_key, stack.read_bytes(&norm)?)
+            } else {
+                let cache_key = format!("{}::{norm}", archive.canonical_path.display());
+                if let Some(existing) = self.entries.get(&cache_key) {
+                    let hit = Arc::clone(existing);
+                    self.touch(&cache_key);
+                    return Ok(hit);
+                }
+                (cache_key, archive.read_bytes(&norm)?)
+            };
             let sprite = Arc::new(Sprite::load_from_bytes(&bytes, raw)?);
             self.insert_lru(key, Arc::clone(&sprite));
             return Ok(sprite);

@@ -266,6 +266,11 @@ impl PakStack {
         self.layers.iter().map(|l| l.name.as_str()).collect()
     }
 
+    /// Return the canonical file path of layer `idx`, if in bounds.
+    pub fn layer_canonical_path(&self, idx: usize) -> Option<&Path> {
+        self.layers.get(idx).map(|l| l.canonical_path.as_path())
+    }
+
     /// Return the index of the highest-priority layer containing `rel`, if any.
     #[allow(dead_code)]
     pub fn resolve_entry_layer(&self, rel: &str) -> Option<usize> {
@@ -945,6 +950,109 @@ mod tests {
         assert_eq!(msg3, "from_dir");
 
         unregister_stack("livegame");
+        unregister(&p_assets);
+        unregister(&p_code);
+        unregister(&p_patch);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pakstack_all_4_loaders_and_patch_override() {
+        let root = std::env::temp_dir().join(format!("pyro_ps_4loaders_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inst = root.join("installed");
+        std::fs::create_dir_all(&inst).unwrap();
+
+        let make_png = |rgba: [u8; 4]| -> Vec<u8> {
+            let mut out = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut out, 2, 2);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&rgba.repeat(4)).unwrap();
+            }
+            out
+        };
+        let red_png = make_png([255, 0, 0, 255]);
+        let green_png = make_png([0, 255, 0, 255]);
+        let font_bytes = include_bytes!("../assets/fonts/FiraCode-Regular.ttf");
+
+        let p_assets = inst.join("game4.assets.pak");
+        let p_code = inst.join("game4.code.pak");
+        let p_patch = inst.join("game4.patch.pak");
+
+        // assets.pak holds image/sprite, font, and wav data
+        make_raw_pak(
+            &p_assets,
+            &[
+                ("art/hero.png", &red_png),
+                ("fonts/test.ttf", font_bytes),
+                ("sfx/only_asset.txt", b"asset-audio-marker"),
+            ],
+        );
+        // code.pak holds manifest + init.lua using RELATIVE paths for sprite & font
+        make_raw_pak(
+            &p_code,
+            &[
+                (
+                    "pyro-plugin.moon",
+                    b"{\n  name: 'game4'\n  version: '1.0.0'\n  entry: 'init.lua'\n  activation: { on_event: { 'startup' } }\n}\n",
+                ),
+                (
+                    "init.lua",
+                    br#"
+                    local sh, sw, sht = pyro.game.load_sprite("art/hero.png")
+                    assert(sh ~= nil, tostring(sw))
+                    local fh, flh = pyro.game.load_font("fonts/test.ttf", 14)
+                    assert(fh ~= nil, tostring(flh))
+                    _G.__G4_OK = true
+                    _G.__G4_W = sw
+                    _G.__G4_LH = flh
+                    "#,
+                ),
+            ],
+        );
+
+        let vm = make_vm();
+        let errs = vm.load_plugins_dir(&root);
+        assert!(errs.is_empty(), "unexpected load errors: {errs:?}");
+        let ok: bool = vm.lua.globals().get("__G4_OK").unwrap();
+        assert!(ok);
+
+        // 1) pixel_layer reads through PakStack from code.pak path -> gets assets.pak image (red)
+        let virt_code_hero = format!("{}/art/hero.png", p_code.display());
+        let px_img1 = crate::pixel_layer::load_image(&virt_code_hero, &[root.clone()]).unwrap();
+        assert_eq!(px_img1.w, 2);
+
+        // 2) SpriteCache reads through PakStack -> red
+        let mut sc = crate::game::sprite::SpriteCache::new(8);
+        let spr1 = sc.load_png_sandboxed(&virt_code_hero, &[root.clone()]).unwrap();
+        assert_eq!(spr1.pixel_at(0), 0xFFFF_0000); // red
+
+        // 3) TTF font loads through PakStack
+        let font = crate::game::ttf_font::GameFont::load_sandboxed(
+            &format!("{}/fonts/test.ttf", p_code.display()),
+            &[root.clone()],
+            14.0,
+            true,
+        )
+        .unwrap();
+        assert!(font.line_h >= 14);
+
+        // 4) Add patch.pak overriding art/hero.png -> green wins (no LRU cache collision!)
+        make_raw_pak(&p_patch, &[("art/hero.png", &green_png)]);
+        let a_assets = Arc::new(PakArchive::open(&p_assets).unwrap());
+        let a_code = Arc::new(PakArchive::open(&p_code).unwrap());
+        let a_patch = Arc::new(PakArchive::open(&p_patch).unwrap());
+        register_stack(Arc::new(PakStack::new(
+            "game4",
+            vec![a_assets, a_code, a_patch],
+        )));
+        let spr2 = sc.load_png_sandboxed(&virt_code_hero, &[root.clone()]).unwrap();
+        assert_eq!(spr2.pixel_at(0), 0xFF00_FF00); // green from patch.pak!
+
+        unregister_stack("game4");
         unregister(&p_assets);
         unregister(&p_code);
         unregister(&p_patch);

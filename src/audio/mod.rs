@@ -892,14 +892,20 @@ pub fn load_with_opts(
         lower.contains("/music/") || lower.contains("/ambient/")
     });
     if crate::pak::is_pak_path(dir) && dir.is_file() {
-        let archive = crate::pak::get_registered(dir)
-            .ok_or_else(|| format!("pak archive not registered: {}", dir.display()))?;
         let norm = crate::pak::normalize_entry_path(rel_path)?;
         let lower = norm.to_ascii_lowercase();
         if !(lower.ends_with(".wav") || lower.ends_with(".opus") || lower.ends_with(".ogg")) {
             return Err("only .wav, .opus, and .ogg audio files are supported".to_string());
         }
-        let bytes = archive.read_bytes(&norm)?;
+        let bytes = if let Some(stack) = crate::pak::get_stack(plugin_id)
+            .or_else(|| crate::pak::get_stack_for_pak_path(dir))
+        {
+            stack.read_bytes(&norm)?
+        } else {
+            let archive = crate::pak::get_registered(dir)
+                .ok_or_else(|| format!("pak archive not registered: {}", dir.display()))?;
+            archive.read_bytes(&norm)?
+        };
         let key = (plugin_id.to_string(), id.to_string());
         if inferred_stream {
             // Keep compressed bytes in Arc<[u8]> and stream on a background thread (no full PCM decode).

@@ -97,13 +97,25 @@ pub fn resolve_font_path_sandboxed(raw: &str, roots: &[PathBuf]) -> Result<PathB
 }
 
 impl GameFont {
-    /// Load a TTF/OTF font strictly from one of the sandboxed `roots`.
+    /// Load a TTF/OTF font strictly from one of the sandboxed `roots` or a `.pak` / `PakStack` virtual path.
     pub fn load_sandboxed(
         raw_path: &str,
         roots: &[PathBuf],
         size_px: f32,
         threshold: bool,
     ) -> Result<Self, String> {
+        if let Some(res) = crate::pak::read_virtual_bytes(raw_path, roots) {
+            let ext = Path::new(raw_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "ttf" && ext != "otf" {
+                return Err(format!("unsupported font extension '.{ext}' (expected .ttf or .otf)"));
+            }
+            let data = res?;
+            return Self::from_bytes(data, size_px, threshold);
+        }
         let canon = resolve_font_path_sandboxed(raw_path, roots)?;
         let data = std::fs::read(&canon)
             .map_err(|e| format!("failed to read font {raw_path:?}: {e}"))?;

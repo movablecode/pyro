@@ -4492,6 +4492,28 @@ impl LuaVm {
             )?;
 
             let scache = self.game_sprite_cache.clone();
+            fn resolve_game_path_via_pak_stack(lua: &Lua, raw: &str, roots: &mut Vec<PathBuf>) -> String {
+                if Path::new(raw).is_absolute() || crate::pak::split_pak_path(raw).is_some() {
+                    return raw.to_string();
+                }
+                let pid = current_plugin_id(lua);
+                if !pid.is_empty() {
+                    if let Some(stack) = crate::pak::get_stack(&pid) {
+                        if let Ok(norm) = crate::pak::normalize_entry_path(raw) {
+                            if let Some(layer_idx) = stack.resolve_entry_layer(&norm) {
+                                if let Some(layer_path) = stack.layer_canonical_path(layer_idx) {
+                                    if let Some(parent) = layer_path.parent() {
+                                        roots.push(parent.to_path_buf());
+                                    }
+                                    return format!("{}/{norm}", layer_path.display());
+                                }
+                            }
+                        }
+                    }
+                }
+                raw.to_string()
+            }
+
             let sreg = self.game_sprites.clone();
             let snext = self.game_next_sprite.clone();
             let proot = self.plugins_root.clone();
@@ -4505,7 +4527,8 @@ impl LuaVm {
                     if let Ok(cwd) = std::env::current_dir() {
                         roots.push(cwd);
                     }
-                    let spr = match scache.borrow_mut().load_png_sandboxed(&path, &roots) {
+                    let eff_path = resolve_game_path_via_pak_stack(lua, &path, &mut roots);
+                    let spr = match scache.borrow_mut().load_png_sandboxed(&eff_path, &roots) {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok((
@@ -4551,7 +4574,8 @@ impl LuaVm {
                     if let Ok(cwd) = std::env::current_dir() {
                         roots.push(cwd);
                     }
-                    let anim = match crate::game::apng::ApngAnim::load_sandboxed(&path, &roots) {
+                    let eff_path = resolve_game_path_via_pak_stack(lua, &path, &mut roots);
+                    let anim = match crate::game::apng::ApngAnim::load_sandboxed(&eff_path, &roots) {
                         Ok(a) => a,
                         Err(e) => {
                             return Ok((
@@ -5227,8 +5251,9 @@ impl LuaVm {
                         if let Ok(cwd) = std::env::current_dir() {
                             roots.push(cwd);
                         }
+                        let eff_path = resolve_game_path_via_pak_stack(lua, &path, &mut roots);
                         match crate::game::ttf_font::GameFont::load_sandboxed(
-                            &path,
+                            &eff_path,
                             &roots,
                             size_px,
                             threshold,
