@@ -6335,6 +6335,224 @@ impl LuaVm {
         )?;
         pyro_tbl.set("sound", sound_tbl)?;
 
+        // --- pyro.plugin.* (PakStack-aware read_text / exists / list for current plugin) ---
+        fn validate_plugin_rel_path(raw: &str, allow_empty: bool) -> Result<String, String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if allow_empty {
+                    return Ok(String::new());
+                }
+                return Err("plugin path cannot be empty".to_string());
+            }
+            if trimmed.contains('\0') {
+                return Err("plugin path must not contain NUL bytes".to_string());
+            }
+            if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+                return Err(format!("plugin path must be relative: {raw:?}"));
+            }
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return Err(format!("plugin path must not contain drive prefix: {raw:?}"));
+            }
+            let norm = trimmed.replace('\\', "/");
+            let mut parts: Vec<&str> = Vec::new();
+            for part in norm.split('/') {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." {
+                    return Err(format!("plugin path must not contain '..': {raw:?}"));
+                }
+                parts.push(part);
+            }
+            if parts.is_empty() {
+                if allow_empty {
+                    return Ok(String::new());
+                }
+                return Err(format!("plugin path cannot be empty: {raw:?}"));
+            }
+            Ok(parts.join("/"))
+        }
+
+        fn collect_dir_files_rel(
+            root: &Path,
+            cur: &Path,
+            out: &mut Vec<String>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name == ".git" {
+                        continue;
+                    }
+                }
+                if p.is_dir() {
+                    collect_dir_files_rel(root, &p, out);
+                } else if p.is_file() {
+                    if let Ok(rel) = p.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+
+        let resolve_plugin_dir = |lp: &Rc<RefCell<Vec<LazyPluginEntry>>>, pid: &str| -> Option<PathBuf> {
+            lp.borrow()
+                .iter()
+                .find(|e| e.manifest.name == pid)
+                .map(|e| e.dir.clone())
+        };
+
+        let plugin_tbl = self.lua.create_table()?;
+        let lp_r = self.lazy_plugins.clone();
+        plugin_tbl.set(
+            "read_text",
+            self.lua.create_function(move |lua, rel: String| {
+                let norm = match validate_plugin_rel_path(&rel, false) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok((LuaValue::Nil, Some(e)));
+                    }
+                };
+                let pid = current_plugin_id(lua);
+                if pid.is_empty() {
+                    return Ok((LuaValue::Nil, Some("no active plugin scope".to_string())));
+                }
+                if let Some(stack) = crate::pak::get_stack(&pid) {
+                    return match stack.read_string(&norm) {
+                        Ok(s) => Ok((LuaValue::String(lua.create_string(&s)?), None)),
+                        Err(e) => Ok((LuaValue::Nil, Some(e))),
+                    };
+                }
+                let Some(dir) = resolve_plugin_dir(&lp_r, &pid) else {
+                    return Ok((
+                        LuaValue::Nil,
+                        Some(format!("unknown plugin '{pid}'")),
+                    ));
+                };
+                if crate::pak::is_pak_path(&dir) {
+                    let archive = match crate::pak::get_registered(&dir)
+                        .ok_or_else(|| format!("pak not registered: {}", dir.display()))
+                        .or_else(|_| crate::pak::PakArchive::open(&dir).map(std::sync::Arc::new))
+                    {
+                        Ok(a) => a,
+                        Err(e) => return Ok((LuaValue::Nil, Some(e))),
+                    };
+                    return match archive.read_string(&norm) {
+                        Ok(s) => Ok((LuaValue::String(lua.create_string(&s)?), None)),
+                        Err(e) => Ok((LuaValue::Nil, Some(e))),
+                    };
+                }
+                let canon_root = match dir.canonicalize() {
+                    Ok(c) => c,
+                    Err(e) => return Ok((LuaValue::Nil, Some(e.to_string()))),
+                };
+                let target = dir.join(&norm);
+                let canon_target = match target.canonicalize() {
+                    Ok(c) => c,
+                    Err(e) => return Ok((LuaValue::Nil, Some(format!("not found '{norm}': {e}")))),
+                };
+                if !canon_target.starts_with(&canon_root) {
+                    return Ok((
+                        LuaValue::Nil,
+                        Some(format!("plugin path escapes plugin directory: {rel:?}")),
+                    ));
+                }
+                match std::fs::read_to_string(&canon_target) {
+                    Ok(s) => Ok((LuaValue::String(lua.create_string(&s)?), None)),
+                    Err(e) => Ok((LuaValue::Nil, Some(format!("failed to read '{norm}': {e}")))),
+                }
+            })?,
+        )?;
+
+        let lp_e = self.lazy_plugins.clone();
+        plugin_tbl.set(
+            "exists",
+            self.lua.create_function(move |lua, rel: String| {
+                let Ok(norm) = validate_plugin_rel_path(&rel, false) else {
+                    return Ok(false);
+                };
+                let pid = current_plugin_id(lua);
+                if pid.is_empty() {
+                    return Ok(false);
+                }
+                if let Some(stack) = crate::pak::get_stack(&pid) {
+                    return Ok(stack.contains(&norm));
+                }
+                let Some(dir) = resolve_plugin_dir(&lp_e, &pid) else {
+                    return Ok(false);
+                };
+                if crate::pak::is_pak_path(&dir) {
+                    if let Some(a) = crate::pak::get_registered(&dir) {
+                        return Ok(a.contains(&norm));
+                    }
+                    return Ok(crate::pak::PakArchive::open(&dir)
+                        .map(|a| a.contains(&norm))
+                        .unwrap_or(false));
+                }
+                let Ok(canon_root) = dir.canonicalize() else {
+                    return Ok(false);
+                };
+                let Ok(canon_target) = dir.join(&norm).canonicalize() else {
+                    return Ok(false);
+                };
+                Ok(canon_target.starts_with(&canon_root) && canon_target.is_file())
+            })?,
+        )?;
+
+        let lp_l = self.lazy_plugins.clone();
+        plugin_tbl.set(
+            "list",
+            self.lua.create_function(move |lua, rel_dir: Option<String>| {
+                let prefix = match validate_plugin_rel_path(rel_dir.as_deref().unwrap_or(""), true) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok((LuaValue::Nil, Some(e)));
+                    }
+                };
+                let pid = current_plugin_id(lua);
+                if pid.is_empty() {
+                    return Ok((LuaValue::Nil, Some("no active plugin scope".to_string())));
+                }
+                let mut all: Vec<String> = if let Some(stack) = crate::pak::get_stack(&pid) {
+                    stack.list()
+                } else {
+                    let Some(dir) = resolve_plugin_dir(&lp_l, &pid) else {
+                        return Ok((LuaValue::Nil, Some(format!("unknown plugin '{pid}'"))));
+                    };
+                    if crate::pak::is_pak_path(&dir) {
+                        let archive = match crate::pak::get_registered(&dir)
+                            .ok_or_else(|| format!("pak not registered: {}", dir.display()))
+                            .or_else(|_| crate::pak::PakArchive::open(&dir).map(std::sync::Arc::new))
+                        {
+                            Ok(a) => a,
+                            Err(e) => return Ok((LuaValue::Nil, Some(e))),
+                        };
+                        archive.list()
+                    } else {
+                        let mut v = Vec::new();
+                        collect_dir_files_rel(&dir, &dir, &mut v);
+                        v
+                    }
+                };
+                if !prefix.is_empty() {
+                    let pfx = format!("{prefix}/");
+                    all.retain(|name| name.starts_with(&pfx));
+                }
+                all.sort();
+                all.dedup();
+                let tbl = lua.create_table()?;
+                for (i, name) in all.iter().enumerate() {
+                    tbl.raw_set(i + 1, name.as_str())?;
+                }
+                Ok((LuaValue::Table(tbl), None))
+            })?,
+        )?;
+        pyro_tbl.set("plugin", plugin_tbl)?;
+
         // --- pyro.music.* (High-level track library & music deck built on pyro.sound.*) ---
         let music_init: Function = self.lua.load(r#"
 local pyro = ...
@@ -7297,6 +7515,7 @@ end
         Self::quarantine_legacy_local_plugins(plugins_dir, &builtin_names);
 
         let mut seen_names = std::collections::HashSet::<String>::new();
+        let mut pending_eager = Vec::<usize>::new();
         // Pre-load bundled builtins so they can never be shadowed by local/installed copies.
         if builtin_dir.is_dir() {
             let bundled_only: std::collections::HashSet<String> =
@@ -7309,6 +7528,7 @@ end
                 crate::plugin_manifest::PluginOrigin::Builtin,
                 &mut seen_names,
                 &mut errors,
+                &mut pending_eager,
                 false,
                 Some(&bundled_only),
             );
@@ -7321,7 +7541,15 @@ end
         ];
         for (tier_dir, origin) in &tiers {
             if tier_dir.is_dir() {
-                self.load_plugins_from_single_dir(tier_dir, *origin, &mut seen_names, &mut errors, false, None);
+                self.load_plugins_from_single_dir(
+                    tier_dir,
+                    *origin,
+                    &mut seen_names,
+                    &mut errors,
+                    &mut pending_eager,
+                    false,
+                    None,
+                );
             }
         }
         // Backward compatibility for flat test directories or unmigrated root entries
@@ -7330,9 +7558,80 @@ end
             crate::plugin_manifest::PluginOrigin::Local,
             &mut seen_names,
             &mut errors,
+            &mut pending_eager,
             true,
             None,
         );
+
+        // Validate manifest.dependencies across all discovered plugins and log/surface mismatches.
+        let mut installed_versions: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut name_to_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        {
+            let lp = self.lazy_plugins.borrow();
+            for (i, entry) in lp.iter().enumerate() {
+                installed_versions.insert(entry.manifest.name.clone(), entry.manifest.version.clone());
+                name_to_idx.insert(entry.manifest.name.clone(), i);
+            }
+            for entry in lp.iter() {
+                for warn in crate::plugin_manifest::check_dependencies(&entry.manifest, &installed_versions) {
+                    crate::log_diag(&format!("[pyro-plugin] DEP_WARN: {warn}"));
+                    errors.push((entry.manifest.name.clone(), warn));
+                }
+            }
+        }
+
+        // Topologically sort eager startup plugins so dependencies load before dependents.
+        let ordered_eager: Vec<usize> = {
+            let lp = self.lazy_plugins.borrow();
+            let eager_set: std::collections::HashSet<usize> = pending_eager.iter().copied().collect();
+            let mut visited = std::collections::HashSet::<usize>::new();
+            let mut visiting = std::collections::HashSet::<usize>::new();
+            let mut out = Vec::<usize>::with_capacity(pending_eager.len());
+            fn dfs(
+                idx: usize,
+                lp: &[LazyPluginEntry],
+                name_to_idx: &std::collections::HashMap<String, usize>,
+                eager_set: &std::collections::HashSet<usize>,
+                visited: &mut std::collections::HashSet<usize>,
+                visiting: &mut std::collections::HashSet<usize>,
+                out: &mut Vec<usize>,
+            ) {
+                if visited.contains(&idx) || visiting.contains(&idx) {
+                    return;
+                }
+                visiting.insert(idx);
+                let mut deps: Vec<&String> = lp[idx].manifest.dependencies.keys().collect();
+                deps.sort();
+                for dep_name in deps {
+                    if let Some(&dep_idx) = name_to_idx.get(dep_name.as_str()) {
+                        if eager_set.contains(&dep_idx) {
+                            dfs(dep_idx, lp, name_to_idx, eager_set, visited, visiting, out);
+                        }
+                    }
+                }
+                visiting.remove(&idx);
+                visited.insert(idx);
+                out.push(idx);
+            }
+            for &idx in &pending_eager {
+                dfs(idx, &lp, &name_to_idx, &eager_set, &mut visited, &mut visiting, &mut out);
+            }
+            out
+        };
+
+        for idx in ordered_eager {
+            let err_label = {
+                let lp = self.lazy_plugins.borrow();
+                lp.get(idx)
+                    .map(|e| e.dir.display().to_string())
+                    .unwrap_or_else(|| "plugin".to_string())
+            };
+            if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
+                errors.push((err_label, e));
+            }
+        }
         errors
     }
 
@@ -7396,6 +7695,7 @@ end
         origin: crate::plugin_manifest::PluginOrigin,
         seen_names: &mut std::collections::HashSet<String>,
         errors: &mut Vec<(String, String)>,
+        pending_eager: &mut Vec<usize>,
         skip_tier_dirs: bool,
         name_filter: Option<&std::collections::HashSet<String>>,
     ) {
@@ -7488,9 +7788,7 @@ end
                         lp.len() - 1
                     };
                     if eager {
-                        if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
-                            errors.push((path.display().to_string(), e));
-                        }
+                        pending_eager.push(idx);
                     }
                     continue;
                 }
@@ -7649,9 +7947,7 @@ end
                             lp.len() - 1
                         };
                         if eager {
-                            if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
-                                errors.push((path.display().to_string(), e));
-                            }
+                            pending_eager.push(idx);
                         }
                         continue;
                     }
@@ -7726,9 +8022,7 @@ end
                         lp.len() - 1
                     };
                     if eager {
-                        if let Err(e) = self.activate_lazy_plugin_at(idx, None) {
-                            errors.push((path.display().to_string(), e));
-                        }
+                        pending_eager.push(idx);
                     }
                     continue;
                 }
@@ -16423,6 +16717,187 @@ pyro.bus.publish "live.ready", "PNT_UP"
             assert_eq!(vm.game_cursor_icon.borrow().as_deref(), Some("pointer"));
             vm.lua.load("pyro.game.set_cursor('hidden')").exec().unwrap();
             assert!(vm.game_cursor_spec.borrow().is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_plugin_read_text_exists_list_pakstack_3_layers() {
+            use std::io::Write;
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_plugin_pak3_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let make_pak = |filename: &str, entries: &[(&str, &str)]| -> PathBuf {
+                let p = tmp.join(filename);
+                let f = std::fs::File::create(&p).unwrap();
+                let mut z = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default();
+                for (k, v) in entries {
+                    z.start_file(*k, opts).unwrap();
+                    z.write_all(v.as_bytes()).unwrap();
+                }
+                z.finish().unwrap();
+                p
+            };
+            let assets_p = make_pak("demo.assets.pak", &[
+                ("data/only_assets.json", "{\"layer\":\"assets\"}"),
+                ("data/override.txt", "from_assets"),
+            ]);
+            let code_p = make_pak("demo.code.pak", &[
+                ("data/override.txt", "from_code"),
+                ("data/code_only.txt", "code"),
+            ]);
+            let patch_p = make_pak("demo.patch.pak", &[
+                ("data/override.txt", "from_patch"),
+                ("data/patch_only.txt", "patch"),
+            ]);
+            let stack = std::sync::Arc::new(crate::pak::PakStack::new(
+                "demo",
+                vec![
+                    std::sync::Arc::new(crate::pak::PakArchive::open(&assets_p).unwrap()),
+                    std::sync::Arc::new(crate::pak::PakArchive::open(&code_p).unwrap()),
+                    std::sync::Arc::new(crate::pak::PakArchive::open(&patch_p).unwrap()),
+                ],
+            ));
+            crate::pak::register_stack(stack);
+
+            let vm = make_vm();
+            with_plugin_scope(&vm.lua, Some("demo"), || {
+                vm.lua
+                    .load(
+                        r##"
+                        assert(pyro.plugin.exists("data/only_assets.json") == true)
+                        assert(pyro.plugin.exists("data/missing.txt") == false)
+                        local s1, e1 = pyro.plugin.read_text("data/only_assets.json")
+                        assert(e1 == nil and s1 == '{"layer":"assets"}')
+                        local s2, e2 = pyro.plugin.read_text("data/override.txt")
+                        assert(e2 == nil and s2 == "from_patch")
+                        local list, el = pyro.plugin.list("data")
+                        assert(el == nil)
+                        assert(#list == 4)
+                        "##,
+                    )
+                    .exec()
+                    .unwrap();
+            });
+            crate::pak::unregister_stack("demo");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_pyro_plugin_dev_folder_and_path_rejection() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_plugin_dev_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let pdir = tmp.join("devdemo");
+            std::fs::create_dir_all(pdir.join("dialog")).unwrap();
+            std::fs::write(
+                pdir.join("pyro-plugin.moon"),
+                "{\n  name: \"devdemo\"\n  version: \"0.1.0\"\n  entry: \"init.lua\"\n}\n",
+            )
+            .unwrap();
+            std::fs::write(pdir.join("init.lua"), "return true\n").unwrap();
+            std::fs::write(pdir.join("dialog/ko.txt"), "안녕 파이로").unwrap();
+
+            let vm = make_vm();
+            let _ = vm.load_plugins_dir(&tmp);
+            with_plugin_scope(&vm.lua, Some("devdemo"), || {
+                vm.lua
+                    .load(
+                        r##"
+                        assert(pyro.plugin.exists("dialog/ko.txt") == true)
+                        assert(pyro.plugin.exists("../outside.txt") == false)
+                        assert(pyro.plugin.exists("/etc/passwd") == false)
+                        assert(pyro.plugin.exists("C:\\Windows\\win.ini") == false)
+                        local txt, err = pyro.plugin.read_text("dialog/ko.txt")
+                        assert(err == nil and txt == "안녕 파이로")
+                        local t2, e2 = pyro.plugin.read_text("../secret")
+                        assert(t2 == nil and e2 ~= nil)
+                        local t3, e3 = pyro.plugin.read_text("/etc/passwd")
+                        assert(t3 == nil and e3 ~= nil)
+                        local t4, e4 = pyro.plugin.read_text("C:/foo.txt")
+                        assert(t4 == nil and e4 ~= nil)
+                        local t5, e5 = pyro.plugin.read_text("")
+                        assert(t5 == nil and e5 ~= nil)
+                        local list, el = pyro.plugin.list("dialog")
+                        assert(el == nil and #list == 1 and list[1] == "dialog/ko.txt")
+                        "##,
+                    )
+                    .exec()
+                    .unwrap();
+            });
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn test_plugin_dependencies_load_order_and_mismatch_warnings() {
+            let tmp = std::env::temp_dir().join(format!(
+                "pyro_plugin_deps_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            // Alphabetically 'a_game' comes before 'z_adm', so without topo sort it would load first!
+            let game_dir = tmp.join("a_game");
+            let adm_dir = tmp.join("z_adm");
+            let bad_dir = tmp.join("b_bad");
+            std::fs::create_dir_all(&game_dir).unwrap();
+            std::fs::create_dir_all(&adm_dir).unwrap();
+            std::fs::create_dir_all(&bad_dir).unwrap();
+
+            std::fs::write(
+                game_dir.join("pyro-plugin.moon"),
+                "{\n  name: \"a_game\"\n  version: \"0.1.0\"\n  entry: \"init.lua\"\n  activation: { on_event: {\"startup\"} }\n  dependencies: { z_adm: \">=1.0.0\" }\n}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                game_dir.join("init.lua"),
+                "_G.__ORDER = (_G.__ORDER or '') .. 'game,'\n",
+            )
+            .unwrap();
+
+            std::fs::write(
+                adm_dir.join("pyro-plugin.moon"),
+                "{\n  name: \"z_adm\"\n  version: \"1.2.0\"\n  entry: \"init.lua\"\n  activation: { on_event: {\"startup\"} }\n}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                adm_dir.join("init.lua"),
+                "_G.__ORDER = (_G.__ORDER or '') .. 'adm,'\n",
+            )
+            .unwrap();
+
+            std::fs::write(
+                bad_dir.join("pyro-plugin.moon"),
+                "{\n  name: \"b_bad\"\n  version: \"0.1.0\"\n  entry: \"init.lua\"\n  dependencies: { ghost: \">=1.0.0\", z_adm: \">=9.0.0\" }\n}\n",
+            )
+            .unwrap();
+            std::fs::write(bad_dir.join("init.lua"), "return true\n").unwrap();
+
+            let vm = make_vm();
+            let errs = vm.load_plugins_dir(&tmp);
+            let order: String = vm.lua.globals().get("__ORDER").unwrap();
+            assert_eq!(order, "adm,game,", "dependency z_adm must load before dependent a_game");
+            assert!(
+                errs.iter().any(|(_, e)| e.contains("missing dependency 'ghost'")),
+                "expected missing dependency warning, got {errs:?}"
+            );
+            assert!(
+                errs.iter().any(|(_, e)| e.contains("requires 'z_adm' >=9.0.0")),
+                "expected version mismatch warning, got {errs:?}"
+            );
             let _ = std::fs::remove_dir_all(&tmp);
         }
 

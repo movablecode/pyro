@@ -5063,6 +5063,9 @@ impl PyroApp {
         }
         let mut initial_modal = None;
         if !plugin_errors.is_empty() {
+            for (f, e) in &plugin_errors {
+                log_diag(&format!("[pyro-plugin] LOAD_ERROR {f}: {e}"));
+            }
             let msg = plugin_errors
                 .into_iter()
                 .map(|(f, e)| format!("{f}:\n{e}"))
@@ -5978,6 +5981,9 @@ impl PyroApp {
     /// bindings and chord prefixes, and returns any `(file, error)` pairs.
     fn reload_plugins_and_bindings(&mut self) -> Vec<(String, String)> {
         let errs = self.lua_vm.reload_plugins_dir(&plugins_dir_path());
+        for (f, e) in &errs {
+            log_diag(&format!("[pyro-plugin] RELOAD_ERROR {f}: {e}"));
+        }
         for (k, v) in self.lua_vm.collect_plugin_bindings() {
             self.key_bindings.insert(k, v);
         }
